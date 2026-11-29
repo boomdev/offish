@@ -55,6 +55,9 @@ ADR-0002, Phase 2 proposal review requires verified power-loss durability
 before it can be called ready. If the test remains scheduled after Phase 2,
 shipping proposal acceptance and rollback would require a separate
 maintainer decision and a linked superseding ADR.
+On 29 November 2026, the maintainer postponed the remaining P2-04 durability
+and recovery work until later, when a disposable VM or equivalent test
+environment can be set up. This postponement does not change the release gate.
 
 Use [ADR-0001](../../decisions/ADR-0001-markdown-source-preservation.md) and
 [ADR-0003](../../decisions/ADR-0003-desktop-and-first-editor.md) for source
@@ -170,7 +173,7 @@ reviews P2-T01–T07 and the remaining Phase 1 evidence before release.
 | P2-01 | Complete | Profile v1 is documented. UTF-16 and absolute byte ranges round-trip, and revision-bound edits use the existing workspace save path. |
 | P2-02 | Complete | The maintainer verified live preview, table source reveal, and independent scrolling on Omarchy. Native paint timing remains open under P2-T02. |
 | P2-03 | Complete | The maintainer confirmed the Omarchy check and pushed the changes. |
-| P2-04 | In progress | The Linux backend passes acceptance, restore and checkpoint relocation fixtures. Native durability and cross-platform verification remain open. |
+| P2-04 | Postponed | The Linux backend passes acceptance, restore and checkpoint relocation fixtures. Resume durability and recovery work after arranging a disposable VM or equivalent; native power-loss and cross-platform verification remain open release gates. |
 | P2-05 | Complete on Omarchy | The deterministic pilot passes native inline review, partial acceptance, rejection, restore, and stale-revision checks. Release verification remains open under P2-04 and P2-08. |
 | P2-06 | Complete on Omarchy | Exact-text approval, file and folder mentions, streaming, inline review, cancellation, and local history passed P2-T04 with the fixture provider. |
 | P2-07 | In progress | The maintainer verified live Codex, inline review, and turn cancellation on Omarchy. Release network containment and macOS and Windows verification remain open. |
