@@ -35,7 +35,8 @@ deterministic fixture provider. Offline authoring requires no account.
 Multi-document acceptance is assigned to Phase 6 under CHG-02. Automatic
 acceptance, further agent providers, and a public CLI or MCP surface are
 outside this release. Git workflows, converters, DOCX and PDF interchange,
-and sync and backup workflows are assigned to Phase 3. Spreadsheet and
+and sync and backup workflows are assigned to
+[Phase 3](../03-versioning-and-interoperability/PLAN.md). Spreadsheet and
 presentation delivery remain in their roadmap phases. Screen-reader
 verification, including Orca on Omarchy, is postponed to Phase 7 by
 [ADR-0014](../../decisions/ADR-0014-defer-screen-reader-verification.md).
