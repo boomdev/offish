@@ -1,6 +1,7 @@
 //! A single approved selection turn over a pinned Codex stdio connection.
 
 pub mod auth;
+mod relay;
 
 use super::{Adapter, EDIT_MODE_GUIDANCE, Event, Mode, ProviderContext, REPLACEMENT_BYTES};
 use crate::markdown::SourceEdit;
@@ -70,7 +71,7 @@ pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
 
 fn available_models(binary: &Path, token: &str, stop: &AtomicBool) -> io::Result<ModelCatalog> {
     let account = auth::model_catalog(token).ok();
-    let mut command = sandbox(binary, false)?;
+    let mut command = sandbox(binary, None)?;
     let mut server = Transport::spawn(command.args(CONFIG), stop, Duration::from_secs(8))?;
     initialize(&mut server)?;
     server
@@ -347,7 +348,7 @@ fn native_executable(path: &Path) -> Option<PathBuf> {
     (magic == *b"\x7fELF").then_some(path)
 }
 
-fn sandbox(binary: &Path, network: bool) -> io::Result<Command> {
+fn sandbox(binary: &Path, relay: Option<&relay::Relay>) -> io::Result<Command> {
     let ca = [
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/pki/tls/certs/ca-bundle.crt",
@@ -357,9 +358,6 @@ fn sandbox(binary: &Path, network: bool) -> io::Result<Command> {
     .ok_or_else(|| io::Error::other("The system TLS certificate bundle is unavailable."))?;
     let mut command = Command::new("/usr/bin/bwrap");
     command.env_clear().arg("--unshare-all");
-    if network {
-        command.arg("--share-net");
-    }
     command
         .args([
             "--die-with-parent",
@@ -390,15 +388,25 @@ fn sandbox(binary: &Path, network: bool) -> io::Result<Command> {
             "SSL_CERT_FILE",
             "/etc/ssl/certs/ca-certificates.crt",
             "--ro-bind",
-            "/etc/resolv.conf",
-            "/etc/resolv.conf",
-            "--ro-bind",
             ca,
             "/etc/ssl/certs/ca-certificates.crt",
             "--ro-bind",
         ])
         .arg(binary)
-        .args(["/app/codex", "--remount-ro", "/", "--", "/app/codex"]);
+        .arg("/app/codex");
+    let executable = if let Some(relay) = relay {
+        command
+            .arg("--ro-bind")
+            .arg(relay.dir.join("launcher"))
+            .arg("/app/launcher")
+            .arg("--ro-bind")
+            .arg(relay.dir.join("responses.sock"))
+            .arg("/app/responses.sock");
+        "/app/launcher"
+    } else {
+        "/app/codex"
+    };
+    command.args(["--remount-ro", "/", "--", executable]);
     Ok(command)
 }
 
@@ -416,7 +424,7 @@ const CONFIG: &[&str] = &[
     "-c",
     "model_providers.openai_chatgpt_plan.name=\"ChatGPT plan\"",
     "-c",
-    "model_providers.openai_chatgpt_plan.base_url=\"https://api.openai.com/v1\"",
+    "model_providers.openai_chatgpt_plan.base_url=\"http://127.0.0.1:17931/v1\"",
     "-c",
     "model_providers.openai_chatgpt_plan.env_key=\"ACCESS_TOKEN\"",
     "-c",
@@ -425,13 +433,17 @@ const CONFIG: &[&str] = &[
     "model_providers.openai_chatgpt_plan.requires_openai_auth=false",
     "-c",
     "model_providers.openai_chatgpt_plan.supports_websockets=false",
+    "-c",
+    "model_providers.openai_chatgpt_plan.request_max_retries=0",
+    "-c",
+    "model_providers.openai_chatgpt_plan.stream_max_retries=0",
     "app-server",
     "--listen",
     "stdio://",
 ];
 
 fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
-    let mut command = sandbox(binary, false)?;
+    let mut command = sandbox(binary, None)?;
     let mut server = Transport::spawn(command.arg("--version"), stop, Duration::from_secs(5))?;
     let version = server.line().map_err(|_| io::Error::other(
         "The isolated Codex executable could not run. Check bubblewrap and the static Linux binary."
@@ -518,7 +530,8 @@ fn turn(
     stop: &AtomicBool,
     progress: impl FnOnce(),
 ) -> io::Result<Reply> {
-    let mut command = sandbox(binary, true)?;
+    let relay = relay::Relay::start(token)?;
+    let mut command = sandbox(binary, Some(&relay))?;
     let mut server = Transport::spawn(
         command.env("ACCESS_TOKEN", token).args(CONFIG),
         stop,

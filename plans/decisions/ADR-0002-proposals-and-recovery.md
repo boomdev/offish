@@ -1,6 +1,6 @@
 # ADR-0002 — Review proposals against a captured revision
 
-Status: Accepted\
+Status: Accepted. [ADR-0012](ADR-0012-omarchy-mvp-first.md) supersedes the timing of macOS and Windows verification.\
 Date: 2026-11-26\
 Owner and reviewers: Project maintainer (direction accepted 2026-11-26); reviewers TBD\
 Requirements and phase: WS-02, CHG-01, CHG-02, NFR-03 · Phase 0 (P0-05), applies from Phase 2\

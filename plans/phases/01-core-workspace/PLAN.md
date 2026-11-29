@@ -1,5 +1,7 @@
 # Phase 1 — Core workspace
 
+This record reflects the platform schedule at phase closeout. The current schedule defers macOS and Windows implementation and verification until after the Linux/Omarchy MVP. [ADR-0012](../../decisions/ADR-0012-omarchy-mvp-first.md)
+
 Status: Closed on 27 November 2026 with recorded follow-up work.\
 Owner: Project maintainer. Task roles below name the accountable workstream.  
 Master requirements: WS-01–03, ED-01, DOC-01, NFR-01–06.  

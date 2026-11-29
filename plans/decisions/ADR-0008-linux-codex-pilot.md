@@ -1,6 +1,6 @@
 # ADR-0008 — Isolate the Codex app-server in the Linux pilot
 
-Status: Implemented for pilot verification. Release evidence pending.\
+Status: Implemented for pilot verification. [ADR-0011](ADR-0011-linux-codex-network.md) supersedes the host network choice. Release evidence pending.\
 Date: 2026-11-28\
 Requirements and phase: AI-01, AI-02, CHG-01, NFR-01, NFR-04, NFR-06 · P2-07\
 Related decisions: [ADR-0002](ADR-0002-proposals-and-recovery.md), [ADR-0005](ADR-0005-mediated-agent-integration.md), [ADR-0007](ADR-0007-pilot-conversation-retention.md)

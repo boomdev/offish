@@ -1,6 +1,6 @@
 # Phase 2 — AI-native document editor
 
-**Status** In progress · Linux Codex pilot implemented\
+**Status** In progress · Linux/Omarchy MVP\
 **Owner** Project maintainer  
 **Master requirements** DOC-01, ED-01, WS-02, WS-03, AI-01, AI-02, CHG-01, NFR-01–06  
 [Master plan](../../MASTER_PLAN.md) · [Phase 1 evidence](../01-core-workspace/PLAN.md) · [Phase 0 fixtures and research](../../research/phase-0/README.md)
@@ -27,8 +27,7 @@ deterministic fixture provider. Offline authoring requires no account.
   review inline by keyboard or pointer, accept or reject independent hunks,
   detect external changes, and support checkpoint restore. An Edit turn may
   also propose one new Markdown file in an existing workspace folder.
-- **NFR-01, NFR-02, NFR-06.** Verify supported behaviour on Linux, macOS,
-  and Windows, record performance and interchange fixtures, and package the
+- **NFR-01, NFR-02, NFR-06.** Verify supported behaviour on Omarchy, record performance and interchange fixtures, and package the
   first release with audited dependencies and notices.
 
 ## 3. Out of scope
@@ -68,9 +67,10 @@ checkpoint guarantees,
 boundaries, and [ADR-0004](../../decisions/ADR-0004-project-license.md) for
 distribution and dependency review.
 
-Before scheduling the cross-platform pilot, the maintainer identifies
-macOS and Windows environments and owners and records their OS, WebView and assistive
-technology versions. Release requires evidence on both platforms.
+After the maintainer accepts P2-T01–T07 on Omarchy, schedule the macOS and
+Windows ports. For each port, identify an owner and native environment,
+record OS, WebView and assistive technology versions, and repeat the
+applicable acceptance checks before release. [ADR-0012](../../decisions/ADR-0012-omarchy-mvp-first.md)
 
 ## 5. Technical design
 
@@ -115,8 +115,8 @@ are met.
 | P2-04 · Proposal acceptance and recovery | CHG-01, WS-02, NFR-03, NFR-04 | P2-01, Phase 1 recovery evidence | Workspace | Validate typed hunks, rebase independent remaining hunks, and exercise durable acceptance and restore with crash and external-edit fixtures. |
 | P2-05 · Accessible inline review | CHG-01, ED-01, NFR-05 | P2-02, P2-04 | Desktop and editor | Review deterministic proposals, label additions and removals, accept and reject by keyboard, and restore a checkpoint. |
 | P2-06 · Bounded context and conversation | AI-01, AI-02, WS-03, NFR-04 | Phase 1 scope boundaries, P2-04 | Desktop and agent integration | Test streaming, selection and @ references, approvals, cancellation, retention and redaction with the fixture provider. |
-| P2-07 · Codex adapter and sign-in | AI-01, AI-02, NFR-01, NFR-04, NFR-06 | P2-06, ADR-0005 | Agent integration | Validate the pinned protocol, sign-in, context mediation, cancellation and containment on all release platforms. |
-| P2-08 · Native release acceptance | NFR-01–06 | P2-01–P2-07, P2-09, Phase 1 handoff | Desktop and release | Complete the release matrix, offline authoring, recovery, accessibility and performance tests, notices, and distribution checks. |
+| P2-07 · Codex adapter and sign-in | AI-01, AI-02, NFR-01, NFR-04, NFR-06 | P2-06, ADR-0005 | Agent integration | Validate the pinned protocol, sign-in, context mediation, cancellation and containment on Omarchy. |
+| P2-08 · Native release acceptance | NFR-01–06 | P2-01–P2-07, P2-09, Phase 1 handoff | Desktop and release | Complete the Omarchy release checks for offline authoring, recovery, accessibility and performance tests, notices, and distribution checks. |
 | P2-09 · Single-file creation proposals | WS-01, WS-02, AI-01, AI-02, CHG-01, NFR-03–05 | P2-04, P2-06, P2-07 | Desktop, agent and workspace | Preview an exact destination and complete Markdown content, publish exclusively, and undo through Trash. |
 
 ## 7. Testing strategy
@@ -132,8 +132,7 @@ Run the complete local workflow with networking disabled and the fixture
 provider. Test the live provider separately after containment passes.
 Record exact platform, WebView, provider, fixture and build versions.
 Measure on native WebViews, including the 50,000-word document, and record
-p50, p95 and memory. Check keyboard navigation and focus, speech via Orca,
-VoiceOver and NVDA on their respective platforms, and real IME commit
+p50, p95 and memory. Check keyboard navigation and focus, speech via Orca on Omarchy, and real IME commit
 followed by save and reopen on a suitable setup.
 
 ## 8. Acceptance criteria
@@ -144,7 +143,7 @@ followed by save and reopen on a suitable setup.
 | P2-T02 · Visual editing | DOC-01, ED-01, NFR-02, NFR-05 | Edit text and pipe-table cells in the two visual modes. Scoped images render. Unsupported ranges have a visible fallback. Record native keystroke-to-paint p95 against 50 ms on the 50,000-word document. |
 | P2-T03 · Review and recovery | CHG-01, NFR-03, NFR-05 | Keyboard and pointer can review labelled additions and removals, accept an independent hunk, reject others and restore an eligible checkpoint. Stale revisions refuse acceptance or restore. Restart preserves the specified journal and conflict states. |
 | P2-T04 · Context and cancellation | AI-01, AI-02, NFR-04 | Granted selections and references stream through the host. An out-of-scope canary stays unread, a direct write is refused, and cancel prevents late output, access and writes. Logs contain no tokens or private content. |
-| P2-T05 · Release workflow | NFR-01, NFR-05, NFR-06 | Omarchy, macOS and Windows run the complete workflow with native keyboard and accessibility evidence. Record IME evidence or a specific maintainer decision on any release exception. Offline editing remains usable throughout. |
+| P2-T05 · Release workflow | NFR-01, NFR-05, NFR-06 | Run the complete workflow on Omarchy with native keyboard and accessibility evidence. Record IME evidence or a specific maintainer decision on any release exception. Offline editing remains usable throughout. |
 | P2-T06 · Distribution | NFR-01, NFR-06 | Produce reproducible release builds with audited dependencies and notices, verified installation and updates, and a documented compatibility and support scope. |
 | P2-T07 · Generated file review | WS-01, WS-02, AI-01, AI-02, CHG-01, NFR-03–05 | Preview the exact path and bytes before creation. Reject, cancellation, an excluded destination, or a collision leave the workspace intact. Accept publishes one complete file and opens it. Undo moves the unchanged result to Trash. |
 
@@ -153,8 +152,8 @@ followed by save and reopen on a suitable setup.
 | Risk or decision | Owner | Evidence or decision needed |
 | --- | --- | --- |
 | Source-span ambiguity or limited visual coverage | Editor | Publish the versioned profile and fixture matrix before treating visual saves as ready. Revisit ADR-0001 or ADR-0003 if the editor cannot meet fidelity or native interaction criteria. |
-| Late external changes and interrupted acceptance | Workspace | Before calling proposal review ready, resolve the power-loss gate in ADR-0002. Verify same-file coordination, metadata, symlinks, and replacement behaviour on macOS and Windows before release. |
-| Cross-platform file and provider containment | Desktop and agent integration | Identify the CI and native test environments early. Verify the supported sandbox on each platform before enabling the live adapter there. |
+| Late external changes and interrupted acceptance | Workspace | Before calling proposal review ready, resolve the power-loss gate in ADR-0002. Verify same-file coordination, metadata, symlinks, and replacement behaviour on each deferred platform before releasing its port. |
+| Cross-platform file and provider containment | Desktop and agent integration | Identify the CI and native test environments when each port begins. Verify the supported sandbox on each platform before enabling the live adapter there. |
 | Provider terms or protocol changes | Agent integration | Recheck first-party documentation, pin the tested version and apply ADR-0005 fallback conditions if blocked. |
 | Chat and context retention defaults | Maintainer | Agree on local conversation retention and deletion before shipping. Use the 20-checkpoint policy from ADR-0002. |
 
@@ -164,7 +163,7 @@ Deliver the tested editor modes, versioned Markdown profile and fixtures,
 private checkpoints and bounded agent integration. Publish the platform
 support and limitations, accepted architecture records, CI and native
 evidence, dependency notices, and release documentation. The maintainer
-reviews P2-T01–T07 and the remaining Phase 1 evidence before release.
+reviews P2-T01–T07 and the remaining Omarchy evidence from Phase 1 before accepting the Linux MVP.
 
 ## 11. Progress tracking
 
@@ -173,11 +172,11 @@ reviews P2-T01–T07 and the remaining Phase 1 evidence before release.
 | P2-01 | Complete | Profile v1 is documented. UTF-16 and absolute byte ranges round-trip, and revision-bound edits use the existing workspace save path. |
 | P2-02 | Complete | The maintainer verified live preview, table source reveal, and independent scrolling on Omarchy. Native paint timing remains open under P2-T02. |
 | P2-03 | Complete | The maintainer confirmed the Omarchy check and pushed the changes. |
-| P2-04 | Postponed | The Linux backend passes acceptance, restore and checkpoint relocation fixtures. Resume durability and recovery work after arranging a disposable VM or equivalent; native power-loss and cross-platform verification remain open release gates. |
+| P2-04 | Postponed | The Linux backend passes acceptance, restore and checkpoint relocation fixtures. Resume durability and recovery work after arranging a disposable VM or equivalent; native power-loss verification remains a Linux MVP release gate. |
 | P2-05 | Complete on Omarchy | The deterministic pilot passes native inline review, partial acceptance, rejection, restore, and stale-revision checks. Release verification remains open under P2-04 and P2-08. |
 | P2-06 | Complete on Omarchy | Exact-text approval, file and folder mentions, streaming, inline review, cancellation, and local history passed P2-T04 with the fixture provider. |
-| P2-07 | In progress | The maintainer verified live Codex, inline review, and turn cancellation on Omarchy. Release network containment and macOS and Windows verification remain open. |
-| P2-08 | Planned | Omarchy reference hardware is recorded. Identify macOS and Windows environments and owners and complete the checks carried over at Phase 1 closeout. |
+| P2-07 | Complete on Omarchy | The maintainer verified live Codex, inline review, and turn cancellation on Omarchy. The isolated Responses relay passed native containment and a signed-in Ask on Omarchy. The other ports follow Linux MVP acceptance. |
+| P2-08 | Planned | Omarchy reference hardware is recorded. Gather the outstanding Omarchy accessibility, performance, offline workflow and distribution evidence. Final acceptance also needs P2-04 durability evidence. |
 | P2-09 | Verified on Omarchy | P2-T07 passed with the offline provider. The maintainer also created a file with Codex (Linux pilot) and confirmed that Undo removed it from the workspace. |
 
 ### P2-01 evidence
@@ -281,8 +280,7 @@ the preimage for inspection and breaks the restore chain.
 The locked Rust suite passed 40 tests. The P2-T01 and P2-T03 fixtures
 check byte-exact restore with BOM, CRLF and Unicode, rebase, competing
 acceptances, history retention and deletion, and subprocess exit before
-and after both acceptance and restore. The native power-loss and
-cross-platform gates remain open. P2-05 will connect the backend to the
+and after both acceptance and restore. Native power-loss verification remains open on Omarchy. P2-05 will connect the backend to the
 review UI and seal the editor undo history on acceptance.
 
 ### P2-04 checkpoint relocation
@@ -318,8 +316,7 @@ Keep review tied to the captured disk revision and use the existing
 checkpoint backend for restore. Seal editor undo at acceptance.
 Under P2-T03, check rejection, partial acceptance, stale revisions,
 review focus, checkpoint restore, and the undo boundary. The Linux
-backend supports this implementation slice. P2-04 durability and
-cross-platform release evidence remain open.
+backend supports this implementation slice. P2-04 durability evidence remains open on Omarchy.
 
 The original pilot used a test button in Details to stage two predefined
 changes in `brief.md`. Review displays the changes on their
@@ -345,8 +342,7 @@ entire proposal without a write or checkpoint. An external edit during
 review dismissed the stale proposal and preserved the external bytes.
 The maintainer also confirmed that the pilot proposal review worked.
 Physical pointer and screen-reader speech checks remain part of native
-release acceptance, alongside the P2-04 durability and cross-platform
-gates.
+release acceptance, alongside the P2-04 durability checks.
 
 ### P2-06 bounded context and conversation
 
@@ -401,6 +397,11 @@ The maintainer tested the P2-06 conversation workflow and confirmed it worked.
 
 ### P2-07 Codex adapter and sign-in
 
+The Linux containment work under AI-02, NFR-04 and P2-T04 removes the
+host network from the live app-server. Verify an approved synthetic request
+through a fixed Responses relay and test that the same launcher isolates
+host loopback. Repeat the pinned protocol and filesystem checks.
+
 1. Under AI-01, AI-02 and NFR-04, implement the documented public OAuth
    client with browser authorization, a loopback callback, PKCE and
    verified account identity. Store credentials in the Linux Secret
@@ -410,8 +411,7 @@ The maintainer tested the P2-06 conversation workflow and confirmed it worked.
    through the existing revision-bound review. Exercise protocol errors,
    process cleanup, cancellation and absence of diagnostic secrets.
 3. For P2-T04 and P2-T05, confirm the live sign-in and containment on
-   Omarchy and keep the macOS and Windows gates open until their
-   desktop implementations and test environments are available.
+   Omarchy. Repeat these checks for each post-MVP port.
 
 The pilot requires the static Codex CLI 0.172.0 executable, bubblewrap,
 curl, the Linux Secret Service and `xdg-open`. Offish discovers the pinned
@@ -438,7 +438,7 @@ offline provider.
 To repeat the native protocol and filesystem probes on Omarchy, set
 `OFFISH_CODEX_BINARY` for
 `cargo test --locked --offline --no-default-features agent::codex::tests -- --ignored`.
-Release network containment and the macOS and Windows paths remain open.
+At that point the Linux network containment check was still outstanding.
 
 The maintainer completed browser authorization on a second attempt after
 the first browser redirect reported a refused loopback connection. Follow-up
@@ -454,6 +454,27 @@ probes passed on Omarchy with `OFFISH_CODEX_BINARY` unset. Version verification
 still runs inside bubblewrap.
 The maintainer confirmed that the regular launch found Codex and that
 cancelling a live turn worked.
+
+On 29 November 2026 the live launcher passed the P2-T04 filesystem and host
+loopback canaries on Omarchy 4.5.0, kernel 7.2.15-1-omarchy, bubblewrap
+0.13.1, curl 8.23.0 and Codex CLI 0.172.0. A signed-in Ask using only a
+synthetic arithmetic prompt returned the expected structured answer through
+the fixed HTTPS relay. The pinned offline thread probe also passed. Unit
+tests exercised denied routes, invalid framing, size limits and cancellation
+of an active upload. The desktop build and formatting checks passed. The
+locked Rust suite passed 66 tests. The two native checks and the live Ask
+ran separately. The [network decision](../../decisions/ADR-0011-linux-codex-network.md)
+records the single-request limit and packaging requirements.
+
+Repeat the two native offline checks with the command above. To repeat the
+live Ask using the connected Offish account, run:
+
+```sh
+OFFISH_TEST_LIVE_CODEX=1 cargo test --locked --offline --no-default-features signed_in_synthetic_ask -- --ignored
+```
+
+Cargo uses the local dependency cache. The live test contacts the provider.
+The macOS and Windows ports follow the Linux MVP as described in §4.
 
 ### Conversation usability follow-up
 

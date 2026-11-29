@@ -471,7 +471,7 @@ fn verify_identity(token: &str, keys: &Keys, client: &str, nonce: &str) -> io::R
     Ok(claims.sub)
 }
 
-fn random() -> io::Result<String> {
+pub(super) fn random() -> io::Result<String> {
     let mut value = [0; 32];
     SystemRandom::new()
         .fill(&mut value)

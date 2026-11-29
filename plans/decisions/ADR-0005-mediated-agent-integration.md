@@ -1,6 +1,6 @@
 # ADR-0005 — Mediate agent context and proposal output in Offish
 
-Status: Accepted\
+Status: Accepted. [ADR-0012](ADR-0012-omarchy-mvp-first.md) supersedes the timing of macOS and Windows verification.\
 Date: 2026-11-26\
 Owner and reviewers: Project maintainer (direction accepted 2026-11-26); reviewers TBD\
 Requirements and phase: AI-01, AI-02, CHG-01, NFR-04 · Phase 0 (P0-06), applies from Phase 2\

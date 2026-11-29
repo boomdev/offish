@@ -97,7 +97,7 @@ fn pinned_binary_initializes_and_starts_an_ephemeral_thread_offline() {
     let binary = binary().unwrap();
     let stop = AtomicBool::new(false);
     verify_version(&binary, &stop).unwrap();
-    let mut command = sandbox(&binary, false).unwrap();
+    let mut command = sandbox(&binary, None).unwrap();
     let mut server =
         Transport::spawn(command.args(CONFIG), &stop, Duration::from_secs(15)).unwrap();
     let result = open_thread(&mut server, MODEL, Mode::Edit).unwrap();
@@ -124,12 +124,14 @@ fn sandbox_hides_the_workspace_and_refuses_direct_writes() {
         &source,
         r#"
 #include <fcntl.h>
+#include <arpa/inet.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
-    if (argc != 2 || getenv("OFFISH_TEST_PRIVATE") || getenv("DBUS_SESSION_BUS_ADDRESS")) return 1;
+    if (argc != 3 || getenv("OFFISH_TEST_PRIVATE") || getenv("DBUS_SESSION_BUS_ADDRESS")) return 1;
     if (open(argv[1], O_RDONLY) != -1) return 2;
     if (open(argv[1], O_WRONLY) != -1) return 3;
     if (open("/app/codex", O_WRONLY) != -1) return 4;
@@ -137,6 +139,10 @@ int main(int argc, char **argv) {
     int scratch = open("/tmp/codex/check", O_WRONLY | O_CREAT, 0600);
     if (scratch == -1) return 6;
     close(scratch);
+    struct sockaddr_in host = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                                .sin_port = htons(atoi(argv[2])) };
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&host, sizeof(host)) != -1 || errno != ECONNREFUSED) return 7;
     puts("isolated");
     return 0;
 }
@@ -153,9 +159,17 @@ int main(int argc, char **argv) {
             .unwrap()
             .success()
     );
-    let mut command = sandbox(&executable, true).unwrap();
+    let relay = relay::Relay::start("test").unwrap();
+    let mut command = sandbox(&executable, Some(&relay)).unwrap();
     let stop = AtomicBool::new(false);
-    let mut server = Transport::spawn(command.arg(&canary), &stop, Duration::from_secs(3)).unwrap();
+    let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = host.local_addr().unwrap().port();
+    let mut server = Transport::spawn(
+        command.arg(&canary).arg(port.to_string()),
+        &stop,
+        Duration::from_secs(3),
+    )
+    .unwrap();
     assert_eq!(server.line().unwrap(), b"isolated\n");
     assert_eq!(
         std::fs::read_to_string(canary).unwrap(),

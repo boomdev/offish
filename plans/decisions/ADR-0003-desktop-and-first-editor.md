@@ -1,6 +1,6 @@
 # ADR-0003 — Evaluate a Rust host with a WebView editor first
 
-Status: Accepted\
+Status: Accepted. [ADR-0012](ADR-0012-omarchy-mvp-first.md) supersedes the timing of macOS and Windows verification.\
 Date: 2026-11-26\
 Owner and reviewers: Project maintainer (direction accepted 2026-11-26); reviewers TBD\
 Requirements and phase: ED-01, DOC-01, NFR-01, NFR-02, NFR-05 · Phase 0 (P0-03), decides Phase 1 shell\

@@ -1,4 +1,29 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        let source = "src/agent/codex/relay/launcher.rs";
+        println!("cargo:rerun-if-changed={source}");
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        assert!(
+            std::process::Command::new(std::env::var_os("RUSTC").unwrap())
+                .args([
+                    "--edition=2024",
+                    "-C",
+                    "target-feature=+crt-static",
+                    "-C",
+                    "opt-level=s",
+                    "-C",
+                    "strip=symbols",
+                    "--target"
+                ])
+                .arg(std::env::var_os("TARGET").unwrap())
+                .arg(source)
+                .arg("-o")
+                .arg(out.join("codex-relay-launcher"))
+                .status()
+                .expect("compile Linux relay launcher")
+                .success()
+        );
+    }
     #[cfg(feature = "desktop")]
     {
         let bundle = std::path::Path::new("web/editor.js");
