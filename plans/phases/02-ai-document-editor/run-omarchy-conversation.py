@@ -205,6 +205,16 @@ def check(binary, scratch, fixture):
         assert brief.read_bytes() == updated
         print("PASS declined and cancelled grants leave the file unchanged", flush=True)
 
+        assert node("Manage checkpoints").get_component_iface().grab_focus()
+        press(process, "-k", "Return")
+        activate("Restore checkpoint")
+        confirmation = node("Restore checkpoint #1?", "dialog")
+        restore = next(item for item in descendants(confirmation) if item.get_role_name() == "button"
+                       and item.get_name() == "Restore checkpoint")
+        assert restore.get_action_iface().do_action(0)
+        wait_for("byte-exact checkpoint restore", lambda: brief.read_bytes() == original, process)
+        print("PASS restored the exact pre-acceptance bytes", flush=True)
+
         activate("Close pilot/brief.md")
         path = fixture / "references/happy.md"
         poem = "Morning finds a quiet sky.\nSmall birds send the sunlight by.\nWe carry spring wherever we go.\n"
@@ -308,7 +318,14 @@ def check(binary, scratch, fixture):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/offish")
+    parser.add_argument("--require-offline", action="store_true",
+                        help="Require a network namespace containing only loopback")
     args = parser.parse_args()
+    if args.require_offline:
+        interfaces = {line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]}
+        if interfaces != {"lo"}:
+            parser.error("Launch the runner in an isolated network namespace using unshare -Un --map-current-user.")
+        print("PASS network namespace has only loopback", flush=True)
     with tempfile.TemporaryDirectory(prefix="offish-p206-") as temporary:
         scratch = Path(temporary)
         fixture = scratch / "pilot"

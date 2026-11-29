@@ -116,3 +116,9 @@ before the Phase 2 release, and resolve packaging and installer
 requirements. If WebKitGTK misses essential criteria, evaluate the
 bundled-Chromium fallback. Pursue the native comparator only with a credible
 rich-text delivery plan.
+
+On 29 November 2026 this validation paragraph was superseded for
+screen-reader timing by [ADR-0014](ADR-0014-defer-screen-reader-verification.md)
+and for the Omarchy archive by [ADR-0013](ADR-0013-omarchy-release-tarball.md).
+The paragraph above is the accepted text. Those later records govern where
+they differ.

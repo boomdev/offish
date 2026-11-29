@@ -1,6 +1,7 @@
 import { history, historyKeymap, isolateHistory, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { Compartment, EditorState, Transaction } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
+import { saveShortcut } from "./save-shortcut.mjs";
 import { setupConversation } from "./conversation.mjs";
 import { fitPanes, paneWidth } from "./layout.mjs";
 import { inlineReview, reviewHunks } from "./inline-review.mjs";
@@ -669,7 +670,8 @@ function display(item, focusEditor = true) {
                     EditorView.editable.of(!item.readOnly), EditorView.lineWrapping,
                     editorLabel.of(labelFor(item)),
                     editorPreview.of(item.review ? [] : previewFor(item)),
-                    history(), normalizeCrlf, keymap.of([{ key: "Mod-s", run: () => { save().catch(report); return true; } }, ...historyKeymap]),
+                    history(), normalizeCrlf, keymap.of(historyKeymap),
+                    saveShortcut(() => { save().catch(report); }),
                     EditorState.changeFilter.of(() => {
                         if (item.review || item.reviewBusy) return false;
                         if (!editedCell(item)) return true;

@@ -36,7 +36,11 @@ Multi-document acceptance is assigned to Phase 6 under CHG-02. Automatic
 acceptance, further agent providers, and a public CLI or MCP surface are
 outside this release. Git workflows, converters, DOCX and PDF interchange,
 and sync and backup workflows are assigned to Phase 3. Spreadsheet and
-presentation delivery remain in their roadmap phases.
+presentation delivery remain in their roadmap phases. Screen-reader
+verification, including Orca on Omarchy, is postponed to Phase 7 by
+[ADR-0014](../../decisions/ADR-0014-defer-screen-reader-verification.md).
+The maintainer wants the Phase 2 release to be useful personally before
+assistive-technology coverage expands. Keyboard operation remains in scope.
 
 ## 4. Prerequisites and dependencies
 
@@ -44,8 +48,8 @@ Reuse the Phase 1 explorer, editor, safe save path, external revision checks,
 and scoped local search. Native keyboard save, clean reload, AT-SPI focus,
 and search have passed on Omarchy. Phase 1 is closed, with its
 [handoff](../01-core-workspace/PLAN.md#phase-1-closeout-review) recording
-the remaining checks. Direct paint and screen-reader speech carry into
-Phase 2 native acceptance. Real IME verification is deferred until a
+the remaining checks. Direct paint carries into Phase 2 native acceptance.
+Screen-reader speech is postponed to Phase 7. Real IME verification is deferred until a
 composing input method is available. Verify remote CI and finish the
 distribution review before release. If a filesystem watcher is introduced,
 verify rescan recovery after a dropped notification.
@@ -65,7 +69,11 @@ spans and the desktop/editor choice. Use
 checkpoint guarantees,
 [ADR-0005](../../decisions/ADR-0005-mediated-agent-integration.md) for provider
 boundaries, and [ADR-0004](../../decisions/ADR-0004-project-license.md) for
-distribution and dependency review.
+distribution and dependency review. Use
+[ADR-0013](../../decisions/ADR-0013-omarchy-release-tarball.md) for the
+Omarchy release archive and
+[ADR-0014](../../decisions/ADR-0014-defer-screen-reader-verification.md)
+for deferring screen-reader verification to Phase 7.
 
 After the maintainer accepts P2-T01–T07 on Omarchy, schedule the macOS and
 Windows ports. For each port, identify an owner and native environment,
@@ -132,8 +140,8 @@ Run the complete local workflow with networking disabled and the fixture
 provider. Test the live provider separately after containment passes.
 Record exact platform, WebView, provider, fixture and build versions.
 Measure on native WebViews, including the 50,000-word document, and record
-p50, p95 and memory. Check keyboard navigation and focus, speech via Orca on Omarchy, and real IME commit
-followed by save and reopen on a suitable setup.
+p50, p95 and memory. Check keyboard navigation and focus, and real IME commit
+followed by save and reopen on a suitable setup. Screen-reader speech is a Phase 7 check.
 
 ## 8. Acceptance criteria
 
@@ -143,7 +151,7 @@ followed by save and reopen on a suitable setup.
 | P2-T02 · Visual editing | DOC-01, ED-01, NFR-02, NFR-05 | Edit text and pipe-table cells in the two visual modes. Scoped images render. Unsupported ranges have a visible fallback. Record native keystroke-to-paint p95 against 50 ms on the 50,000-word document. |
 | P2-T03 · Review and recovery | CHG-01, NFR-03, NFR-05 | Keyboard and pointer can review labelled additions and removals, accept an independent hunk, reject others and restore an eligible checkpoint. Stale revisions refuse acceptance or restore. Restart preserves the specified journal and conflict states. |
 | P2-T04 · Context and cancellation | AI-01, AI-02, NFR-04 | Granted selections and references stream through the host. An out-of-scope canary stays unread, a direct write is refused, and cancel prevents late output, access and writes. Logs contain no tokens or private content. |
-| P2-T05 · Release workflow | NFR-01, NFR-05, NFR-06 | Run the complete workflow on Omarchy with native keyboard and accessibility evidence. Record IME evidence or a specific maintainer decision on any release exception. Offline editing remains usable throughout. |
+| P2-T05 · Release workflow | NFR-01, NFR-05, NFR-06 | Run the complete workflow on Omarchy with native keyboard evidence. Record IME evidence or a specific maintainer decision on any release exception. Screen-reader speech is a Phase 7 check. Offline editing remains usable throughout. |
 | P2-T06 · Distribution | NFR-01, NFR-06 | Produce reproducible release builds with audited dependencies and notices, verified installation and updates, and a documented compatibility and support scope. |
 | P2-T07 · Generated file review | WS-01, WS-02, AI-01, AI-02, CHG-01, NFR-03–05 | Preview the exact path and bytes before creation. Reject, cancellation, an excluded destination, or a collision leave the workspace intact. Accept publishes one complete file and opens it. Undo moves the unchanged result to Trash. |
 
@@ -176,7 +184,7 @@ reviews P2-T01–T07 and the remaining Omarchy evidence from Phase 1 before acce
 | P2-05 | Complete on Omarchy | The deterministic pilot passes native inline review, partial acceptance, rejection, restore, and stale-revision checks. Release verification remains open under P2-04 and P2-08. |
 | P2-06 | Complete on Omarchy | Exact-text approval, file and folder mentions, streaming, inline review, cancellation, and local history passed P2-T04 with the fixture provider. |
 | P2-07 | Complete on Omarchy | The maintainer verified live Codex, inline review, and turn cancellation on Omarchy. The isolated Responses relay passed native containment and a signed-in Ask on Omarchy. The other ports follow Linux MVP acceptance. |
-| P2-08 | Planned | Omarchy reference hardware is recorded. Gather the outstanding Omarchy accessibility, performance, offline workflow and distribution evidence. Final acceptance also needs P2-04 durability evidence. |
+| P2-08 | In progress | Offline workflow, IME, and one candidate archive are recorded below. The host paint p95 misses the 50 ms target, and the maintainer accepted that miss without optimising for now. Screen-reader speech is postponed to Phase 7. The remaining list is at the end of the P2-08 evidence. |
 | P2-09 | Verified on Omarchy | P2-T07 passed with the offline provider. The maintainer also created a file with Codex (Linux pilot) and confirmed that Undo removed it from the workspace. |
 
 ### P2-01 evidence
@@ -341,8 +349,8 @@ AT-SPI button activation exercised the click handlers and rejected an
 entire proposal without a write or checkpoint. An external edit during
 review dismissed the stale proposal and preserved the external bytes.
 The maintainer also confirmed that the pilot proposal review worked.
-Physical pointer and screen-reader speech checks remain part of native
-release acceptance, alongside the P2-04 durability checks.
+Physical pointer checks remain part of native release acceptance, alongside
+the P2-04 durability checks. Screen-reader speech is postponed to Phase 7.
 
 ### P2-06 bounded context and conversation
 
@@ -641,3 +649,163 @@ test files, the frontend build, and the locked offline desktop build. The
 standard Rust run ignored the two environment-dependent Codex probes and the
 search timing fixture; their separate evidence remains as recorded above and
 in the Phase 1 plan.
+
+### P2-08 · Omarchy release acceptance
+
+On 29 November 2026 these checks ran on the recorded reference desktop:
+Omarchy 4.5.0-3, Hyprland 0.56.2-4, Linux 7.2.15-1-omarchy, Intel Core
+i5-1135G7, 16 GiB RAM, GTK 3.24.52-2, WebKitGTK 2.54.1-1, fcitx5 5.1.23-1,
+Rust 1.99.1-1, and Node v26.13.1.
+[CI run 46264601265](https://github.com/boomdev/offish/actions/runs/46264601265)
+passed for commit `0030ae2`. That run does not include these uncommitted
+changes.
+
+`run-nested-session.py` starts nested Hyprland under
+`dbus-run-session --config-file` with the system session configuration.
+`<standard_session_servicedirs/>` is replaced by one empty temporary
+`<servicedir>`, so desktop portals are not activatable. After the offline,
+IME, and install runs, `coredumpctl list` still showed the same eight
+`xdg-desktop-portal-hyprland` dumps from earlier that day, and the session
+temporary directories were removed.
+
+The offline, IME, paint, and install checks below all use the binary extracted
+from `target/p2-08/candidate-a.tar.gz`. Its SHA-256 is
+`b89888f850baa924a8fda10924914f2f5d204f222d9afc516a48abc2a5ef8057`.
+The previous `target/p2-08/install/offish` file was not the same bytes as
+the `offish` inside that archive, so the stale install directory,
+`clean-build/`, `offish-omarchy-x86_64.tar.gz`, and `repeat.tar.gz` were removed. After these runs, `coredumpctl list` still
+showed eight `xdg-desktop-portal-hyprland` dumps.
+
+**Offline workflow (P2-T03–T05 and P2-T07).**
+The candidate binary passed with networking disabled:
+
+- PASS network namespace has only loopback
+- PASS Enter submits the prompt and Shift+Enter inserts a newline
+- PASS transcript above pinned composer, controls and path footer
+- PASS Ask uses the whole document without a selection or proposal
+- PASS Ask explains how to retry a workspace change in Edit
+- PASS Edit stages the whole body and opens review automatically
+- PASS keyboard checkpoint popover, dismissal, and both confirmation dialogs
+- PASS approval, file and folder mentions, streaming and staged acceptance
+- PASS declined and cancelled grants leave the file unchanged
+- PASS restored the exact pre-acceptance bytes
+- PASS the active file can also be mentioned without blocking Edit
+- PASS generated file preview, rejection, collision, creation, and undo
+- PASS creation undo expires on dismissal, an approved Edit request, or a manual edit
+- PASS local transcript survives restart and clears on request
+
+```text
+python -B plans/phases/02-ai-document-editor/run-nested-session.py \
+  unshare --user --map-current-user --net \
+  python -B plans/phases/02-ai-document-editor/run-omarchy-conversation.py \
+  --binary target/p2-08/candidate/offish-omarchy-x86_64/offish --require-offline
+```
+
+**IME (P2-T05).** Ctrl+S immediately after a Pinyin commit was a product bug.
+CodeMirror skips its keymap while `view.composing` is still true, so the
+`Mod-s` binding never ran and the editor showed no save message. A capturing
+keydown listener in `save-shortcut.mjs` accepts Ctrl/Cmd+S during composition,
+waits until composition ends, and calls `save()` once. `preventDefault()`
+keeps WebKit from handling the key. The same candidate then printed
+`PASS Fcitx Pinyin composition, candidate commit, Ctrl+S and reopen`.
+
+```text
+python -B plans/phases/02-ai-document-editor/run-nested-session.py bash -c '
+  set -eu
+  mkdir -p "$XDG_CONFIG_HOME/fcitx5"
+  cat > "$XDG_CONFIG_HOME/fcitx5/profile" <<EOF
+[Groups/0]
+Name=Test
+Default Layout=us
+DefaultIM=pinyin
+[Groups/0/Items/0]
+Name=keyboard-us
+[Groups/0/Items/1]
+Name=pinyin
+[GroupOrder]
+0=Test
+EOF
+  export GTK_IM_MODULE=fcitx
+  fcitx5 -D --disable wayland,waylandim,xcb,notifications >/tmp/offish-ime.log 2>&1 &
+  ime_pid=$!
+  trap "kill $ime_pid 2>/dev/null || true" EXIT
+  sleep 1
+  fcitx5-remote -o
+  fcitx5-remote -s pinyin
+  python -B plans/phases/02-ai-document-editor/run-omarchy-ime.py \
+    --binary target/p2-08/candidate/offish-omarchy-x86_64/offish
+'
+```
+
+**Paint (P2-T02).** The release figure is the host desktop, not the nested
+session. On eDP-1 at scale 1.6 the candidate window was 1386×890. Forty
+samples per mode miss the 50 ms p95 target. The maintainer accepted that miss
+without optimising for now.
+
+- Live preview: p50 49.8 ms, p95 62.9 ms, max 67.0 ms. Host VmHWM 167304 kB, WebKitWebProcess 262224 kB, WebKitNetworkProcess 65456 kB, combined 494984 kB.
+- Simple: p50 49.8 ms, p95 64.0 ms, max 67.3 ms. Host VmHWM 167304 kB, WebKitWebProcess 265428 kB, WebKitNetworkProcess 65456 kB, combined 498188 kB.
+
+```text
+python -B plans/phases/02-ai-document-editor/run-omarchy-paint.py \
+  --binary target/p2-08/candidate/offish-omarchy-x86_64/offish
+```
+
+The same binary inside the nested 1600×900 session is the repeatable
+regression measurement. That compositor's monitor scale is 1, and a launch
+there opened a 1344×848 window. The 40-sample results were live preview
+p50 23.3 ms, p95 38.8 ms, max 39.4 ms, and simple p50 29.6 ms, p95 39.4 ms,
+max 48.2 ms. Those two 39.4 ms values are the live preview maximum and the
+simple p95, and they match the runner output. The host is slower most
+likely because scale 1.6 turns the layout into a larger framebuffer than
+the scale-1 nested window, and the host compositor is also driving the
+real panel.
+
+```text
+python -B plans/phases/02-ai-document-editor/run-nested-session.py \
+  python -B plans/phases/02-ai-document-editor/run-omarchy-paint.py \
+  --binary target/p2-08/candidate/offish-omarchy-x86_64/offish
+```
+
+**Distribution (P2-T06).** [ADR-0013](../../decisions/ADR-0013-omarchy-release-tarball.md)
+selects the reproducible tarball. `distribution/package.py` at the repository
+root leaves `apps/desktop/web/editor.js` unchanged. A dirty git tree still
+builds, and `BUILD-INPUTS.txt` records `working-tree: dirty` with
+`git status --porcelain`. Two consecutive runs of the same dirty tree produced
+SHA-256 `13353562122ff977603e5e450af0949eeaabf7eb438b0110d8d62e16431a6bfa`
+for source revision `0030ae2b20b377db04f3abb2248b9efc4a53af17`.
+`candidate-a.tar.gz` and `candidate-b.tar.gz` are that same pair.
+The archive has 269 Cargo dependencies, 10 bundled npm packages, and 5 MPL
+source snapshots.
+
+Extracting the first archive, opening a workspace, extracting the second
+archive beside it, and launching that binary with no path argument reopened
+the workspace. The saved roots and the name "Kept settings" remained in
+`workspaces.json`. Both archives were built from the same tree, so this shows
+that settings survive a side-by-side extraction. It does not exercise an
+upgrade between two different versions.
+
+```text
+python -B distribution/package.py --output target/p2-08/candidate-a.tar.gz
+python -B distribution/package.py --output target/p2-08/candidate-b.tar.gz
+python -B plans/phases/02-ai-document-editor/run-nested-session.py \
+  python -B plans/phases/02-ai-document-editor/run-omarchy-install.py \
+  --current target/p2-08/candidate-a.tar.gz \
+  --next target/p2-08/candidate-b.tar.gz
+```
+
+On 29 November 2026, after the save-shortcut change, `cargo fmt --all -- --check`
+passed, `cargo test --locked --offline --no-default-features` passed 63 tests
+and ignored three Codex probes plus the search timing fixture, `node --test
+apps/desktop/tests/*.test.mjs` passed 41 tests in nine files, `npm run build`
+wrote `web/editor.js`, and `cargo build --locked --offline` finished the dev
+profile.
+
+**Remaining before P2-08 completes**
+
+- The physical pointer review check carried over from P2-05.
+- The P1-T07a–e desktop interaction matrix from the Phase 1 handoff: picker, pointer, clipboard, and caret restoration.
+- A CI run that includes these changes, after the maintainer commits.
+- A packaged build from a clean, committed tree, with its SHA-256 recorded. The hash above is from a dirty tree.
+- P2-04 power-loss evidence.
+
+Screen-reader speech is postponed to Phase 7 by [ADR-0014](../../decisions/ADR-0014-defer-screen-reader-verification.md). P2-08 stays in progress.

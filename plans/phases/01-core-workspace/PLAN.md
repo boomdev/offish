@@ -381,7 +381,7 @@ release checks and Phase 3 takes the abrupt power-loss test.
 | Check | Transfer | Evidence and gate |
 | --- | --- | --- |
 | P1-T03 external changes | Phase 2, Workspace | Periodic rescans already detect external changes in the Phase 1 build. When a filesystem watcher is introduced, verify rescan recovery after a dropped notification. |
-| P1-T07 screen-reader speech | Phase 2, Desktop | Check spoken focus, editor and review announcements in the native acceptance matrix. The Omarchy AT-SPI focus observations remain part of Phase 1 evidence. |
+| P1-T07 screen-reader speech | Phase 7, Desktop | On 29 November 2026 the maintainer postponed spoken screen-reader checks until the Omarchy workflow is useful for daily work ([ADR-0014](../../decisions/ADR-0014-defer-screen-reader-verification.md)). The Omarchy AT-SPI focus observations remain part of Phase 1 evidence. Keyboard operation stays a Phase 2 gate. |
 | P1-T07 real IME | Phase 2, Desktop | Test composition, commit, and save and reopen when a composing input method is available. |
 | P1-T07 direct paint timing | Phase 2, Editor | Measure native keystroke-to-paint against 50 ms p95 on the 50,000-word fixture under P2-T02. The model and earlier frame-proxy checks remain supporting evidence. |
 | P1-T07a–P1-T07e desktop interaction details | Phase 2, Desktop | Repeat the picker, pointer, clipboard, caret restoration, and other detailed interaction checks in the native release matrix. |
@@ -396,7 +396,9 @@ of the 265 Cargo dependencies in the Linux normal dependency graph, seven
 npm packages that contribute to the editor bundle, collected license
 texts and notices, and five MPL source snapshots. The executable in the
 archive matches the release build and resolves its system libraries on
-the development machine. Final public distribution review remains open.
+the development machine. The Omarchy MVP archive is the reproducible
+tarball in [ADR-0013](../../decisions/ADR-0013-omarchy-release-tarball.md).
+Signing and a system package remain Phase 7.
 
 The main-branch GitHub Actions run could not be verified from the local
 session. The [Phase 2 plan](../02-ai-document-editor/PLAN.md) carries that
