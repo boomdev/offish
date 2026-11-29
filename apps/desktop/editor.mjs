@@ -10,7 +10,7 @@ import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
 
-import { displayPath, isMarkdown, pathInFolder, remapOpenDocuments, renamedPath, searchSelection, treeCommand, workspaceFilePath } from "./explorer.mjs";
+import {displayPath, gitRowLabel, isMarkdown, pathInFolder, remapOpenDocuments, renamedPath, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
 
 const { invoke } = window.__TAURI__.core;
 const $ = id => document.getElementById(id);
@@ -838,6 +838,19 @@ function renderTree() {
             });
             openRow.title = entry.kind === "unavailable" ? `Unavailable: ${entry.hint}` : entry.hint ?? shownPath(child);
             openRow.className = `tree-name ${isFolder ? "folder" : entry.kind}`;
+            openRow.setAttribute("aria-label", gitRowLabel(entry.label ?? entry.name, entry));
+            if (entry.branch) {
+                const branch = document.createElement("span");
+                branch.className = "git-branch";
+                branch.textContent = entry.branch;
+                openRow.append(branch);
+            }
+            if (entry.git && entry.git !== "unavailable") {
+                const mark = document.createElement("span");
+                mark.className = `git-mark ${entry.git}`;
+                mark.textContent = entry.git === "added" ? "A" : entry.git === "untracked" ? "?" : "M";
+                openRow.append(mark);
+            }
             if (isFolder) openRow.setAttribute("aria-expanded", String(expanded.has(child)));
             openRow.disabled = !enabled;
             row.append(openRow);
@@ -863,6 +876,10 @@ function renderTree() {
         });
     }
     renderWorkspaceName();
+    const note = $("git-note");
+    const gitUnavailable = (branches.get("") ?? []).some(entry => entry.git === "unavailable");
+    note.hidden = !gitUnavailable;
+    note.textContent = gitUnavailable ? "Git is unavailable" : "";
     $("files").replaceChildren(...children(""));
     updateTreeSelection();
     setTreeFocus(focused ?? treeFocusPath);
@@ -923,6 +940,7 @@ async function save(base = active?.base) {
             item.recovered = null;
             status("Saved");
             await loadReviewHistory(item).catch(report);
+            await reloadTree().catch(report);
         }
     } catch (error) {
         try { item.recovered = await invoke("recovery_draft", {path: item.path}); } catch { /* Keep the save error. */ }

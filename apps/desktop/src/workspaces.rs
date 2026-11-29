@@ -214,15 +214,27 @@ impl ActiveWorkspace {
             .roots
             .iter()
             .enumerate()
-            .map(|(index, path)| Entry {
-                name: format!("root-{index}"),
-                kind: if self.roots[index].is_some() {
-                    "root"
-                } else {
-                    "unavailable"
-                },
-                label: Some(root_label(path)),
-                hint: Some(path.display().to_string()),
+            .map(|(index, path)| {
+                let summary = self
+                    .roots
+                    .get(index)
+                    .and_then(|root| root.as_ref())
+                    .map(|root| root.git_summary());
+                Entry {
+                    name: format!("root-{index}"),
+                    kind: if self.roots[index].is_some() {
+                        "root"
+                    } else {
+                        "unavailable"
+                    },
+                    label: Some(root_label(path)),
+                    hint: Some(path.display().to_string()),
+                    git: summary.as_ref().and_then(|info| {
+                        (info.state == crate::workspace::git::GitState::Unavailable)
+                            .then(|| "unavailable".to_string())
+                    }),
+                    branch: summary.and_then(|info| info.branch),
+                }
             })
             .collect()
     }

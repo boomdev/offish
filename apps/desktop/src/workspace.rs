@@ -1,4 +1,5 @@
 pub mod context;
+pub mod git;
 pub mod review;
 pub mod search;
 mod trash;
@@ -29,6 +30,22 @@ fn invalid(error: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
 }
 
+fn path_stays_lexical(root: &Path, relative: &str) -> bool {
+    let mut current = root.to_path_buf();
+    for part in Path::new(relative).components() {
+        let Component::Normal(name) = part else {
+            return false;
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn descriptor(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
@@ -47,6 +64,10 @@ pub struct Entry {
     pub kind: &'static str,
     pub label: Option<String>,
     pub hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -199,13 +220,14 @@ impl Workspace {
 
     pub fn list(&self, path: &str) -> io::Result<Vec<Entry>> {
         let directory = self.directory(Path::new(path))?;
+        let git = self.git_info(path);
         let mut entries = Vec::new();
         for item in fs::read_dir(descriptor(&directory))? {
             let item = item?;
             let Ok(name) = item.file_name().into_string() else {
                 continue;
             };
-            if name.starts_with(".offish-save-") {
+            if name.starts_with(".offish-save-") || git.hides(&name) {
                 continue;
             }
             let file_type = item.file_type()?;
@@ -219,14 +241,35 @@ impl Workspace {
                 "unsupported"
             };
             entries.push(Entry {
-                name,
+                name: name.clone(),
                 kind,
                 label: None,
                 hint: None,
+                git: git.child_mark(&name).map(str::to_string),
+                branch: None,
             });
         }
         entries.sort_by(|a, b| (a.kind != "folder", &a.name).cmp(&(b.kind != "folder", &b.name)));
         Ok(entries)
+    }
+
+    fn git_info(&self, relative: &str) -> git::GitInfo {
+        let Ok(root) = fs::read_link(descriptor(&self.root)) else {
+            return git::GitInfo::plain();
+        };
+        if !relative.is_empty() && !path_stays_lexical(&root, relative) {
+            return git::GitInfo::plain();
+        }
+        let dir = if relative.is_empty() {
+            root
+        } else {
+            root.join(relative)
+        };
+        git::GitInfo::describe(&dir)
+    }
+
+    pub fn git_summary(&self) -> git::GitInfo {
+        self.git_info("")
     }
 
     pub fn create_entry(

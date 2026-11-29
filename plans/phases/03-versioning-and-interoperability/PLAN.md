@@ -58,9 +58,8 @@ a later task records a separate decision.
 
 ## 4. Prerequisites and dependencies
 
-Phase 2 tasks P2-01–P2-09 are complete on Omarchy. The Phase 2 header still
-says the maintainer accepts the Linux MVP before new product work starts.
-This plan may be reviewed before that acceptance. Implementation waits for it.
+Phase 2 tasks P2-01–P2-09 are complete on Omarchy. The maintainer accepted
+the Linux MVP on 29 November 2026. Implementation of this phase can start.
 
 Reuse the Markdown profile, single-file review, checkpoints, and the rule
 that accepting a proposal has no Git side effect
@@ -173,7 +172,7 @@ Phase 3 gate.
 
 | Risk or decision | Owner | Evidence or decision needed |
 | --- | --- | --- |
-| Git library or the system `git` binary | Workspace | Decide in P3-01. Prefer the system binary unless tests show it cannot report status without writing the repository. |
+| Git library or the system `git` binary | Workspace | P3-01 uses the system `git` binary with `--no-optional-locks`. Status does not refresh the index. |
 | DOCX converter command | Maintainer | Decide in P3-04. Pandoc is the Phase 0 candidate and must stay outside the Offish binary if its license is GPL-family. |
 | PDF reading-order threshold | Workspace | Publish the rule in P3-06 before P3-07. The Phase 0 two-column result is a failure until this rule flags or fixes it. |
 | Which synced client to use on Omarchy | Maintainer | Name the client before P3-T08. If none is installed, record that gap instead of skipping the written strategy. |
@@ -192,7 +191,7 @@ claim that a power cut was tested.
 
 | Task | Status | Evidence or next check |
 | --- | --- | --- |
-| P3-01 | Planned | Decide system `git` versus a library, then show status on a fixture repository. |
+| P3-01 | Complete on Omarchy | System `git status --porcelain=v2 --no-optional-locks` reports branch, changed, added, and untracked files. A normal folder has no marks. Ignored paths are hidden. A missing `git` program is reported as unavailable. A symlinked directory does not inherit an outside repository. |
 | P3-02 | Planned | Confirmed local commit, with no commit on proposal acceptance. |
 | P3-03 | Planned | Read-only diff and recent history for one file. |
 | P3-04 | Planned | Record converter commands, versions, and the license boundary. |

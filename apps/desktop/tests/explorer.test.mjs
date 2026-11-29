@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {Text} from "@codemirror/state";
-import {displayPath, remapOpenDocuments, searchSelection, treeCommand, workspaceFilePath} from "../explorer.mjs";
+import {displayPath, gitRowLabel, remapOpenDocuments, searchSelection, treeCommand, workspaceFilePath} from "../explorer.mjs";
 
 test("search jumps use UTF-16 editor offsets and validate the actual open text", () => {
     const hit = {line: 2, column: 3, matched: "NÉEDLE"};
@@ -9,6 +9,15 @@ test("search jumps use UTF-16 editor offsets and validate the actual open text",
     assert.deepEqual(searchSelection(doc, hit), {anchor: 9, head: 15});
     assert.deepEqual(searchSelection(Text.of(["first", "draft text"]), hit), {anchor: 6});
     assert.deepEqual(searchSelection(Text.of(["draft only"]), {...hit, line: 10}), {anchor: 0});
+});
+
+test("git rows name the branch and file state without calling a missing git unavailable", () => {
+    assert.equal(gitRowLabel("pilot", {branch: "main"}), "pilot, branch main");
+    assert.equal(gitRowLabel("tracked.md", {git: "changed"}), "tracked.md, changed");
+    assert.equal(gitRowLabel("added.md", {git: "added"}), "added.md, added");
+    assert.equal(gitRowLabel("loose.md", {git: "untracked"}), "loose.md, untracked");
+    assert.equal(gitRowLabel("notes", {git: "unavailable"}), "notes");
+    assert.equal(gitRowLabel("plain.md", {}), "plain.md");
 });
 
 test("root labels are shown without exposing routing IDs", () => {

@@ -1,6 +1,6 @@
 # Phase 2 — AI-native document editor
 
-**Status** In progress · Linux/Omarchy MVP\
+**Status** Accepted on Omarchy · 29 November 2026\
 **Owner** Project maintainer  
 **Master requirements** DOC-01, ED-01, WS-02, WS-03, AI-01, AI-02, CHG-01, NFR-01–06  
 [Master plan](../../MASTER_PLAN.md) · [Phase 1 evidence](../01-core-workspace/PLAN.md) · [Phase 0 fixtures and research](../../research/phase-0/README.md)

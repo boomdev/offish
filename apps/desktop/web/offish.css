@@ -301,6 +301,8 @@ textarea { display: block; width: 100%; margin: .4rem 0; font: inherit; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+#git-note { margin: 0 0 .4rem; color: var(--muted); font-size: .75rem; }
+.git-branch, .git-mark { margin-left: .35rem; color: var(--muted); font-size: .75rem; }
 #files-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior-y: contain; }
 #files { margin: 0 0 .45rem; }
 #files ul {

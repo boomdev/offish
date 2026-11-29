@@ -73,3 +73,10 @@ export function treeCommand(rows, index, key, shift = false, actionFocused = fal
     if (key === "ContextMenu" || key === "F10" && shift) return {kind: "menu"};
     return null;
 }
+
+export function gitRowLabel(name, entry) {
+    const parts = [name];
+    if (entry?.branch) parts.push(`branch ${entry.branch}`);
+    if (entry?.git && entry.git !== "unavailable") parts.push(entry.git);
+    return parts.join(", ");
+}
