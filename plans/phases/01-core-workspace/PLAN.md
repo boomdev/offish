@@ -80,6 +80,7 @@ from automation timings.
 | P1-T05b | WS-01, WS-02, ED-01 | Move a file or folder within the workspace, retaining open drafts. Duplicate saved files and folder trees independently. Reject collisions and unsupported entries before publishing a copy. |
 | P1-T05c | WS-01, WS-02, NFR-03, NFR-04 | Move to private Trash and restore after reopening the workspace. A collision at the original path leaves both entries intact. If the filesystem cannot move the entry to Trash, leave it in place. |
 | P1-T05d | WS-01, WS-02, ED-01, NFR-04 | Add multiple ordered roots from File or create a workspace from one or more folders. Preserve drafts when adding roots. Persist the workspace and restore it on normal launch. With no recent workspace, show Create Workspace above any saved tiles. Center the button by itself when the catalog is empty. Keep access scoped to registered roots. |
+| P1-T05e | WS-01, WS-02, NFR-04, NFR-05 | Show an Empty Trash icon at the right edge of the Trash footer. Cancel and Escape preserve all contents. Explicit confirmation permanently removes Trash contents for the active workspace roots, with accessible confirmation, visible errors and no effect on live files or unrelated roots. |
 | P1-T07a | ED-01, NFR-05 | The caret is visible in light and dark themes. Resize each side pane with mouse and arrow keys while keeping the editor usable. Close active and background tabs, with confirmation before discarding a dirty draft. |
 | P1-T07b | WS-01, ED-01, NFR-05 | Expand and collapse the Files tree, open row actions with the three-dot button, switch and close document tabs, and operate the File and Edit menus by pointer and keyboard. With no open tabs, hide the strip and center the prompt in the editor pane. Verify commands preserve workspace scope and unsaved drafts. |
 | P1-T07c | WS-01, WS-02, NFR-05 | On launch with a workspace and no open document, focus the Files tree. Navigate visible tree rows with arrow keys. Enter opens the selected document. F2 opens rename. Delete confirms a move to Trash. Shift+Delete separately confirms permanent deletion. Open drafts retain their existing protections. |
@@ -165,11 +166,26 @@ frontend bundle passed. The maintainer confirmed the native walkthrough.
   recovery storage outside the workspace. Restore works after reopening
   the workspace and refuses to overwrite. Cross-volume Trash and restore
   require filesystem support for atomic rename. An unsupported rename fails
-  with the source intact. Trash has no permanent deletion control yet.
+  with the source intact. Empty Trash is covered by P1-T05e below.
 - On Omarchy Btrfs, all 13 Rust tests passed, including file and folder
   restore after reopening and collision preservation. Frontend remapping
   tests, editor bundle and locked desktop build passed. The maintainer
   later confirmed all three actions in the native app.
+
+### P1-T05e Empty Trash
+
+- The Files footer opens a separate irreversible-action confirmation. The
+  purge uses the active workspace's registered roots and existing root-scoped
+  Trash. Shared roots have shared Trash. Unavailable roots are reported.
+- Verification on 29 November 2026 passed the editor bundle, nine Node
+  test files, rustfmt, locked headless Rust suite, native build and Cargo
+  type check. The headless Rust suite passed 69 tests with four existing
+  ignores. Clippy passed through the system binary with pre-existing warnings.
+- A headless Chromium smoke test with mocked Tauri IPC checked icon position,
+  Cancel, Escape, duplicate submission, error and retry, successful
+  confirmation and the existing Trash button. Rust tests used disposable
+  roots to verify permanent deletion, retries, unavailable-root reporting
+  and preservation of live and unrelated files, including a symlink target.
 
 
 ### P1-T05d multi-folder workspaces

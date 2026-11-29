@@ -180,6 +180,53 @@ impl Workspace {
         Ok(items)
     }
 
+    pub fn empty_trash(&self) -> io::Result<()> {
+        let trash = self.trash_directory()?;
+        for entry in fs::read_dir(descriptor(&trash))? {
+            let entry = entry?;
+            if !entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b".offish-save-")
+                || !entry.file_type()?.is_dir()
+            {
+                continue;
+            }
+            let slot = match open(&entry.path(), true) {
+                Ok(slot) => slot,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            slot.lock()?;
+            let payload = descriptor(&slot).join("entry");
+            let metadata = match fs::symlink_metadata(&payload) {
+                Ok(metadata) => metadata,
+                // The slot can be staging a move, or a restore may have won the lock.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_file() {
+                fs::remove_file(&payload)?;
+            } else if metadata.is_dir() {
+                fs::remove_dir_all(&payload)?;
+            } else {
+                return Err(invalid(
+                    "Only ordinary files and folders can be emptied from Trash.",
+                ));
+            }
+            // Until the payload is gone, its origin remains available for restore.
+            slot.sync_all()?;
+            if let Err(error) = fs::remove_file(descriptor(&slot).join("origin.json"))
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
+            fs::remove_dir(entry.path())?;
+            trash.sync_all()?;
+        }
+        Ok(())
+    }
+
     pub fn restore_entry(&self, id: &str) -> io::Result<Option<String>> {
         if !id.starts_with(".offish-save-") || id.contains('/') {
             return Err(invalid("Invalid Trash entry."));

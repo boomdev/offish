@@ -1143,6 +1143,38 @@ $("trash-open").onclick = async () => {
 $("trash-close").onclick = () => { if (!mutating) $("trash-dialog").close(); };
 $("trash-dialog").oncancel = event => { if (mutating) event.preventDefault(); };
 
+$("trash-empty-open").onclick = () => {
+    if (!workspace || choosing || mutating || document.querySelector("dialog[open]")) return;
+    $("trash-empty-error").hidden = true;
+    $("trash-empty-dialog").showModal();
+    $("trash-empty-cancel").focus();
+};
+$("trash-empty-cancel").onclick = () => {
+    if (!mutating) $("trash-empty-dialog").close();
+};
+$("trash-empty-dialog").oncancel = event => { if (mutating) event.preventDefault(); };
+$("trash-empty-dialog").onclose = () => $("trash-empty-open").focus();
+$("trash-empty-confirm").onclick = async () => {
+    const dialog = $("trash-empty-dialog");
+    if (!dialog.open || !workspace || choosing || mutating) return;
+    const error = $("trash-empty-error");
+    const confirm = $("trash-empty-confirm");
+    const cancel = $("trash-empty-cancel");
+    mutating = confirm.disabled = cancel.disabled = true;
+    error.hidden = true;
+    try {
+        await invoke("empty_trash");
+        dialog.close();
+        status("Trash emptied.");
+    } catch (failure) {
+        error.textContent = String(failure);
+        error.hidden = false;
+    } finally {
+        mutating = confirm.disabled = cancel.disabled = false;
+        if (dialog.open) cancel.focus();
+    }
+};
+
 function showSearch() {
     const dialog = $("search-dialog");
     if (!workspace || choosing || mutating || document.querySelector("dialog[open]")) return;
@@ -1328,7 +1360,7 @@ async function loadWorkspaceState() {
 }
 
 async function selectWorkspace(command, args) {
-    if (choosing || mutating || [...documents.values()].some(item => item.saving)) return;
+    if (choosing || mutating || $("trash-empty-dialog").open || [...documents.values()].some(item => item.saving)) return;
     const adding = command === "add_workspace_folders" && Boolean(workspace);
     if (!adding && unsaved() && !window.confirm("Discard your unsaved drafts and leave this workspace?")) return;
     choosing = true;
@@ -1352,7 +1384,7 @@ async function selectWorkspace(command, args) {
 $("create-workspace").onclick = () => selectWorkspace("create_workspace").catch(report);
 
 async function chooseFile() {
-    if (choosing || mutating || [...documents.values()].some(item => item.saving)) return;
+    if (choosing || mutating || $("trash-empty-dialog").open || [...documents.values()].some(item => item.saving)) return;
     choosing = true;
     let selected;
     try {

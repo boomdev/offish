@@ -32,7 +32,12 @@
       </div>
       <p id="git-note" hidden></p>
       <div id="files-scroll"><ul id="files"></ul></div>
-      <button id="trash-open" type="button">Trash</button>
+      <div class="trash-footer">
+        <button id="trash-open" type="button">Trash</button>
+        <button id="trash-empty-open" type="button" class="icon-button" title="Empty Trash" aria-label="Empty Trash">
+          <span aria-hidden="true">🗑</span>
+        </button>
+      </div>
     </nav>
     <div id="files-divider" data-focus-zone="files-divider" class="pane-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Files pane" aria-controls="files-pane"></div>
     <main id="editor-pane" data-focus-zone="editor" tabindex="-1" aria-label="Document editor">
@@ -223,6 +228,15 @@
     <p id="trash-status" role="status"></p>
     <ul id="trash-files"></ul>
     <button id="trash-close">Close</button>
+  </dialog>
+  <dialog id="trash-empty-dialog" aria-labelledby="trash-empty-heading" aria-describedby="trash-empty-description">
+    <h2 id="trash-empty-heading">Empty Trash</h2>
+    <p id="trash-empty-description">This permanently deletes this workspace's Trash contents and cannot be undone.</p>
+    <p id="trash-empty-error" role="alert" hidden></p>
+    <div class="entry-buttons">
+      <button id="trash-empty-cancel" type="button" autofocus>Cancel</button>
+      <button id="trash-empty-confirm" type="button">Empty Trash</button>
+    </div>
   </dialog>
   <dialog id="search-dialog" aria-labelledby="search-heading">
     <h2 id="search-heading">Find in Workspace</h2>

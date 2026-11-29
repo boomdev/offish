@@ -261,6 +261,28 @@ impl ActiveWorkspace {
             .filter_map(|(index, root)| Some((index, root.as_ref()?)))
     }
 
+    pub fn empty_trash(&self) -> io::Result<()> {
+        let mut errors = Vec::new();
+        for (path, root) in self.record.roots.iter().zip(&self.roots) {
+            match root {
+                Some(root) => {
+                    if let Err(error) = root.empty_trash() {
+                        errors.push(format!("{}: {error}", path.display()));
+                    }
+                }
+                None => errors.push(format!("{}: root is unavailable", path.display())),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "Some Trash contents may remain. {}",
+                errors.join("; ")
+            )))
+        }
+    }
+
     pub fn selected_file(&self, path: &Path) -> io::Result<Option<String>> {
         // Choose the deepest root when roots overlap.
         let mut candidates: Vec<_> = self.available_roots().collect();

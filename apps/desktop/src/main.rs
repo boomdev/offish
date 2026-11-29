@@ -607,6 +607,15 @@ mod linux {
     }
 
     #[tauri::command]
+    async fn empty_trash(app: AppHandle) -> Response<()> {
+        tauri::async_runtime::spawn_blocking(move || {
+            with_workspace(app.state(), ActiveWorkspace::empty_trash)
+        })
+        .await
+        .map_err(|_| "Could not finish emptying Trash.")?
+    }
+
+    #[tauri::command]
     fn restore_entry(state: State<'_, Current>, id: String) -> Response<Option<String>> {
         with_root(state, &id, Workspace::restore_entry)
     }
@@ -858,6 +867,7 @@ mod linux {
                 trash_entry,
                 delete_entry,
                 list_trash,
+                empty_trash,
                 restore_entry,
                 read_document,
                 save_document,

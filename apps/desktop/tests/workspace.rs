@@ -3,7 +3,7 @@
 use offish::markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap};
 use offish::workspace::search::{SearchIndex, SearchRoot};
 use offish::workspace::{Save, Workspace};
-use offish::workspaces::{ActiveWorkspace, CatalogStore, canonical_roots};
+use offish::workspaces::{ActiveWorkspace, CatalogStore, SavedWorkspace, canonical_roots};
 use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
@@ -776,6 +776,77 @@ fn explorer_trash_survives_reopen_and_restores_without_replacing() {
         reopened.read("Notes/brief.md").unwrap().revision,
         base.revision
     );
+}
+
+#[test]
+fn empty_trash_purges_available_workspace_roots_without_touching_other_data() {
+    let first = Fixture::new();
+    let second = Fixture::new();
+    let outside = Fixture::new();
+    let private = Fixture::new();
+    fs::set_permissions(&private.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let record = SavedWorkspace {
+        id: 1,
+        roots: vec![first.0.clone(), second.0.clone()],
+        custom_name: None,
+    };
+    let active = ActiveWorkspace::open(record.clone(), &private.0);
+    let unrelated = Workspace::open(&outside.0)
+        .unwrap()
+        .with_recovery(private.0.clone());
+
+    fs::write(first.0.join("note.md"), "old").unwrap();
+    fs::create_dir(second.0.join("folder")).unwrap();
+    fs::write(second.0.join("folder/child.md"), "child").unwrap();
+    fs::write(outside.0.join("keep.md"), "keep").unwrap();
+    fs::write(outside.0.join("restore.md"), "restore").unwrap();
+    symlink(&outside.0, second.0.join("folder/outside")).unwrap();
+    active
+        .route("root-0")
+        .unwrap()
+        .1
+        .trash_entry("note.md")
+        .unwrap();
+    active
+        .route("root-1")
+        .unwrap()
+        .1
+        .trash_entry("folder")
+        .unwrap();
+    unrelated.trash_entry("restore.md").unwrap();
+    fs::write(first.0.join("note.md"), "replacement").unwrap();
+    let trashed = active
+        .available_roots()
+        .map(|(_, root)| root.list_trash().unwrap().pop().unwrap().id)
+        .collect::<Vec<_>>();
+
+    active.empty_trash().unwrap();
+    active.empty_trash().unwrap();
+    for ((_, root), id) in active.available_roots().zip(trashed) {
+        assert!(root.list_trash().unwrap().is_empty());
+        assert!(root.restore_entry(&id).is_err());
+    }
+    for path in &record.roots {
+        let metadata = fs::metadata(path).unwrap();
+        let trash = private
+            .0
+            .join(format!("trash-{}-{}", metadata.dev(), metadata.ino()));
+        assert_eq!(fs::read_dir(trash).unwrap().count(), 0);
+    }
+    assert_eq!(fs::read(first.0.join("note.md")).unwrap(), b"replacement");
+    assert_eq!(fs::read(outside.0.join("keep.md")).unwrap(), b"keep");
+    let entry = unrelated.list_trash().unwrap().pop().unwrap();
+    unrelated.restore_entry(&entry.id).unwrap();
+    assert_eq!(fs::read(outside.0.join("restore.md")).unwrap(), b"restore");
+
+    let mut incomplete = record;
+    incomplete.roots.insert(0, private.0.join("missing-root"));
+    let active = ActiveWorkspace::open(incomplete, &private.0);
+    let reachable = active.route("root-1").unwrap().1;
+    reachable.trash_entry("note.md").unwrap();
+    let error = active.empty_trash().unwrap_err().to_string();
+    assert!(error.contains("missing-root") && error.contains("unavailable"));
+    assert!(reachable.list_trash().unwrap().is_empty());
 }
 
 #[test]
