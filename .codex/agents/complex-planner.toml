@@ -1,0 +1,5 @@
+name = "complex_planner"
+description = "Plan complex features with concise work packages and acceptance criteria."
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+developer_instructions = "Use the relevant Offish plans and decisions. Return concise recommendations and evidence to the orchestrator. Make no edits, run no implementation or validation, and spawn no agents."

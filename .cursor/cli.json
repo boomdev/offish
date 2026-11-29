@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [],
+    "deny": [
+      "Write(AGENTS.md)",
+      "Write(**/AGENTS.md)",
+      "Write(.gitignore)",
+      "Write(.codex/**)",
+      "Write(.cursor/**)",
+      "Shell(codex)",
+      "Shell(agent)",
+      "Shell(cursor-agent)",
+      "Shell(git:commit*)",
+      "Shell(git:push*)",
+      "Mcp(*:*)"
+    ]
+  }
+}
