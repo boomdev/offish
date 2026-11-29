@@ -26,3 +26,7 @@ This decision supersedes the platform schedule in the records for
 [agent integration](ADR-0005-mediated-agent-integration.md).
 The [Phase 2 plan](../phases/02-ai-document-editor/PLAN.md) tracks the Linux
 acceptance criteria and their evidence.
+
+On 29 November 2026 [ADR-0015](ADR-0015-defer-power-loss-verification.md)
+supersedes the power-loss durability gate in the acceptance sentence above.
+P2-08 closed without that run.

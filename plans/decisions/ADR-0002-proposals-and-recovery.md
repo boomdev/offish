@@ -97,3 +97,7 @@ and dropped watch events are verified on Omarchy.
 Open-handle behavior on Windows and macOS replacement are Phase 2 release
 gates. Defer the on-disk journal format and multi-file apply until those
 tests define the guarantees.
+
+On 29 November 2026 [ADR-0015](ADR-0015-defer-power-loss-verification.md)
+supersedes the power-loss sentence above for the Omarchy MVP. The paragraph
+remains the accepted text. ADR-0015 governs where it differs.

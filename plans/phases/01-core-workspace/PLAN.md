@@ -107,7 +107,7 @@ A runnable Omarchy development build, locked dependencies, automated tests and C
 | P1-01 | Native offline check passed | The maintainer completed the Omarchy workflow with networking disabled. Backend tests pass for scoped reads and path confinement. |
 | P1-02 | Implemented, native smoke passed | The native keyboard save kept all original bytes plus one insertion. Btrfs tests pass for no-op saves, localized LF and CRLF/BOM edits, mode bits and invalid input. |
 | P1-03 | Native conflict checks passed | Open buffers rescan disk periodically. Backend tests pass for stale writes and competing Offish handles. The maintainer verified native clean reload and both conflict resolution actions. The notification-loss check follows the introduction of a filesystem watcher. |
-| P1-04 | Process-level checks passed | Btrfs process-exit tests pass before and after replacement. Tested ownership, group, mode, POSIX access ACLs and user attributes are preserved. Injected disk-full and permission errors preserve accepted bytes. Abrupt power-loss testing is deferred to Phase 3. |
+| P1-04 | Process-level checks passed | Btrfs process-exit tests pass before and after replacement. Tested ownership, group, mode, POSIX access ACLs and user attributes are preserved. Injected disk-full and permission errors preserve accepted bytes. Abrupt power-loss testing is deferred to Phase 7 by [ADR-0015](../../decisions/ADR-0015-defer-power-loss-verification.md). |
 | P1-05 | Implemented, native smoke passed | The maintainer verified create and rename (P1-T05a) and confirmed move, duplicate, and recoverable Trash in the native app (P1-T05b–T05c). The maintainer also confirmed that the Omarchy workspace smoke test passed (P1-T05d and workspace naming in P1-T07e). |
 | P1-06 | Complete | Multi-root search, exclusions, revalidation, and index rebuild passed automated checks. Native search result navigation passed. Warm search reached 125.4 ms p95 and explorer startup reached 1824.1 ms p95 on the 10,000-file fixture. |
 | P1-07 | Native keyboard checks passed | The native runner verified keyboard navigation, save, and AT-SPI focus. Speech, real IME and direct WebKitGTK paint timing are tracked in Phase 2. |
@@ -135,8 +135,9 @@ follow-ups. P1-T07a covers the follow-up checks.
   default ACL left the original file's no-ACL policy intact.
 - Injected ENOSPC before writing and EACCES after journaling left the
   original file intact. The latter retained the durable draft.
-- A process exit leaves the kernel running. The Phase 3 power-loss test
-  needs a disposable VM or equivalent storage. Non-cooperating writers
+- A process exit leaves the kernel running. Abrupt power-loss verification
+  is Phase 7 under [ADR-0015](../../decisions/ADR-0015-defer-power-loss-verification.md).
+  Non-cooperating writers
   retain the final check-to-rename race documented in ADR-0002.
 
 
@@ -376,7 +377,8 @@ Confirm the name survives relaunch and is shown in the saved workspace chooser.
 The maintainer closed Phase 1 on 27 November 2026. The closeout accepts the
 tested Omarchy development build, offline workflow, process-level recovery
 evidence, and local build and test results. Phase 2 takes the remaining
-release checks and Phase 3 takes the abrupt power-loss test.
+release checks. Abrupt power-loss verification is Phase 7 under
+[ADR-0015](../../decisions/ADR-0015-defer-power-loss-verification.md).
 
 | Check | Transfer | Evidence and gate |
 | --- | --- | --- |
@@ -384,9 +386,9 @@ release checks and Phase 3 takes the abrupt power-loss test.
 | P1-T07 screen-reader speech | Phase 7, Desktop | On 29 November 2026 the maintainer postponed spoken screen-reader checks until the Omarchy workflow is useful for daily work ([ADR-0014](../../decisions/ADR-0014-defer-screen-reader-verification.md)). The Omarchy AT-SPI focus observations remain part of Phase 1 evidence. Keyboard operation stays a Phase 2 gate. |
 | P1-T07 real IME | Phase 2, Desktop | Test composition, commit, and save and reopen when a composing input method is available. |
 | P1-T07 direct paint timing | Phase 2, Editor | Measure native keystroke-to-paint against 50 ms p95 on the 50,000-word fixture under P2-T02. The model and earlier frame-proxy checks remain supporting evidence. |
-| P1-T07a–P1-T07e desktop interaction details | Phase 2, Desktop | Repeat the picker, pointer, clipboard, caret restoration, and other detailed interaction checks in the native release matrix. |
+| P1-T07a–P1-T07e desktop interaction details | Phase 2, Desktop | On 29 November 2026 the maintainer passed the pointer, caret, pane, tab, menu, clipboard, file, shortcut, folder, Trash, and workspace-rename checks on a disposable pilot copy. The record is in the Phase 2 P2-08 evidence. |
 | P1-T08 CI, notices and supported platforms | Phase 2, Release | Verify the remote workflow and review distribution notices before release. Record named macOS and Windows environments and owners before the cross-platform pilot. |
-| P1-T04 abrupt power loss | Phase 3, Workspace | Verify durable saves and recovery journals on a disposable VM or storage fixture. Phase 1 evidence covers process exit and injected errors. ADR-0002 still governs when Phase 2 proposal review can be called ready. Moving that readiness gate requires a separate maintainer decision and linked superseding ADR. |
+| P1-T04 abrupt power loss | Phase 7, Workspace | On 29 November 2026 the maintainer moved the power-cut test to Phase 7 ([ADR-0015](../../decisions/ADR-0015-defer-power-loss-verification.md)). Phase 1 evidence covers process exit and injected errors. Do not power off the development machine for this test. |
 
 The locked local build and Rust and JavaScript suites passed. The local
 development archive was assembled at

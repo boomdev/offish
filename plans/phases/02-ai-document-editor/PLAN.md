@@ -54,13 +54,11 @@ composing input method is available. Verify remote CI and finish the
 distribution review before release. If a filesystem watcher is introduced,
 verify rescan recovery after a dropped notification.
 The maintainer scheduled abrupt power-loss testing for Phase 3. Under
-ADR-0002, Phase 2 proposal review requires verified power-loss durability
-before it can be called ready. If the test remains scheduled after Phase 2,
-shipping proposal acceptance and rollback would require a separate
-maintainer decision and a linked superseding ADR.
-On 29 November 2026, the maintainer postponed the remaining P2-04 durability
-and recovery work until later, when a disposable VM or equivalent test
-environment can be set up. This postponement does not change the release gate.
+ADR-0002, Phase 2 proposal review required verified power-loss durability
+before it could be called ready.
+On 29 November 2026, [ADR-0015](../../decisions/ADR-0015-defer-power-loss-verification.md)
+moved that test to Phase 7. Phase 2 review and P2-08 do not wait for it.
+Do not power off the development machine to produce the evidence.
 
 Use [ADR-0001](../../decisions/ADR-0001-markdown-source-preservation.md) and
 [ADR-0003](../../decisions/ADR-0003-desktop-and-first-editor.md) for source
@@ -73,7 +71,9 @@ distribution and dependency review. Use
 [ADR-0013](../../decisions/ADR-0013-omarchy-release-tarball.md) for the
 Omarchy release archive and
 [ADR-0014](../../decisions/ADR-0014-defer-screen-reader-verification.md)
-for deferring screen-reader verification to Phase 7.
+for deferring screen-reader verification to Phase 7 and
+[ADR-0015](../../decisions/ADR-0015-defer-power-loss-verification.md)
+for deferring power-loss verification to Phase 7.
 
 After the maintainer accepts P2-T01–T07 on Omarchy, schedule the macOS and
 Windows ports. For each port, identify an owner and native environment,
@@ -160,7 +160,7 @@ followed by save and reopen on a suitable setup. Screen-reader speech is a Phase
 | Risk or decision | Owner | Evidence or decision needed |
 | --- | --- | --- |
 | Source-span ambiguity or limited visual coverage | Editor | Publish the versioned profile and fixture matrix before treating visual saves as ready. Revisit ADR-0001 or ADR-0003 if the editor cannot meet fidelity or native interaction criteria. |
-| Late external changes and interrupted acceptance | Workspace | Before calling proposal review ready, resolve the power-loss gate in ADR-0002. Verify same-file coordination, metadata, symlinks, and replacement behaviour on each deferred platform before releasing its port. |
+| Late external changes and interrupted acceptance | Workspace | Power-loss verification is deferred to Phase 7 by ADR-0015. Verify same-file coordination, metadata, symlinks, and replacement behaviour on each deferred platform before releasing its port. |
 | Cross-platform file and provider containment | Desktop and agent integration | Identify the CI and native test environments when each port begins. Verify the supported sandbox on each platform before enabling the live adapter there. |
 | Provider terms or protocol changes | Agent integration | Recheck first-party documentation, pin the tested version and apply ADR-0005 fallback conditions if blocked. |
 | Chat and context retention defaults | Maintainer | Agree on local conversation retention and deletion before shipping. Use the 20-checkpoint policy from ADR-0002. |
@@ -180,11 +180,11 @@ reviews P2-T01–T07 and the remaining Omarchy evidence from Phase 1 before acce
 | P2-01 | Complete | Profile v1 is documented. UTF-16 and absolute byte ranges round-trip, and revision-bound edits use the existing workspace save path. |
 | P2-02 | Complete | The maintainer verified live preview, table source reveal, and independent scrolling on Omarchy. Native paint timing remains open under P2-T02. |
 | P2-03 | Complete | The maintainer confirmed the Omarchy check and pushed the changes. |
-| P2-04 | Postponed | The Linux backend passes acceptance, restore and checkpoint relocation fixtures. Resume durability and recovery work after arranging a disposable VM or equivalent; native power-loss verification remains a Linux MVP release gate. |
-| P2-05 | Complete on Omarchy | The deterministic pilot passes native inline review, partial acceptance, rejection, restore, and stale-revision checks. Release verification remains open under P2-04 and P2-08. |
+| P2-04 | Complete on Omarchy | The Linux backend passes acceptance, restore, and checkpoint relocation. Abrupt power-loss verification is Phase 7 under ADR-0015, not a Phase 2 gate. |
+| P2-05 | Complete on Omarchy | The deterministic pilot passes native inline review, partial acceptance, rejection, restore, and stale-revision checks. The maintainer's pointer review is recorded under P2-08. |
 | P2-06 | Complete on Omarchy | Exact-text approval, file and folder mentions, streaming, inline review, cancellation, and local history passed P2-T04 with the fixture provider. |
 | P2-07 | Complete on Omarchy | The maintainer verified live Codex, inline review, and turn cancellation on Omarchy. The isolated Responses relay passed native containment and a signed-in Ask on Omarchy. The other ports follow Linux MVP acceptance. |
-| P2-08 | In progress | Offline workflow, IME, and one candidate archive are recorded below. The host paint p95 misses the 50 ms target, and the maintainer accepted that miss without optimising for now. Screen-reader speech is postponed to Phase 7. The remaining list is at the end of the P2-08 evidence. |
+| P2-08 | Complete on Omarchy | Offline workflow, IME, host paint, packaging, pointer review, and the desktop-interaction session are recorded below. The host paint p95 misses 50 ms and was accepted without optimisation for now. Power-loss verification is Phase 7 under ADR-0015. |
 | P2-09 | Verified on Omarchy | P2-T07 passed with the offline provider. The maintainer also created a file with Codex (Linux pilot) and confirmed that Undo removed it from the workspace. |
 
 ### P2-01 evidence
@@ -272,8 +272,11 @@ hunks. Rebase the remaining byte spans against the committed revision.
 Use the workspace's locked, metadata-preserving replacement path and a
 private checkpoint journal. Exercise partial acceptance, restore, and
 the preimage, postimage and external-conflict recovery branches for
-P2-T01 and P2-T03. The internal journal representation is provisional
-pending native durability and platform evidence under ADR-0002.
+P2-T01 and P2-T03. The internal journal representation was provisional
+pending native durability under ADR-0002.
+[ADR-0015](../../decisions/ADR-0015-defer-power-loss-verification.md) moves
+the power-cut test to Phase 7 and leaves the recorded process-exit evidence
+in force.
 
 The Linux workspace backend now applies selected hunks under the same
 directory lock and metadata-preserving replacement path used for saves.
@@ -288,7 +291,7 @@ the preimage for inspection and breaks the restore chain.
 The locked Rust suite passed 40 tests. The P2-T01 and P2-T03 fixtures
 check byte-exact restore with BOM, CRLF and Unicode, rebase, competing
 acceptances, history retention and deletion, and subprocess exit before
-and after both acceptance and restore. Native power-loss verification remains open on Omarchy. P2-05 will connect the backend to the
+and after both acceptance and restore. [ADR-0015](../../decisions/ADR-0015-defer-power-loss-verification.md) moves native power-loss verification to Phase 7. P2-05 will connect the backend to the
 review UI and seal the editor undo history on acceptance.
 
 ### P2-04 checkpoint relocation
@@ -324,7 +327,7 @@ Keep review tied to the captured disk revision and use the existing
 checkpoint backend for restore. Seal editor undo at acceptance.
 Under P2-T03, check rejection, partial acceptance, stale revisions,
 review focus, checkpoint restore, and the undo boundary. The Linux
-backend supports this implementation slice. P2-04 durability evidence remains open on Omarchy.
+backend supports this implementation slice. [ADR-0015](../../decisions/ADR-0015-defer-power-loss-verification.md) moves the power-loss test to Phase 7.
 
 The original pilot used a test button in Details to stage two predefined
 changes in `brief.md`. Review displays the changes on their
@@ -349,8 +352,9 @@ AT-SPI button activation exercised the click handlers and rejected an
 entire proposal without a write or checkpoint. An external edit during
 review dismissed the stale proposal and preserved the external bytes.
 The maintainer also confirmed that the pilot proposal review worked.
-Physical pointer checks remain part of native release acceptance, alongside
-the P2-04 durability checks. Screen-reader speech is postponed to Phase 7.
+On 29 November 2026 the maintainer completed the physical pointer review
+recorded under P2-08. Power-loss verification is deferred to Phase 7.
+Screen-reader speech is postponed to Phase 7.
 
 ### P2-06 bounded context and conversation
 
@@ -657,8 +661,9 @@ Omarchy 4.5.0-3, Hyprland 0.56.2-4, Linux 7.2.15-1-omarchy, Intel Core
 i5-1135G7, 16 GiB RAM, GTK 3.24.52-2, WebKitGTK 2.54.1-1, fcitx5 5.1.23-1,
 Rust 1.99.1-1, and Node v26.13.1.
 [CI run 46264601265](https://github.com/boomdev/offish/actions/runs/46264601265)
-passed for commit `0030ae2`. That run does not include these uncommitted
-changes.
+passed for commit `0030ae2`. That earlier run does not include commit
+`7ac273a`. [CI run 46293245131](https://github.com/boomdev/offish/actions/runs/46293245131)
+passed for `7ac273a` on 29 November 2026. That commit is on `main`.
 
 `run-nested-session.py` starts nested Hyprland under
 `dbus-run-session --config-file` with the system session configuration.
@@ -675,6 +680,15 @@ The previous `target/p2-08/install/offish` file was not the same bytes as
 the `offish` inside that archive, so the stale install directory,
 `clean-build/`, `offish-omarchy-x86_64.tar.gz`, and `repeat.tar.gz` were removed. After these runs, `coredumpctl list` still
 showed eight `xdg-desktop-portal-hyprland` dumps.
+
+Two builds from clean commit `7ac273a` then produced SHA-256
+`c31882c23148a612b079b526d3145a3a098484818e3a36dd34eb699bd054e277`.
+`BUILD-INPUTS.txt` records `working-tree: clean`. The `offish` in that
+archive is SHA-256 `fa918876df46dc09582328e221f36ac2922b32cf9981bf1694d987431404597f`.
+It differs from `b89888f8…` because the committed tree removed the redundant
+Mod-s keymap. The offline workflow, the Fcitx Ctrl+S check, and the
+side-by-side settings check were repeated on this clean pair and passed.
+The host paint figures below remain the measurement of `b89888f8…`.
 
 **Offline workflow (P2-T03–T05 and P2-T07).**
 The candidate binary passed with networking disabled:
@@ -770,10 +784,12 @@ python -B plans/phases/02-ai-document-editor/run-nested-session.py \
 selects the reproducible tarball. `distribution/package.py` at the repository
 root leaves `apps/desktop/web/editor.js` unchanged. A dirty git tree still
 builds, and `BUILD-INPUTS.txt` records `working-tree: dirty` with
-`git status --porcelain`. Two consecutive runs of the same dirty tree produced
-SHA-256 `13353562122ff977603e5e450af0949eeaabf7eb438b0110d8d62e16431a6bfa`
-for source revision `0030ae2b20b377db04f3abb2248b9efc4a53af17`.
-`candidate-a.tar.gz` and `candidate-b.tar.gz` are that same pair.
+`git status --porcelain`. The committed artifact is the clean pair above,
+SHA-256 `c31882c23148a612b079b526d3145a3a098484818e3a36dd34eb699bd054e277`,
+from revision `7ac273ae5b98ae10d0ec13da33274dd6598a6976`. An earlier dirty
+pair, SHA-256 `13353562122ff977603e5e450af0949eeaabf7eb438b0110d8d62e16431a6bfa`,
+was built from revision `0030ae2` plus the uncommitted tree and is the one
+whose binary the host paint run used. Each pair was two builds of one tree.
 The archive has 269 Cargo dependencies, 10 bundled npm packages, and 5 MPL
 source snapshots.
 
@@ -800,12 +816,38 @@ apps/desktop/tests/*.test.mjs` passed 41 tests in nine files, `npm run build`
 wrote `web/editor.js`, and `cargo build --locked --offline` finished the dev
 profile.
 
-**Remaining before P2-08 completes**
+**Maintainer session.** On 29 November 2026 the maintainer ran
+`target/p2-08/clean/offish-omarchy-x86_64/offish` on a disposable copy of
+the pilot fixture and reported every step passed. That covers P2-T03 pointer
+review and P1-T07a–e.
 
-- The physical pointer review check carried over from P2-05.
-- The P1-T07a–e desktop interaction matrix from the Phase 1 handoff: picker, pointer, clipboard, and caret restoration.
-- A CI run that includes these changes, after the maintainer commits.
-- A packaged build from a clean, committed tree, with its SHA-256 recorded. The hash above is from a dirty tree.
-- P2-04 power-loss evidence.
+With the offline provider, a selected schedule sentence and `assumptions.md`
+as a reference produced one proposed change. The maintainer clicked Accept,
+restored the checkpoint, sent the request again, and clicked Reject. The
+accepted text changed, the restore brought the original sentence back, and
+the rejection left the file unchanged. The caret stayed in place after
+leaving the editor for the Files list and returning, in both the light and
+dark themes. Both side panes resized by drag and by arrow keys. Tabs
+switched and closed, and closing a dirty tab asked before discarding the
+draft. Folder rows expanded and collapsed, the row menu opened, and File
+and Edit worked with the pointer. Copy, cut, and paste moved the selected
+word. Copy workspace path produced `pilot/brief.md`, and copy full path
+produced the disposable absolute path. With no tabs open, the tab strip was
+hidden and the editor showed its empty prompt. A fresh launch focused the
+Files list. Enter opened a document, F2 renamed it, Delete moved a scratch
+file to Trash, and Shift+Delete permanently deleted another. Ctrl+Tab and
+Ctrl+Shift+Tab cycled tabs and kept focus in the editor. Ctrl+W closed the
+active tab, with the dirty-tab confirmation. Alt+Up focused File and
+Alt+Down returned. Left and Right moved between dialog buttons. Hover and
+keyboard focus revealed folder creation, and both created a folder. Trash
+stayed visible while the file list scrolled. Renaming the workspace to
+`Manual pilot` kept the open documents, and the name was still there after
+relaunch.
 
-Screen-reader speech is postponed to Phase 7 by [ADR-0014](../../decisions/ADR-0014-defer-screen-reader-verification.md). P2-08 stays in progress.
+**P2-08 closed on Omarchy.** On 29 November 2026 the maintainer deferred
+abrupt power-loss verification to Phase 7
+([ADR-0015](../../decisions/ADR-0015-defer-power-loss-verification.md))
+and closed P2-08. The process-exit and injected-failure evidence already
+recorded stays in force. Do not power off this machine for the later test.
+
+Screen-reader speech is postponed to Phase 7 by [ADR-0014](../../decisions/ADR-0014-defer-screen-reader-verification.md).
