@@ -28,19 +28,44 @@ impl Workspace {
     }
 
     pub fn trash_entry(&self, path: &str) -> io::Result<Option<String>> {
-        self.remove_entry(path, false)
+        self.remove_entry(path, false, None)
     }
 
     pub fn delete_entry(&self, path: &str) -> io::Result<Option<String>> {
-        self.remove_entry(path, true)
+        self.remove_entry(path, true, None)
     }
 
-    fn remove_entry(&self, path: &str, permanent: bool) -> io::Result<Option<String>> {
+    pub(crate) fn trash_created_markdown(
+        &self,
+        path: &str,
+        parent: (u64, u64),
+        revision: &str,
+    ) -> io::Result<Option<String>> {
+        self.remove_entry(path, false, Some((parent, revision)))
+    }
+
+    fn remove_entry(
+        &self,
+        path: &str,
+        permanent: bool,
+        created: Option<((u64, u64), &str)>,
+    ) -> io::Result<Option<String>> {
         let (source, name) = self.parent(path)?;
         let name = checked_leaf(&name)?;
         let source = independent_directory(&source)?;
         source.lock()?;
-        let metadata = ordinary_entry(&descriptor(&source).join(name))?;
+        let target = descriptor(&source).join(name);
+        let metadata = ordinary_entry(&target)?;
+        if let Some((parent, _)) = created {
+            let expected_parent =
+                Path::new(&self.name).join(Path::new(path).parent().unwrap_or(Path::new("")));
+            if identity(&source.metadata()?) != parent
+                || !metadata.is_file()
+                || fs::read_link(descriptor(&source))? != expected_parent
+            {
+                return Err(created_changed());
+            }
+        }
         let trash = self.trash_directory()?;
         let stage = stage_directory(&trash)?;
         let slot_path = stage.0.clone();
@@ -64,6 +89,12 @@ impl Workspace {
                     &open(&descriptor(&source).join(name), true)?,
                     &private,
                 )?;
+            }
+        }
+        if let Some((_, expected)) = created {
+            let (current, bytes) = snapshot(&target)?;
+            if revision(&current, &bytes) != expected {
+                return Err(created_changed());
             }
         }
         rename_exclusive(&source, name, &slot, Path::new("entry")).map_err(trash_move_error)?;
@@ -184,6 +215,10 @@ impl Workspace {
         }
         Ok(warning)
     }
+}
+
+fn created_changed() -> io::Error {
+    invalid("The created file or its folder changed. Offish kept it in the workspace.")
 }
 
 fn read_origin(directory: &File) -> io::Result<Origin> {

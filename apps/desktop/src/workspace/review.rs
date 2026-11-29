@@ -11,6 +11,7 @@ mod tests;
 
 const HISTORY_LIMIT: usize = 20;
 const JOURNAL_VERSION: u32 = 1;
+#[cfg(test)]
 const PILOT_HUNKS: [(&str, &str, &str); 2] = [
     (
         "schedule",
@@ -440,7 +441,8 @@ impl Journal {
 }
 
 impl Workspace {
-    pub fn pilot_proposal(&self, path: &str, base: &str) -> io::Result<Proposal> {
+    #[cfg(test)]
+    fn pilot_proposal(&self, path: &str, base: &str) -> io::Result<Proposal> {
         let locked = self.locked_markdown(path)?;
         let captured = ReviewSnapshot::read(&locked)?;
         if captured.revision != base {

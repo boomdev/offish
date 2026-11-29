@@ -50,6 +50,9 @@ Use typed operations with staged output and a private checkpoint journal.
 
 Checkpoint history and undo, settled for the MVP:
 
+[ADR-0010](ADR-0010-generated-markdown-files.md) defines the separate
+absent-file base and rollback for a single generated file.
+
 - **Checkpoint history.** Each acceptance appends a private checkpoint outside
   the content tree. Keep the latest 20 per document; creating another drops
   the oldest. Deleting a checkpoint removes that restore point and does not

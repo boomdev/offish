@@ -29,6 +29,13 @@ document text. These rules supersede the selection-only context and 4 KiB
 selection limit in ADR-0007. Its private retention and reference rules
 continue to apply.
 
+An explicit reference to the active document is covered by its captured
+document context. Folder references also skip that document. Only the
+document text listed in the approval preview is shared.
+
+[ADR-0010](ADR-0010-generated-markdown-files.md) extends Edit to propose
+one new Markdown file, including when there is no active document.
+
 When a validated Edit result arrives, open inline review automatically.
 If the editor is busy or already reviewing a proposal, retain the
 manual review action for the pending result. Commit remains explicit

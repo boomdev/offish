@@ -6,11 +6,15 @@ const HISTORY_LIMIT = 20;
 const POLL_DELAY = 400;
 const providerName = value => value === "codex" ? "Codex" : "Offline test provider";
 
-export function setupConversation({invoke, getSelection, labelForPath, reviewProposal}) {
+export function setupConversation({invoke, getSelection, getFolder, labelForPath, reviewProposal, onEditApproved}) {
     const prompt = $("conversation-prompt");
+    const form = $("conversation-form");
+    const send = $("conversation-send");
     const provider = $("conversation-provider");
     const mode = $("conversation-mode");
     const model = $("conversation-model");
+    const settings = $("conversation-settings");
+    const modelButton = $("conversation-model-open");
     const effort = $("conversation-effort");
     const fast = $("conversation-fast");
     const context = $("context-dialog");
@@ -39,15 +43,22 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
         prompt.readOnly = locked;
         provider.disabled = locked || accountBusy;
         mode.disabled = locked;
+        modelButton.disabled = locked;
+        const modelName = models.find(entry => entry.model === model.value)?.name;
+        const modelLabel = codex ? modelName ?? (connected ? "Pilot default" : "Codex") : "Offline";
+        $("conversation-model-current").textContent = modelLabel;
+        modelButton.title = `Model settings · ${modelLabel}`;
+        modelButton.setAttribute("aria-description", modelLabel);
         model.disabled = effort.disabled = fast.disabled = locked || accountBusy;
-        $("conversation-send").disabled = locked || (codex && (!connected || accountBusy));
+        send.disabled = locked || (codex && (!connected || accountBusy));
+        send.hidden = Boolean(running);
         $("conversation-model-options").hidden = !codex || !connected;
         $("conversation-account").hidden = !codex;
         $("conversation-connect").disabled = locked || accountBusy;
         $("conversation-connect").textContent = connected ? "Reconnect ChatGPT" : "Continue with ChatGPT";
         $("conversation-disconnect").hidden = !connected;
         $("conversation-disconnect").disabled = locked || accountBusy;
-        $("conversation-prompt-label").textContent = codex ? "Message to Codex" : "Message to offline test provider";
+        prompt.setAttribute("aria-label", codex ? "Message to Codex" : "Message to offline test provider");
         $("conversation-mention").disabled = locked || mentions.length === MAX_MENTIONS;
         $("conversation-clear").hidden = history.length === 0;
         $("conversation-clear").disabled = locked;
@@ -91,9 +102,10 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
         list.replaceChildren(...history.map(message => {
             const entry = document.createElement("li");
             const text = document.createElement("p");
-            text.textContent = `You: ${message.prompt}`;
+            text.className = "conversation-user-prompt";
+            text.textContent = message.prompt;
             const reply = document.createElement("p");
-            reply.textContent = message.answer ? `${providerName(message.provider)}: ${message.answer}` : "";
+            reply.textContent = message.answer ?? "";
             reply.hidden = !message.answer;
             const summary = document.createElement("small");
             const outcome = running?.id === message.id ? "Streaming" : {
@@ -107,7 +119,9 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
             entry.append(text, reply, summary);
             return entry;
         }));
-        list.scrollTop = list.scrollHeight;
+        if (history.length) {
+            requestAnimationFrame(() => { list.scrollTop = list.scrollHeight; });
+        }
     }
 
     function mention(path, isDirectory) {
@@ -212,9 +226,12 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
         }
     }
 
-    model.onchange = updateEffort;
+    model.onchange = () => {
+        updateEffort();
+        render();
+    };
     mode.onchange = () => {
-        prompt.placeholder = mode.value === "edit" ? "Describe the changes to make." : "Ask about the document.";
+        prompt.placeholder = mode.value === "edit" ? "Describe an edit or a new file." : "Ask about the document.";
     };
 
     provider.onchange = async () => {
@@ -256,17 +273,20 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
     $("conversation-connect").onclick = () => manageAccount(true);
     $("conversation-disconnect").onclick = () => manageAccount(false);
 
-    $("conversation-form").onsubmit = async event => {
+    prompt.onkeydown = event => {
+        if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
+            event.isComposing) return;
+        event.preventDefault();
+        if (!event.repeat && !send.disabled) form.requestSubmit(send);
+    };
+
+    form.onsubmit = async event => {
         event.preventDefault();
         if (busy || pending || running) return;
         if (provider.value === "codex" && (!connected || accountBusy)) return;
         const selection = getSelection(mode.value);
         if (selection === undefined) {
             status("Make sure the active Markdown document is saved and ready before sending.");
-            return;
-        }
-        if (mode.value === "edit" && !selection) {
-            status("Open a saved Markdown document to request an edit.");
             return;
         }
         const current = generation;
@@ -276,12 +296,13 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
         try {
             const prepared = await invoke("prepare_agent_turn", {request: {
                 prompt: prompt.value, selection, mentions, provider: provider.value, mode: mode.value,
+                folder: mode.value === "edit" ? getFolder() : null,
                 settings: provider.value === "codex" ? {
                     model: model.value || null, effort: effort.value || null, fast: fast.checked,
                 } : {},
             }});
             if (current !== generation) return;
-            pending = prepared.id;
+            pending = {id: prepared.id, editPath: prepared.mode === "edit" ? prepared.selection?.path : undefined};
             $("context-intro").textContent = prepared.provider === "codex" ?
                 "This turn sends your message and the exact text shown here to OpenAI using your ChatGPT plan." :
                 "The offline test provider receives the message and exact text shown here.";
@@ -301,6 +322,9 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
                 const label = prepared.selection.whole ?
                     (prepared.mode === "edit" ? "Document body" : "Whole document") : "Selection";
                 appendExcerpt(items, `${label} in ${labelForPath(prepared.selection.path)}`, prepared.selection.text);
+            }
+            if (prepared.creation_folder) {
+                appendExcerpt(items, "Default folder for new files", prepared.creation_folder.label);
             }
             for (const file of prepared.files) appendExcerpt(items, labelForPath(file.path), file.text);
             $("context-limit").hidden = !prepared.limited;
@@ -323,7 +347,7 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
     context.addEventListener("close", async () => {
         $("context-items").replaceChildren();
         if (!pending) return;
-        const id = pending;
+        const {id} = pending;
         const current = generation;
         pending = null;
         busy = true;
@@ -369,7 +393,7 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
                         return;
                     }
                     status(update.message.outcome === "complete" ? "Answer ready." :
-                        "The edit could not be staged. Check the saved document and try again.");
+                        "No change proposal was available. Check the reply or try again.");
                 } else if (update.type === "failed") {
                     history[history.indexOf(message)] = update.message;
                     status(update.error);
@@ -394,12 +418,13 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
     $("context-approve").onclick = async () => {
         if (!pending || busy) return;
         const current = generation;
-        const id = pending;
+        const {id, editPath} = pending;
         busy = true;
         render();
         try {
             const message = await invoke("approve_agent_turn", {id});
             if (current !== generation) return;
+            if (editPath) onEditApproved(editPath);
             running = message;
             staged = null;
             history = [...history, message].slice(-HISTORY_LIMIT);
@@ -457,7 +482,7 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
             await reviewProposal(proposal);
             if (current === generation) {
                 staged = null;
-                status("Proposal opened in the editor.");
+                status(proposal.kind === "create" ? "" : "Proposal opened in the editor.");
             }
         } catch (error) {
             if (current === generation) status(`Proposal ready. ${error}`);
@@ -509,6 +534,7 @@ export function setupConversation({invoke, getSelection, labelForPath, reviewPro
         mode.value = "ask";
         mode.onchange();
         prompt.value = "";
+        settings.hidePopover();
         for (const dialog of [picker, context, confirmDelete]) {
             if (dialog.open) dialog.close();
         }

@@ -258,6 +258,46 @@ impl Workspace {
         Ok(entry_sync_warning(&directory))
     }
 
+    pub(crate) fn vacant_markdown(&self, directory: &File, name: &str) -> io::Result<()> {
+        let name = entry_name(name)?;
+        match fs::symlink_metadata(descriptor(directory).join(name)) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "An entry already uses the proposed filename.",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if let Some(recovery) = self.recovery_directory()? {
+            let journal = descriptor(&recovery).join(self.journal_name(directory, name)?);
+            if read_pending(&journal)?.is_some() {
+                return Err(invalid("The destination has a recovery draft."));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish_markdown(
+        &self,
+        directory: &File,
+        name: &str,
+        text: &str,
+        revalidate: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<(String, Option<String>)> {
+        let directory = independent_directory(directory)?;
+        directory.lock()?;
+        self.vacant_markdown(&directory, name)?;
+        let (mut file, stage) = stage_file(&directory)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        let revision = revision(&file.metadata()?, text.as_bytes());
+        revalidate()?;
+        stage.publish(&directory, Path::new(name))?;
+        Ok((revision, entry_sync_warning(&directory)))
+    }
+
     pub fn rename_entry(&self, path: &str, new_name: &str) -> io::Result<Option<String>> {
         let new_name = entry_name(new_name)?;
         let (directory, old_name) = self.parent(path)?;
@@ -698,6 +738,17 @@ fn stage_file(directory: &File) -> io::Result<(File, Staged)> {
 
 struct Staged(Option<PathBuf>);
 impl Staged {
+    fn publish(mut self, directory: &File, target: &Path) -> io::Result<()> {
+        let name = self
+            .0
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .expect("active stage");
+        rename_exclusive(directory, Path::new(name), directory, target)?;
+        self.0 = None;
+        Ok(())
+    }
+
     fn replace(mut self, target: &Path) -> io::Result<()> {
         fs::rename(self.0.as_ref().expect("active stage"), target)?;
         self.0 = None;
@@ -716,7 +767,7 @@ fn checked_leaf(path: &Path) -> io::Result<&Path> {
     entry_name(path.to_str().ok_or_else(|| invalid("Invalid filename."))?)
 }
 
-fn identity(metadata: &Metadata) -> (u64, u64) {
+pub(crate) fn identity(metadata: &Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
@@ -1001,6 +1052,25 @@ fn set_attribute(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_file_publish_never_overwrites_a_late_arrival() {
+        let path =
+            std::env::temp_dir().join(format!("offish-exclusive-publish-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let _cleanup = TestDirectory(&path);
+        let workspace = Workspace::open(&path).unwrap();
+        let target = path.join("happy.md");
+        let error = workspace
+            .publish_markdown(&workspace.root, "happy.md", "Complete poem", || {
+                assert!(!target.exists());
+                fs::write(&target, "External writer")
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "External writer");
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+    }
 
     #[test]
     fn interrupted_save_recovers_the_draft_without_overwriting_disk() {

@@ -20,6 +20,8 @@ use std::{
 };
 
 pub mod codex;
+mod creation;
+pub use creation::Created;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +29,8 @@ const PROMPT_BYTES: usize = 2048;
 const DOCUMENT_BYTES: usize = 48 * 1024;
 const REPLACEMENT_BYTES: usize = 64 * 1024;
 const MENTIONS: usize = 6;
+const EDIT_MODE_GUIDANCE: &str =
+    "You’re in Ask mode. Switch to Edit mode and send the request again to propose this change.";
 static TURN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Deserialize)]
@@ -36,6 +40,7 @@ pub struct Request {
     provider: Provider,
     prompt: String,
     selection: Option<Selection>,
+    folder: Option<String>,
     #[serde(default)]
     mode: Mode,
     #[serde(default)]
@@ -73,6 +78,7 @@ pub struct Prepared {
     id: String,
     prompt: String,
     selection: Option<Captured>,
+    creation_folder: Option<creation::Folder>,
     mode: Mode,
     settings: codex::Settings,
     files: Vec<Snippet>,
@@ -94,6 +100,7 @@ struct Captured {
 struct ProviderContext<'a> {
     prompt: &'a str,
     selection: Option<&'a Captured>,
+    creation_folder: Option<&'a creation::Folder>,
     mode: Mode,
     settings: &'a codex::Settings,
     files: &'a [Snippet],
@@ -108,6 +115,7 @@ enum Event {
     Complete,
     Text(String),
     Candidate(SourceEdit),
+    Create(creation::Candidate),
     Failed(String),
 }
 
@@ -115,6 +123,20 @@ struct Fixture;
 
 impl Adapter for Fixture {
     fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        if let Some(path) = context.prompt.strip_prefix("Create Markdown file ") {
+            if context.mode == Mode::Ask {
+                return Box::new(
+                    [Event::Text(EDIT_MODE_GUIDANCE.into()), Event::Complete].into_iter(),
+                );
+            }
+            return Box::new([
+                Event::Text("The offline provider proposed a new Markdown file.".into()),
+                Event::Create(creation::Candidate {
+                    path: path.into(),
+                    text: "Morning finds a quiet sky.\nSmall birds send the sunlight by.\nWe carry spring wherever we go.\n".into(),
+                }),
+            ].into_iter());
+        }
         let reference_count = context
             .files
             .iter()
@@ -168,15 +190,24 @@ impl Adapter for Fixture {
 
 struct Running {
     selection: Option<Captured>,
+    creation_folder: Option<creation::Folder>,
     mode: Mode,
     message: Message,
     stream: Box<dyn Iterator<Item = Event> + Send>,
 }
 
 #[derive(Serialize)]
-pub struct Staged {
-    pub path: String,
-    pub proposal: Proposal,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Staged {
+    Edit {
+        path: String,
+        proposal: Proposal,
+    },
+    Create {
+        id: String,
+        path: String,
+        text: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -198,7 +229,11 @@ pub enum Update {
 }
 
 #[derive(Default)]
-pub struct Conversation(Phase);
+pub struct Conversation {
+    phase: Phase,
+    creation: Option<creation::Pending>,
+    receipt: Option<creation::Receipt>,
+}
 
 #[derive(Default)]
 enum Phase {
@@ -215,10 +250,10 @@ impl Conversation {
         private: &[PathBuf],
         request: Request,
     ) -> io::Result<Prepared> {
-        if matches!(self.0, Phase::Streaming(_)) {
+        if matches!(self.phase, Phase::Streaming(_)) {
             return Err(io::Error::other("Finish or cancel the active turn first."));
         }
-        self.0 = Phase::Idle;
+        self.phase = Phase::Idle;
         let prompt = request.prompt.trim();
         if prompt.is_empty() || prompt.len() > PROMPT_BYTES || prompt.contains('\0') {
             return Err(io::Error::other("Enter a message of up to 2 KiB."));
@@ -231,9 +266,14 @@ impl Conversation {
             .selection
             .map(|selection| capture(workspace, &mut reader, selection, request.mode))
             .transpose()?;
-        if request.mode == Mode::Edit && selection.is_none() {
+        let creation_folder = if request.mode == Mode::Edit {
+            creation::Folder::for_request(workspace, request.folder.as_deref())
+        } else {
+            None
+        };
+        if request.mode == Mode::Edit && selection.is_none() && creation_folder.is_none() {
             return Err(io::Error::other(
-                "Open a saved Markdown document to request an edit.",
+                "Open a workspace folder to request a change.",
             ));
         }
         // Capture explicit files before allocating the remaining budget to folders.
@@ -258,10 +298,12 @@ impl Conversation {
             id: format!("{}-{time}-{serial}", std::process::id()),
             prompt: prompt.into(),
             selection,
+            creation_folder,
             files: reader.files,
             limited: reader.limited,
         };
-        self.0 = Phase::AwaitingApproval(prepared.clone());
+        self.creation = None;
+        self.phase = Phase::AwaitingApproval(prepared.clone());
         Ok(prepared)
     }
 
@@ -283,7 +325,7 @@ impl Conversation {
         history: &HistoryStore,
         accounts: Option<&codex::auth::AccountStore>,
     ) -> io::Result<Message> {
-        let Phase::AwaitingApproval(prepared) = &self.0 else {
+        let Phase::AwaitingApproval(prepared) = &self.phase else {
             return Err(io::Error::other("The context approval has expired."));
         };
         match prepared.provider {
@@ -310,10 +352,10 @@ impl Conversation {
         history: &HistoryStore,
         adapter: &dyn Adapter,
     ) -> io::Result<Message> {
-        if !matches!(&self.0, Phase::AwaitingApproval(prepared) if prepared.id == id) {
+        if !matches!(&self.phase, Phase::AwaitingApproval(prepared) if prepared.id == id) {
             return Err(io::Error::other("The context approval has expired."));
         }
-        let Phase::AwaitingApproval(prepared) = std::mem::take(&mut self.0) else {
+        let Phase::AwaitingApproval(prepared) = std::mem::take(&mut self.phase) else {
             unreachable!()
         };
         if let Some(selection) = &prepared.selection {
@@ -331,12 +373,14 @@ impl Conversation {
         let stream = adapter.start(ProviderContext {
             prompt: &message.prompt,
             selection: prepared.selection.as_ref(),
+            creation_folder: prepared.creation_folder.as_ref(),
             mode: prepared.mode,
             settings: &prepared.settings,
             files: &prepared.files,
         });
-        self.0 = Phase::Streaming(Box::new(Running {
+        self.phase = Phase::Streaming(Box::new(Running {
             selection: prepared.selection,
+            creation_folder: prepared.creation_folder,
             mode: prepared.mode,
             message: message.clone(),
             stream,
@@ -351,7 +395,7 @@ impl Conversation {
         private: &[PathBuf],
         history: &HistoryStore,
     ) -> io::Result<Update> {
-        let Phase::Streaming(turn) = &mut self.0 else {
+        let Phase::Streaming(turn) = &mut self.phase else {
             return Ok(Update::Revoked);
         };
         if turn.message.id != id {
@@ -362,15 +406,7 @@ impl Conversation {
             return Ok(Update::Waiting);
         }
         if let Some(Event::Failed(error)) = event {
-            let Phase::Streaming(mut turn) = std::mem::take(&mut self.0) else {
-                unreachable!()
-            };
-            turn.message.outcome = Outcome::Failed;
-            history.finish(&turn.message)?;
-            return Ok(Update::Failed {
-                message: turn.message,
-                error,
-            });
+            return self.fail(history, error);
         }
         if let Some(Event::Text(text)) = event {
             if turn.message.answer.len().saturating_add(text.len()) <= 4096 {
@@ -385,6 +421,28 @@ impl Conversation {
                 .selection
                 .as_ref()
                 .and_then(|selection| selection.stage(id, edit, workspace, private).ok()),
+            Some(Event::Create(candidate)) if turn.mode == Mode::Edit => {
+                let result = turn
+                    .creation_folder
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Choose a workspace folder for the new file."))
+                    .and_then(|folder| {
+                        creation::Pending::stage(workspace, private, folder, id, candidate)
+                    });
+                match result {
+                    Ok(pending) => {
+                        let staged = Staged::Create {
+                            id: pending.id.clone(),
+                            path: pending.path.clone(),
+                            text: pending.text.clone(),
+                        };
+                        let update = self.finish(history, Some(staged), false)?;
+                        self.creation = Some(pending);
+                        return Ok(update);
+                    }
+                    Err(error) => return self.fail(history, error.to_string()),
+                }
+            }
             _ => None,
         };
         self.finish(history, staged, answered)
@@ -396,7 +454,7 @@ impl Conversation {
         staged: Option<Staged>,
         answered: bool,
     ) -> io::Result<Update> {
-        let Phase::Streaming(mut turn) = std::mem::take(&mut self.0) else {
+        let Phase::Streaming(mut turn) = std::mem::take(&mut self.phase) else {
             unreachable!()
         };
         turn.message.outcome = if staged.is_some() || answered {
@@ -411,14 +469,33 @@ impl Conversation {
         })
     }
 
+    fn fail(&mut self, history: &HistoryStore, error: String) -> io::Result<Update> {
+        let Phase::Streaming(mut turn) = std::mem::take(&mut self.phase) else {
+            unreachable!()
+        };
+        turn.message.outcome = Outcome::Failed;
+        history.finish(&turn.message)?;
+        Ok(Update::Failed {
+            message: turn.message,
+            error,
+        })
+    }
+
     pub fn cancel(&mut self, id: &str, history: &HistoryStore) -> io::Result<Option<Message>> {
-        match &self.0 {
+        if self
+            .creation
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+        {
+            self.creation = None;
+        }
+        match &self.phase {
             Phase::AwaitingApproval(prepared) if prepared.id == id => {
-                self.0 = Phase::Idle;
+                self.phase = Phase::Idle;
                 Ok(None)
             }
             Phase::Streaming(turn) if turn.message.id == id => {
-                let Phase::Streaming(mut turn) = std::mem::take(&mut self.0) else {
+                let Phase::Streaming(mut turn) = std::mem::take(&mut self.phase) else {
                     unreachable!()
                 };
                 turn.message.outcome = Outcome::Cancelled;
@@ -430,7 +507,48 @@ impl Conversation {
     }
 
     pub fn revoke(&mut self) {
-        self.0 = Phase::Idle;
+        *self = Self::default();
+    }
+
+    pub fn clear_turn(&mut self) {
+        self.phase = Phase::Idle;
+        self.creation = None;
+    }
+
+    pub fn resolve_creation(
+        &mut self,
+        id: &str,
+        accept: bool,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+    ) -> io::Result<Option<Created>> {
+        let pending = self
+            .creation
+            .as_ref()
+            .filter(|pending| pending.id == id)
+            .ok_or_else(|| io::Error::other("This file proposal has expired."))?;
+        if !accept {
+            self.creation = None;
+            return Ok(None);
+        }
+        let (created, receipt) = pending.accept(workspace, private)?;
+        self.creation = None;
+        self.receipt = Some(receipt);
+        Ok(Some(created))
+    }
+
+    pub fn undo_creation(
+        &mut self,
+        path: &str,
+        workspace: &ActiveWorkspace,
+    ) -> io::Result<Created> {
+        let receipt = self
+            .receipt
+            .as_ref()
+            .ok_or_else(|| io::Error::other("The creation undo action has expired."))?;
+        let result = receipt.undo(workspace, path)?;
+        self.receipt = None;
+        Ok(result)
     }
 }
 
@@ -479,7 +597,7 @@ impl Captured {
         };
         batch.apply(&source, 16 * 1024 * 1024)?;
         let [edit] = batch.edits.try_into().expect("one selection edit");
-        Ok(Staged {
+        Ok(Staged::Edit {
             path: self.path.clone(),
             proposal: Proposal {
                 operation_id: id.into(),

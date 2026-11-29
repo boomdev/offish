@@ -197,3 +197,56 @@ fn model_options_combine_account_visibility_with_runtime_capabilities() {
     settings.fast = false;
     assert_eq!(turn_settings(&settings, &models).unwrap().2, "default");
 }
+
+#[test]
+fn codex_edit_contract_accepts_one_creation_and_ask_rejects_it() {
+    let source = r#"{"summary":"Poem ready for review","replacement":null,"create":{"path":"pilot/assets/happy.md","text":"First\nSecond\nThird\n"}}"#;
+    let reply: Reply = serde_json::from_str(source).unwrap();
+    let event = candidate_event(Mode::Edit, None, reply.replacement, reply.create).unwrap();
+    let Event::Create(file) = event else {
+        panic!("expected create candidate");
+    };
+    assert_eq!(file.path, "pilot/assets/happy.md");
+    assert_eq!(file.text, "First\nSecond\nThird\n");
+    let reply: Reply = serde_json::from_str(source).unwrap();
+    assert!(candidate_event(Mode::Ask, None, None, reply.create).is_err());
+    let reply: Reply = serde_json::from_str(source).unwrap();
+    assert!(candidate_event(Mode::Edit, None, Some("replace".into()), reply.create).is_err());
+    assert!(
+        reply_schema(Mode::Ask)["properties"]
+            .get("create")
+            .is_none()
+    );
+    assert_eq!(
+        reply_schema(Mode::Edit)["properties"]["create"]["required"],
+        json!(["path", "text"])
+    );
+}
+
+#[test]
+fn codex_ask_redirects_change_requests_and_preserves_ordinary_answers() {
+    let blocked: Reply =
+        serde_json::from_str(r#"{"summary":"Editing is unavailable.","requires_edit":true}"#)
+            .unwrap();
+    assert_eq!(
+        reply_text(Mode::Ask, blocked.requires_edit, blocked.summary),
+        EDIT_MODE_GUIDANCE
+    );
+
+    let answer: Reply =
+        serde_json::from_str(r#"{"summary":"Here is a draft to copy.","requires_edit":false}"#)
+            .unwrap();
+    assert_eq!(
+        reply_text(Mode::Ask, answer.requires_edit, answer.summary),
+        "Here is a draft to copy."
+    );
+    assert_eq!(
+        reply_schema(Mode::Ask)["required"],
+        json!(["summary", "requires_edit"])
+    );
+    assert!(
+        reply_schema(Mode::Edit)["properties"]
+            .get("requires_edit")
+            .is_none()
+    );
+}

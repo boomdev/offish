@@ -25,7 +25,8 @@ deterministic fixture provider. Offline authoring requires no account.
   validated adapter under ADR-0005.
 - **CHG-01, NFR-03, NFR-05.** Stage and label single-document proposals,
   review inline by keyboard or pointer, accept or reject independent hunks,
-  detect external changes, and support checkpoint restore.
+  detect external changes, and support checkpoint restore. An Edit turn may
+  also propose one new Markdown file in an existing workspace folder.
 - **NFR-01, NFR-02, NFR-06.** Verify supported behaviour on Linux, macOS,
   and Windows, record performance and interchange fixtures, and package the
   first release with audited dependencies and notices.
@@ -112,7 +113,8 @@ are met.
 | P2-05 · Accessible inline review | CHG-01, ED-01, NFR-05 | P2-02, P2-04 | Desktop and editor | Review deterministic proposals, label additions and removals, accept and reject by keyboard, and restore a checkpoint. |
 | P2-06 · Bounded context and conversation | AI-01, AI-02, WS-03, NFR-04 | Phase 1 scope boundaries, P2-04 | Desktop and agent integration | Test streaming, selection and @ references, approvals, cancellation, retention and redaction with the fixture provider. |
 | P2-07 · Codex adapter and sign-in | AI-01, AI-02, NFR-01, NFR-04, NFR-06 | P2-06, ADR-0005 | Agent integration | Validate the pinned protocol, sign-in, context mediation, cancellation and containment on all release platforms. |
-| P2-08 · Native release acceptance | NFR-01–06 | P2-01–P2-07, Phase 1 handoff | Desktop and release | Complete the release matrix, offline authoring, recovery, accessibility and performance tests, notices, and distribution checks. |
+| P2-08 · Native release acceptance | NFR-01–06 | P2-01–P2-07, P2-09, Phase 1 handoff | Desktop and release | Complete the release matrix, offline authoring, recovery, accessibility and performance tests, notices, and distribution checks. |
+| P2-09 · Single-file creation proposals | WS-01, WS-02, AI-01, AI-02, CHG-01, NFR-03–05 | P2-04, P2-06, P2-07 | Desktop, agent and workspace | Preview an exact destination and complete Markdown content, publish exclusively, and undo through Trash. |
 
 ## 7. Testing strategy
 
@@ -141,6 +143,7 @@ followed by save and reopen on a suitable setup.
 | P2-T04 · Context and cancellation | AI-01, AI-02, NFR-04 | Granted selections and references stream through the host. An out-of-scope canary stays unread, a direct write is refused, and cancel prevents late output, access and writes. Logs contain no tokens or private content. |
 | P2-T05 · Release workflow | NFR-01, NFR-05, NFR-06 | Omarchy, macOS and Windows run the complete workflow with native keyboard and accessibility evidence. Record IME evidence or a specific maintainer decision on any release exception. Offline editing remains usable throughout. |
 | P2-T06 · Distribution | NFR-01, NFR-06 | Produce reproducible release builds with audited dependencies and notices, verified installation and updates, and a documented compatibility and support scope. |
+| P2-T07 · Generated file review | WS-01, WS-02, AI-01, AI-02, CHG-01, NFR-03–05 | Preview the exact path and bytes before creation. Reject, cancellation, an excluded destination, or a collision leave the workspace intact. Accept publishes one complete file and opens it. Undo moves the unchanged result to Trash. |
 
 ## 9. Risks and open questions
 
@@ -158,7 +161,7 @@ Deliver the tested editor modes, versioned Markdown profile and fixtures,
 private checkpoints and bounded agent integration. Publish the platform
 support and limitations, accepted architecture records, CI and native
 evidence, dependency notices, and release documentation. The maintainer
-reviews P2-T01–T06 and the remaining Phase 1 evidence before release.
+reviews P2-T01–T07 and the remaining Phase 1 evidence before release.
 
 ## 11. Progress tracking
 
@@ -172,6 +175,7 @@ reviews P2-T01–T06 and the remaining Phase 1 evidence before release.
 | P2-06 | Complete on Omarchy | Exact-text approval, file and folder mentions, streaming, inline review, cancellation, and local history passed P2-T04 with the fixture provider. |
 | P2-07 | In progress | The maintainer verified live Codex, inline review, and turn cancellation on Omarchy. Release network containment and macOS and Windows verification remain open. |
 | P2-08 | Planned | Omarchy reference hardware is recorded. Identify macOS and Windows environments and owners and complete the checks carried over at Phase 1 closeout. |
+| P2-09 | Verified on Omarchy | P2-T07 passed with the offline provider. The maintainer also created a file with Codex (Linux pilot) and confirmed that Undo removed it from the workspace. |
 
 ### P2-01 evidence
 
@@ -314,8 +318,8 @@ review focus, checkpoint restore, and the undo boundary. The Linux
 backend supports this implementation slice. P2-04 durability and
 cross-platform release evidence remain open.
 
-Open a saved copy of the pilot `brief.md` and choose **Review pilot
-proposal** in Details. Review displays the two proposed changes on their
+The original pilot used a test button in Details to stage two predefined
+changes in `brief.md`. Review displays the changes on their
 source lines. Acceptance writes the selected change and focuses the next
 remaining hunk. Rejection drops the selected hunk. **Restore checkpoint**
 returns to the captured bytes after confirmation. Review uses read-only
@@ -473,3 +477,143 @@ displayed model and effort settings and Fast mode for the default model.
 It used the pinned runtime catalog after the account catalog request failed.
 The maintainer tested the updated conversation workflow and confirmed it
 worked. Per-model and per-tier live inference coverage remains open.
+
+### Details pane cleanup
+
+Under ED-01, CHG-01, WS-02 and NFR-05, show the workspace-relative document
+path in Details. The tab carries save status. Remove the pilot proposal
+launcher now that conversation Edit opens review. Show review, checkpoint,
+and conflict controls when they apply. Verify the normal and review states
+through the Omarchy conversation runner under P2-T03 and P2-T04.
+
+The Omarchy run verified the path-only normal state and the availability
+of checkpoint restore after acceptance. The locked Rust suite, eight
+JavaScript suites, formatting checks, and native desktop build passed.
+
+Under ED-01 and NFR-05, pin the selected file path at the foot of the
+right pane, with separate keyboard-operable copy actions for the displayed
+workspace path and the absolute path. Verify both clipboard values and
+confirmation feedback in the native desktop.
+
+The Omarchy clipboard probe verified that the text button copies the
+displayed path and the icon copies the full path. Both showed a temporary
+Copied indicator. The frontend suites and native desktop build passed.
+
+Under CHG-01 and NFR-05, move checkpoint selection, restore, and deletion
+from Details into an anchored popover in the path footer. Keep the
+existing revision checks and confirmation dialogs. Verify visibility
+and keyboard access under P2-T03.
+
+The native Omarchy conversation runner verified that checkpoint controls
+appear through the footer button after acceptance. Enter opens the
+popover and focuses the selector. Escape closes it and returns focus to
+the button. Both action confirmations opened, and cancelling preserved the
+file. The desktop build, locked Rust suite, and eight JavaScript suites
+passed.
+
+### Conversation composer layout
+
+Under AI-01 and NFR-05, pin the composer above the file path. Put mode,
+model settings, references, and send controls beneath the message field.
+Expose provider, model, supported effort and speed, and account controls
+through the model button. Give conversation history the remaining height
+and its own scroll area. Under P2-T04, verify prompt submission,
+references, provider access, and cancellation in the native WebView.
+
+The Omarchy runner verified the transcript, prompt, toolbar, and path
+positions and the toolbar control order. It opened model settings by
+keyboard, focused the provider selector, and checked that Escape returns
+focus to the model button. The offline Ask, Edit, reference, cancellation,
+and checkpoint flows passed. JavaScript tests covered the model label and
+settings with a mock Codex catalog. The desktop build, JavaScript suites,
+and locked Rust workspace tests passed.
+
+Under AI-01 and NFR-05, Enter in the composer starts the existing send
+flow, while Shift+Enter inserts a newline. P2-T04 checks a multiline
+prompt and keyboard access to the context approval dialog.
+
+The native Omarchy runner confirmed that Shift+Enter preserves a newline
+in the approval preview and Enter opens that preview. JavaScript tests
+also covered composition, repeated keys, and a disabled Send button.
+The native desktop build and locked Rust workspace tests passed.
+
+### P2-09 · Single-file creation proposals
+
+Under WS-01, WS-02, AI-01, AI-02 and CHG-01, add a typed creation proposal
+to Edit turns and show its exact destination and contents before accepting.
+Bind approval to the active workspace and a validated, absent destination.
+Publish with exclusive atomic rename and expose revision-checked undo
+through the existing Trash path. Verify P2-T07 with the offline provider
+and test the Codex response contract without requiring sign-in. See
+[ADR-0010](../../decisions/ADR-0010-generated-markdown-files.md).
+
+The Omarchy runner verified preview without an open document, rejection
+without a write, a collision after preview, creation of the exact reviewed
+bytes, opening the new file, and undo to Trash. Rust tests also exercised
+local scope, symlinks, cancellation, a replaced destination folder, a
+collision after staging, and refusal to undo a file with changed contents.
+The locked Rust tests, JavaScript suites, and desktop build passed. Codex
+automated coverage used the typed reply contract. On 29 November 2026, the
+maintainer reported creating a file using Codex (Linux pilot) and seeing it
+disappear from the workspace after clicking Undo.
+
+### Ask mode guidance
+
+Under AI-01 and NFR-05, explain the Ask mode restriction when a request
+needs a supported workspace change. P2-T04 checks that the reply asks the
+user to retry in Edit mode and that the Ask turn stages no proposal.
+
+The native Omarchy runner verified the guidance with the offline
+provider and confirmed that the proposed filename remained absent. Rust
+tests checked the Codex reply flag and preservation of ordinary answers.
+The desktop build and locked Rust and JavaScript suites passed.
+
+### Active document in references
+
+Under AI-01, AI-02 and NFR-04, treat an explicit reference to the active
+document as already covered by the captured document context. P2-T04
+checks that this reference neither blocks the turn nor widens disclosure
+beyond the approved selection or editable body.
+
+The Omarchy runner attached the open poem, displayed its editable body in
+the approval dialog, and staged the offline provider’s revision. Rust
+tests verified both selected and whole-body context and an independent
+reference. The desktop build and locked Rust workspace tests passed.
+
+### Creation undo suggestion
+
+Under WS-01, CHG-01 and NFR-05, make the creation undo suggestion
+dismissible. Under P2-T07, verify that it also disappears on the first
+manual edit or approved Edit request targeting the created file. Keep the
+suggestion available for an unchanged file after a declined request.
+
+The Omarchy runner verified dismissal with focus returning to the
+composer, retention after declined context, dismissal after approval of
+an Edit targeting the file, and dismissal on manual input. It also
+verified that Undo still moves an untouched file to Trash. The desktop
+build and Rust and JavaScript suites passed.
+
+### Conversation history layout
+
+Under AI-01 and NFR-05, box user prompts, keep replies unframed, and
+reserve space for overlay scrollbars. Under P2-T04, verify that new
+turns and streamed replies scroll to the bottom after layout updates.
+
+A native WebKit fixture at a 190 px pane width verified prompt borders,
+reply styling, scrollbar clearance, and scrolling when history is loaded,
+a turn is added, a reply streams, and the final reply arrives. The desktop
+build and Rust and JavaScript suites passed. An earlier run of the broader
+native conversation runner stopped after its window lost keyboard focus. On
+29 November 2026, the complete native conversation runner passed, including
+Ask, Edit, review, cancellation, file creation and undo, and transcript
+retention and clearing.
+
+The history renderer displays prompt and reply text without visible speaker
+prefixes. The JavaScript regression covers restored and streamed messages.
+
+On 29 November 2026, the current changes passed `cargo fmt --all -- --check`,
+`cargo test --locked --offline --no-default-features`, all eight JavaScript
+test files, the frontend build, and the locked offline desktop build. The
+standard Rust run ignored the two environment-dependent Codex probes and the
+search timing fixture; their separate evidence remains as recorded above and
+in the Phase 1 plan.

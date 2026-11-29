@@ -84,7 +84,7 @@ mod linux {
     #[tauri::command]
     fn clear_conversation(state: State<'_, Current>) -> Response<()> {
         with_conversation(state, |conversation, _, _, history| {
-            conversation.revoke();
+            conversation.clear_turn();
             history.clear()
         })
     }
@@ -165,6 +165,27 @@ mod linux {
     fn cancel_agent_turn(state: State<'_, Current>, id: String) -> Response<Option<Message>> {
         with_conversation(state, |conversation, _, _, history| {
             conversation.cancel(&id, history)
+        })
+    }
+
+    #[tauri::command]
+    fn resolve_agent_creation(
+        state: State<'_, Current>,
+        id: String,
+        accept: bool,
+    ) -> Response<Option<offish::agent::Created>> {
+        with_conversation(state, |conversation, workspace, private, _| {
+            conversation.resolve_creation(&id, accept, workspace, private)
+        })
+    }
+
+    #[tauri::command]
+    fn undo_agent_creation(
+        state: State<'_, Current>,
+        path: String,
+    ) -> Response<offish::agent::Created> {
+        with_conversation(state, |conversation, workspace, _, _| {
+            conversation.undo_creation(&path, workspace)
         })
     }
 
@@ -620,13 +641,6 @@ mod linux {
     }
 
     #[tauri::command]
-    fn pilot_proposal(state: State<'_, Current>, path: String, base: String) -> Response<Proposal> {
-        with_root(state, &path, |root, relative| {
-            root.pilot_proposal(relative, &base)
-        })
-    }
-
-    #[tauri::command]
     fn accept_review_hunk(
         state: State<'_, Current>,
         path: String,
@@ -829,6 +843,8 @@ mod linux {
                 approve_agent_turn,
                 poll_agent_turn,
                 cancel_agent_turn,
+                resolve_agent_creation,
+                undo_agent_creation,
                 chatgpt_connected,
                 codex_models,
                 connect_chatgpt,
@@ -846,7 +862,6 @@ mod linux {
                 read_document,
                 save_document,
                 save_source_edits,
-                pilot_proposal,
                 accept_review_hunk,
                 review_history,
                 restore_review_checkpoint,

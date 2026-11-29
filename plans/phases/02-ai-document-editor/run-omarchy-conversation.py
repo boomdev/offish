@@ -6,10 +6,10 @@ from pathlib import Path
 import runpy
 import subprocess
 import tempfile
-import time
 
 ROOT = Path(__file__).resolve().parents[3]
 HELPERS = runpy.run_path(str(ROOT / "plans/phases/01-core-workspace/run-omarchy-acceptance.py"))
+Atspi = HELPERS["Atspi"]
 start, wait_for, application, with_name, focused, press, descendants, text_of, hyprland = (
     HELPERS[name] for name in
     ("start", "wait_for", "application", "with_name", "focused", "press", "descendants", "text_of", "hyprland")
@@ -58,6 +58,9 @@ def check(binary, scratch, fixture):
         def show_text(text):
             return wait_for(text, lambda: with_text(app, text), process)
 
+        def bounds(name, role=None):
+            return node(name, role).get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+
         def enter_prompt(message):
             prompt = node("Message to offline test provider", "entry")
             assert prompt.get_component_iface().grab_focus()
@@ -76,22 +79,62 @@ def check(binary, scratch, fixture):
 
         activate("◇ brief.md")
         focus_window(process)
+        node("Copy workspace path pilot/brief.md", "button")
+        node("Copy full path", "button")
+        node("Manage checkpoints")
+        assert not with_name(app, "Review pilot proposal")
+        assert not with_name(app, "Proposal review")
+
+        assert not with_name(app, "Provider")
+        assert node("Model settings").get_component_iface().grab_focus()
+        press(process, "-k", "Return")
+        node("Model settings", "dialog")
+        wait_for("provider receives focus", lambda: focused(app, "Provider"), process)
+        press(process, "-k", "Escape")
+        wait_for("model settings close", lambda: not with_name(app, "Provider"), process)
+        wait_for("model button receives focus", lambda: focused(app, "Model settings"), process)
 
         enter_prompt("How many words are in the whole document?")
-        activate("Send message")
+        press(process, "-M", "shift", "-k", "Return", "-m", "shift")
+        press(process, "Please count the whole document.")
+        wait_for("Shift+Enter inserts a newline", lambda: with_text(
+            node("Message to offline test provider", "entry"),
+            "whole document?\nPlease count the whole document."), process)
+        assert not with_name(app, "Approve conversation context")
+        press(process, "-k", "Return")
         dialog = node("Approve conversation context", "dialog")
         assert with_text(dialog, "An unselected paragraph stays in the file.")
+        assert with_text(dialog, "whole document?\nPlease count the whole document.")
+        print("PASS Enter submits the prompt and Shift+Enter inserts a newline", flush=True)
         activate("Approve and send")
         show_text("Answer ready.")
         assert not with_name(app, "Review proposed edit")
         assert brief.read_bytes() == original
+        transcript = bounds("Conversation history")
+        prompt_box = bounds("Message to offline test provider", "entry")
+        mode_box = bounds("Mode", "combo box")
+        options = [mode_box, bounds("Model settings"), bounds("@ Add reference"), bounds("Send message")]
+        path_box = bounds("Copy workspace path pilot/brief.md")
+        assert transcript.height > 0 and transcript.y + transcript.height <= prompt_box.y
+        assert prompt_box.y + prompt_box.height <= min(control.y for control in options)
+        assert max(control.y for control in options) < min(control.y + control.height for control in options)
+        assert max(control.y + control.height for control in options) <= path_box.y
+        assert all(left.x + left.width <= right.x for left, right in zip(options, options[1:]))
+        print("PASS transcript above pinned composer, controls and path footer", flush=True)
         print("PASS Ask uses the whole document without a selection or proposal", flush=True)
+
+        enter_prompt("Create Markdown file pilot/references/happy.md")
+        activate("Send message")
+        activate("Approve and send")
+        show_text("You’re in Ask mode. Switch to Edit mode and send the request again to propose this change.")
+        show_text("Answer ready.")
+        assert not with_name(app, "Review proposed edit")
+        assert not (fixture / "references/happy.md").exists()
+        print("PASS Ask explains how to retry a workspace change in Edit", flush=True)
 
         mode = node("Mode", "combo box")
         assert mode.get_component_iface().grab_focus()
-        for key in ("Down", "End", "Return"):
-            press(process, "-k", key)
-            time.sleep(0.25)
+        press(process, "-k", "Down")
         enter_prompt("Make the whole body uppercase.")
         activate("Send message")
         dialog = node("Approve conversation context", "dialog")
@@ -131,6 +174,24 @@ def check(binary, scratch, fixture):
         assert brief.read_bytes() == original
         activate("Accept selection change")
         wait_for("accepted bytes", lambda: brief.read_bytes() == updated, process)
+        assert not with_name(app, "Proposal review")
+        assert not with_name(app, "Restore checkpoint")
+        assert node("Manage checkpoints").get_component_iface().grab_focus()
+        press(process, "-k", "Return")
+        wait_for("checkpoint selector receives focus", lambda: focused(app, "Checkpoints"), process)
+        press(process, "-k", "Escape")
+        wait_for("checkpoint popover closes", lambda: not with_name(app, "Restore checkpoint"), process)
+        wait_for("checkpoint trigger receives focus", lambda: focused(app, "Manage checkpoints"), process)
+        press(process, "-k", "Return")
+        activate("Restore checkpoint")
+        node("Restore checkpoint #1?", "dialog")
+        activate("Cancel")
+        press(process, "-k", "Return")
+        activate("Delete checkpoint")
+        node("Delete checkpoint #1?", "dialog")
+        activate("Cancel")
+        assert brief.read_bytes() == updated
+        print("PASS keyboard checkpoint popover, dismissal, and both confirmation dialogs", flush=True)
         print("PASS approval, file and folder mentions, streaming and staged acceptance", flush=True)
 
         select_passage(REVISED)
@@ -143,6 +204,90 @@ def check(binary, scratch, fixture):
         assert not with_name(app, "Review proposed edit")
         assert brief.read_bytes() == updated
         print("PASS declined and cancelled grants leave the file unchanged", flush=True)
+
+        activate("Close pilot/brief.md")
+        path = fixture / "references/happy.md"
+        poem = "Morning finds a quiet sky.\nSmall birds send the sunlight by.\nWe carry spring wherever we go.\n"
+
+        def preview_file(name="happy.md"):
+            enter_prompt(f"Create Markdown file pilot/references/{name}")
+            press(process, "-k", "Return")
+            approval = node("Approve conversation context", "dialog")
+            assert not with_text(approval, REVISED)
+            activate("Approve and send")
+            review = node(f"Create pilot/references/{name}", "dialog")
+            assert with_text(review, poem.strip())
+            assert not (fixture / "references" / name).exists()
+
+        def create_file(name):
+            preview_file(name)
+            assert node("Create file", "button").get_component_iface().grab_focus()
+            press(process, "-k", "Return")
+            created = fixture / "references" / name
+            wait_for("created file bytes", lambda: created.exists() and created.read_bytes() == poem.encode(), process)
+            wait_for("created file opens in editor", lambda: focused(app, name, editable=True), process)
+            node("Undo file creation", "button")
+            return created
+
+        def wait_for_undo_dismissal():
+            wait_for("creation undo disappears", lambda: not with_name(app, "Undo file creation"), process)
+
+        preview_file()
+        activate("Reject")
+        wait_for("creation preview closes", lambda: not with_name(app, "Create file"), process)
+        assert not path.exists()
+        preview_file()
+        path.write_text("Created elsewhere.\n", encoding="utf-8")
+        assert node("Create file", "button").get_component_iface().grab_focus()
+        press(process, "-k", "Return")
+        reject = node("Reject", "button")
+        wait_for("creation collision leaves the review open", lambda:
+                 reject.get_state_set().contains(Atspi.StateType.ENABLED), process)
+        activate("Reject")
+        wait_for("rejected collision preview closes", lambda: not with_name(app, "Create file"), process)
+        assert path.read_text(encoding="utf-8") == "Created elsewhere.\n"
+        path.unlink()
+
+        create_file("happy.md")
+
+        activate("@ Add reference")
+        activate("Browse pilot")
+        activate("Browse references")
+        activate("Mention happy.md")
+        enter_prompt("Add three more lines to the poem.")
+        activate("Send message")
+        dialog = node("Approve conversation context", "dialog")
+        assert with_text(dialog, "Document body in pilot/references/happy.md")
+        assert with_text(dialog, poem.strip())
+        activate("Cancel")
+        show_text("Context was declined.")
+        node("Undo file creation", "button")
+        activate("Send message")
+        activate("Approve and send")
+        wait_for("poem proposal", lambda: focused(app, "Accept document change"), process)
+        wait_for_undo_dismissal()
+        activate("Reject document change")
+        assert path.read_bytes() == poem.encode()
+        print("PASS the active file can also be mentioned without blocking Edit", flush=True)
+
+        undo_path = create_file("undo.md")
+        activate("Undo file creation")
+        wait_for("generated file goes to Trash", lambda: not undo_path.exists(), process)
+        trashed = list((scratch / "data").rglob("trash-*/.offish-save-*/entry"))
+        assert any(entry.is_file() and entry.read_bytes() == poem.encode() for entry in trashed)
+        print("PASS generated file preview, rejection, collision, creation, and undo", flush=True)
+
+        dismiss_path = create_file("dismiss.md")
+        activate("Dismiss file creation undo")
+        wait_for_undo_dismissal()
+        wait_for("composer focus after dismiss", lambda: focused(app, "Message to offline test provider"), process)
+        assert dismiss_path.read_bytes() == poem.encode()
+
+        manual_path = create_file("manual.md")
+        press(process, "Edited ")
+        wait_for_undo_dismissal()
+        assert manual_path.read_bytes() == poem.encode()
+        print("PASS creation undo expires on dismissal, an approved Edit request, or a manual edit", flush=True)
 
     with start(binary, scratch, fixture) as (_, process):
         app = wait_for("reopened accessibility tree", lambda: application(process.pid), process)

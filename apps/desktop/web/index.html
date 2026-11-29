@@ -52,77 +52,104 @@
           <h2 id="conversation-heading">Conversation</h2>
           <button id="conversation-clear" type="button" hidden>Clear history</button>
         </div>
-        <label for="conversation-provider">Provider</label>
-        <select id="conversation-provider">
-          <option value="offline">Offline test provider</option>
-          <option value="codex">Codex (Linux pilot)</option>
-        </select>
-        <form id="conversation-form">
-          <div class="conversation-options">
-            <label>Mode
-              <select id="conversation-mode">
-                <option value="ask">Ask</option>
-                <option value="edit">Edit</option>
-              </select>
-            </label>
+        <ol id="conversation-history" aria-label="Conversation history" tabindex="0" hidden></ol>
+      </section>
+      <section id="document-details" aria-labelledby="details-heading" hidden>
+        <h2 id="details-heading">Details</h2>
+        <p id="details-problem" role="status" hidden></p>
+        <section id="review" hidden>
+          <h3>Proposal review</h3>
+          <button id="review-jump" type="button" hidden>Go to change</button>
+          <button id="review-close" type="button" hidden>Dismiss proposal</button>
+          <p id="review-message" role="status" hidden></p>
+          <div id="review-recovery" hidden>
+            <button id="review-compare" type="button">Show preimage</button>
+            <label for="review-preimage" hidden>Content before interruption</label>
+            <textarea id="review-preimage" rows="8" readonly hidden></textarea>
+            <button id="review-keep-disk" type="button" hidden>Keep current disk version</button>
+          </div>
+        </section>
+        <section id="recovery" hidden>
+          <h3>Interrupted save</h3>
+          <button id="recover">Load recovered draft</button>
+          <button id="discard">Discard recovered draft</button>
+        </section>
+        <section id="conflict" hidden>
+          <h3>File changed on disk</h3>
+          <p id="conflict-message">Your draft is kept in the editor. Compare it with the disk version below.</p>
+          <label for="disk">Disk version</label>
+          <textarea id="disk" readonly rows="10"></textarea>
+          <button id="reload">Use disk version</button>
+          <button id="keep">Keep draft and save</button>
+        </section>
+      </section>
+      <form id="conversation-form" aria-label="Compose a message">
+        <p id="conversation-status" role="status"></p>
+        <button id="conversation-review" type="button" hidden>Review proposed edit</button>
+        <div id="creation-undo" hidden>
+          <button id="undo-created-file" type="button">Undo file creation</button>
+          <button id="dismiss-creation-undo" type="button" aria-label="Dismiss file creation undo" title="Dismiss">
+            <span aria-hidden="true">×</span>
+          </button>
+        </div>
+        <ul id="conversation-mentions" aria-label="Mentioned references" hidden></ul>
+        <textarea id="conversation-prompt" aria-label="Message to offline test provider" rows="3"
+          maxlength="2048" required aria-keyshortcuts="Enter" placeholder="Ask about the document."></textarea>
+        <div id="conversation-toolbar">
+          <select id="conversation-mode" aria-label="Mode">
+            <option value="ask">Ask</option>
+            <option value="edit">Edit</option>
+          </select>
+          <button id="conversation-model-open" type="button" popovertarget="conversation-settings"
+            aria-haspopup="dialog" aria-label="Model settings" title="Model settings">
+            <span id="conversation-model-current">Offline</span>
+          </button>
+          <div id="conversation-settings" class="pane-popover" popover role="dialog" aria-label="Model settings">
+            <label for="conversation-provider">Provider</label>
+            <select id="conversation-provider" autofocus>
+              <option value="offline">Offline test provider</option>
+              <option value="codex">Codex (Linux pilot)</option>
+            </select>
             <div id="conversation-model-options" hidden>
               <label>Model <select id="conversation-model"></select></label>
               <label id="conversation-effort-label" hidden>Effort <select id="conversation-effort"></select></label>
               <label id="conversation-fast-label" hidden><input id="conversation-fast" type="checkbox"> Fast mode</label>
             </div>
+            <div id="conversation-account" class="entry-buttons" hidden>
+              <button id="conversation-connect" type="button" data-oai-siwc-button>Continue with ChatGPT</button>
+              <button id="conversation-disconnect" type="button" hidden>Disconnect ChatGPT</button>
+            </div>
           </div>
-          <label id="conversation-prompt-label" for="conversation-prompt">Message to offline test provider</label>
-          <textarea id="conversation-prompt" rows="3" maxlength="2048" required
-            placeholder="Ask about the document."></textarea>
-          <ul id="conversation-mentions" aria-label="Mentioned references" hidden></ul>
-          <div class="entry-buttons">
-            <button id="conversation-send" type="submit">Send message</button>
-            <button id="conversation-mention" type="button">@ Add reference</button>
-            <button id="conversation-cancel" type="button" hidden>Cancel turn</button>
-          </div>
-        </form>
-        <p id="conversation-status" role="status"></p>
-        <button id="conversation-review" type="button" hidden>Review proposed edit</button>
-        <div id="conversation-account" class="entry-buttons" hidden>
-          <button id="conversation-connect" type="button" data-oai-siwc-button>Continue with ChatGPT</button>
-          <button id="conversation-disconnect" type="button" hidden>Disconnect ChatGPT</button>
+          <button id="conversation-mention" type="button" aria-label="@ Add reference" title="Add reference">
+            <span aria-hidden="true">@</span>
+          </button>
+          <button id="conversation-send" type="submit" aria-label="Send message" title="Send message">
+            <span aria-hidden="true">↑</span>
+          </button>
+          <button id="conversation-cancel" type="button" aria-label="Cancel turn" title="Cancel turn" hidden>
+            <span aria-hidden="true">■</span>
+          </button>
         </div>
-        <ol id="conversation-history" aria-label="Conversation history" tabindex="0" hidden></ol>
-      </section>
-      <h2>Details</h2>
-      <p id="details">Select a document.</p>
-      <section id="review" hidden>
-        <h3>Proposal review</h3>
-        <button id="review-start" type="button">Review pilot proposal</button>
-        <button id="review-jump" type="button" hidden>Go to change</button>
-        <button id="review-close" type="button" hidden>Dismiss proposal</button>
-        <p id="review-message" role="status" hidden></p>
-        <div id="review-history" hidden>
-          <label for="review-checkpoints">Checkpoints</label>
-          <select id="review-checkpoints"></select>
+      </form>
+      <div id="document-path-bar" hidden>
+        <button id="checkpoint-open" type="button" popovertarget="review-history"
+          aria-haspopup="dialog" aria-label="Manage checkpoints" title="Manage checkpoints" disabled>
+          <span aria-hidden="true">◷</span>
+        </button>
+        <button id="copy-document-path" type="button"></button>
+        <span id="path-copy-status" role="status"></span>
+        <button id="copy-document-full-path" type="button" aria-label="Copy full path" title="Copy full path">
+          <span aria-hidden="true">⧉</span>
+        </button>
+      </div>
+      <div id="review-history" class="pane-popover" popover role="dialog" aria-labelledby="checkpoint-heading">
+        <label id="checkpoint-heading" for="review-checkpoints">Checkpoints</label>
+        <select id="review-checkpoints" autofocus></select>
+        <div class="entry-buttons">
           <button id="review-restore" type="button">Restore checkpoint</button>
           <button id="review-delete" type="button">Delete checkpoint</button>
         </div>
-        <div id="review-recovery" hidden>
-          <button id="review-compare" type="button">Show preimage</button>
-          <label for="review-preimage" hidden>Content before interruption</label>
-          <textarea id="review-preimage" rows="8" readonly hidden></textarea>
-          <button id="review-keep-disk" type="button" hidden>Keep current disk version</button>
-        </div>
-      </section>
-      <section id="recovery" hidden>
-        <h3>Interrupted save</h3>
-        <button id="recover">Load recovered draft</button>
-        <button id="discard">Discard recovered draft</button>
-      </section>
-      <section id="conflict" hidden>
-        <h3>File changed on disk</h3>
-        <p id="conflict-message">Your draft is kept in the editor. Compare it with the disk version below.</p>
-        <label for="disk">Disk version</label>
-        <textarea id="disk" readonly rows="10"></textarea>
-        <button id="reload">Use disk version</button>
-        <button id="keep">Keep draft and save</button>
-      </section>
+      </div>
     </aside>
   </div>
   <dialog id="mention-dialog" aria-labelledby="mention-heading">
@@ -155,6 +182,15 @@
         <button value="clear">Clear conversation</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="creation-review" aria-labelledby="creation-title" aria-describedby="creation-error">
+    <h2 id="creation-title"></h2>
+    <pre id="creation-text" aria-label="Proposed Markdown content" tabindex="0"></pre>
+    <p id="creation-error" role="status" tabindex="-1"></p>
+    <div class="entry-buttons">
+      <button id="creation-reject" type="button" autofocus>Reject</button>
+      <button id="creation-accept" type="button">Create file</button>
+    </div>
   </dialog>
   <dialog id="review-confirm" aria-labelledby="review-confirm-title" aria-describedby="review-confirm-message">
     <form method="dialog">

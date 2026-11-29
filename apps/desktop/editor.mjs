@@ -29,6 +29,9 @@ let treeFocusPath = null;
 let lastWorkspaceZone = "editor";
 let lastWorkspaceControl = null;
 let keyboardPaneFocus = false;
+let pathCopyTimer;
+let creationReviewId = null;
+let creationUndoPath = null;
 const editorLabel = new Compartment();
 const editorPreview = new Compartment();
 const editorReview = new Compartment();
@@ -50,9 +53,11 @@ function button(label, action) {
 }
 
 function renderDetails() {
-    $("details").textContent = active ? active.problem ??
-        `${shownPath(active.path)} · ${active.readOnly ? "Read only" : hasChanges(active) ? "Unsaved" : "Saved"}` :
-        "Select a document.";
+    renderDocumentPath();
+    const problem = active?.problem ?? "";
+    const notice = $("details-problem");
+    if (notice.textContent !== problem) notice.textContent = problem;
+    notice.hidden = !problem;
     $("recovery").hidden = active?.recovered == null;
     $("recover").disabled = !active || hasChanges(active) || active.readOnly || active.text === active.recovered;
     $("discard").disabled = Boolean(active?.saving);
@@ -61,7 +66,71 @@ function renderDetails() {
     $("keep").disabled = active?.conflict?.text == null || active?.saving;
     $("reload").disabled = active?.conflict?.text == null || active?.saving;
     renderReview();
+    $("document-details").hidden = ["details-problem", "recovery", "conflict", "review"]
+        .every(id => $(id).hidden);
 }
+
+function renderDocumentPath() {
+    const bar = $("document-path-bar");
+    const path = active?.path ?? "";
+    if (bar.dataset.path !== path) {
+        bar.dataset.path = path;
+        closeCheckpointPopover();
+        clearTimeout(pathCopyTimer);
+        $("path-copy-status").textContent = "";
+    }
+    bar.hidden = !path;
+    const relative = $("copy-document-path");
+    const label = path ? shownPath(path) : "";
+    if (relative.textContent !== label) relative.textContent = label;
+    relative.title = label ? `Copy workspace path ${label}` : "";
+    relative.setAttribute("aria-label", relative.title);
+    $("copy-document-full-path").disabled = !path || !workspaceFilePath(path, branches.get("") ?? []);
+}
+
+async function copyDocumentPath(full) {
+    const item = active;
+    if (!item) return;
+    const path = item.path;
+    const text = full ? workspaceFilePath(path, branches.get("") ?? []) : shownPath(path);
+    if (!text) return;
+    await invoke("copy_text", {text});
+    if (active !== item || item.path !== path) return;
+    const notice = $("path-copy-status");
+    notice.textContent = "Copied";
+    clearTimeout(pathCopyTimer);
+    pathCopyTimer = setTimeout(() => { notice.textContent = ""; }, 1800);
+}
+
+$("copy-document-path").onclick = () => copyDocumentPath(false).catch(report);
+$("copy-document-full-path").onclick = () => copyDocumentPath(true).catch(report);
+
+const checkpointPopover = $("review-history");
+
+function closeCheckpointPopover() {
+    if (checkpointPopover.matches(":popover-open")) checkpointPopover.hidePopover();
+}
+
+function anchorPanePopover(popover, anchor) {
+    function position() {
+        const bounds = anchor.getBoundingClientRect();
+        const width = Math.min(Math.max(bounds.width, 245), window.innerWidth - 16);
+        popover.style.width = `${width}px`;
+        popover.style.left = `${Math.min(bounds.left, window.innerWidth - width - 8)}px`;
+        popover.style.bottom = `${window.innerHeight - bounds.top + 5}px`;
+        popover.style.maxHeight = `${Math.max(0, bounds.top - 13)}px`;
+    }
+    popover.addEventListener("beforetoggle", event => {
+        if (event.newState === "open") position();
+    });
+    function reposition() {
+        if (popover.matches(":popover-open")) position();
+    }
+    new ResizeObserver(reposition).observe(anchor);
+    window.addEventListener("resize", reposition);
+}
+anchorPanePopover(checkpointPopover, $("document-path-bar"));
+anchorPanePopover($("conversation-settings"), $("conversation-toolbar"));
 
 function renderTabs() {
     $("editor-tabs").hidden = documents.size === 0;
@@ -299,6 +368,7 @@ function tableActions(item) {
             if (item.cellDraft !== draft) return;
             const before = hasChanges(item);
             draft.value = value;
+            if (editedCell(item)) dismissCreationUndoFor(item.path);
             if (Boolean(before) !== Boolean(hasChanges(item))) {
                 renderTabs();
                 renderDetails();
@@ -342,7 +412,6 @@ const canReview = item => canPreview(item) && !hasChanges(item) && !item.cellDra
 
 function renderReview() {
     const item = active;
-    $("review").hidden = !canPreview(item);
     const reviewing = Boolean(item?.review);
     const pending = item?.reviewHistory?.recovery === "conflict";
     const available = canReview(item) && !pending;
@@ -363,10 +432,9 @@ function renderReview() {
         if (options.some(option => option.value === selected)) select.value = selected;
         select.dataset.history = key;
     }
-    $("review-history").hidden = !checkpoints.length;
+    $("checkpoint-open").disabled = !checkpoints.length;
+    if (!checkpoints.length) closeCheckpointPopover();
     select.disabled = Boolean(item?.saving);
-    $("review-start").hidden = reviewing;
-    $("review-start").disabled = !available;
     $("review-jump").hidden = $("review-close").hidden = !reviewing;
     $("review-jump").disabled = $("review-close").disabled = Boolean(item?.saving);
     $("review-restore").disabled = !available ||
@@ -386,6 +454,7 @@ function renderReview() {
     }[item?.reviewHistory?.recovery];
     if ($("review-message").textContent !== (message ?? "")) $("review-message").textContent = message ?? "";
     $("review-message").hidden = !message;
+    $("review").hidden = !canPreview(item) || !(reviewing || message);
 }
 
 async function loadReviewHistory(item) {
@@ -396,13 +465,13 @@ async function loadReviewHistory(item) {
     if (documents.get(path) !== item || item.base !== base || item.reviewHistoryRequest !== request) return;
     item.reviewHistory = history;
     if (history.recovery !== "conflict") item.reviewPreimage = null;
-    if (active === item) renderReview();
+    if (active === item) renderDetails();
 }
 
 function focusReviewHunk(item, index = 0) {
     if (active !== item) return;
     if (!item.review) {
-        $("review-start").focus();
+        focusEditorView();
         return;
     }
     const view = editor;
@@ -448,6 +517,8 @@ function installReviewVersion(item, base, remaining = null) {
 }
 
 async function confirmCheckpoint(action, id, message) {
+    closeCheckpointPopover();
+    $("checkpoint-open").focus();
     const dialog = $("review-confirm");
     $("review-confirm-title").textContent = `${action} checkpoint #${id}?`;
     $("review-confirm-message").textContent = message;
@@ -488,21 +559,13 @@ async function decideReview(item, accept, hunk) {
     focusReviewHunk(item, index);
 }
 
-$("review-start").onclick = async () => {
-    const item = active;
-    await reviewOperation(item, "Could not start review", async args => {
-        item.review = await invoke("pilot_proposal", args);
-        status("Pilot proposal ready for review.");
-    });
-    focusReviewHunk(item);
-};
 $("review-jump").onclick = () => focusReviewHunk(active);
 $("review-close").onclick = () => {
     active.review = null;
     updateReviewEditor(active);
     renderTabs();
     renderDetails();
-    $("review-start").focus();
+    focusEditorView();
     status("Proposal dismissed.");
 };
 $("review-checkpoints").onchange = renderReview;
@@ -534,7 +597,7 @@ $("review-delete").onclick = async () => {
         await loadReviewHistory(item).catch(report);
         status(`Checkpoint #${id} deleted.`);
     });
-    if (active === item) $("review-start").focus();
+    if (active === item) focusEditorView();
 };
 $("review-compare").onclick = async () => {
     const item = active;
@@ -559,7 +622,7 @@ $("review-keep-disk").onclick = async () => {
         await loadReviewHistory(item).catch(report);
         status("Kept the disk version and retained the preimage in checkpoint history.");
     });
-    if (active === item) $("review-start").focus();
+    if (active === item) focusEditorView();
 };
 
 $("markdown-mode").onchange = async event => {
@@ -618,6 +681,7 @@ function display(item, focusEditor = true) {
                         if (!update.docChanged) return;
                         const wasDirty = dirty(item);
                         item.text = bom + update.state.sliceDoc();
+                        if (dirty(item)) dismissCreationUndoFor(item.path);
                         if (wasDirty !== dirty(item)) renderTabs();
                         renderDetails();
                     }),
@@ -832,6 +896,7 @@ async function reloadTree() {
         if (!entries) expanded.delete(path);
     }
     renderTree();
+    renderDocumentPath();
 }
 
 async function save(base = active?.base) {
@@ -882,6 +947,7 @@ async function refresh() {
                 item.conflict = null;
                 continue;
             }
+            dismissCreationUndoFor(path);
             if (dirty(item)) item.conflict = disk;
             else {
                 const reviewing = item.review;
@@ -954,6 +1020,7 @@ async function changeEntry(action, name) {
             renamedPath(row.dataset.path, path, "") === row.dataset.path;
         const neighbor = rows.slice(index + 1).find(survives) ?? rows.slice(0, index).reverse().find(survives);
         const warning = await invoke(kind === "trash" ? "trash_entry" : "delete_entry", {path});
+        dismissCreationUndoFor(path);
         treeFocusPath = neighbor?.dataset.path ?? null;
         for (const open of expanded) {
             if (renamedPath(open, path, "") !== open) expanded.delete(open);
@@ -981,6 +1048,7 @@ async function changeEntry(action, name) {
     }
     const warning = kind === "move" ? await invoke("move_entry", {path, folder: destinationFolder}) :
         await invoke("rename_entry", {path, name});
+    dismissCreationUndoFor(path);
     documents.clear();
     for (const [newPath, item] of entries) {
         if (item.path !== newPath && item.review) {
@@ -1186,6 +1254,10 @@ $("entry-form").onsubmit = async event => {
 function setWorkspace(name) {
     viewEpoch++;
     workspace = name;
+    creationReviewId = null;
+    if ($("creation-review").open) $("creation-review").close();
+    $("creation-text").textContent = "";
+    setCreationUndo(null);
     resetConversation(Boolean(workspace)).catch(report);
     $("workspace-layout").hidden = !name;
     $("workspace-home").hidden = Boolean(name);
@@ -1355,7 +1427,7 @@ document.addEventListener("pointerdown", () => {
 
 function firstDetailsButton() {
     return [...$("details-pane").querySelectorAll("button:not(:disabled)")]
-        .find(button => !button.closest("[hidden]"));
+        .find(button => !button.closest("[hidden], [popover]:not(:popover-open)"));
 }
 
 async function focusFiles() {
@@ -1391,7 +1463,7 @@ async function focusWorkspaceZone(zone, previous = null) {
     if (zone === "editor") return focusEditorView();
     if (zone === "details") {
         const first = firstDetailsButton();
-        if (first && previous?.isConnected && !previous.closest("[hidden]") && !previous.disabled &&
+        if (first && previous?.isConnected && !previous.closest("[hidden], [popover]:not(:popover-open)") && !previous.disabled &&
             previous.matches("button, textarea")) return previous.focus();
         return first?.focus();
     }
@@ -1488,17 +1560,122 @@ window.__TAURI__.event.listen("offish-close-request", () => {
     Promise.resolve().then(requestClose).catch(report);
 }).catch(report);
 await window.__TAURI__.event.listen("offish-cycle-tab", ({payload}) => cycleTabs(payload)).catch(report);
+
+function setCreationUndo(path) {
+    creationUndoPath = path;
+    $("creation-undo").hidden = !path;
+    $("undo-created-file").title = path ? `Move ${shownPath(path)} to Trash if unchanged` : "";
+}
+
+function dismissCreationUndoFor(path) {
+    if (creationUndoPath && renamedPath(creationUndoPath, path, "") !== creationUndoPath) setCreationUndo(null);
+}
+
+$("dismiss-creation-undo").onclick = () => {
+    setCreationUndo(null);
+    $("conversation-prompt").focus();
+};
+
+async function resolveCreation(accept) {
+    if (!creationReviewId || mutating) return;
+    const id = creationReviewId;
+    const dialog = $("creation-review");
+    const problem = $("creation-error");
+    const epoch = viewEpoch;
+    mutating = true;
+    $("creation-accept").disabled = $("creation-reject").disabled = true;
+    problem.textContent = "";
+    let result;
+    try {
+        result = await invoke("resolve_agent_creation", {id, accept});
+    } catch (error) {
+        problem.textContent = String(error);
+        problem.focus();
+        return;
+    } finally {
+        mutating = false;
+        $("creation-accept").disabled = $("creation-reject").disabled = false;
+    }
+    if (epoch !== viewEpoch) return;
+    creationReviewId = null;
+    dialog.close();
+    $("creation-text").textContent = "";
+    if (!result) {
+        status("File proposal rejected.");
+        $("conversation-prompt").focus();
+        return;
+    }
+    const {path, warning} = result;
+    status(warning ?? `Created ${shownPath(path)}.`);
+    setCreationUndo(path);
+    for (const parent of ancestorFolders(path)) expanded.add(parent);
+    await reloadTree().catch(report);
+    if (epoch === viewEpoch) await open(path, "markdown").catch(report);
+}
+
+$("creation-accept").onclick = () => resolveCreation(true).catch(report);
+$("creation-reject").onclick = () => resolveCreation(false).catch(report);
+$("creation-review").oncancel = event => {
+    event.preventDefault();
+    resolveCreation(false).catch(report);
+};
+$("undo-created-file").onclick = async () => {
+    const path = creationUndoPath;
+    if (!path || mutating || choosing) return;
+    const item = documents.get(path);
+    if (item && (hasChanges(item) || item.saving || item.recovered != null || item.review)) {
+        status("Finish any edits or review before undoing file creation.");
+        return;
+    }
+    const wasActive = item && active === item;
+    if (item) closeTab(item);
+    mutating = true;
+    let result;
+    try {
+        result = await invoke("undo_agent_creation", {path});
+    } catch (error) {
+        report(error);
+    } finally {
+        mutating = false;
+    }
+    if (!result) {
+        if (wasActive) await open(path, "markdown").catch(report);
+        return;
+    }
+    setCreationUndo(null);
+    status(result.warning ?? `Moved ${shownPath(path)} to Trash.`);
+    await reloadTree().catch(report);
+    if (!active) $("conversation-prompt").focus();
+};
+
 const resetConversation = setupConversation({
     invoke,
     labelForPath: shownPath,
+    onEditApproved: dismissCreationUndoFor,
+    getFolder: () => folder || null,
     getSelection(mode) {
+        if (choosing || mutating) return undefined;
         if (!active) return null;
-        if (!editor || !canReview(active) || (active.review && mode === "edit") ||
-            choosing || mutating) return undefined;
+        if (!editor || !canReview(active) || (active.review && mode === "edit")) {
+            return mode === "edit" ? null : undefined;
+        }
         const {from, to} = editor.state.selection.main;
         return {path: active.path, base: active.base.revision, ...(from === to ? {} : {from, to})};
     },
-    async reviewProposal({path, proposal}) {
+    async reviewProposal({kind, id, path, proposal, text}) {
+        if (kind === "create") {
+            if (choosing || mutating || document.querySelector("dialog[open]")) {
+                throw new Error("Close the open dialog before reviewing this proposal.");
+            }
+            if (documents.has(path)) throw new Error("Close the tab for this path before reviewing the new file.");
+            creationReviewId = id;
+            $("creation-title").textContent = `Create ${shownPath(path)}`;
+            $("creation-title").title = workspaceFilePath(path, branches.get("") ?? []) ?? "";
+            $("creation-text").textContent = text;
+            $("creation-error").textContent = "";
+            $("creation-review").showModal();
+            return;
+        }
         const epoch = viewEpoch;
         const disk = await invoke("read_document", {path});
         if (epoch !== viewEpoch || disk.revision !== proposal.base_revision) {

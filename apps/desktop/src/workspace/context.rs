@@ -68,6 +68,30 @@ impl ContextReader {
         Ok(document(&metadata, bytes))
     }
 
+    pub(crate) fn creation_parent(
+        &self,
+        workspace: &Workspace,
+        path: &str,
+    ) -> io::Result<(File, String)> {
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if !visible_name(name) || !is_markdown(Path::new(name)) || name.contains('\0') {
+            return Err(io::Error::other("Choose a visible Markdown filename."));
+        }
+        let (directory, mut rules, root) = self.resolve(workspace, parent, true)?;
+        if root != Path::new(&workspace.name)
+            || fs::read_link(descriptor(&directory))? != root.join(parent)
+        {
+            return Err(io::Error::other(
+                "The destination folder moved. Reopen it and try again.",
+            ));
+        }
+        rules.push(rules::DirectoryRules::read(&directory, parent).map_err(|_| excluded())?);
+        if rules::excluded(&rules, path, name, false) {
+            return Err(excluded());
+        }
+        Ok((directory, name.into()))
+    }
+
     pub fn mention(
         &mut self,
         workspace: &Workspace,
@@ -229,9 +253,8 @@ impl ContextReader {
         let metadata = file.metadata()?;
         self.check_handle(file, root, &metadata, false)?;
         if Some(identity(&metadata)) == self.selection_id {
-            return Err(io::Error::other(
-                "The active document can only be shared through its selection.",
-            ));
+            // The active document already has its own, possibly narrower snapshot.
+            return Ok(());
         }
         if self.files.len() == FILES || metadata.len() > FILE_BYTES {
             return Err(io::Error::other(

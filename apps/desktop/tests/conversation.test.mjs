@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setupConversation } from "../conversation.mjs";
 
-function fixtureDOM(t) {
+function fixtureDOM(t, frames = []) {
     const nodes = new Map();
     function element() {
         const handlers = new Map();
@@ -14,6 +14,7 @@ function fixtureDOM(t) {
             querySelectorAll() { return []; },
             replaceChildren(...children) { this.children = children; },
             addEventListener(type, action) { handlers.set(type, action); },
+            hidePopover() { this.open = false; },
             showModal() { this.open = true; },
             close() {
                 this.open = false;
@@ -22,6 +23,8 @@ function fixtureDOM(t) {
         };
     }
     const original = globalThis.document;
+    const originalFrame = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = callback => frames.push(callback);
     globalThis.document = {
         createElement: element,
         getElementById(id) {
@@ -29,17 +32,73 @@ function fixtureDOM(t) {
             return nodes.get(id);
         },
     };
-    t.after(() => { globalThis.document = original; });
+    t.after(() => {
+        globalThis.document = original;
+        globalThis.requestAnimationFrame = originalFrame;
+    });
     return id => document.getElementById(id);
 }
 
 const setting = {
     labelForPath: path => path,
+    getFolder: () => "root-0",
+    onEditApproved() {},
     getSelection: () => ({path: "root-0/brief.md", base: "revision", from: 0, to: 5}),
     reviewProposal() { assert.fail("A cancelled turn cannot launch review."); },
 };
 
-test("approval is separate from preparation and declining starts no provider", async t => {
+test("history boxes prompts and scrolls after layout for a new turn and streamed text", async t => {
+    const frames = [];
+    const $ = fixtureDOM(t, frames);
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const message = {id: "new", provider: "offline", prompt: "New prompt", answer: "",
+        references: 0, outcome: "interrupted"};
+    const delta = Promise.withResolvers();
+    const invoke = command => {
+        switch (command) {
+            case "conversation_history": return [{...message, id: "old", provider: "codex", prompt: "Old prompt", answer: "Old reply"}];
+            case "prepare_agent_turn": return {id: message.id, prompt: message.prompt, files: []};
+            case "approve_agent_turn": return {...message};
+            case "poll_agent_turn": return delta.promise;
+            default: assert.fail(command);
+        }
+    };
+    await setupConversation({...setting, invoke})(true);
+    const list = $("conversation-history");
+    const [prompt, reply] = list.children[0].children;
+    assert.equal(prompt.className, "conversation-user-prompt");
+    assert.equal(prompt.textContent, "Old prompt");
+    assert.equal(reply.className, undefined);
+    assert.equal(reply.textContent, "Old reply");
+    list.scrollHeight = 200;
+    frames.shift()();
+    assert.equal(list.scrollTop, 200);
+
+    list.scrollTop = 0;
+    $("conversation-prompt").value = message.prompt;
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    await $("context-approve").onclick();
+    assert.equal(list.scrollTop, 0);
+    assert.equal(list.children.at(-1).children[0].textContent, "New prompt");
+    list.scrollHeight = 300;
+    assert.equal(frames.length, 1);
+    frames.shift()();
+    assert.equal(list.scrollTop, 300);
+
+    list.scrollTop = 0;
+    t.mock.timers.tick(400);
+    delta.resolve({type: "delta", text: "New reply"});
+    await delta.promise;
+    await Promise.resolve();
+    assert.equal(list.scrollTop, 0);
+    assert.equal(list.children.at(-1).children[1].textContent, "New reply");
+    list.scrollHeight = 400;
+    assert.equal(frames.length, 1);
+    frames.shift()();
+    assert.equal(list.scrollTop, 400);
+});
+
+test("Enter prepares context for approval and declining starts no provider", async t => {
     const $ = fixtureDOM(t);
     const invoke = t.mock.fn(async (command, args) => {
         if (command === "conversation_history") return [];
@@ -55,9 +114,26 @@ test("approval is separate from preparation and declining starts no provider", a
         assert.deepEqual(args, {id: "turn"});
     });
     await setupConversation({...setting, invoke})(true);
-    $("conversation-prompt").value = "Please revise.";
-    await $("conversation-form").onsubmit({preventDefault() {}});
+    const prompt = $("conversation-prompt");
+    const form = $("conversation-form");
+    form.requestSubmit = t.mock.fn(submitter => {
+        assert.equal(submitter, $("conversation-send"));
+        return form.onsubmit({preventDefault() {}});
+    });
+    const preventDefault = t.mock.fn();
+    for (const modifier of [{shiftKey: true}, {isComposing: true}, {ctrlKey: true}]) {
+        prompt.onkeydown({key: "Enter", preventDefault, ...modifier});
+    }
+    assert.equal(preventDefault.mock.callCount(), 0);
+    prompt.onkeydown({key: "Enter", repeat: true, preventDefault});
+    assert.equal(form.requestSubmit.mock.callCount(), 0);
+    prompt.value = "Please revise.";
+    prompt.onkeydown({key: "Enter", preventDefault});
+    assert.equal(preventDefault.mock.callCount(), 2);
+    await form.requestSubmit.mock.calls[0].result;
     assert.equal($("context-dialog").open, true);
+    prompt.onkeydown({key: "Enter", preventDefault});
+    assert.equal(form.requestSubmit.mock.callCount(), 1);
     assert.ok($("context-items").children.some(node => node.textContent === "<private>"));
     assert.deepEqual(invoke.mock.calls.map(call => call.arguments[0]),
         ["conversation_history", "prepare_agent_turn"]);
@@ -125,8 +201,10 @@ test("Codex approval discloses the external destination and approves the prepare
         }
     });
     await setupConversation({...setting, invoke})(true);
+    assert.equal($("conversation-model-current").textContent, "Offline");
     $("conversation-provider").value = "codex";
     await $("conversation-provider").onchange();
+    assert.equal($("conversation-model-current").textContent, "Sample model");
     assert.equal($("conversation-fast-label").hidden, false);
     $("conversation-effort").value = "high";
     $("conversation-fast").checked = true;
@@ -146,6 +224,7 @@ test("an Edit result opens inline review automatically and a whole document need
     const entry = {id: "edit-turn", prompt: "Revise.", answer: "", references: 0, outcome: "interrupted"};
     const staged = {path: captured.path, proposal: {base_revision: "rev"}};
     const entered = Promise.withResolvers();
+    const onEditApproved = t.mock.fn();
     const invoke = t.mock.fn(async (command, args) => {
         switch (command) {
             case "conversation_history": return [];
@@ -160,14 +239,16 @@ test("an Edit result opens inline review automatically and a whole document need
         }
     });
     await setupConversation({
-        ...setting, invoke, getSelection: () => captured,
+        ...setting, invoke, onEditApproved, getSelection: () => captured,
         reviewProposal(value) { entered.resolve(value); },
     })(true);
     $("conversation-mode").value = "edit";
     $("conversation-prompt").value = entry.prompt;
     await $("conversation-form").onsubmit({preventDefault() {}});
     assert.ok($("context-items").children.some(node => node.textContent === "Document body in root-0/brief.md"));
+    assert.equal(onEditApproved.mock.callCount(), 0);
     await $("context-approve").onclick();
+    assert.deepEqual(onEditApproved.mock.calls.map(call => call.arguments), [[captured.path]]);
     t.mock.timers.tick(400);
     assert.deepEqual(await entered.promise, staged);
     await Promise.resolve();

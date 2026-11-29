@@ -77,6 +77,7 @@ impl Project {
             provider: Provider::Offline,
             prompt: PROMPT.into(),
             mode: Mode::Edit,
+            folder: None,
             settings: codex::Settings::default(),
             selection: Some(Selection {
                 path: "root-0/brief.md".into(),
@@ -127,7 +128,6 @@ fn scoped_disclosure_refuses_canaries_even_as_explicit_mentions() {
         ".env",
         "private/token.txt",
         "refs/large.txt",
-        "brief.md",
     ] {
         let result = conversation.prepare(
             &project.workspace,
@@ -151,6 +151,34 @@ fn scoped_disclosure_refuses_canaries_even_as_explicit_mentions() {
         Update::Revoked
     ));
     assert!(project.history().load().unwrap().is_empty());
+}
+
+#[test]
+fn a_reference_to_the_active_document_preserves_the_captured_scope() {
+    let project = Project::new();
+    let mut conversation = Conversation::default();
+    let prepared = project.prepare(
+        &mut conversation,
+        &[("brief.md", false), ("refs/assumptions.md", false)],
+    );
+    assert_eq!(prepared.selection.unwrap().text, PASSAGE);
+    assert_eq!(prepared.files.len(), 1);
+    assert_eq!(prepared.files[0].text, REF);
+    assert!(!prepared.limited);
+
+    let mut request = project.request(&[("brief.md", false)]);
+    let selection = request.selection.as_mut().unwrap();
+    selection.from = None;
+    selection.to = None;
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, request)
+        .unwrap();
+    assert_eq!(
+        prepared.selection.unwrap().text,
+        BRIEF[front_matter_range(BRIEF).unwrap().end..]
+    );
+    assert!(prepared.files.is_empty());
+    assert!(!prepared.limited);
 }
 
 #[test]
@@ -182,23 +210,26 @@ fn approved_snapshot_is_immutable_and_stages_an_exact_review_edit() {
     }
     let Update::Done {
         message,
-        staged: Some(staged),
+        staged: Some(Staged::Edit {
+            path: staged_path,
+            proposal,
+        }),
     } = project.poll(&mut conversation, &prepared.id)
     else {
         panic!("expected a validated proposal");
     };
     assert_eq!(message.answer, answer);
     assert_eq!(
-        staged.proposal.hunks[0].edit.replacement,
+        proposal.hunks[0].edit.replacement,
         "Plan for the pilot on 14 December."
     );
     assert_eq!(
         fs::read_to_string(project.root().join("brief.md")).unwrap(),
         BRIEF
     );
-    let (_, root, path) = project.workspace.route(&staged.path).unwrap();
+    let (_, root, path) = project.workspace.route(&staged_path).unwrap();
     let result = root
-        .accept_proposal(&staged.proposal, &["selection".into()])
+        .accept_proposal(&proposal, &["selection".into()])
         .unwrap();
     let Acceptance::Accepted {
         revision,
@@ -446,7 +477,14 @@ fn unselected_edit_stages_only_changed_body_bytes() {
             &project.private,
         )
         .unwrap();
-    let edit = &staged.proposal.hunks[0].edit;
+    let Staged::Edit {
+        path: staged_path,
+        proposal,
+    } = staged
+    else {
+        panic!("expected edit")
+    };
+    let edit = &proposal.hunks[0].edit;
     assert_eq!(edit.from, from + 3);
     assert_eq!(edit.expected, "é");
     assert_eq!(edit.replacement, "è");
@@ -454,9 +492,9 @@ fn unselected_edit_stages_only_changed_body_bytes() {
         fs::read_to_string(project.root().join("brief.md")).unwrap(),
         BRIEF
     );
-    let (_, root, path) = project.workspace.route(&staged.path).unwrap();
+    let (_, root, path) = project.workspace.route(&staged_path).unwrap();
     assert!(matches!(
-        root.accept_proposal(&staged.proposal, &["document".into()])
+        root.accept_proposal(&proposal, &["document".into()])
             .unwrap(),
         Acceptance::Accepted { .. }
     ));
@@ -464,4 +502,149 @@ fn unselected_edit_stages_only_changed_body_bytes() {
         root.read(path).unwrap().text.unwrap(),
         BRIEF.replace("Café", "Cafè")
     );
+}
+
+fn create_turn(
+    project: &Project,
+    conversation: &mut Conversation,
+    destination: &str,
+) -> (String, Update) {
+    let mut request = project.request(&[]);
+    request.selection = None;
+    request.folder = Some("root-0/refs".into());
+    request.prompt = format!("Create Markdown file {destination}");
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, request)
+        .unwrap();
+    conversation
+        .approve(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &project.history(),
+        )
+        .unwrap();
+    assert!(matches!(
+        project.poll(conversation, &prepared.id),
+        Update::Delta { .. }
+    ));
+    let final_update = project.poll(conversation, &prepared.id);
+    (prepared.id, final_update)
+}
+
+#[test]
+fn creation_is_reviewed_exclusive_and_undoable_only_at_the_created_revision() {
+    let project = Project::new();
+    let mut conversation = Conversation::default();
+    let path = "root-0/refs/happy.md";
+    let file = project.root().join("refs/happy.md");
+    let resolve = |conversation: &mut Conversation, id: &str, accept| {
+        conversation.resolve_creation(id, accept, &project.workspace, &project.private)
+    };
+
+    let (id, update) = create_turn(&project, &mut conversation, "happy.md");
+    let Update::Done {
+        staged:
+            Some(Staged::Create {
+                id: preview_id,
+                path: preview_path,
+                text,
+            }),
+        ..
+    } = update
+    else {
+        panic!("expected a creation preview");
+    };
+    assert_eq!(preview_path, path);
+    assert_eq!(preview_id, id);
+    assert_eq!(text.lines().count(), 3);
+    assert!(!file.exists());
+    assert!(resolve(&mut conversation, "unapproved", true).is_err());
+    assert!(resolve(&mut conversation, &id, false).unwrap().is_none());
+    assert!(!file.exists());
+    assert!(resolve(&mut conversation, &id, true).is_err());
+
+    let (id, _) = create_turn(&project, &mut conversation, "pilot/refs/happy.md");
+    fs::write(&file, "Another writer").unwrap();
+    assert_eq!(
+        resolve(&mut conversation, &id, true).err().unwrap().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "Another writer");
+    fs::remove_file(&file).unwrap();
+
+    let (id, _) = create_turn(&project, &mut conversation, "pilot/refs/happy.md");
+    assert_eq!(
+        resolve(&mut conversation, &id, true).unwrap().unwrap().path,
+        path
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    assert!(resolve(&mut conversation, &id, true).is_err());
+
+    conversation.clear_turn();
+    conversation
+        .undo_creation(path, &project.workspace)
+        .unwrap();
+    assert!(!file.exists());
+    let (_, root, _) = project.workspace.route(path).unwrap();
+    let trash = root.list_trash().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].path, "refs/happy.md");
+
+    let (id, _) = create_turn(&project, &mut conversation, "happy.md");
+    resolve(&mut conversation, &id, true).unwrap();
+    fs::write(&file, "I edited this").unwrap();
+    assert!(
+        conversation
+            .undo_creation(path, &project.workspace)
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "I edited this");
+}
+
+#[test]
+fn creation_rejects_excluded_targets_and_a_replaced_parent() {
+    let project = Project::new();
+    let mut conversation = Conversation::default();
+    let root = project.root();
+    symlink(&project.temp, root.join("outside")).unwrap();
+    symlink(project.temp.join("missing"), root.join("refs/taken.md")).unwrap();
+    fs::write(root.join(".offishignore"), "refs/excluded.md\n").unwrap();
+    for name in [
+        "/tmp/file.md",
+        "../file.md",
+        "pilot/../file.md",
+        "pilot/outside/file.md",
+        "pilot/private/file.md",
+        "pilot/.git/file.md",
+        "excluded.md",
+        ".hidden.md",
+        "taken.md",
+        "brief.txt",
+        "pilot/unknown/file.md",
+        r"C:\file.md",
+    ] {
+        let (_, update) = create_turn(&project, &mut conversation, name);
+        assert!(matches!(update, Update::Failed { .. }), "{name}");
+    }
+
+    let (id, _) = create_turn(&project, &mut conversation, "file.md");
+    conversation.cancel(&id, &project.history()).unwrap();
+    assert!(
+        conversation
+            .resolve_creation(&id, true, &project.workspace, &project.private)
+            .is_err()
+    );
+    assert!(!root.join("refs/file.md").exists());
+
+    let (id, _) = create_turn(&project, &mut conversation, "file.md");
+    fs::rename(root.join("refs"), root.join("old-refs")).unwrap();
+    fs::create_dir(root.join("refs")).unwrap();
+    assert!(
+        conversation
+            .resolve_creation(&id, true, &project.workspace, &project.private)
+            .is_err()
+    );
+    assert!(!root.join("refs/file.md").exists());
+    assert!(!root.join("old-refs/file.md").exists());
 }
