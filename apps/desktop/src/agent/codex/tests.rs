@@ -226,6 +226,7 @@ fn codex_edit_contract_accepts_one_creation_and_ask_rejects_it() {
     assert!(candidate_event(Mode::Ask, None, None, reply.create).is_err());
     let reply: Reply = serde_json::from_str(source).unwrap();
     assert!(candidate_event(Mode::Edit, None, Some("replace".into()), reply.create).is_err());
+    assert!(candidate_event(Mode::Edit, None, Some("replace".into()), None).is_err());
     assert!(
         reply_schema(Mode::Ask)["properties"]
             .get("create")

@@ -119,6 +119,10 @@
             <span aria-hidden="true">×</span>
           </button>
         </div>
+        <div id="conversation-target" hidden>
+          <span id="conversation-target-name"></span>
+          <button id="conversation-target-clear" type="button">Clear edit target</button>
+        </div>
         <ul id="conversation-mentions" aria-label="Mentioned references" hidden></ul>
         <textarea id="conversation-prompt" aria-label="Message to offline test provider" rows="3"
           maxlength="2048" required aria-keyshortcuts="Enter" placeholder="Ask about the document."></textarea>
@@ -147,6 +151,7 @@
               <button id="conversation-disconnect" type="button" hidden>Disconnect ChatGPT</button>
             </div>
           </div>
+          <button id="conversation-target-open" type="button" hidden>Edit file…</button>
           <button id="conversation-mention" type="button" aria-label="@ Add reference" title="Add reference">
             <span aria-hidden="true">@</span>
           </button>

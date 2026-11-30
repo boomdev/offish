@@ -52,7 +52,9 @@ pub struct Request {
 #[serde(deny_unknown_fields)]
 struct Selection {
     path: String,
-    base: String,
+    /// Saved revision known to the client. Absent means resolve it during preparation.
+    #[serde(default)]
+    base: Option<String>,
     from: Option<usize>,
     to: Option<usize>,
 }
@@ -123,8 +125,12 @@ struct Fixture;
 
 impl Adapter for Fixture {
     fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
-        if let Some(path) = context.prompt.strip_prefix("Create Markdown file ") {
-            if context.mode == Mode::Ask {
+        if let Some(path) = context
+            .prompt
+            .strip_prefix("Create Markdown file ")
+            .filter(|_| context.selection.is_none())
+        {
+            if context.mode == Mode::Ask || context.creation_folder.is_none() {
                 return Box::new(
                     [Event::Text(EDIT_MODE_GUIDANCE.into()), Event::Complete].into_iter(),
                 );
@@ -266,7 +272,12 @@ impl Conversation {
             .selection
             .map(|selection| capture(workspace, &mut reader, selection, request.mode))
             .transpose()?;
-        let creation_folder = if request.mode == Mode::Edit {
+        if request.mode == Mode::Edit && selection.is_some() && request.folder.is_some() {
+            return Err(io::Error::other(
+                "Choose either an existing file or a folder for a new file.",
+            ));
+        }
+        let creation_folder = if request.mode == Mode::Edit && selection.is_none() {
             creation::Folder::for_request(workspace, request.folder.as_deref())
         } else {
             None
@@ -416,12 +427,33 @@ impl Conversation {
             return self.finish(history, None, false);
         }
         let answered = matches!(event, Some(Event::Complete)) && turn.mode == Mode::Ask;
+        let approved_file = turn.selection.is_some();
+        let approved_folder = turn.creation_folder.is_some();
         let staged = match event {
-            Some(Event::Candidate(edit)) if turn.mode == Mode::Edit => turn
-                .selection
-                .as_ref()
-                .and_then(|selection| selection.stage(id, edit, workspace, private).ok()),
+            Some(Event::Candidate(edit)) if turn.mode == Mode::Edit => {
+                if !approved_file {
+                    return self.fail(
+                        history,
+                        "The provider proposed an edit without an approved document.".into(),
+                    );
+                }
+                turn.selection
+                    .as_ref()
+                    .and_then(|selection| selection.stage(id, edit, workspace, private).ok())
+            }
+            Some(Event::Create(_)) if turn.mode == Mode::Edit && approved_file => {
+                return self.fail(
+                    history,
+                    "The provider proposed a new file after an existing-file approval.".into(),
+                );
+            }
             Some(Event::Create(candidate)) if turn.mode == Mode::Edit => {
+                if !approved_folder {
+                    return self.fail(
+                        history,
+                        "The provider proposed a new file without an approved destination.".into(),
+                    );
+                }
                 let result = turn
                     .creation_folder
                     .as_ref()
@@ -559,7 +591,13 @@ impl Captured {
         private: &[PathBuf],
     ) -> io::Result<String> {
         let (_, root, relative) = workspace.route(&self.path)?;
-        checked_source(&mut ContextReader::new(private), root, relative, &self.base)
+        Ok(checked_source(
+            &mut ContextReader::new(private),
+            root,
+            relative,
+            Some(&self.base),
+        )?
+        .0)
     }
 
     fn stage(
@@ -625,8 +663,13 @@ fn capture(
         from,
         to,
     } = selection;
+    if (from.is_some() || to.is_some()) && base.is_none() {
+        return Err(io::Error::other(
+            "A selected passage must name the saved revision it came from.",
+        ));
+    }
     let (_, root, relative) = workspace.route(&path)?;
-    let source = checked_source(reader, root, relative, &base)?;
+    let (source, revision) = checked_source(reader, root, relative, base.as_deref())?;
     let whole = from.is_none() && to.is_none();
     let metadata_end = front_matter_range(&source)
         .map(|range| range.end)
@@ -653,7 +696,7 @@ fn capture(
     let text = source[range.clone()].to_owned();
     Ok(Captured {
         path,
-        base,
+        base: revision,
         from: range.start,
         to: range.end,
         text,
@@ -699,15 +742,19 @@ fn checked_source(
     reader: &mut ContextReader,
     root: &crate::workspace::Workspace,
     relative: &str,
-    base: &str,
-) -> io::Result<String> {
+    base: Option<&str>,
+) -> io::Result<(String, String)> {
     let document = reader.selection_document(root, relative)?;
-    if document.revision != base {
-        return Err(io::Error::other(
-            "The document changed on disk. Prepare the context again.",
-        ));
+    if let Some(expected) = base {
+        if document.revision != expected {
+            return Err(io::Error::other(
+                "The document changed on disk. Prepare the context again.",
+            ));
+        }
     }
-    document
+    let revision = document.revision;
+    let text = document
         .text
-        .ok_or_else(|| io::Error::other("Choose a saved UTF-8 Markdown document."))
+        .ok_or_else(|| io::Error::other("Choose a saved UTF-8 Markdown document."))?;
+    Ok((text, revision))
 }

@@ -6,7 +6,7 @@ const HISTORY_LIMIT = 20;
 const POLL_DELAY = 400;
 const providerName = value => value === "codex" ? "Codex" : "Offline test provider";
 
-export function setupConversation({invoke, getSelection, getFolder, labelForPath, reviewProposal, onEditApproved}) {
+export function setupConversation({invoke, getEditTarget, getFolder, labelForPath, reviewProposal, onEditApproved}) {
     const prompt = $("conversation-prompt");
     const form = $("conversation-form");
     const send = $("conversation-send");
@@ -23,6 +23,8 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
     let generation = 0;
     let history = [];
     let mentions = [];
+    let target = null;
+    let pickerPurpose = "reference";
     let pending = null;
     let running = null;
     let staged = null;
@@ -60,6 +62,9 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
         $("conversation-disconnect").disabled = locked || accountBusy;
         prompt.setAttribute("aria-label", codex ? "Message to Codex" : "Message to offline test provider");
         $("conversation-mention").disabled = locked || mentions.length === MAX_MENTIONS;
+        $("conversation-target-open").hidden = mode.value !== "edit";
+        $("conversation-target-open").disabled = locked;
+        $("conversation-target-clear").disabled = locked;
         $("conversation-clear").hidden = history.length === 0;
         $("conversation-clear").disabled = locked;
         $("conversation-cancel").hidden = !running;
@@ -70,6 +75,17 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
         for (const remove of $("conversation-mentions").querySelectorAll("button")) {
             remove.disabled = locked;
         }
+    }
+
+    function renderTarget() {
+        const editing = mode.value === "edit" && Boolean(target);
+        $("conversation-target").hidden = !editing;
+        if (editing) $("conversation-target-name").textContent = `Editing ${labelForPath(target)}`;
+    }
+
+    function clearTarget() {
+        target = null;
+        renderTarget();
     }
 
     function renderMentions() {
@@ -155,17 +171,33 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
             const rows = children.filter(entry => !entry.name.startsWith(".") &&
                 ["root", "folder", "reference", "markdown"].includes(entry.kind));
             $("mention-path").textContent = path ? labelForPath(path) : "Workspace roots";
-            $("mention-up").hidden = $("mention-folder").hidden = !path;
+            $("mention-up").hidden = !path;
+            $("mention-folder").hidden = pickerPurpose === "target" || !path;
             $("mention-folder").disabled = !path;
             entries.replaceChildren(...rows.map(entry => {
                 const child = path ? `${path}/${entry.name}` : entry.name;
                 const isFolder = entry.kind === "root" || entry.kind === "folder";
+                const editable = pickerPurpose === "target" && !isFolder && entry.kind === "markdown";
                 const item = document.createElement("li");
                 const button = document.createElement("button");
                 button.type = "button";
-                button.textContent = `${entry.label ?? entry.name}${isFolder ? "/" : ""}`;
-                button.setAttribute("aria-label", isFolder ? `Browse ${entry.label ?? entry.name}` : `Mention ${entry.name}`);
-                button.onclick = () => isFolder ? listFolder(child) : mention(child, false);
+                button.textContent = editable
+                    ? `Set ${entry.name} as edit target`
+                    : `${entry.label ?? entry.name}${isFolder ? "/" : ""}`;
+                button.disabled = pickerPurpose === "target" && !isFolder && !editable;
+                button.setAttribute("aria-label", editable
+                    ? `Set ${entry.name} as the edit target`
+                    : isFolder ? `Browse ${entry.label ?? entry.name}` : `Mention ${entry.name}`);
+                button.onclick = () => {
+                    if (editable) {
+                        target = child;
+                        picker.close();
+                        renderTarget();
+                        prompt.focus();
+                        return;
+                    }
+                    isFolder ? listFolder(child) : mention(child, false);
+                };
                 item.append(button);
                 return item;
             }));
@@ -175,13 +207,19 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
         }
     }
 
-    $("conversation-mention").onclick = () => {
+    function openPicker(purpose) {
         if (busy || pending || running) return;
+        if (purpose === "reference" && mentions.length === MAX_MENTIONS) return;
+        pickerPurpose = purpose;
+        $("mention-heading").textContent = purpose === "target" ? "Choose a file to edit" : "Add a reference";
         directory = "";
         $("mention-up").hidden = $("mention-folder").hidden = true;
         picker.showModal();
         listFolder("");
-    };
+    }
+    $("conversation-mention").onclick = () => openPicker("reference");
+    $("conversation-target-open").onclick = () => openPicker("target");
+    $("conversation-target-clear").onclick = clearTarget;
     $("mention-up").onclick = () => listFolder(directory.substring(0, directory.lastIndexOf("/")));
     $("mention-folder").onclick = () => mention(directory, true);
     $("mention-close").onclick = () => picker.close();
@@ -238,7 +276,9 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
         render();
     };
     mode.onchange = () => {
-        prompt.placeholder = mode.value === "edit" ? "Describe an edit or a new file." : "Ask about the document.";
+        if (mode.value !== "edit") clearTarget();
+        prompt.placeholder = mode.value === "edit" ? "Describe an edit or a new file." : "Ask a question.";
+        render();
     };
 
     provider.onchange = async () => {
@@ -291,10 +331,13 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
         event.preventDefault();
         if (busy || pending || running) return;
         if (provider.value === "codex" && (!connected || accountBusy)) return;
-        const selection = getSelection(mode.value);
-        if (selection === undefined) {
-            status("Make sure the active Markdown document is saved and ready before sending.");
-            return;
+        let selection = null;
+        if (mode.value === "edit" && target) {
+            selection = getEditTarget(target);
+            if (selection === undefined) {
+                status("Save the edit target and finish its cell edit or open proposal before requesting a change.");
+                return;
+            }
         }
         const current = generation;
         busy = true;
@@ -303,7 +346,7 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
         try {
             const prepared = await invoke("prepare_agent_turn", {request: {
                 prompt: prompt.value, selection, mentions, provider: provider.value, mode: mode.value,
-                folder: mode.value === "edit" ? getFolder() : null,
+                folder: mode.value === "edit" && !selection ? getFolder() : null,
                 settings: provider.value === "codex" ? {
                     model: model.value || null, effort: effort.value || null, fast: fast.checked,
                 } : {},
@@ -437,6 +480,7 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
             history = [...history, message].slice(-HISTORY_LIMIT);
             prompt.value = "";
             mentions = [];
+            clearTarget();
             status(`Waiting for ${providerName(message.provider)}…`);
             renderMentions();
             renderHistory();
@@ -535,6 +579,7 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
         listing++;
         history = [];
         mentions = [];
+        target = null;
         pending = running = staged = null;
         busy = Boolean(enabled);
         provider.value = "offline";
@@ -548,6 +593,7 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
         $("context-items").replaceChildren();
         status("");
         renderMentions();
+        renderTarget();
         renderHistory();
         render();
         if (!enabled) return;

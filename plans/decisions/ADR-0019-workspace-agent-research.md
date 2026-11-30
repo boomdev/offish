@@ -1,0 +1,49 @@
+# ADR-0019 — Mediate workspace research and require explicit document context
+
+Status: Product direction accepted for Phase 3. Native Codex tool transport
+remains subject to P3-T11b verification.  
+Date: 2026-11-30  
+Requirements: AI-01, AI-02, CHG-01, NFR-04 · P3-13
+
+## Decision
+
+Ask and Edit work with an open workspace and no active file. Open documents
+and highlighted text do not implicitly supply context. Explicit attachments
+remain visible in the exact-text approval preview. Edit can propose a new
+Markdown file or a change to one saved document under the existing review
+rules. Selection attachments only narrow an edit when explicitly chosen.
+
+For workspace research, let the agent choose what to search and read.
+Offish authorizes a named workspace or folder for one turn and tells the
+user the provider may receive excerpts selected by the agent within that
+scope. The user can deny or cancel. Offish alone executes typed, read-only
+search and excerpt requests against that grant. Require bounded visits,
+tool calls, elapsed time and returned bytes. Enforce existing no-follow,
+ignore, private-path and document-type checks at read time. Scope gives no
+write permission. Record consulted sources for the answer without putting
+raw tool replies in the durable transcript or diagnostic logs. Reject late
+requests and results after cancellation or workspace change.
+
+## Alternatives and evidence
+
+Preselecting excerpts from the initial prompt preserves a fully static
+preview but cannot follow leads found in a file. Giving Codex direct
+filesystem access removes Offish's ability to enforce and explain scope.
+Keep the existing isolated provider and expose only approved host
+operations. The [App Server documentation](https://learn.chatgpt.com/docs/app-server#dynamic-tool-calls-experimental)
+describes dynamic tools, but the pinned Offish runtime and its one-request
+relay have yet to demonstrate this flow. Verify both together on synthetic
+data before enabling remote research. Any change to the network relay
+requires a separate decision and containment evidence under
+[ADR-0011](ADR-0011-linux-codex-network.md).
+
+## Consequences
+
+This supersedes the active-document defaults of
+[ADR-0009](ADR-0009-conversation-modes-and-settings.md) for P3-13 when that
+behavior ships. Keep [ADR-0005](ADR-0005-mediated-agent-integration.md),
+[ADR-0002](ADR-0002-proposals-and-recovery.md) and
+[ADR-0010](ADR-0010-generated-markdown-files.md) as the containment and
+single-file review baseline. Multi-file Edit requires the existing CHG-02
+recovery gate. Revisit the grant and budgets if new file types, persistent
+tool access or multi-file writes are introduced.

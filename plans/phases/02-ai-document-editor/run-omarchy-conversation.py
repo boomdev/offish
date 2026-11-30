@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Run P2-T04 with the real Offish WebView and a disposable workspace."""
+"""Run the conversation acceptance checks with the real Offish WebView.
+
+Ask no longer sends the open document or a highlight. Edit uses an explicit
+saved-file target or the creation folder, not both. Highlight-only capture
+from the original P2-T04 script is superseded by that rule.
+"""
 
 import argparse
 from pathlib import Path
@@ -16,7 +21,6 @@ start, wait_for, application, with_name, focused, press, descendants, text_of, h
 )
 
 PASSAGE = "Review the first release schedule after the pilot."
-REVISED = "Plan for the pilot on 14 December."
 PROMPT = "Revise the launch schedule from our references."
 CANCEL_PROMPT = "This turn should be cancelled before it stages anything."
 DENY_PROMPT = "This request should never appear in history."
@@ -43,7 +47,7 @@ def focus_window(process):
 def check(binary, scratch, fixture):
     brief = fixture / "brief.md"
     original = brief.read_bytes()
-    updated = original.replace(PASSAGE.encode(), REVISED.encode(), 1)
+    updated = b"Revised for the pilot: " + original
     with start(binary, scratch, fixture) as (_, process):
         app = wait_for("Offish accessibility tree", lambda: application(process.pid), process)
 
@@ -67,6 +71,14 @@ def check(binary, scratch, fixture):
             wait_for("prompt focus", lambda: focused(app, "Message to offline test provider"), process)
             press(process, "-M", "ctrl", "-k", "a", "-m", "ctrl", message)
 
+        def choose_edit_target(name, folders=()):
+            activate("Edit file…")
+            activate("Browse pilot")
+            for folder in folders:
+                activate(f"Browse {folder}")
+            activate(f"Set {name} as the edit target")
+            node("Clear edit target")
+
         def select_passage(target):
             activate("brief.md")
             editor = wait_for("focused editor", lambda: focused(app, "brief.md", editable=True), process)
@@ -77,7 +89,7 @@ def check(binary, scratch, fixture):
             else:
                 assert selection.add_selection(offset, offset + len(target))
 
-        activate("◇ brief.md")
+        activate("brief.md")
         focus_window(process)
         node("Copy workspace path pilot/brief.md", "button")
         node("Copy full path", "button")
@@ -103,7 +115,8 @@ def check(binary, scratch, fixture):
         assert not with_name(app, "Approve conversation context")
         press(process, "-k", "Return")
         dialog = node("Approve conversation context", "dialog")
-        assert with_text(dialog, "An unselected paragraph stays in the file.")
+        assert not with_text(dialog, "An unselected paragraph stays in the file.")
+        assert not with_text(dialog, PASSAGE)
         assert with_text(dialog, "whole document?\nPlease count the whole document.")
         print("PASS Enter submits the prompt and Shift+Enter inserts a newline", flush=True)
         activate("Approve and send")
@@ -114,14 +127,12 @@ def check(binary, scratch, fixture):
         prompt_box = bounds("Message to offline test provider", "entry")
         mode_box = bounds("Mode", "combo box")
         options = [mode_box, bounds("Model settings"), bounds("@ Add reference"), bounds("Send message")]
-        path_box = bounds("Copy workspace path pilot/brief.md")
         assert transcript.height > 0 and transcript.y + transcript.height <= prompt_box.y
         assert prompt_box.y + prompt_box.height <= min(control.y for control in options)
         assert max(control.y for control in options) < min(control.y + control.height for control in options)
-        assert max(control.y + control.height for control in options) <= path_box.y
         assert all(left.x + left.width <= right.x for left, right in zip(options, options[1:]))
-        print("PASS transcript above pinned composer, controls and path footer", flush=True)
-        print("PASS Ask uses the whole document without a selection or proposal", flush=True)
+        print("PASS transcript above the pinned composer and its controls", flush=True)
+        print("PASS Ask sends the prompt without the open document or a proposal", flush=True)
 
         enter_prompt("Create Markdown file pilot/references/happy.md")
         activate("Send message")
@@ -135,21 +146,33 @@ def check(binary, scratch, fixture):
         mode = node("Mode", "combo box")
         assert mode.get_component_iface().grab_focus()
         press(process, "-k", "Down")
+        select_passage(PASSAGE)
+        enter_prompt("This highlight is not an attachment.")
+        activate("Send message")
+        dialog = node("Approve conversation context", "dialog")
+        assert not with_text(dialog, PASSAGE)
+        assert not with_text(dialog, "An unselected paragraph stays in the file.")
+        activate("Cancel")
+        show_text("Context was declined.")
+        assert brief.read_bytes() == original
+        choose_edit_target("brief.md")
         enter_prompt("Make the whole body uppercase.")
         activate("Send message")
         dialog = node("Approve conversation context", "dialog")
         assert with_text(dialog, "An unselected paragraph stays in the file.")
+        assert not with_text(dialog, "Default folder")
         activate("Approve and send")
         wait_for("whole-body inline proposal", lambda: focused(app, "Accept document change"), process)
         assert brief.read_bytes() == original
         activate("Reject document change")
         print("PASS Edit stages the whole body and opens review automatically", flush=True)
 
-        select_passage(PASSAGE)
+        choose_edit_target("brief.md")
         enter_prompt(DENY_PROMPT)
         activate("Send message")
         dialog = node("Approve conversation context", "dialog")
         assert with_text(dialog, PASSAGE)
+        assert with_text(dialog, "Document body")
         activate("Cancel")
         show_text("Context was declined.")
         assert brief.read_bytes() == original
@@ -170,9 +193,9 @@ def check(binary, scratch, fixture):
         activate("Approve and send")
         show_text("prepared a revision for your selection")
         show_text("Received 2 nonempty text references.")
-        wait_for("inline proposal focus", lambda: focused(app, "Accept selection change"), process)
+        wait_for("inline proposal focus", lambda: focused(app, "Accept document change"), process)
         assert brief.read_bytes() == original
-        activate("Accept selection change")
+        activate("Accept document change")
         wait_for("accepted bytes", lambda: brief.read_bytes() == updated, process)
         assert not with_name(app, "Proposal review")
         assert not with_name(app, "Restore checkpoint")
@@ -194,7 +217,6 @@ def check(binary, scratch, fixture):
         print("PASS keyboard checkpoint popover, dismissal, and both confirmation dialogs", flush=True)
         print("PASS approval, file and folder mentions, streaming and staged acceptance", flush=True)
 
-        select_passage(REVISED)
         enter_prompt(CANCEL_PROMPT)
         activate("Send message")
         activate("Approve and send")
@@ -205,6 +227,7 @@ def check(binary, scratch, fixture):
         assert brief.read_bytes() == updated
         print("PASS declined and cancelled grants leave the file unchanged", flush=True)
 
+        focus_window(process)
         assert node("Manage checkpoints").get_component_iface().grab_focus()
         press(process, "-k", "Return")
         activate("Restore checkpoint")
@@ -223,7 +246,8 @@ def check(binary, scratch, fixture):
             enter_prompt(f"Create Markdown file pilot/references/{name}")
             press(process, "-k", "Return")
             approval = node("Approve conversation context", "dialog")
-            assert not with_text(approval, REVISED)
+            assert not with_text(approval, "Revised for the pilot")
+            assert not with_text(approval, "Document body")
             activate("Approve and send")
             review = node(f"Create pilot/references/{name}", "dialog")
             assert with_text(review, poem.strip())
@@ -260,6 +284,7 @@ def check(binary, scratch, fixture):
 
         create_file("happy.md")
 
+        choose_edit_target("happy.md", ["references"])
         activate("@ Add reference")
         activate("Browse pilot")
         activate("Browse references")

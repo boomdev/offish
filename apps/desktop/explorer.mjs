@@ -17,6 +17,28 @@ export function workspaceFilePath(path, roots) {
     return separator < 0 ? root : root.replace(/\/$/, "") + path.slice(separator);
 }
 
+export function matchingFileViews(path, views, roots) {
+    const target = workspaceFilePath(path, roots);
+    return views.filter(view => {
+        if (view.path === path) return true;
+        const file = workspaceFilePath(view.path, roots);
+        return Boolean(target && file && file === target);
+    });
+}
+
+export function editTargetSelection(path, views, roots) {
+    const matches = matchingFileViews(path, views, roots);
+    if (matches.some(view => view.blocked)) return undefined;
+    const exact = matches.find(view => view.path === path);
+    const source = exact ?? matches[0];
+    return source ? {path, base: source.base} : {path};
+}
+
+export function reviewTarget(path, views, roots) {
+    const matches = matchingFileViews(path, views, roots);
+    return {blocked: matches.some(view => view.blocked), route: path};
+}
+
 export function renamedPath(path, from, to) {
     if (path === from) return to;
     return path.startsWith(from + "/") ? to + path.slice(from.length) : path;

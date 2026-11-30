@@ -81,7 +81,7 @@ impl Project {
             settings: codex::Settings::default(),
             selection: Some(Selection {
                 path: "root-0/brief.md".into(),
-                base: root.read(relative).unwrap().revision,
+                base: Some(root.read(relative).unwrap().revision),
                 from: Some(range.start),
                 to: Some(range.end),
             }),
@@ -647,4 +647,234 @@ fn creation_rejects_excluded_targets_and_a_replaced_parent() {
     );
     assert!(!root.join("refs/file.md").exists());
     assert!(!root.join("old-refs/file.md").exists());
+}
+
+#[test]
+fn explicit_context_is_the_only_material_the_provider_receives() {
+    let project = Project::new();
+    let history = project.history();
+    let brief = project.root().join("brief.md");
+    let saved = fs::read(&brief).unwrap();
+    let mut conversation = Conversation::default();
+
+    let ask = Request {
+        provider: Provider::Offline,
+        prompt: "What is the schedule?".into(),
+        mode: Mode::Ask,
+        folder: None,
+        settings: codex::Settings::default(),
+        selection: None,
+        mentions: vec![Mention {
+            path: "root-0/brief.md".into(),
+            directory: false,
+        }],
+    };
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, ask)
+        .unwrap();
+    assert!(prepared.selection.is_none());
+    assert!(prepared.files.iter().any(|file| file.text.contains("Café")));
+    conversation
+        .approve(&prepared.id, &project.workspace, &project.private, &history)
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut conversation, &prepared.id),
+        Update::Delta { .. }
+    ));
+    match project.poll(&mut conversation, &prepared.id) {
+        Update::Done { message, staged } => {
+            assert!(staged.is_none());
+            assert_eq!(message.answer, "I received 1 text references.");
+            assert!(!message.answer.contains(PASSAGE));
+        }
+        _ => panic!("expected the approved ask snapshot"),
+    }
+    assert_eq!(fs::read(&brief).unwrap(), saved);
+
+    conversation.cancel("missing", &history).unwrap();
+    let mut bare = project.request(&[]);
+    bare.mode = Mode::Ask;
+    bare.selection = None;
+    bare.mentions.clear();
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, bare)
+        .unwrap();
+    assert!(prepared.selection.is_none());
+    assert!(prepared.files.is_empty());
+    conversation.cancel(&prepared.id, &history).unwrap();
+    assert_eq!(fs::read(&brief).unwrap(), saved);
+
+    let mut creating = project.request(&[]);
+    creating.selection = None;
+    creating.folder = Some("root-0".into());
+    creating.prompt = "Create Markdown file notes.md".into();
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, creating)
+        .unwrap();
+    assert!(prepared.selection.is_none());
+    assert!(prepared.creation_folder.is_some());
+    conversation
+        .approve(&prepared.id, &project.workspace, &project.private, &history)
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut conversation, &prepared.id),
+        Update::Delta { .. }
+    ));
+    match project.poll(&mut conversation, &prepared.id) {
+        Update::Done {
+            staged: Some(Staged::Create { id, text, .. }),
+            ..
+        } => {
+            assert!(!text.contains(PASSAGE));
+            conversation.cancel(&id, &history).unwrap();
+        }
+        _ => panic!("expected a creation preview"),
+    }
+    assert!(!project.root().join("notes.md").exists());
+
+    let mut closed = project.request(&[]);
+    closed.selection = Some(Selection {
+        path: "root-0/brief.md".into(),
+        base: None,
+        from: None,
+        to: None,
+    });
+    closed.mentions.clear();
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, closed)
+        .unwrap();
+    let captured = prepared.selection.unwrap();
+    assert_eq!(
+        captured.text,
+        BRIEF[front_matter_range(BRIEF).unwrap().end..]
+    );
+    assert_eq!(
+        captured.base,
+        project
+            .workspace
+            .route("root-0/brief.md")
+            .unwrap()
+            .1
+            .read("brief.md")
+            .unwrap()
+            .revision
+    );
+    fs::write(&brief, "A newer saved draft.\n").unwrap();
+    assert!(
+        conversation
+            .approve(&prepared.id, &project.workspace, &project.private, &history)
+            .is_err()
+    );
+    assert_eq!(fs::read(&brief).unwrap(), b"A newer saved draft.\n");
+}
+
+#[test]
+fn edit_approval_rejects_the_other_candidate_and_an_unbound_range() {
+    let project = Project::new();
+    let history = project.history();
+    let brief = project.root().join("brief.md");
+    let saved = fs::read(&brief).unwrap();
+    let mut conversation = Conversation::default();
+
+    let mut ranged = project.request(&[]);
+    ranged.selection.as_mut().unwrap().base = None;
+    assert!(
+        conversation
+            .prepare(&project.workspace, &project.private, ranged)
+            .is_err()
+    );
+    let mut stale = project.request(&[]);
+    stale.selection.as_mut().unwrap().base = Some("stale-revision".into());
+    assert!(
+        conversation
+            .prepare(&project.workspace, &project.private, stale)
+            .is_err()
+    );
+    let mut both = project.request(&[]);
+    both.folder = Some("root-0".into());
+    assert!(
+        conversation
+            .prepare(&project.workspace, &project.private, both)
+            .is_err()
+    );
+    assert_eq!(fs::read(&brief).unwrap(), saved);
+
+    struct Crossed;
+    impl Adapter for Crossed {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            if context.selection.is_some() {
+                assert!(context.creation_folder.is_none());
+                return Box::new(std::iter::once(Event::Create(creation::Candidate {
+                    path: "notes.md".into(),
+                    text: "unapproved\n".into(),
+                })));
+            }
+            assert!(context.creation_folder.is_some());
+            assert!(context.selection.is_none());
+            Box::new(std::iter::once(Event::Candidate(SourceEdit {
+                from: 0,
+                to: 1,
+                expected: "x".into(),
+                replacement: "y".into(),
+            })))
+        }
+    }
+
+    let mut closed = project.request(&[]);
+    closed.selection = Some(Selection {
+        path: "root-0/brief.md".into(),
+        base: None,
+        from: None,
+        to: None,
+    });
+    closed.folder = None;
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, closed)
+        .unwrap();
+    assert!(prepared.creation_folder.is_none());
+    assert!(prepared.selection.is_some());
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &Crossed,
+        )
+        .unwrap();
+    match project.poll(&mut conversation, &prepared.id) {
+        Update::Failed { error, .. } => {
+            assert!(error.contains("existing-file"));
+        }
+        _ => panic!("expected the creation candidate to be rejected"),
+    }
+    assert!(!project.root().join("notes.md").exists());
+    assert_eq!(fs::read(&brief).unwrap(), saved);
+
+    let mut creating = project.request(&[]);
+    creating.selection = None;
+    creating.folder = Some("root-0".into());
+    creating.prompt = "Describe a new note.".into();
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, creating)
+        .unwrap();
+    assert!(prepared.selection.is_none());
+    assert!(prepared.creation_folder.is_some());
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &Crossed,
+        )
+        .unwrap();
+    match project.poll(&mut conversation, &prepared.id) {
+        Update::Failed { error, .. } => {
+            assert!(error.contains("approved document"));
+        }
+        _ => panic!("expected the edit candidate to be rejected"),
+    }
+    assert!(!project.root().join("notes.md").exists());
+    assert_eq!(fs::read(&brief).unwrap(), saved);
 }

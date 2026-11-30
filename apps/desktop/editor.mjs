@@ -10,7 +10,7 @@ import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
 
-import {displayPath, gitRowLabel, isMarkdown, pathInFolder, remapOpenDocuments, renamedPath, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
+import {displayPath, editTargetSelection, gitRowLabel, isMarkdown, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
 import {createGitDetails, renderGitDetails, withGitDetailsAction} from "./git-details.mjs";
 
 const { invoke } = window.__TAURI__.core;
@@ -546,6 +546,12 @@ async function decideReview(item, accept, hunk) {
         renderDetails();
         status("Change rejected.");
     } else {
+        const roots = branches.get("") ?? [];
+        const aliases = matchingFileViews(item.path, fileViews(), roots);
+        if (aliases.some(view => view.path !== item.path && view.blocked)) {
+            status("Save or close the other view of this file before accepting the change.");
+            return;
+        }
         await reviewOperation(item, "Could not accept change", async ({path}) => {
             const text = item.text.slice(0, hunk.start) + hunk.edit.replacement + item.text.slice(hunk.end);
             const result = await invoke("accept_review_hunk", {path, proposal, hunkId: hunk.id});
@@ -1094,6 +1100,14 @@ async function changeEntry(action, name) {
     renderTabs();
     renderDetails();
     return warning;
+}
+
+function fileViews() {
+    return [...documents.values()].map(item => ({
+        path: item.path,
+        base: item.base.revision,
+        blocked: Boolean(item.review || item.reviewBusy || !canReview(item)),
+    }));
 }
 
 function affectedTabs(path) {
@@ -1813,14 +1827,11 @@ const resetConversation = setupConversation({
     labelForPath: shownPath,
     onEditApproved: dismissCreationUndoFor,
     getFolder: () => folder || null,
-    getSelection(mode) {
-        if (choosing || mutating) return undefined;
-        if (!active) return null;
-        if (!editor || !canReview(active) || (active.review && mode === "edit")) {
-            return mode === "edit" ? null : undefined;
-        }
-        const {from, to} = editor.state.selection.main;
-        return {path: active.path, base: active.base.revision, ...(from === to ? {} : {from, to})};
+    getEditTarget(path) {
+        const roots = branches.get("") ?? [];
+        const views = fileViews();
+        if (mutating && (matchingFileViews(path, views, roots).length || affectedTabs(path).length)) return undefined;
+        return editTargetSelection(path, views, roots);
     },
     async reviewProposal({kind, id, path, proposal, text}) {
         if (kind === "create") {
@@ -1841,12 +1852,18 @@ const resetConversation = setupConversation({
         if (epoch !== viewEpoch || disk.revision !== proposal.base_revision) {
             throw new Error("The proposal is stale. Request a new edit against the saved document.");
         }
+        const roots = branches.get("") ?? [];
+        const savedTarget = "Save the edit target and finish its cell edit or open proposal before reviewing this change.";
+        if (reviewTarget(path, fileViews(), roots).blocked) throw new Error(savedTarget);
+        if (mutating && (matchingFileViews(path, fileViews(), roots).length || affectedTabs(path).length)) {
+            throw new Error("Wait for the file operation to finish before reviewing this proposal.");
+        }
         const item = documents.get(path) ?? await open(path, "markdown");
-        if (epoch !== viewEpoch || choosing || mutating ||
-            item?.base.revision !== proposal.base_revision || !canReview(item)) {
+        if (reviewTarget(path, fileViews(), roots).blocked) throw new Error(savedTarget);
+        if (epoch !== viewEpoch || choosing || mutating || item?.path !== path ||
+            item?.base.revision !== proposal.base_revision || !canReview(item) || item.review || item.reviewBusy) {
             throw new Error("Open the saved revision before reviewing this proposal.");
         }
-        if (item.review) throw new Error("Finish the current proposal before reviewing another.");
         display(item, false);
         item.review = proposal;
         updateReviewEditor(item);

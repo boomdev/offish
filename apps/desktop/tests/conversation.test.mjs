@@ -4,13 +4,24 @@ import { setupConversation } from "../conversation.mjs";
 
 function fixtureDOM(t, frames = []) {
     const nodes = new Map();
-    function element() {
+    function element(tag = "") {
         const handlers = new Map();
         return {
-            open: false, hidden: false, disabled: false, value: "", children: [],
+            tag, open: false, hidden: false, disabled: false, value: "", children: [],
             setAttribute() {},
             focus() { document.activeElement = this; },
             append(...children) { this.children.push(...children); },
+            querySelector(selector) {
+                const walk = nodes => {
+                    for (const node of nodes) {
+                        if (node.tag === selector) return node;
+                        const found = walk(node.children ?? []);
+                        if (found) return found;
+                    }
+                    return null;
+                };
+                return walk(this.children);
+            },
             querySelectorAll() { return []; },
             replaceChildren(...children) { this.children = children; },
             addEventListener(type, action) { handlers.set(type, action); },
@@ -26,7 +37,7 @@ function fixtureDOM(t, frames = []) {
     const originalFrame = globalThis.requestAnimationFrame;
     globalThis.requestAnimationFrame = callback => frames.push(callback);
     globalThis.document = {
-        createElement: element,
+        createElement: tag => element(tag),
         getElementById(id) {
             if (!nodes.has(id)) nodes.set(id, element());
             return nodes.get(id);
@@ -43,7 +54,7 @@ const setting = {
     labelForPath: path => path,
     getFolder: () => "root-0",
     onEditApproved() {},
-    getSelection: () => ({path: "root-0/brief.md", base: "revision", from: 0, to: 5}),
+    getEditTarget() { return null; },
     reviewProposal() { assert.fail("A cancelled turn cannot launch review."); },
 };
 
@@ -270,6 +281,10 @@ test("an Edit result opens inline review automatically and a whole document need
     const invoke = t.mock.fn(async (command, args) => {
         switch (command) {
             case "conversation_history": return [];
+            case "list_directory":
+                return args?.path
+                    ? [{name: "brief.md", kind: "markdown", label: "brief.md"}]
+                    : [{name: "root-0", kind: "root", label: "Pilot"}];
             case "prepare_agent_turn":
                 assert.deepEqual(args.request.selection, captured);
                 assert.equal(args.request.mode, "edit");
@@ -281,10 +296,24 @@ test("an Edit result opens inline review automatically and a whole document need
         }
     });
     await setupConversation({
-        ...setting, invoke, onEditApproved, getSelection: () => captured,
+        ...setting, invoke, onEditApproved,
+        getEditTarget(path) {
+            assert.equal(path, captured.path);
+            return captured;
+        },
         reviewProposal(value) { entered.resolve(value); },
     })(true);
     $("conversation-mode").value = "edit";
+    $("conversation-mode").onchange();
+    $("conversation-target-open").onclick();
+    for (let step = 0; step < 8; step += 1) await Promise.resolve();
+    $("mention-entries").querySelector("button").onclick();
+    for (let step = 0; step < 8; step += 1) await Promise.resolve();
+    const choose = $("mention-entries").querySelector("button");
+    assert.equal(choose.textContent, "Set brief.md as edit target");
+    choose.onclick();
+    assert.equal($("conversation-target").hidden, false);
+    assert.match($("conversation-target-name").textContent, /brief\.md/);
     $("conversation-prompt").value = entry.prompt;
     await $("conversation-form").onsubmit({preventDefault() {}});
     assert.ok($("context-items").children.some(node => node.textContent === "Document body in root-0/brief.md"));
@@ -295,4 +324,103 @@ test("an Edit result opens inline review automatically and a whole document need
     assert.deepEqual(await entered.promise, staged);
     await Promise.resolve();
     assert.equal($("conversation-review").hidden, true);
+    assert.equal($("conversation-target").hidden, true);
+});
+
+test("Ask and file creation ignore the open document, draft, and highlight", async t => {
+    const $ = fixtureDOM(t);
+    const flush = async () => {
+        for (let step = 0; step < 8; step += 1) await Promise.resolve();
+    };
+    const decline = async () => {
+        $("context-deny").onclick();
+        await flush();
+    };
+    let targetState = () => { throw new Error("Ask must not read the editor"); };
+    const invoke = t.mock.fn(async (command, args) => {
+        switch (command) {
+            case "conversation_history": return [];
+            case "cancel_agent_turn": return null;
+            case "list_directory":
+                return args.path ? [
+                    {name: "brief.md", kind: "markdown"},
+                    {name: "closed.md", kind: "markdown"},
+                ] : [{name: "root-0", kind: "root", label: "Pilot"}];
+            case "prepare_agent_turn":
+                return {id: "turn", mode: args.request.mode, prompt: args.request.prompt,
+                    selection: args.request.selection, creation_folder: args.request.folder
+                        ? {label: "Pilot"} : null, files: args.request.mentions};
+            default: assert.fail(command);
+        }
+    });
+    await setupConversation({
+        ...setting, invoke,
+        getEditTarget(path) { return targetState(path); },
+    })(true);
+
+    $("conversation-prompt").value = "What is the schedule?";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    const ask = invoke.mock.calls.find(call => call.arguments[0] === "prepare_agent_turn").arguments[1];
+    assert.equal(ask.request.mode, "ask");
+    assert.equal(ask.request.selection, null);
+    assert.deepEqual(ask.request.mentions, []);
+    assert.equal(ask.request.folder, null);
+    await decline();
+
+    $("conversation-mention").onclick();
+    await flush();
+    $("mention-entries").querySelector("button").onclick();
+    await flush();
+    const mentionFile = $("mention-entries").children.find(item =>
+        item.children[0].textContent === "brief.md").children[0];
+    mentionFile.onclick();
+    assert.equal($("conversation-target").hidden, true);
+    $("conversation-prompt").value = "What does the brief say?";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    const referenced = invoke.mock.calls.at(-1).arguments[1].request;
+    assert.equal(referenced.selection, null);
+    assert.deepEqual(referenced.mentions, [{path: "root-0/brief.md", directory: false}]);
+    await decline();
+
+    $("conversation-mode").value = "edit";
+    $("conversation-mode").onchange();
+    $("conversation-prompt").value = "Create a note.";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    const created = invoke.mock.calls.at(-1).arguments[1].request;
+    assert.equal(created.selection, null);
+    assert.equal(created.folder, "root-0");
+    assert.ok($("context-items").children.some(node =>
+        node.textContent === "Pilot" && node.tag === "pre"));
+    await decline();
+
+    targetState = () => undefined;
+    $("conversation-target-open").onclick();
+    await flush();
+    $("mention-entries").querySelector("button").onclick();
+    await flush();
+    $("mention-entries").children.find(item =>
+        item.children[0].textContent === "Set closed.md as edit target").children[0].onclick();
+    $("conversation-prompt").value = "Revise the closed file.";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    assert.match($("conversation-status").textContent, /Save the edit target/);
+    assert.equal(invoke.mock.calls.filter(call => call.arguments[0] === "prepare_agent_turn").length, 3);
+
+    targetState = path => {
+        assert.equal(path, "root-0/closed.md");
+        return {path};
+    };
+    $("conversation-prompt").value = "Revise the closed file.";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    const editing = invoke.mock.calls.at(-1).arguments[1].request;
+    assert.deepEqual(editing.selection, {path: "root-0/closed.md"});
+    assert.equal(editing.folder, null);
+    assert.equal("from" in editing.selection, false);
+    assert.deepEqual(editing.mentions, [{path: "root-0/brief.md", directory: false}]);
+    await decline();
+    assert.equal($("conversation-target").hidden, false);
+    $("conversation-target-clear").onclick();
+    assert.equal($("conversation-target").hidden, true);
+    $("conversation-mode").value = "ask";
+    $("conversation-mode").onchange();
+    assert.equal($("conversation-target-open").hidden, true);
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {Text} from "@codemirror/state";
-import {displayPath, gitRowLabel, remapOpenDocuments, searchSelection, treeCommand, workspaceFilePath} from "../explorer.mjs";
+import {displayPath, editTargetSelection, gitRowLabel, matchingFileViews, remapOpenDocuments, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "../explorer.mjs";
 
 test("search jumps use UTF-16 editor offsets and validate the actual open text", () => {
     const hit = {line: 2, column: 3, matched: "NÉEDLE"};
@@ -32,6 +32,35 @@ test("overlapping roots resolve both tab paths to the same file", () => {
     assert.equal(workspaceFilePath("root-0/documents/notes.md", roots), "/documents/notes.md");
     assert.equal(workspaceFilePath("root-1/notes.md", roots), "/documents/notes.md");
     assert.equal(workspaceFilePath("root-1", roots), "/documents");
+});
+
+test("a clean exact tab does not mask a dirty alias, and review stays on the approved route", () => {
+    const roots = [
+        {name: "root-0", hint: "/workspace"},
+        {name: "root-1", hint: "/workspace/nested"},
+    ];
+    const approved = "root-0/nested/brief.md";
+    const alias = "root-1/brief.md";
+    assert.equal(workspaceFilePath(approved, roots), workspaceFilePath(alias, roots));
+    assert.notEqual(approved.slice(approved.indexOf("/") + 1), alias.slice(alias.indexOf("/") + 1));
+    const views = [
+        {path: approved, base: "saved", blocked: false},
+        {path: alias, base: "saved", blocked: true},
+        {path: "root-0/other.md", base: "saved", blocked: true},
+    ];
+    assert.deepEqual(matchingFileViews(approved, views, roots).map(view => view.path), [approved, alias]);
+    assert.equal(editTargetSelection(approved, views, roots), undefined);
+    assert.deepEqual(reviewTarget(approved, views, roots), {blocked: true, route: approved});
+
+    const clean = views.map(view => view.path === alias ? {...view, blocked: false} : view);
+    assert.deepEqual(editTargetSelection(approved, clean, roots), {path: approved, base: "saved"});
+    assert.deepEqual(reviewTarget(alias, clean, roots), {blocked: false, route: alias});
+    assert.deepEqual(editTargetSelection(alias, [{path: approved, base: "saved", blocked: false}], roots),
+        {path: alias, base: "saved"});
+
+    const duringTurn = clean.map(view => view.path === alias ? {...view, blocked: true} : view);
+    assert.equal(reviewTarget(approved, duringTurn, roots).blocked, true);
+    assert.equal(reviewTarget(approved, duringTurn, roots).route, approved);
 });
 
 test("workspace roots can expand and collapse but cannot be renamed or deleted", () => {

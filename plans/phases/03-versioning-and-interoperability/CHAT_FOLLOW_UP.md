@@ -15,7 +15,7 @@ after the context and composer contracts settle.
 | Work package | Timing | Acceptance |
 | --- | --- | --- |
 | P3-12 · File footer and chat status | Next, as one small desktop change | P3-T10 |
-| P3-13 · Workspace Ask and explicit context | Before the attachment UI and AI-assisted PDF correction | P3-T11 |
+| P3-13 · Workspace Ask and Edit | Explicit context first, then agent-directed research. Settle the context contract before inline attachments. | P3-T11a/b |
 | P3-14 · Inline file and selection attachments | After P3-13 defines the context contract | P3-T12 |
 | P3-15 · Stream Codex answers | Independent of the composer UI. Land before chat tabs and P3-07. | P3-T13 |
 | P3-16 · Chat tabs, history and follow-up context | After P3-13–P3-15. Plan persistence and provider continuation together. | P3-T14 |
@@ -46,24 +46,71 @@ streaming and exceptional outcomes. The editor bundle, native build and
 diff check passed. The native run used a disposable adaptation of the
 Phase 2 runner with the current explorer label and center-footer assertions.
 
-## P3-13 · Workspace Ask and explicit context
+## P3-13 · Workspace Ask and Edit
 
-Enable Ask from an open workspace with no file open. The active file, open
-tabs and current selection confer no automatic context. Tag a file to ask
-about it explicitly. For broader workspace questions, let Offish find relevant
-files through bounded, host-mediated search. Propose only relevant excerpts
-and show the exact material and destination before approval. An open file may
-be proposed when relevant, under the same rules as any other result. Keep
-existing ignore, private-path, path-confinement and cancellation controls.
-Resolve whether to start with local search from the question or use mediated
-search requests that require approval before material is sent. Keep explicit
-Edit targeting and proposal review. A selection narrows what is sent only
-when the user attaches it.
+[ADR-0019](../../decisions/ADR-0019-workspace-agent-research.md) records the
+context and research decision. Both modes start from an open workspace
+without needing an open file. Open tabs and highlighted text confer no
+automatic context. Explicit attachments retain exact-text approval.
+Use two slices so UI intent and disclosure can be verified before enabling
+remote tool calls.
 
-**P3-T11.** Ask with no document open, with unrelated tabs open, with an
-explicitly tagged tab and with an unattached editor selection. The approval
-preview and actual outbound snapshot must agree. Check out-of-scope
-canaries, denial and cancellation, and existing Edit and creation flows.
+### P3-13a · Explicit context and no-file entry
+
+Ask with just the question or use the existing picker to attach references.
+Edit can request one new Markdown file in an existing folder or explicitly
+target one saved Markdown file for an existing-file edit. Selecting text
+alone sends none of the selection. The inline attachment UI follows in
+P3-14. Keep the existing proposal, checkpoint and creation safeguards.
+
+**P3-T11a.** Ask with no file, open tabs, a highlighted passage, an unsaved
+draft and an explicit file reference. Verify approval and the actual
+outbound snapshot. Exercise no-file creation and a single explicit
+existing-file edit. Verify that cancelling or rejecting either writes
+nothing and that opening, sending and cleanup work by keyboard.
+
+Passed on 30 November 2026 on Omarchy with the offline provider. Approval
+and adapter tests confirmed explicit references and mutually exclusive
+existing-file and creation scopes. Native fixtures verified no-file
+creation, editing a closed file, and acceptance on the approved route
+with overlapping roots. An unsaved alias draft created after the proposal
+opened blocked acceptance and left disk bytes unchanged. Codex added that
+final write-time guard after three Cursor attempts. The 58 Node tests,
+93 headless Rust tests, editor bundle and native build passed. Four
+existing Rust tests were ignored. Provider tool access remains P3-13b.
+
+### P3-13b · Agent-directed workspace research
+
+Offer an explicit per-turn folder or workspace read grant. Codex chooses
+what to search and which excerpts to read, including follow-up searches
+based on earlier findings. Offish executes typed, bounded tools and
+reports the source paths. An open file may be found under the same rules as
+any other file. Ask synthesizes a sourced answer. Edit may use the same
+research to propose one new file or one change against a captured saved
+revision without requiring the user to open that file first. The review
+shows the affected path and exact proposed change before any write.
+
+Validate the pinned App Server dynamic-tool flow and relay with synthetic
+data before enabling it. Keep the sandbox and timeout guarantees. If the
+current one-request transport cannot handle continuation, record and
+verify the needed transport decision before implementation. This scope
+approval describes which content may be selected during the turn.
+Explicit attachments still show exact excerpts in advance.
+
+**P3-T11b.** A synthetic question requires a second search based on a lead
+from the first file. Verify that a sourced answer combines facts across
+files. Exercise folder and root scopes, ignored and private canaries,
+symlink and path confinement, limits, denial, cancellation, stale results,
+and scoped no-file Edit review. Confirm the provider can only see the
+approved attachments and permitted tool responses and cannot write.
+
+### Multi-file Edit
+
+Schedule multi-file Edit under Phase 6 and CHG-02, using this research and
+targeting foundation. The user can start a changeset with no file open,
+review each creation or edit, and accept a coherent group. Define and test
+dependent changes, partial acceptance, concurrent edits, cancellation,
+undo and interrupted publication before enabling writes across files.
 
 ## P3-14 · Inline file and selection attachments
 
@@ -140,10 +187,10 @@ old file and selection grants cannot silently authorize a new disclosure.
 ## Decision updates
 
 [ADR-0005](../../decisions/ADR-0005-mediated-agent-integration.md) remains
-the containment and approval baseline. Before implementation, record
-superseding decisions for the affected context rules in
-[ADR-0009](../../decisions/ADR-0009-conversation-modes-and-settings.md) and
-the retention and session model in
+the containment and approval baseline. [ADR-0019](../../decisions/ADR-0019-workspace-agent-research.md) records
+the P3-13 context change. Before P3-16, record the retention and session
+model that supersedes
 [ADR-0007](../../decisions/ADR-0007-pilot-conversation-retention.md).
-Revisit [ADR-0011](../../decisions/ADR-0011-linux-codex-network.md) only if
-the chosen continuation changes the one-request transport.
+Revisit [ADR-0011](../../decisions/ADR-0011-linux-codex-network.md) if the
+P3-13b tool flow or P3-16 continuation needs to change the one-request
+transport.

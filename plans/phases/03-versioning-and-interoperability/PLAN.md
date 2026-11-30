@@ -142,7 +142,7 @@ Offish data stays outside the synced tree.
 | P3-10 · Synced-folder check | SYNC-01, WS-02 | Phase 2 save path | Workspace | One OS-synced folder survives an offline edit and a conflicting remote change without losing the unsaved draft. The sync, history, and backup note is published in this plan. |
 | P3-11 · Omarchy acceptance | NFR-01, NFR-05, NFR-06 | P3-01–P3-10, P3-12–P3-16 | Maintainer | The maintainer runs P3-T01–T14 on Omarchy and records the results. |
 | [P3-12 · File footer and chat status](CHAT_FOLLOW_UP.md#p3-12--file-footer-and-chat-status) | AI-01, NFR-05 | Phase 2 editor | Desktop | File controls follow the editor. Chat shows actionable status. |
-| [P3-13 · Workspace Ask and explicit context](CHAT_FOLLOW_UP.md#p3-13--workspace-ask-and-explicit-context) | AI-01, AI-02, NFR-04 | Phase 2 approval and search | Desktop and agent | Ask without a file open and approve only the chosen context. |
+| [P3-13 · Workspace Ask and Edit](CHAT_FOLLOW_UP.md#p3-13--workspace-ask-and-edit) | AI-01, AI-02, NFR-04 | Phase 2 approval and search | Desktop and agent | Start Ask or Edit without a file open, attach context explicitly, and let the agent research within an approved scope. |
 | [P3-14 · Inline file and selection attachments](CHAT_FOLLOW_UP.md#p3-14--inline-file-and-selection-attachments) | AI-01, NFR-05 | P3-13 | Desktop | Insert, edit, navigate and remove inline attachments by keyboard and pointer. |
 | [P3-15 · Stream Codex answers](CHAT_FOLLOW_UP.md#p3-15--stream-codex-answers) | AI-01, CHG-01, NFR-04 | Phase 2 Codex adapter | Desktop and agent | Stream visible answer text and validate edit candidates before review. |
 | [P3-16 · Chat tabs, history and follow-up context](CHAT_FOLLOW_UP.md#p3-16--chat-tabs-history-and-follow-up-context) | AI-01, WS-03, NFR-04 | P3-13–P3-15 | Desktop and agent | Each chat has its own resumable context, transcript and deletion action. |
@@ -220,7 +220,8 @@ claim that a power cut was tested.
 | P3-10 | Planned | One OS-synced folder and the sync, history, and backup note. |
 | P3-11 | Planned | Maintainer pass of P3-T01–T14 on Omarchy. |
 | P3-12 | Complete on Omarchy | P3-T10 passed. The center footer works with long paths and keyboard checkpoint controls. Completed chats omit routine status and reference counts. |
-| P3-13–P3-16 | Planned | [AI Chat tasks and verification order](CHAT_FOLLOW_UP.md). |
+| P3-13 | In progress | P3-13a passed P3-T11a on Omarchy. P3-13b agent-directed research follows its pinned-runtime and containment check. |
+| P3-14–P3-16 | Planned | [AI Chat tasks and verification order](CHAT_FOLLOW_UP.md). |
 
 ### P3-02a · Bind the local commit preview
 

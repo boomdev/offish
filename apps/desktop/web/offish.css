@@ -230,7 +230,9 @@ h2 { font-size: .9rem; }
 #conversation-history small, #conversation-status { color: var(--muted); }
 #conversation-status, #conversation-mentions { max-height: 13vh; margin-block: 0 .35rem; overflow: auto; font-size: .85rem; }
 #conversation-status:empty { display: none; }
-#conversation-mentions li { display: flex; justify-content: space-between; align-items: baseline; gap: .4rem; margin-block: .25rem; }
+#conversation-mentions li, #conversation-target { display: flex; justify-content: space-between; align-items: baseline; gap: .4rem; margin-block: .25rem; }
+#conversation-target { font-size: .85rem; font-weight: 650; }
+#conversation-target[hidden], #conversation-target-open[hidden] { display: none; }
 #conversation-review, #creation-undo { margin-block: 0 .5rem; }
 #creation-undo:not([hidden]) { display: flex; width: fit-content; max-width: 100%; }
 #undo-created-file { border-start-end-radius: 0; border-end-end-radius: 0; }
