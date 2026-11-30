@@ -14,6 +14,6 @@ The [master plan](MASTER_PLAN.md) defines the product, requirements, architectur
 | [Phase 5](phases/05-presentations/) | AI-native presentations |
 | [Phase 6](phases/06-unified-workspace/) | Unified office workspace |
 | [Phase 7](phases/07-ecosystem/) | Ecosystem and maturity |
-| [Development workflow](phases/development-workflow/PLAN.md) | Internal AI development workflow rollout across delivery phases |
+| [Development workflow](phases/development-workflow/PLAN.md) | Codex and Cursor roles, model trials, stall supervision and verification |
 
 Create each subsequent phase plan as its prerequisites become clear. Use master requirement IDs in phase tasks, ADRs, and acceptance evidence. Preserve IDs if requirements change and record the reason for material scope changes.

@@ -1,6 +1,6 @@
 # ADR-0016 — Use Codex for development reasoning and Cursor for implementation
 
-Status: Accepted for repository development.\
+Status: Superseded by [ADR-0017](ADR-0017-adaptive-executor-workflow.md).\
 Date: 2026-11-29\
 Requirements: [DEV-01 through DEV-04](../phases/development-workflow/PLAN.md)
 
