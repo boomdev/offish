@@ -37,6 +37,7 @@ pub struct GitFileDetails {
     commits: Vec<Commit>,
     head: Option<String>,
     saved_revision: Option<String>,
+    branch_ref: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +55,7 @@ impl GitFileDetails {
             commits: Vec::new(),
             head: None,
             saved_revision: None,
+            branch_ref: None,
         }
     }
 }
@@ -119,16 +121,11 @@ fn details(
         }
         Err(error) => return Err(error),
     };
-    let (status, head) = git(
-        dir,
-        ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-        256,
-        deadline,
-    )?;
-    if !status.success() {
-        return Ok(GitFileDetails::unavailable(State::NoHead));
-    }
-    let head = object_id(head.trim_ascii_end())?;
+    let (head, branch_ref) = match coherent_head(dir, deadline)? {
+        HeadView::Missing => return Ok(GitFileDetails::unavailable(State::NoHead)),
+        HeadView::Unstable => return Ok(GitFileDetails::unavailable(State::Unsupported)),
+        HeadView::Captured { id, branch_ref } => (id, branch_ref),
+    };
     let mut relative = prefix.strip_suffix(b"\n").unwrap_or(&prefix).to_vec();
     relative.extend_from_slice(name.as_encoded_bytes());
     let relative = OsString::from_vec(relative);
@@ -145,7 +142,7 @@ fn details(
             OsStr::new("--no-color"),
             OsStr::new("-z"),
             OsStr::new("--format=%H%x00%cI%x00%s"),
-            OsStr::new(head),
+            OsStr::new(&head),
             OsStr::new("--"),
             name,
         ],
@@ -174,12 +171,13 @@ fn details(
         }
         commits
     };
-    let preview = |state, diff, head, saved_revision| GitFileDetails {
+    let preview = |state, diff, head, saved_revision, branch_ref| GitFileDetails {
         state,
         diff,
         commits,
         head,
         saved_revision,
+        branch_ref,
     };
     let (status, entry) = git(
         dir,
@@ -187,7 +185,7 @@ fn details(
             OsStr::new("ls-tree"),
             OsStr::new("-z"),
             OsStr::new("--full-tree"),
-            OsStr::new(head),
+            OsStr::new(&head),
             OsStr::new("--"),
             relative.as_os_str(),
         ],
@@ -198,39 +196,137 @@ fn details(
         return Err(io::Error::other("Could not find this path at HEAD."));
     }
     if entry.is_empty() {
-        return Ok(preview(State::NotInHead, None, None, None));
+        return Ok(preview(State::NotInHead, None, None, None, None));
     }
     let Some((mode, id)) = tree_blob(&entry) else {
-        return Ok(preview(State::Unsupported, None, None, None));
+        return Ok(preview(State::Unsupported, None, None, None, None));
     };
     let (Some(saved), true) = (saved, matches!(mode, b"100644" | b"100755")) else {
-        return Ok(preview(State::Unsupported, None, None, None));
+        return Ok(preview(State::Unsupported, None, None, None, None));
     };
     let id = object_id(id)?;
     let base = match git(dir, ["cat-file", "blob", id], FILE_LIMIT, deadline) {
         Ok((status, bytes)) if status.success() => bytes,
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-            return Ok(preview(State::Unsupported, None, None, None));
+            return Ok(preview(State::Unsupported, None, None, None, None));
         }
         Ok(_) => return Err(io::Error::other("Could not read this file at HEAD.")),
         Err(error) => return Err(error),
     };
     if !markdown_text(&base) {
-        return Ok(preview(State::Unsupported, None, None, None));
+        return Ok(preview(State::Unsupported, None, None, None, None));
     }
     let patch = match saved_diff(&base, saved, deadline) {
         Ok(patch) => patch,
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-            return Ok(preview(State::Unsupported, None, None, None));
+            return Ok(preview(State::Unsupported, None, None, None, None));
         }
         Err(error) => return Err(error),
     };
     Ok(preview(
         State::Ready,
         Some(patch),
-        Some(head.to_owned()),
+        Some(head),
         saved_revision,
+        branch_ref,
     ))
+}
+
+enum HeadView {
+    Missing,
+    Unstable,
+    Captured {
+        id: String,
+        branch_ref: Option<String>,
+    },
+}
+
+fn coherent_head(dir: &Path, deadline: Instant) -> io::Result<HeadView> {
+    while Instant::now() < deadline {
+        let branch = read_branch(dir, deadline)?;
+        if branch.is_none() {
+            let Some(id) = rev_commit(dir, "HEAD^{commit}", deadline)? else {
+                return Ok(HeadView::Missing);
+            };
+            if read_branch(dir, deadline)?.is_none() {
+                return Ok(HeadView::Captured {
+                    id,
+                    branch_ref: None,
+                });
+            }
+            continue;
+        }
+        let branch = branch.unwrap_or_default();
+        let Some(id) = rev_commit(dir, &format!("{branch}^{{commit}}"), deadline)? else {
+            if read_branch(dir, deadline)?.as_deref() == Some(branch.as_str())
+                && rev_commit(dir, "HEAD^{commit}", deadline)?.is_none()
+            {
+                return Ok(HeadView::Missing);
+            }
+            continue;
+        };
+        if sample_holds(
+            Some(branch.as_str()),
+            &id,
+            read_branch(dir, deadline)?,
+            rev_commit(dir, "HEAD^{commit}", deadline)?,
+        ) {
+            return Ok(HeadView::Captured {
+                id,
+                branch_ref: Some(branch),
+            });
+        }
+    }
+    Ok(HeadView::Unstable)
+}
+
+fn sample_holds(
+    branch: Option<&str>,
+    tip: &str,
+    branch_again: Option<String>,
+    head: Option<String>,
+) -> bool {
+    branch_again.as_deref() == branch && head.as_deref() == Some(tip)
+}
+
+fn read_branch(dir: &Path, deadline: Instant) -> io::Result<Option<String>> {
+    match git(dir, ["symbolic-ref", "-q", "HEAD"], 4096, deadline)? {
+        (status, output) if status.success() => Ok(branch_ref_name(&output)),
+        _ => Ok(None),
+    }
+}
+
+fn rev_commit(dir: &Path, spec: &str, deadline: Instant) -> io::Result<Option<String>> {
+    match git(
+        dir,
+        ["rev-parse", "--verify", "--quiet", spec],
+        256,
+        deadline,
+    )? {
+        (status, output) if status.success() => {
+            Ok(Some(object_id(output.trim_ascii_end())?.to_owned()))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn branch_ref_name(output: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(output)
+        .ok()?
+        .trim_end_matches(['\n', '\r']);
+    let name = text.strip_prefix("refs/heads/")?;
+    if name.is_empty()
+        || name.ends_with('/')
+        || name.contains([' ', '\n', '\\'])
+        || name.contains("//")
+        || name.contains("@{")
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == ".." || part.ends_with(".lock"))
+    {
+        return None;
+    }
+    Some(text.to_string())
 }
 
 fn invalid_history() -> io::Error {
@@ -365,4 +461,32 @@ fn timeout() -> io::Error {
         io::ErrorKind::TimedOut,
         "Git file details timed out. Try refreshing.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sample_holds;
+
+    #[test]
+    fn a_preview_sample_must_name_the_same_branch_and_commit() {
+        assert!(sample_holds(
+            Some("refs/heads/main"),
+            "abc",
+            Some("refs/heads/main".into()),
+            Some("abc".into())
+        ));
+        assert!(sample_holds(None, "abc", None, Some("abc".into())));
+        assert!(!sample_holds(
+            Some("refs/heads/main"),
+            "abc",
+            Some("refs/heads/other".into()),
+            Some("abc".into())
+        ));
+        assert!(!sample_holds(
+            Some("refs/heads/main"),
+            "abc",
+            Some("refs/heads/main".into()),
+            Some("def".into())
+        ));
+    }
 }

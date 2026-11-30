@@ -1,5 +1,7 @@
 mod file_details;
+mod local_commit;
 pub use file_details::GitFileDetails;
+pub use local_commit::LocalCommit;
 
 use std::{
     collections::BTreeMap,
@@ -279,6 +281,7 @@ mod tests {
     use super::*;
     use std::{
         fs,
+        os::unix::fs::PermissionsExt,
         process::Command,
         sync::atomic::{AtomicU64, Ordering},
     };
@@ -466,6 +469,7 @@ mod tests {
         assert_eq!(clean["state"], "ready");
         assert_eq!(clean["diff"], "");
         assert_eq!(clean["head"].as_str(), Some(head.trim()));
+        assert_eq!(clean["branch_ref"], "refs/heads/main");
         assert_eq!(
             clean["saved_revision"].as_str(),
             Some(saved.revision.as_str())
@@ -556,6 +560,7 @@ mod tests {
         let absent = |details: &serde_json::Value| {
             assert!(details["head"].is_null());
             assert!(details["saved_revision"].is_null());
+            assert!(details["branch_ref"].is_null());
         };
         let loose = state("loose.md");
         assert_eq!(loose["state"], "no_repository");
@@ -611,5 +616,662 @@ mod tests {
         assert_eq!(commits.len(), 10);
         assert_eq!(commits[0]["subject"], "Revision 10");
         assert_eq!(commits[9]["subject"], "Revision 1");
+    }
+
+    fn configure_identity(repo: &Path) {
+        run(repo, &["config", "user.name", "Offish Test"]);
+        run(repo, &["config", "user.email", "offish@example.com"]);
+    }
+
+    fn head_text(repo: &Path) -> String {
+        fs::read_to_string(repo.join(".git/refs/heads/main"))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    fn git_bytes(repo: &Path, args: &[&str]) -> Vec<u8> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn prepared_commit_repo() -> (Dir, crate::workspace::Workspace) {
+        let dir = Dir::new();
+        run(&dir.0, &["init", "-q", "-b", "main"]);
+        configure_identity(&dir.0);
+        fs::write(dir.0.join("note.md"), "saved-at-head\n").unwrap();
+        fs::write(dir.0.join("other.md"), "other-head\n").unwrap();
+        run(&dir.0, &["add", "note.md", "other.md"]);
+        run(&dir.0, &["commit", "-qm", "Initial note"]);
+        let workspace = crate::workspace::Workspace::open(&dir.0).unwrap();
+        (dir, workspace)
+    }
+
+    #[test]
+    fn ready_preview_records_only_an_attached_branch_ref() {
+        let (dir, workspace) = prepared_commit_repo();
+        let ready = serde_json::to_value(workspace.git_file_details("note.md").unwrap()).unwrap();
+        assert_eq!(ready["state"], "ready");
+        assert_eq!(ready["branch_ref"], "refs/heads/main");
+        assert_eq!(ready["head"].as_str(), Some(head_text(&dir.0).as_str()));
+        run(&dir.0, &["checkout", "-q", "--detach"]);
+        let detached =
+            serde_json::to_value(workspace.git_file_details("note.md").unwrap()).unwrap();
+        assert_eq!(detached["state"], "ready");
+        assert!(detached["branch_ref"].is_null());
+        assert_eq!(detached["head"].as_str(), Some(head_text(&dir.0).as_str()));
+    }
+
+    #[test]
+    fn confirmed_commit_publishes_only_the_selected_saved_bytes() {
+        let (dir, workspace) = prepared_commit_repo();
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        fs::write(dir.0.join("other.md"), "staged other\n").unwrap();
+        run(&dir.0, &["add", "other.md"]);
+        let head = head_text(&dir.0);
+        let revision = workspace.read("note.md").unwrap().revision;
+        let note = fs::read(dir.0.join("note.md")).unwrap();
+        let other = fs::read(dir.0.join("other.md")).unwrap();
+        let staged_other = git_bytes(&dir.0, &["rev-parse", ":other.md"]);
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        let LocalCommit::Committed { id, warning: None } = outcome else {
+            panic!("expected a clean commit, got {outcome:?}");
+        };
+        assert_eq!(head_text(&dir.0), id);
+        assert_eq!(
+            String::from_utf8(git_bytes(
+                &dir.0,
+                &[
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    &head,
+                    &id
+                ],
+            ))
+            .unwrap(),
+            "note.md\n"
+        );
+        assert_eq!(
+            git_bytes(&dir.0, &["cat-file", "blob", &format!("{id}:note.md")]),
+            note
+        );
+        assert_eq!(
+            git_bytes(&dir.0, &["rev-parse", &format!("{id}:note.md")]),
+            git_bytes(&dir.0, &["rev-parse", ":note.md"])
+        );
+        assert_eq!(git_bytes(&dir.0, &["rev-parse", ":other.md"]), staged_other);
+        assert_eq!(
+            git_bytes(&dir.0, &["cat-file", "blob", &format!("{id}:other.md")]),
+            b"other-head\n"
+        );
+        assert_eq!(fs::read(dir.0.join("note.md")).unwrap(), note);
+        assert_eq!(fs::read(dir.0.join("other.md")).unwrap(), other);
+        assert_eq!(
+            String::from_utf8(git_bytes(&dir.0, &["log", "-1", "--format=%s"])).unwrap(),
+            "Record the reviewed note\n"
+        );
+    }
+
+    #[test]
+    fn confirmed_commit_rejects_stale_reviews_before_writing() {
+        let (dir, workspace) = prepared_commit_repo();
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        let head = head_text(&dir.0);
+        let revision = workspace.read("note.md").unwrap().revision;
+        let index = fs::read(dir.0.join(".git/index")).unwrap();
+
+        fs::write(dir.0.join("note.md"), "changed again\n").unwrap();
+        let stale = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &revision,
+                "Update note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            matches!(stale, LocalCommit::Rejected(message) if message.contains("saved file changed"))
+        );
+        assert_eq!(head_text(&dir.0), head);
+        assert_eq!(fs::read(dir.0.join(".git/index")).unwrap(), index);
+        let mut probe = Command::new("git")
+            .arg("-C")
+            .arg(&dir.0)
+            .args(["hash-object", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(probe.stdin.as_mut().unwrap(), b"changed again\n").unwrap();
+        drop(probe.stdin.take());
+        let probe = probe.wait_with_output().unwrap();
+        assert!(probe.status.success());
+        let missing = Command::new("git")
+            .arg("-C")
+            .arg(&dir.0)
+            .args([
+                "cat-file",
+                "-e",
+                String::from_utf8(probe.stdout).unwrap().trim(),
+            ])
+            .status()
+            .unwrap();
+        assert!(!missing.success());
+
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        fs::write(dir.0.join("aside.txt"), "aside\n").unwrap();
+        run(&dir.0, &["add", "aside.txt"]);
+        run(&dir.0, &["commit", "-qm", "Advance HEAD"]);
+        let advanced_head = head_text(&dir.0);
+        let advanced = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &workspace.read("note.md").unwrap().revision,
+                "Update note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            matches!(advanced, LocalCommit::Rejected(message) if message.contains("HEAD does not match"))
+        );
+        assert_eq!(head_text(&dir.0), advanced_head);
+
+        run(&dir.0, &["branch", "side"]);
+        let current = head_text(&dir.0);
+        let switched = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/side",
+                &current,
+                &workspace.read("note.md").unwrap().revision,
+                "Update note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            matches!(switched, LocalCommit::Rejected(message) if message.contains("branch does not match"))
+        );
+        assert_eq!(
+            String::from_utf8(git_bytes(&dir.0, &["symbolic-ref", "HEAD"]))
+                .unwrap()
+                .trim(),
+            "refs/heads/main"
+        );
+
+        fs::write(dir.0.join("note.md"), "only staged\n").unwrap();
+        run(&dir.0, &["add", "note.md"]);
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        let index = fs::read(dir.0.join(".git/index")).unwrap();
+        let staged = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head_text(&dir.0),
+                &workspace.read("note.md").unwrap().revision,
+                "Update note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(staged, LocalCommit::Rejected(message) if message.contains("staged")));
+        assert_eq!(fs::read(dir.0.join(".git/index")).unwrap(), index);
+        assert_eq!(git_bytes(&dir.0, &["show", ":note.md"]), b"only staged\n");
+
+        run(&dir.0, &["reset", "-q", "--", "note.md"]);
+        let index = fs::read(dir.0.join(".git/index")).unwrap();
+        fs::write(dir.0.join(".git/index.lock"), b"held\n").unwrap();
+        let locked = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head_text(&dir.0),
+                &workspace.read("note.md").unwrap().revision,
+                "Update note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(locked, LocalCommit::Rejected(message) if message.contains("locked")));
+        assert_eq!(fs::read(dir.0.join(".git/index.lock")).unwrap(), b"held\n");
+        assert_eq!(fs::read(dir.0.join(".git/index")).unwrap(), index);
+    }
+
+    #[test]
+    fn confirmed_commit_rejects_a_clean_filter_before_writing() {
+        let (dir, workspace) = prepared_commit_repo();
+        fs::write(dir.0.join(".gitattributes"), "*.md filter=sentinel\n").unwrap();
+        run(&dir.0, &["config", "filter.sentinel.clean", "cat"]);
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        let head = head_text(&dir.0);
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &workspace.read("note.md").unwrap().revision,
+                "Update note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, LocalCommit::Rejected(message) if message.contains("transformation"))
+        );
+        assert_eq!(head_text(&dir.0), head);
+    }
+
+    #[test]
+    fn confirmed_commit_keeps_a_stage_written_before_the_lock() {
+        let (dir, workspace) = prepared_commit_repo();
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        let staged = b"externally staged bytes\n";
+        let blob = Command::new("git")
+            .arg("-C")
+            .arg(&dir.0)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut blob = blob;
+        std::io::Write::write_all(blob.stdin.as_mut().unwrap(), staged).unwrap();
+        drop(blob.stdin.take());
+        let blob = blob.wait_with_output().unwrap();
+        assert!(blob.status.success());
+        let oid = String::from_utf8(blob.stdout).unwrap();
+        fs::write(
+            dir.0.join(".git/offish-pre-lock-stage"),
+            format!("100644,{},note.md\n", oid.trim()),
+        )
+        .unwrap();
+        let head = head_text(&dir.0);
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(outcome, LocalCommit::Rejected(message) if message.contains("staged")));
+        assert_eq!(head_text(&dir.0), head);
+        assert_eq!(git_bytes(&dir.0, &["show", ":note.md"]), staged);
+        assert_eq!(
+            git_bytes(&dir.0, &["show", "HEAD:note.md"]),
+            b"saved-at-head\n"
+        );
+        assert_eq!(
+            fs::read(dir.0.join("note.md")).unwrap(),
+            b"reviewed saved\n"
+        );
+    }
+
+    #[test]
+    fn confirmed_commit_rejects_a_split_index_before_writing() {
+        let (dir, workspace) = prepared_commit_repo();
+        run(&dir.0, &["update-index", "--split-index"]);
+        assert!(dir.0.join(".git").read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sharedindex")
+        }));
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        let head = head_text(&dir.0);
+        let index = fs::read(dir.0.join(".git/index")).unwrap();
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(outcome, LocalCommit::Rejected(message) if message.contains("index")));
+        assert_eq!(head_text(&dir.0), head);
+        assert_eq!(fs::read(dir.0.join(".git/index")).unwrap(), index);
+    }
+
+    #[test]
+    fn confirmed_commit_does_not_run_fsmonitor_or_hooks() {
+        let (dir, workspace) = prepared_commit_repo();
+        let marker = dir.0.join("helper-ran");
+        let helper = dir.0.join("fsmonitor");
+        fs::write(
+            &helper,
+            format!("#!/bin/sh\ntouch {}\nprintf 'token\\0'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        run(
+            &dir.0,
+            &["config", "core.fsmonitor", helper.to_str().unwrap()],
+        );
+        fs::create_dir_all(dir.0.join(".git/hooks")).unwrap();
+        fs::write(
+            dir.0.join(".git/hooks/reference-transaction"),
+            format!("#!/bin/sh\ntouch {}\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(
+            dir.0.join(".git/hooks/reference-transaction"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head_text(&dir.0),
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            LocalCommit::Committed { warning: None, .. }
+        ));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn confirmed_commit_rejects_ident_and_typed_autocrlf_without_running_them() {
+        let (dir, workspace) = prepared_commit_repo();
+        fs::write(dir.0.join(".gitattributes"), "*.md ident\n").unwrap();
+        fs::write(dir.0.join("note.md"), "reviewed $Id$\n").unwrap();
+        let head = head_text(&dir.0);
+        let ident = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            matches!(ident, LocalCommit::Rejected(message) if message.contains("transformation"))
+        );
+        assert_eq!(head_text(&dir.0), head);
+
+        fs::write(dir.0.join(".gitattributes"), "").unwrap();
+        run(&dir.0, &["config", "core.autocrlf", "yes"]);
+        fs::write(dir.0.join("note.md"), "reviewed\r\nsaved\n").unwrap();
+        let converted = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            matches!(converted, LocalCommit::Rejected(message) if message.contains("transformation"))
+        );
+        assert_eq!(head_text(&dir.0), head);
+    }
+
+    fn shared_index_names(repo: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(repo.join(".git"))
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                name.starts_with("sharedindex").then_some(name)
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn confirmed_commit_accepts_ordinary_v4_and_sha256_indexes() {
+        let (dir, workspace) = prepared_commit_repo();
+        run(&dir.0, &["update-index", "--index-version", "4"]);
+        let version = u32::from_be_bytes(
+            fs::read(dir.0.join(".git/index")).unwrap()[4..8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(version, 4);
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head_text(&dir.0),
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            LocalCommit::Committed { warning: None, .. }
+        ));
+        assert_eq!(
+            git_bytes(&dir.0, &["show", "HEAD:note.md"]),
+            b"reviewed saved\n"
+        );
+        assert!(shared_index_names(&dir.0).is_empty());
+
+        let sha = Dir::new();
+        run(
+            &sha.0,
+            &["init", "-q", "--object-format=sha256", "-b", "main"],
+        );
+        configure_identity(&sha.0);
+        fs::write(sha.0.join("note.md"), "saved-at-head\n").unwrap();
+        run(&sha.0, &["add", "note.md"]);
+        run(&sha.0, &["commit", "-qm", "Initial note"]);
+        fs::write(sha.0.join("note.md"), "reviewed saved\n").unwrap();
+        let workspace = crate::workspace::Workspace::open(&sha.0).unwrap();
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head_text(&sha.0),
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        let LocalCommit::Committed { id, warning: None } = outcome else {
+            panic!("expected a sha256 commit, got {outcome:?}");
+        };
+        assert_eq!(id.len(), 64);
+        assert_eq!(
+            git_bytes(&sha.0, &["show", "HEAD:note.md"]),
+            b"reviewed saved\n"
+        );
+        assert!(shared_index_names(&sha.0).is_empty());
+    }
+
+    #[test]
+    fn confirmed_commit_rejects_configured_split_and_sparse_modes() {
+        let (dir, workspace) = prepared_commit_repo();
+        run(&dir.0, &["config", "core.splitIndex", "true"]);
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        let head = head_text(&dir.0);
+        let index = fs::read(dir.0.join(".git/index")).unwrap();
+        let shared = shared_index_names(&dir.0);
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(outcome, LocalCommit::Rejected(message) if message.contains("index")));
+        assert_eq!(head_text(&dir.0), head);
+        assert_eq!(fs::read(dir.0.join(".git/index")).unwrap(), index);
+        assert_eq!(shared_index_names(&dir.0), shared);
+        assert!(!dir.0.join(".git/index.lock").exists());
+
+        run(&dir.0, &["config", "--unset", "core.splitIndex"]);
+        run(&dir.0, &["config", "core.sparseCheckout", "true"]);
+        assert!(!dir.0.join(".git/info/sparse-checkout").exists());
+        let index = fs::read(dir.0.join(".git/index")).unwrap();
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head_text(&dir.0),
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(outcome, LocalCommit::Rejected(message) if message.contains("index")));
+        assert_eq!(fs::read(dir.0.join(".git/index")).unwrap(), index);
+        assert!(shared_index_names(&dir.0).is_empty());
+        assert!(!dir.0.join(".git/info/sparse-checkout").exists());
+    }
+
+    #[test]
+    fn confirmed_commit_rejects_a_string_filter_named_false_without_running_it() {
+        let (dir, workspace) = prepared_commit_repo();
+        let marker = dir.0.join("filter-ran");
+        fs::write(dir.0.join(".gitattributes"), "note.md filter=false\n").unwrap();
+        run(
+            &dir.0,
+            &[
+                "config",
+                "filter.false.clean",
+                &format!("touch {}; cat", marker.display()),
+            ],
+        );
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        let head = head_text(&dir.0);
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, LocalCommit::Rejected(message) if message.contains("transformation"))
+        );
+        assert!(!marker.exists());
+        assert_eq!(head_text(&dir.0), head);
+    }
+
+    #[test]
+    fn confirmed_commit_accepts_an_empty_saved_markdown_file() {
+        let (dir, workspace) = prepared_commit_repo();
+        fs::write(dir.0.join(".git/offish-deadline-ms"), "1500\n").unwrap();
+        fs::write(dir.0.join("note.md"), "").unwrap();
+        let head = head_text(&dir.0);
+        let revision = workspace.read("note.md").unwrap().revision;
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &revision,
+                "Clear the note",
+                &[],
+            )
+            .unwrap();
+        let LocalCommit::Committed { id, warning: None } = outcome else {
+            panic!("expected an empty-file commit, got {outcome:?}");
+        };
+        assert_eq!(head_text(&dir.0), id);
+        assert!(git_bytes(&dir.0, &["cat-file", "blob", "HEAD:note.md"]).is_empty());
+        assert_eq!(
+            git_bytes(&dir.0, &["rev-parse", "HEAD:note.md"]),
+            git_bytes(&dir.0, &["rev-parse", ":note.md"])
+        );
+        assert!(!dir.0.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn confirmed_commit_stops_a_retained_pipe_at_the_deadline() {
+        let (dir, workspace) = prepared_commit_repo();
+        let real = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let real = real.trim();
+        fs::write(
+            dir.0.join(".git/offish-git-shim"),
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n  *hash-object*) sleep 5 &\nexit 0 ;;\nesac\nexec {real} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(
+            dir.0.join(".git/offish-git-shim"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(dir.0.join(".git/offish-deadline-ms"), "400\n").unwrap();
+        fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
+        let head = head_text(&dir.0);
+        let index = fs::read(dir.0.join(".git/index")).unwrap();
+        let started = std::time::Instant::now();
+        let outcome = workspace
+            .commit_saved_file(
+                "note.md",
+                "refs/heads/main",
+                &head,
+                &workspace.read("note.md").unwrap().revision,
+                "Record the reviewed note\n",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{outcome:?}"
+        );
+        assert!(
+            matches!(outcome, LocalCommit::Rejected(ref message) if message.contains("timed out")),
+            "{outcome:?}"
+        );
+        assert_eq!(head_text(&dir.0), head);
+        assert_eq!(fs::read(dir.0.join(".git/index")).unwrap(), index);
+        assert!(!dir.0.join(".git/index.lock").exists());
     }
 }

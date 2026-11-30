@@ -193,7 +193,7 @@ claim that a power cut was tested.
 | Task | Status | Evidence or next check |
 | --- | --- | --- |
 | P3-01 | Complete on Omarchy | System `git status --porcelain=v2 --no-optional-locks` reports branch, changed, added, and untracked files. A normal folder has no marks. Ignored paths are hidden. A missing `git` program is reported as unavailable. A symlinked directory does not inherit an outside repository. |
-| P3-02 | In progress | P3-02a passed review and Git fixture tests. The confirmed write remains a separate work package under P3-T02. |
+| P3-02 | In progress | P3-02a and P3-02b passed review. Desktop confirmation and native verification remain. |
 | P3-03 | Complete on Omarchy | P3-T09 passed with a real Git repository, native keyboard navigation, and unchanged file, index, HEAD, and editor draft. |
 | P3-04 | Planned | Record converter commands, versions, and the license boundary. |
 | P3-05 | Planned | DOCX import fixture and loss report. |
@@ -218,6 +218,25 @@ advancing HEAD, then committed only an unrelated path while the selected
 Markdown file stayed staged. The second preview reported the new HEAD and
 the same saved revision, patch, and file history. All nine Git tests,
 formatting, the locked desktop type check, and the diff check passed.
+
+### P3-02b · Publish one confirmed local commit
+
+Implement the backend transaction under [ADR-0018](../../decisions/ADR-0018-confirmed-local-git-commit.md).
+The P3-T02 backend gate verifies saved-byte fidelity, explicit branch and
+revision checks, a one-path commit tree, preserved unrelated staging,
+busy-index handling, and a read-only preview. The desktop confirmation
+will use the accepted backend in a separate package.
+
+Backend review passed on 30 November 2026. Disposable Git fixtures verified
+that the commit matches the reviewed bytes, preserves staging on other
+paths, and rejects stale reviews, a newly staged selected entry, unsupported
+index modes, and active content transformations. The checks also covered
+ordinary v4 and SHA-256 indexes, disabled hooks and fsmonitor, and a Git
+subprocess retaining a pipe past the deadline. After three Cursor attempts,
+Codex fixed a timeout on empty saved Markdown and added a regression test.
+All 25 Git tests passed. The full headless Rust suite passed 89 tests with
+four existing ignores. Formatting, the locked type check, and the diff check
+also passed. Desktop confirmation and native P3-T02 verification remain open.
 
 ### P3-01 · Nested file badge follow-up
 
