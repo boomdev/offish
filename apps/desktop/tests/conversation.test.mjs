@@ -98,6 +98,48 @@ test("history boxes prompts and scrolls after layout for a new turn and streamed
     assert.equal(list.scrollTop, 400);
 });
 
+test("history shows streaming and exceptions without a routine success line", async t => {
+    const frames = [];
+    const $ = fixtureDOM(t, frames);
+    const restored = [
+        {id: "done", provider: "offline", prompt: "Summarize", answer: "Ready", outcome: "complete", references: 2},
+        {id: "stopped", provider: "offline", prompt: "Stop", answer: "Partial", outcome: "interrupted", references: 1},
+        {id: "cancelled", provider: "offline", prompt: "Cancel", answer: "", outcome: "cancelled", references: 0},
+        {id: "failed", provider: "offline", prompt: "Fail", answer: "", outcome: "failed", references: 3},
+        {id: "stale", provider: "offline", prompt: "Stale", answer: "Old", outcome: "stale", references: 1},
+        {id: "blank", provider: "offline", prompt: "Blank", answer: "Text", references: 4},
+    ];
+    const running = {id: "live", provider: "offline", prompt: "Stream", answer: "", references: 2, outcome: "complete"};
+    const invoke = command => {
+        if (command === "conversation_history") return restored;
+        if (command === "prepare_agent_turn") return {id: running.id, prompt: running.prompt, files: []};
+        if (command === "approve_agent_turn") return running;
+        return new Promise(() => {});
+    };
+    await setupConversation({...setting, invoke})(true);
+    const rows = $("conversation-history").children;
+    assert.equal(rows[0].children.length, 2);
+    assert.equal(rows[0].children.some(child => child.tagName === "small" || child.textContent?.includes("reference")), false);
+    assert.equal(rows[0].children[1].textContent, "Ready");
+    assert.equal(rows[1].children.at(-1).textContent, "Interrupted");
+    assert.equal(rows[2].children.at(-1).textContent, "Cancelled");
+    assert.equal(rows[3].children.at(-1).textContent, "Failed");
+    assert.equal(rows[4].children.at(-1).textContent, "Proposal unavailable");
+    assert.equal(rows[5].children.length, 2);
+    for (const row of rows) {
+        assert.equal([...row.children].some(child => String(child.textContent).includes("reference")), false);
+        assert.equal([...row.children].some(child => child.textContent === "undefined"), false);
+    }
+
+    $("conversation-prompt").value = running.prompt;
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    await $("context-approve").onclick();
+    const live = $("conversation-history").children.at(-1);
+    assert.equal(live.children[0].textContent, "Stream");
+    assert.equal(live.children.at(-1).textContent, "Streaming");
+    assert.equal(live.children.at(-1).textContent.includes("reference"), false);
+});
+
 test("Enter prepares context for approval and declining starts no provider", async t => {
     const $ = fixtureDOM(t);
     const invoke = t.mock.fn(async (command, args) => {

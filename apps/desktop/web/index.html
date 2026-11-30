@@ -50,6 +50,27 @@
         </select>
       </div>
       <div id="editor">Select a file.</div>
+      <div id="document-path-bar" hidden>
+        <button id="checkpoint-open" type="button" popovertarget="review-history"
+          aria-haspopup="dialog" aria-label="Manage checkpoints" title="Manage checkpoints" disabled>
+          <span aria-hidden="true">◷</span>
+        </button>
+        <div class="document-path-actions">
+          <button id="copy-document-path" type="button"></button>
+          <span id="path-copy-status" role="status"></span>
+          <button id="copy-document-full-path" type="button" aria-label="Copy full path" title="Copy full path">
+            <span aria-hidden="true">⧉</span>
+          </button>
+        </div>
+      </div>
+      <div id="review-history" class="pane-popover" popover role="dialog" aria-labelledby="checkpoint-heading">
+        <label id="checkpoint-heading" for="review-checkpoints">Checkpoints</label>
+        <select id="review-checkpoints" autofocus></select>
+        <div class="entry-buttons">
+          <button id="review-restore" type="button">Restore checkpoint</button>
+          <button id="review-delete" type="button">Delete checkpoint</button>
+        </div>
+      </div>
     </main>
     <div id="details-divider" data-focus-zone="details-divider" class="pane-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Details pane" aria-controls="details-pane"></div>
     <aside id="details-pane" data-focus-zone="details" aria-label="Conversation and document details">
@@ -137,25 +158,6 @@
           </button>
         </div>
       </form>
-      <div id="document-path-bar" hidden>
-        <button id="checkpoint-open" type="button" popovertarget="review-history"
-          aria-haspopup="dialog" aria-label="Manage checkpoints" title="Manage checkpoints" disabled>
-          <span aria-hidden="true">◷</span>
-        </button>
-        <button id="copy-document-path" type="button"></button>
-        <span id="path-copy-status" role="status"></span>
-        <button id="copy-document-full-path" type="button" aria-label="Copy full path" title="Copy full path">
-          <span aria-hidden="true">⧉</span>
-        </button>
-      </div>
-      <div id="review-history" class="pane-popover" popover role="dialog" aria-labelledby="checkpoint-heading">
-        <label id="checkpoint-heading" for="review-checkpoints">Checkpoints</label>
-        <select id="review-checkpoints" autofocus></select>
-        <div class="entry-buttons">
-          <button id="review-restore" type="button">Restore checkpoint</button>
-          <button id="review-delete" type="button">Delete checkpoint</button>
-        </div>
-      </div>
     </aside>
   </div>
   <dialog id="mention-dialog" aria-labelledby="mention-heading">

@@ -219,7 +219,8 @@ claim that a power cut was tested.
 | P3-09 | Planned | Explicit push, pull, and clone. |
 | P3-10 | Planned | One OS-synced folder and the sync, history, and backup note. |
 | P3-11 | Planned | Maintainer pass of P3-T01–T14 on Omarchy. |
-| P3-12–P3-16 | Planned | [AI Chat tasks and verification order](CHAT_FOLLOW_UP.md). |
+| P3-12 | Complete on Omarchy | P3-T10 passed. The center footer works with long paths and keyboard checkpoint controls. Completed chats omit routine status and reference counts. |
+| P3-13–P3-16 | Planned | [AI Chat tasks and verification order](CHAT_FOLLOW_UP.md). |
 
 ### P3-02a · Bind the local commit preview
 

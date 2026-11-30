@@ -62,14 +62,24 @@ nav, aside { padding: 0 .7rem; overflow: auto; overflow-wrap: anywhere; }
   flex: none;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: .25rem;
-  border-top: 1px solid var(--line);
+  min-width: 0;
+  border-top: 0;
   font-size: .84rem;
 }
 #document-path-bar[hidden] { display: none; }
 #document-path-bar button { border: 0; border-radius: 0; background: transparent; padding: .45rem .3rem; }
 #document-path-bar button:hover:not(:disabled) { background: var(--hover); }
-#document-path-bar #checkpoint-open { flex: none; min-width: 1.8rem; border-inline-end: 1px solid var(--line); }
+#document-path-bar button:focus-visible { outline-offset: -2px; }
+#document-path-bar #checkpoint-open { flex: none; min-width: 1.8rem; }
+.document-path-actions {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: calc(100% - 2rem);
+  margin-inline-start: auto;
+}
 #copy-document-path { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; }
 #copy-document-full-path { flex: none; min-width: 1.7rem; }
 #path-copy-status { flex: none; color: var(--accent); }

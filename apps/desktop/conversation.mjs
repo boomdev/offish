@@ -96,6 +96,16 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
         }));
     }
 
+    function historyStatus(message) {
+        if (running?.id === message.id) return "Streaming";
+        return {
+            interrupted: "Interrupted",
+            cancelled: "Cancelled",
+            stale: "Proposal unavailable",
+            failed: "Failed",
+        }[message.outcome] ?? "";
+    }
+
     function renderHistory() {
         const list = $("conversation-history");
         list.hidden = history.length === 0;
@@ -107,16 +117,13 @@ export function setupConversation({invoke, getSelection, getFolder, labelForPath
             const reply = document.createElement("p");
             reply.textContent = message.answer ?? "";
             reply.hidden = !message.answer;
-            const summary = document.createElement("small");
-            const outcome = running?.id === message.id ? "Streaming" : {
-                interrupted: "Interrupted",
-                cancelled: "Cancelled",
-                complete: "Complete",
-                stale: "Proposal unavailable",
-                failed: "Failed",
-            }[message.outcome];
-            summary.textContent = `${outcome} · ${message.references} approved ${message.references === 1 ? "reference" : "references"}`;
-            entry.append(text, reply, summary);
+            const status = historyStatus(message);
+            entry.append(text, reply);
+            if (status) {
+                const summary = document.createElement("small");
+                summary.textContent = status;
+                entry.append(summary);
+            }
             return entry;
         }));
         if (history.length) {

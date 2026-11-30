@@ -132,7 +132,7 @@ function anchorPanePopover(popover, anchor) {
     new ResizeObserver(reposition).observe(anchor);
     window.addEventListener("resize", reposition);
 }
-anchorPanePopover(checkpointPopover, $("document-path-bar"));
+anchorPanePopover(checkpointPopover, $("checkpoint-open"));
 anchorPanePopover($("conversation-settings"), $("conversation-toolbar"));
 
 function renderTabs() {

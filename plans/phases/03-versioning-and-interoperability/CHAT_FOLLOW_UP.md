@@ -36,6 +36,16 @@ reference information available without adding a status line to every reply.
 visibility and keyboard access. Use checkpoints and copy the path. Exercise a
 normal Ask and each exceptional status.
 
+Passed on 30 November 2026 in an isolated Omarchy session. The footer was
+hidden before opening a file and after closing the last tab. Both path
+buttons copied their expected values. Narrowing the editor left the
+long-path controls within the pane. Keyboard checkpoint open, dismiss,
+restore and delete-confirmation checks passed with the offline provider.
+Successful Ask omitted routine status text. The 56 Node tests covered
+streaming and exceptional outcomes. The editor bundle, native build and
+diff check passed. The native run used a disposable adaptation of the
+Phase 2 runner with the current explorer label and center-footer assertions.
+
 ## P3-13 · Workspace Ask and explicit context
 
 Enable Ask from an open workspace with no file open. The active file, open
