@@ -13,7 +13,7 @@ enough to correct uncertain extraction through review, and export a separate
 DOCX or PDF without replacing the working file. An ordinary synced folder
 is checked before any dedicated sync connector exists.
 
-The phase is complete on Omarchy when P3-T01–T08 pass. macOS and Windows
+The phase is complete on Omarchy when P3-T01–T09 pass. macOS and Windows
 are not part of this phase.
 
 ## 2. Scope
@@ -131,7 +131,7 @@ Offish data stays outside the synced tree.
 | P3-08 · DOCX and PDF export | IO-02, NFR-03 | P3-04, P3-05 | Workspace | Export writes a separate file, asks before overwrite, leaves the Markdown unchanged, and reports style substitutions. |
 | P3-09 · Explicit Git network actions | GIT-01, NFR-04 | P3-02 | Workspace | Push, pull, and clone are separate confirmed actions. They are the only Git operations that open the network. Failure leaves the local commit in place. |
 | P3-10 · Synced-folder check | SYNC-01, WS-02 | Phase 2 save path | Workspace | One OS-synced folder survives an offline edit and a conflicting remote change without losing the unsaved draft. The sync, history, and backup note is published in this plan. |
-| P3-11 · Omarchy acceptance | NFR-01, NFR-05, NFR-06 | P3-01–P3-10 | Maintainer | The maintainer runs the Git, import, export, and sync checks on Omarchy and the results are recorded here. |
+| P3-11 · Omarchy acceptance | NFR-01, NFR-05, NFR-06 | P3-01–P3-10 | Maintainer | The maintainer runs P3-T01–T09 on Omarchy and the results are recorded here. |
 
 ## 7. Testing strategy
 
@@ -167,6 +167,7 @@ Phase 3 gate.
 | P3-T06 · Export | IO-02, NFR-03 | DOCX and PDF exports appear only at the chosen destination. The working Markdown bytes are unchanged. A second export to the same path asks before replacing it. The report lists substitutions. |
 | P3-T07 · Network Git | GIT-01, NFR-04 | Push, pull, and clone do not run unless the user confirms that action. A failed push keeps the local commit. No other Git command opens a network socket. |
 | P3-T08 · Synced folder | SYNC-01, WS-02 | An offline edit and a conflicting external copy leave the unsaved draft recoverable. The published note distinguishes sync, Offish history, and backup. |
+| P3-T09 · Read-only file Git view | GIT-01, NFR-04, NFR-05 | From a file's workspace action, inspect its saved Markdown diff against HEAD and up to ten recent commits for that path. Handle clean, new, and unavailable file states. Opening, refreshing, or dismissing the view leaves the working file, draft, index, and refs unchanged. The view works by keyboard on Omarchy. |
 
 ## 9. Risks and open questions
 
@@ -183,7 +184,7 @@ Phase 3 gate.
 Deliver the Git status and local commit flow, DOCX import, PDF extraction
 with an order flag, reviewed PDF correction, DOCX and PDF export, the
 synced-folder note, and the fixture loss reports. The maintainer accepts
-P3-T01–T08 on Omarchy before the phase is complete. Known limits at the
+P3-T01–T09 on Omarchy before the phase is complete. Known limits at the
 start of the phase are one-file review, no vendor sync connector, and no
 claim that a power cut was tested.
 
@@ -192,8 +193,8 @@ claim that a power cut was tested.
 | Task | Status | Evidence or next check |
 | --- | --- | --- |
 | P3-01 | Complete on Omarchy | System `git status --porcelain=v2 --no-optional-locks` reports branch, changed, added, and untracked files. A normal folder has no marks. Ignored paths are hidden. A missing `git` program is reported as unavailable. A symlinked directory does not inherit an outside repository. |
-| P3-02 | Planned | Confirmed local commit, with no commit on proposal acceptance. |
-| P3-03 | Planned | Read-only diff and recent history for one file. |
+| P3-02 | In progress | P3-02a identifies the exact saved revision and HEAD in the existing preview. The confirmed write remains a separate work package under P3-T02. |
+| P3-03 | Complete on Omarchy | P3-T09 passed with a real Git repository, native keyboard navigation, and unchanged file, index, HEAD, and editor draft. |
 | P3-04 | Planned | Record converter commands, versions, and the license boundary. |
 | P3-05 | Planned | DOCX import fixture and loss report. |
 | P3-06 | Planned | Text-layer, scanned, and two-column PDF fixtures. |
@@ -201,4 +202,37 @@ claim that a power cut was tested.
 | P3-08 | Planned | Separate DOCX and PDF export without changing the Markdown. |
 | P3-09 | Planned | Explicit push, pull, and clone. |
 | P3-10 | Planned | One OS-synced folder and the sync, history, and backup note. |
-| P3-11 | Planned | Maintainer pass of P3-T01–T08 on Omarchy. |
+| P3-11 | Planned | Maintainer pass of P3-T01–T09 on Omarchy. |
+
+### P3-02a · Bind the local commit preview
+
+The first P3-T02 work package extends the existing read-only file Git view
+with the captured HEAD and exact saved revision used to compute its patch.
+Reuse the current file snapshot and revision checks. A later commit action
+can compare these values before acting on the user's review. Test a saved
+edit with unchanged HEAD, a moved HEAD, and preservation of the index and
+saved bytes across preview reads.
+
+### P3-01 · Nested file badge follow-up
+
+P3-T01 must also pass when the explorer lists a directory below the Git
+root. Git's NUL-delimited porcelain v2 status names are repository-relative.
+Convert those names to paths relative to the listed directory before matching
+row marks or ignore rules. Retain folder rollups, and cover modified, staged
+new, untracked, clean, and ignored rows in a real nested repository fixture.
+
+Verified on 30 November 2026 with the rebuilt debug binary in an isolated
+Omarchy session. A disposable repository showed M, A, and ? on file rows
+two folders deep, retained M on the enclosing folders, showed no mark for
+the clean file, and hid the ignored file. The full headless Rust suite
+passed 73 tests with four existing ignores. Formatting, the locked native
+build, and diff checks passed. The maintainer launched Cursor directly for
+this correction, so its implementation usage was unavailable to the wrapper.
+
+### P3-03 · Read-only file Git view
+
+Use the selected workspace Markdown path and the existing workspace path boundary. Compare the saved bytes to the same path at a captured HEAD and show up to ten HEAD-reachable commits touching that path. This is history for the current path. New paths without a HEAD entry display their state and any matching history. Provide clean, no-repository, missing-Git, and unsupported-content states. Keep the query bounded and local. The preview disables repository diff drivers, text conversions, filters, and fetches. A keyboard-accessible dialog triggered from the existing file actions presents the plain-text diff and history.
+
+On 30 November 2026, the native acceptance check used a locked debug desktop build and a disposable repository in the nested Omarchy session. Keyboard navigation opened the view through Shift+F10 and through the file's action button. The patch showed the saved file against HEAD and excluded a separately staged version and unsaved draft. The commit subject appeared, Refresh reloaded the patch, and both Escape and Close returned focus to the trigger. File bytes, index bytes, HEAD, and the unsaved draft were preserved. Rust Git fixtures also covered literal paths, nested workspace roots, path confinement, configured Git filters, and the ten-commit cap.
+
+The editor build, 46 Node tests, 72 Rust tests with four existing ignores, formatting check, locked native build, and diff check passed. System Clippy completed with existing warnings. After three supervised backend stalls, Codex implemented the backend under the workflow fallback. A supervised desktop attempt stalled, and the maintainer then launched Cursor directly to implement the desktop view. Codex reviewed and accepted the resulting changes. The manual run has no wrapper usage record.

@@ -11,6 +11,7 @@ import { ancestorFolders, paneDestination, tabCycleIndex } from "./pane-focus.mj
 import { sourceEditBatch } from "./source-edits.mjs";
 
 import {displayPath, gitRowLabel, isMarkdown, pathInFolder, remapOpenDocuments, renamedPath, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
+import {createGitDetails, renderGitDetails, withGitDetailsAction} from "./git-details.mjs";
 
 const { invoke } = window.__TAURI__.core;
 const $ = id => document.getElementById(id);
@@ -856,9 +857,11 @@ function renderTree() {
             row.append(openRow);
             if (isFolder) row.append(folderCreateButton("file", child), folderCreateButton("folder", child));
             if (enabled && !isRoot) {
-                const more = button("⋯", () => menus.open(more, actionsForEntry.map(([kind, label]) => ({
+                const actions = withGitDetailsAction(actionsForEntry.map(([kind, label]) => ({
                     label, run: () => showEntryDialog({kind, path: child, parent: path}),
-                }))));
+                })), entry.kind);
+                if (actions.at(-1)?.git) actions.at(-1).run = () => showGitDetails(child, more);
+                const more = button("⋯", () => menus.open(more, actions));
                 more.className = "tree-more";
                 more.setAttribute("aria-label", `Actions for ${shownPath(child)}`);
                 more.setAttribute("aria-haspopup", "menu");
@@ -1175,6 +1178,52 @@ $("trash-empty-confirm").onclick = async () => {
     }
 };
 
+const gitDetails = createGitDetails({
+    query: path => invoke("git_file_details", {path}),
+    epoch: () => viewEpoch,
+    isOpen: () => $("git-dialog").open,
+});
+let gitReturnFocus = null;
+
+function paintGitDetails() {
+    const view = gitDetails.view();
+    renderGitDetails(document, {
+        path: $("git-path"),
+        compare: $("git-compare"),
+        unsaved: $("git-unsaved"),
+        status: $("git-status"),
+        diff: $("git-diff"),
+        history: $("git-history"),
+        commits: $("git-commits"),
+    }, {...view, path: shownPath(view.path)});
+}
+
+function trackGitDetails(pending) {
+    paintGitDetails();
+    pending.then(applied => { if (applied) paintGitDetails(); }).catch(report);
+}
+
+function showGitDetails(path, trigger) {
+    if (!workspace || choosing || mutating || document.querySelector("dialog[open]")) return;
+    gitReturnFocus = trigger ?? null;
+    menus.close();
+    $("git-dialog").showModal();
+    trackGitDetails(gitDetails.open(path));
+}
+
+$("git-refresh").onclick = () => {
+    if (!$("git-dialog").open || choosing || mutating) return;
+    trackGitDetails(gitDetails.refresh());
+};
+$("git-close").onclick = () => $("git-dialog").close();
+$("git-dialog").onclose = () => {
+    gitDetails.dismiss();
+    const back = gitReturnFocus;
+    gitReturnFocus = null;
+    if (back?.isConnected) back.focus();
+    else if (!setTreeFocus(treeFocusPath, true)) $("files-pane").focus();
+};
+
 function showSearch() {
     const dialog = $("search-dialog");
     if (!workspace || choosing || mutating || document.querySelector("dialog[open]")) return;
@@ -1308,6 +1357,7 @@ function setWorkspace(name) {
     workspace = name;
     creationReviewId = null;
     if ($("creation-review").open) $("creation-review").close();
+    if ($("git-dialog").open) $("git-dialog").close();
     $("creation-text").textContent = "";
     setCreationUndo(null);
     resetConversation(Boolean(workspace)).catch(report);

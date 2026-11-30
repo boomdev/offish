@@ -326,6 +326,11 @@ A mocked-bridge frontend check verified that the strip starts empty, gains
 a tab when the first document opens, and becomes empty again when the last
 tab closes. The empty-state CSS hides the strip and centers the editor prompt.
 
+On 30 November 2026, a native pointer regression check used 120 files in an
+isolated Omarchy session. With the overlay scrollbar visible after scrolling,
+the previous build intercepted a click on the three-dot action. A 1.5 rem
+inline-end gutter moved the action clear of the scrollbar. Clicks at the center
+and near the outside edge of the updated button both opened the row menu.
 
 ### P1-T07c keyboard follow-up
 

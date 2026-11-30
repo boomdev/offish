@@ -1,3 +1,6 @@
+mod file_details;
+pub use file_details::GitFileDetails;
+
 use std::{
     collections::BTreeMap,
     io,
@@ -64,10 +67,18 @@ impl GitInfo {
         if !output.status.success() {
             return Self::plain_info();
         }
-        if !toplevel_contains(program, dir) {
+        let Some(prefix) = toplevel_contains(program, dir) else {
             return Self::plain_info();
-        }
-        parse_status(&output.stdout)
+        };
+        let mut info = parse_status(&output.stdout);
+        info.paths = info
+            .paths
+            .into_iter()
+            .filter_map(|(path, state)| {
+                strip_directory_prefix(&path, &prefix).map(|path| (path, state))
+            })
+            .collect();
+        info
     }
 
     pub fn child_mark(&self, name: &str) -> Option<&'static str> {
@@ -150,22 +161,46 @@ fn git(program: &str, dir: &Path, args: &[&str]) -> io::Result<std::process::Out
         .output()
 }
 
-fn toplevel_contains(program: &str, dir: &Path) -> bool {
+fn toplevel_contains(program: &str, dir: &Path) -> Option<String> {
     let Ok(output) = git(program, dir, &["rev-parse", "--show-toplevel"]) else {
-        return false;
+        return None;
     };
     if !output.status.success() {
-        return false;
+        return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let top = Path::new(text.trim());
     let Ok(top) = std::fs::canonicalize(top) else {
-        return false;
+        return None;
     };
     let Ok(here) = std::fs::canonicalize(dir) else {
-        return false;
+        return None;
     };
-    here == top || here.starts_with(&top)
+    let relative = here.strip_prefix(&top).ok()?;
+    let mut prefix = String::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        let name = name.to_str()?;
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(name);
+    }
+    Some(prefix)
+}
+
+fn strip_directory_prefix(path: &str, prefix: &str) -> Option<String> {
+    if prefix.is_empty() {
+        return Some(path.to_string());
+    }
+    let rest = path.strip_prefix(prefix)?.strip_prefix('/')?;
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
 }
 
 fn parse_status(bytes: &[u8]) -> GitInfo {
@@ -338,6 +373,56 @@ mod tests {
     }
 
     #[test]
+    fn a_subdirectory_keeps_marks_for_its_own_children() {
+        let dir = Dir::new();
+        run(&dir.0, &["init", "-q", "-b", "main"]);
+        let parent = dir.0.join("nested");
+        let deeper = parent.join("deeper");
+        let sibling = parent.join("deeper-sibling");
+        fs::create_dir_all(&deeper).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(deeper.join("changed.md"), "one\n").unwrap();
+        fs::write(deeper.join("clean.md"), "clean\n").unwrap();
+        fs::write(parent.join("outside.md"), "out\n").unwrap();
+        run(
+            &dir.0,
+            &[
+                "add",
+                "nested/deeper/changed.md",
+                "nested/deeper/clean.md",
+                "nested/outside.md",
+            ],
+        );
+        run(&dir.0, &["commit", "-q", "-m", "init"]);
+        fs::write(deeper.join("changed.md"), "two\n").unwrap();
+        fs::write(parent.join("outside.md"), "changed\n").unwrap();
+        fs::write(deeper.join("added.md"), "new\n").unwrap();
+        run(&dir.0, &["add", "nested/deeper/added.md"]);
+        fs::write(deeper.join("loose.md"), "free\n").unwrap();
+        fs::write(deeper.join("ignored.md"), "hidden\n").unwrap();
+        fs::write(sibling.join("leak.md"), "leak\n").unwrap();
+        fs::write(dir.0.join(".gitignore"), "nested/deeper/ignored.md\n").unwrap();
+
+        let info = GitInfo::describe(&deeper);
+        assert_eq!(info.state, GitState::Repository);
+        assert_eq!(info.branch.as_deref(), Some("main"));
+        assert_eq!(info.child_mark("changed.md"), Some("changed"));
+        assert_eq!(info.child_mark("added.md"), Some("added"));
+        assert_eq!(info.child_mark("loose.md"), Some("untracked"));
+        assert_eq!(info.child_mark("clean.md"), None);
+        assert_eq!(info.child_mark("ignored.md"), None);
+        assert!(info.hides("ignored.md"));
+        assert_eq!(info.child_mark("leak.md"), None);
+        assert_eq!(info.child_mark("deeper-sibling"), None);
+        assert_eq!(info.child_mark("outside.md"), None);
+
+        let parent_info = GitInfo::describe(&parent);
+        assert_eq!(parent_info.child_mark("deeper"), Some("changed"));
+        assert_eq!(parent_info.child_mark("deeper-sibling"), Some("untracked"));
+        assert_eq!(parent_info.child_mark("outside.md"), Some("changed"));
+    }
+
+    #[test]
     fn a_symlinked_directory_does_not_borrow_an_outside_repository() {
         let outside = Dir::new();
         run(&outside.0, &["init", "-q", "-b", "outside"]);
@@ -356,5 +441,124 @@ mod tests {
         let info = GitInfo::describe_with(&dir.0, "offish-git-missing");
         assert_eq!(info.state, GitState::Unavailable);
         assert_eq!(info.branch, None);
+    }
+
+    #[test]
+    fn git_file_details_preserves_the_index_and_uses_the_saved_literal_path() {
+        let repo = Dir::new();
+        run(&repo.0, &["init", "-q", "-b", "main"]);
+        let nested = repo.0.join("notes");
+        fs::create_dir(&nested).unwrap();
+        let name = "[brief] ü.md";
+        let file = nested.join(name);
+        let path = format!("notes/{name}");
+        fs::write(&file, "# At HEAD\n").unwrap();
+        run(&repo.0, &["--literal-pathspecs", "add", "--", &path]);
+        run(&repo.0, &["commit", "-qm", "First brief"]);
+        fs::write(nested.join("b ü.md"), "unrelated\n").unwrap();
+        run(&repo.0, &["add", "--", "notes/b ü.md"]);
+        run(&repo.0, &["commit", "-qm", "Unrelated commit"]);
+        let workspace = crate::workspace::Workspace::open(&nested).unwrap();
+        let clean = serde_json::to_value(workspace.git_file_details(name).unwrap()).unwrap();
+        assert_eq!(clean["state"], "ready");
+        assert_eq!(clean["diff"], "");
+        assert_eq!(clean["commits"].as_array().unwrap().len(), 1);
+        assert_eq!(clean["commits"][0]["subject"], "First brief");
+        assert_eq!(clean["commits"][0]["id"].as_str().unwrap().len(), 40);
+        assert!(clean["commits"][0]["date"].as_str().unwrap().contains('T'));
+
+        fs::write(&file, "# Only staged\n").unwrap();
+        run(&repo.0, &["--literal-pathspecs", "add", "--", &path]);
+        fs::write(&file, "# Saved <em>text</em>\n").unwrap();
+        fs::write(
+            repo.0.join(".gitattributes"),
+            "*.md filter=sentinel diff=sentinel\n",
+        )
+        .unwrap();
+        run(
+            &repo.0,
+            &[
+                "config",
+                "filter.sentinel.clean",
+                "touch git-view-sentinel; cat",
+            ],
+        );
+        run(
+            &repo.0,
+            &["config", "diff.sentinel.command", "touch git-view-sentinel"],
+        );
+        run(&repo.0, &["config", "log.follow", "true"]);
+        let index = fs::read(repo.0.join(".git/index")).unwrap();
+        let head = fs::read(repo.0.join(".git/refs/heads/main")).unwrap();
+        let changed = serde_json::to_value(workspace.git_file_details(name).unwrap()).unwrap();
+        let diff = changed["diff"].as_str().unwrap();
+        assert!(diff.contains("-# At HEAD"));
+        assert!(diff.contains("+# Saved <em>text</em>"));
+        assert!(!diff.contains("Only staged"));
+        assert_eq!(changed["commits"], clean["commits"]);
+        assert_eq!(fs::read(&file).unwrap(), b"# Saved <em>text</em>\n");
+        assert_eq!(fs::read(repo.0.join(".git/index")).unwrap(), index);
+        assert_eq!(fs::read(repo.0.join(".git/refs/heads/main")).unwrap(), head);
+        assert!(!repo.0.join("git-view-sentinel").exists());
+        assert!(!nested.join("git-view-sentinel").exists());
+    }
+
+    #[test]
+    fn git_file_details_reports_states_and_rejects_outside_paths() {
+        let repo = Dir::new();
+        let outside = Dir::new();
+        let loose = repo.0.join("loose.md");
+        fs::write(&loose, "# Saved\n").unwrap();
+        fs::write(outside.0.join("secret.md"), "private\n").unwrap();
+        std::os::unix::fs::symlink(outside.0.join("secret.md"), repo.0.join("link.md")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, repo.0.join("outside")).unwrap();
+        let workspace = crate::workspace::Workspace::open(&repo.0).unwrap();
+        let state = |name| serde_json::to_value(workspace.git_file_details(name).unwrap()).unwrap();
+        assert_eq!(state("loose.md")["state"], "no_repository");
+        for path in [
+            "link.md",
+            "outside/secret.md",
+            "../secret.md",
+            ".git/config.md",
+        ] {
+            assert!(workspace.git_file_details(path).is_err(), "{path}");
+        }
+        run(&repo.0, &["init", "-q", "-b", "main"]);
+        assert_eq!(state("loose.md")["state"], "no_head");
+        fs::write(repo.0.join("existing.md"), "old\n").unwrap();
+        run(&repo.0, &["add", "--", "existing.md"]);
+        run(&repo.0, &["commit", "-qm", "Existing file"]);
+        assert_eq!(state("loose.md")["state"], "not_in_head");
+        fs::write(repo.0.join("existing.md"), [b'a', 0, b'b']).unwrap();
+        assert_eq!(state("existing.md")["state"], "unsupported");
+        fs::write(repo.0.join("existing.md"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+        assert_eq!(state("existing.md")["state"], "unsupported");
+    }
+
+    #[test]
+    fn git_file_history_is_capped_and_uses_the_current_path() {
+        let repo = Dir::new();
+        run(&repo.0, &["init", "-q", "-b", "main"]);
+        fs::write(repo.0.join("old.md"), "original\n").unwrap();
+        run(&repo.0, &["add", "--", "old.md"]);
+        run(&repo.0, &["commit", "-qm", "Old name"]);
+        run(&repo.0, &["mv", "old.md", "new.md"]);
+        run(&repo.0, &["commit", "-qm", "New path"]);
+        run(&repo.0, &["config", "log.follow", "true"]);
+        let workspace = crate::workspace::Workspace::open(&repo.0).unwrap();
+        let query = || serde_json::to_value(workspace.git_file_details("new.md").unwrap()).unwrap();
+        let before = query();
+        let commits = before["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0]["subject"], "New path");
+        for index in 0..11 {
+            fs::write(repo.0.join("new.md"), format!("line {index}\n")).unwrap();
+            run(&repo.0, &["commit", "-qam", &format!("Revision {index}")]);
+        }
+        let after = query();
+        let commits = after["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 10);
+        assert_eq!(commits[0]["subject"], "Revision 10");
+        assert_eq!(commits[9]["subject"], "Revision 1");
     }
 }

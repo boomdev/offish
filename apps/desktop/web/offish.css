@@ -304,7 +304,11 @@ textarea { display: block; width: 100%; margin: .4rem 0; font: inherit; }
 #git-note { margin: 0 0 .4rem; color: var(--muted); font-size: .75rem; }
 .git-branch, .git-mark { margin-left: .35rem; color: var(--muted); font-size: .75rem; }
 #files-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior-y: contain; }
-#files { margin: 0 0 .45rem; }
+#files {
+  margin: 0 0 .45rem;
+  /* Keep row actions clear of overlay scrollbars. */
+  padding-inline-end: 1.5rem;
+}
 #files ul {
   margin-inline-start: .65rem;
   padding-inline-start: .45rem;
@@ -401,6 +405,35 @@ textarea { display: block; width: 100%; margin: .4rem 0; font: inherit; }
 dialog { background: var(--surface); color: inherit; border: 1px solid var(--line); }
 dialog::backdrop { background: #0006; }
 #entry-dialog input { display: block; margin: .3rem 0 .8rem; font: inherit; }
+#git-dialog { width: min(42rem, calc(100% - 2rem)); max-height: 80vh; }
+#git-dialog[open] { display: flex; flex-direction: column; gap: .4rem; }
+#git-dialog h2 { margin: 0; }
+#git-path { margin: 0; overflow-wrap: anywhere; }
+#git-compare, #git-unsaved, #git-status, #git-history { margin: 0; color: var(--muted); font-size: .85rem; }
+#git-diff {
+  flex: 1 1 auto;
+  min-height: 4.5rem;
+  max-height: 36vh;
+  overflow: auto;
+  margin: 0;
+  padding: .6rem .7rem;
+  white-space: pre;
+  user-select: text;
+  font: .8rem/1.45 ui-monospace, monospace;
+  border: 1px solid var(--line);
+  border-radius: .3rem;
+  background: var(--rail);
+}
+#git-commits {
+  flex: 0 1 auto;
+  max-height: 22vh;
+  overflow: auto;
+  margin: 0;
+  padding: 0 1.25rem 0 1.1rem;
+}
+#git-commits[hidden], #git-diff[hidden], #git-history[hidden] { display: none; }
+#git-commits .git-commit-id { margin-inline-end: .55rem; color: var(--accent); font-family: ui-monospace, monospace; }
+#git-commits .git-commit-date { margin-inline-end: .55rem; color: var(--muted); font-size: .85rem; }
 #search-dialog { width: min(42rem, calc(100% - 2rem)); max-height: 80vh; }
 #search-form { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
 #search-form label { width: 100%; }

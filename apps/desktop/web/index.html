@@ -238,6 +238,20 @@
       <button id="trash-empty-confirm" type="button">Empty Trash</button>
     </div>
   </dialog>
+  <dialog id="git-dialog" aria-labelledby="git-heading">
+    <h2 id="git-heading">Git diff and history</h2>
+    <p id="git-path"></p>
+    <p id="git-compare">Saved file compared with HEAD</p>
+    <p id="git-unsaved">Unsaved edits are excluded.</p>
+    <p id="git-status" role="status"></p>
+    <pre id="git-diff" tabindex="0" spellcheck="false" aria-label="Saved file compared with HEAD" hidden></pre>
+    <p id="git-history" hidden></p>
+    <ol id="git-commits" aria-label="Commits"></ol>
+    <div class="entry-buttons">
+      <button id="git-refresh" type="button">Refresh</button>
+      <button id="git-close" type="button">Close</button>
+    </div>
+  </dialog>
   <dialog id="search-dialog" aria-labelledby="search-heading">
     <h2 id="search-heading">Find in Workspace</h2>
     <p id="search-scope"></p>

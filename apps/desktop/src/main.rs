@@ -6,6 +6,7 @@ mod linux {
     use offish::markdown::SourceEdits;
     use offish::markdown::table_cell::{self, TableCell, TableCellAddress};
     use offish::workspace::context::history::{HistoryStore, Message};
+    use offish::workspace::git::GitFileDetails;
     use offish::workspace::review::{Acceptance, Proposal, ReviewHistory};
     use offish::workspace::search::{SearchIndex, SearchReport, SearchRoot};
     use offish::workspace::{Document, Entry, PreviewImage, Save, TrashEntry, Workspace};
@@ -626,6 +627,15 @@ mod linux {
     }
 
     #[tauri::command]
+    async fn git_file_details(app: AppHandle, path: String) -> Response<GitFileDetails> {
+        tauri::async_runtime::spawn_blocking(move || {
+            with_root(app.state(), &path, Workspace::git_file_details)
+        })
+        .await
+        .map_err(|_| "Could not read Git file details.")?
+    }
+
+    #[tauri::command]
     fn save_document(
         state: State<'_, Current>,
         path: String,
@@ -870,6 +880,7 @@ mod linux {
                 empty_trash,
                 restore_entry,
                 read_document,
+                git_file_details,
                 save_document,
                 save_source_edits,
                 accept_review_hunk,
