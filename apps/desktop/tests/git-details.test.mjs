@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
-import {GIT_DETAILS_ACTION, createGitDetails, presentGitDetails, renderGitDetails, withGitDetailsAction} from "../git-details.mjs";
+import {COMMIT_MESSAGE_LIMIT, GIT_DETAILS_ACTION, commitOffer, createGitDetails, messageBytes, presentGitDetails, renderGitDetails, withGitDetailsAction} from "../git-details.mjs";
 
 const ready = (diff, commits = []) => ({state: "ready", diff, commits});
 
@@ -24,15 +25,20 @@ function documentStub() {
 }
 
 function nodes() {
+    const button = element();
+    button.disabled = false;
+    button.textContent = "Commit saved file";
     return {
-        path: element(), compare: element(), unsaved: element(), status: element(),
-        diff: element(), history: element(), commits: element(),
+        path: element(), branch: element(), compare: element(), unsaved: element(), status: element(),
+        diff: element(), history: element(), commits: element(), form: element(),
+        messagePreview: element(), commitStatus: element(), commitButton: button, refresh: element(),
+        close: element(),
     };
 }
 
-function paint(view) {
+function paint(view, commit) {
     const target = nodes();
-    renderGitDetails(documentStub(), target, view);
+    renderGitDetails(documentStub(), target, view, commit);
     return target;
 }
 
@@ -149,4 +155,311 @@ test("errors stay visible for refresh and stale responses are ignored", async ()
     waiting.shift()({state: "ready", diff: "AFTER CLOSE", commits: []});
     assert.equal(await dismissed, false);
     assert.notEqual(git.view().diff, "AFTER CLOSE");
+});
+
+const reviewed = {
+    state: "ready",
+    diff: "+saved\n",
+    branch_ref: "refs/heads/main",
+    head: "a".repeat(40),
+    saved_revision: "dev:1:abc",
+    commits: [{id: "a".repeat(40), date: "2026-01-01T00:00:00Z", subject: "First"}],
+};
+
+function reviewedGit(commit) {
+    let epoch = 1;
+    let open = true;
+    const calls = [];
+    const git = createGitDetails({
+        query: () => Promise.resolve(reviewed),
+        commit(payload) {
+            calls.push(payload);
+            return commit(payload);
+        },
+        epoch: () => epoch,
+        isOpen: () => open,
+    });
+    return {git, calls, setEpoch(value) { epoch = value; }, close() { open = false; }};
+}
+
+test("confirmation requires a ready diff, branch, revision, and a bounded message", async () => {
+    const hostile = "<script>alert(1)</script>";
+    const view = presentGitDetails(`notes/${hostile}.md`, {...reviewed, branch_ref: `refs/heads/${hostile}`});
+    assert.equal(commitOffer(view, "  "), null);
+    assert.equal(commitOffer(presentGitDetails("notes/a.md", {...reviewed, diff: ""}), "Save"), null);
+    assert.equal(commitOffer(presentGitDetails("notes/a.md", {...reviewed, branch_ref: null}), "Save"), null);
+    assert.equal(commitOffer(view, "😀".repeat(20000)), null);
+    assert.ok(messageBytes("😀".repeat(20000)) > COMMIT_MESSAGE_LIMIT);
+    const offer = commitOffer(view, `Record ${hostile}\n`);
+    assert.deepEqual(offer, {
+        path: `notes/${hostile}.md`,
+        branchRef: `refs/heads/${hostile}`,
+        expectedHead: reviewed.head,
+        expectedRevision: reviewed.saved_revision,
+        message: `Record ${hostile}\n`,
+    });
+    const painted = paint(view, {message: `Record ${hostile}\n`, notice: `Committed ${hostile}`});
+    assert.equal(painted.branch.textContent, `refs/heads/${hostile}`);
+    assert.equal(painted.messagePreview.textContent, `Record ${hostile}\n`);
+    assert.equal(painted.commitStatus.textContent, `Committed ${hostile}`);
+    assert.equal(painted.form.hidden, false);
+    assert.equal(painted.commitButton.disabled, false);
+    assert.equal(painted.commitButton.textContent, "Commit saved file");
+});
+
+test("a commit submits the reviewed payload once and blocks replay after rejection or uncertainty", async () => {
+    let release;
+    const {git, calls} = reviewedGit(() => new Promise(resolve => { release = resolve; }));
+    assert.equal(await git.open("notes/a.md"), true);
+    const first = git.submit("Record the saved note\n");
+    const second = await git.submit("Record the saved note\n");
+    assert.equal(second.status, "pending");
+    assert.equal(git.canRefresh(), false);
+    assert.equal(await git.refresh(), false);
+    release({outcome: "rejected", message: "The saved file changed."});
+    const rejected = await first;
+    assert.equal(rejected.status, "rejected");
+    assert.equal(rejected.notice, "The saved file changed.");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], commitOffer(git.view(), "Record the saved note\n"));
+    assert.equal((await git.submit("Record the saved note\n")).status, "blocked");
+    assert.equal(calls.length, 1);
+
+    assert.equal(await git.refresh(), true);
+    let failed = false;
+    const uncertainGit = reviewedGit(() => {
+        failed = true;
+        return Promise.reject(new Error("missing response"));
+    });
+    assert.equal(await uncertainGit.git.open("notes/a.md"), true);
+    const uncertain = await uncertainGit.git.submit("Record the saved note\n");
+    assert.equal(uncertain.status, "uncertain");
+    assert.match(uncertain.notice, /Check the branch/);
+    assert.equal(failed, true);
+    assert.equal(uncertainGit.calls.length, 1);
+    assert.equal((await uncertainGit.git.submit("Record the saved note\n")).status, "blocked");
+    assert.equal(uncertainGit.calls.length, 1);
+
+    const warned = reviewedGit(async () => ({outcome: "committed", id: "abc123", warning: "index <warning>"}));
+    assert.equal(await warned.git.open("notes/a.md"), true);
+    const committed = await warned.git.submit("Record the saved note\n");
+    assert.equal(committed.status, "committed");
+    assert.match(committed.notice, /abc123/);
+    assert.match(committed.notice, /index <warning>/);
+});
+
+test("a commit result from an older workspace scope cannot be replayed", async () => {
+    let release;
+    const session = reviewedGit(() => new Promise(resolve => { release = resolve; }));
+    assert.equal(await session.git.open("notes/a.md"), true);
+    const pending = session.git.submit("Record the saved note\n");
+    session.setEpoch(2);
+    release({outcome: "committed", id: "abc123"});
+    const stale = await pending;
+    assert.equal(stale.status, "stale");
+    assert.match(stale.notice, /Check the branch/);
+    assert.equal((await session.git.submit("Record the saved note\n")).status, "blocked");
+    assert.equal(session.calls.length, 1);
+});
+
+test("commit status stays outside the form when a success becomes a clean preview", async () => {
+    const html = fs.readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+    const formStart = html.indexOf('<form id="git-commit-form"');
+    const formEnd = html.indexOf("</form>", formStart);
+    assert.equal(html.slice(formStart, formEnd).includes("git-commit-status"), false);
+    assert.ok(html.includes('id="git-commit-status"'));
+
+    let payload = reviewed;
+    let release;
+    const calls = [];
+    const git = createGitDetails({
+        query: () => Promise.resolve(payload),
+        commit(offer) {
+            calls.push(offer);
+            return new Promise(resolve => { release = resolve; });
+        },
+        epoch: () => 1,
+        isOpen: () => true,
+    });
+    assert.equal(await git.open("root-0/note.md"), true);
+    const pending = git.submit("Record the saved note\n");
+    const progress = paint(git.view(), git.formState("Record the saved note\n"));
+    assert.equal(progress.commitStatus.textContent, "Committing the saved file…");
+    assert.equal(progress.commitButton.disabled, true);
+    assert.equal(progress.refresh.disabled, true);
+    assert.equal(progress.close.disabled, true);
+    assert.equal(git.canClose(), false);
+    release({outcome: "committed", id: "abc123", warning: "index <warning>"});
+    const committed = await pending;
+    assert.equal(committed.apply, true);
+    assert.equal(committed.clearMessage, true);
+    assert.equal(committed.refresh, true);
+    payload = {...reviewed, diff: ""};
+    assert.equal(await git.refresh(), true);
+    assert.equal(git.view().clean, true);
+    const painted = paint(git.view(), git.formState(""));
+    assert.equal(painted.form.hidden, true);
+    assert.match(painted.commitStatus.textContent, /abc123/);
+    assert.match(painted.commitStatus.textContent, /index <warning>/);
+    assert.equal(calls.length, 1);
+});
+
+test("stale, dismissed, and uncertain reviews are not dispatched again", async () => {
+    const session = reviewedGit(() => Promise.resolve({outcome: "committed", id: "abc123"}));
+    session.setEpoch(0);
+    assert.equal(await session.git.open("root-0/note.md"), true);
+    session.setEpoch(1);
+    assert.equal((await session.git.submit("Record the saved note\n")).status, "blocked");
+    assert.equal(session.calls.length, 0);
+
+    session.setEpoch(0);
+    assert.equal(await session.git.open("root-0/note.md"), true);
+    session.git.dismiss();
+    assert.equal((await session.git.submit("Record the saved note\n")).status, "blocked");
+    assert.equal(session.calls.length, 0);
+
+    let attempts = 0;
+    const uncertain = reviewedGit(() => {
+        attempts += 1;
+        if (attempts === 1) return Promise.reject(new Error("missing response"));
+        return Promise.resolve({outcome: "committed", id: "def456"});
+    });
+    assert.equal(await uncertain.git.open("root-0/note.md"), true);
+    assert.equal((await uncertain.git.submit("Record the saved note\n")).status, "uncertain");
+    assert.equal(await uncertain.git.refresh(), true);
+    assert.match(uncertain.git.formState("Record the saved note\n").notice, /Check the branch/);
+    assert.equal((await uncertain.git.submit("Record the saved note\n")).status, "blocked");
+    uncertain.git.dismiss();
+    assert.equal(await uncertain.git.open("root-0/note.md"), true);
+    assert.match(uncertain.git.formState("Record the saved note\n").notice, /Check the branch/);
+    assert.equal((await uncertain.git.submit("Record the saved note\n")).status, "blocked");
+    assert.equal(uncertain.calls.length, 1);
+
+    assert.equal(await uncertain.git.open("root-0/other.md"), true);
+    assert.equal(uncertain.git.formState("Record the saved note\n").notice, "");
+    assert.equal((await uncertain.git.submit("Record the saved note\n")).status, "committed");
+    assert.equal(uncertain.calls.at(-1).path, "root-0/other.md");
+    assert.equal(uncertain.calls.length, 2);
+});
+
+test("opening another file drops the previous preview before its query returns", async () => {
+    const waiting = [];
+    const git = createGitDetails({
+        query: () => new Promise(resolve => waiting.push(resolve)),
+        epoch: () => 1,
+        isOpen: () => true,
+    });
+    const first = git.open("root-0/note.md");
+    assert.equal(git.view().phase, "loading");
+    const second = git.open("root-0/other.md");
+    assert.equal(git.view().path, "root-0/other.md");
+    assert.equal(git.view().phase, "loading");
+    assert.equal(git.view().diff, null);
+    waiting[0]({...reviewed, diff: "+old\n"});
+    assert.equal(await first, false);
+    assert.equal(git.view().path, "root-0/other.md");
+    assert.notEqual(git.view().diff, "+old\n");
+    waiting[1](reviewed);
+    assert.equal(await second, true);
+    assert.equal(git.view().route, "root-0/other.md");
+});
+
+test("uncertain reviews stay blocked across files, epochs, and workspace identity", async () => {
+    let epoch = 1;
+    let workspace = "catalog-a";
+    let revision = reviewed.saved_revision;
+    const calls = [];
+    const git = createGitDetails({
+        query: queried => Promise.resolve({...reviewed, saved_revision: revision}),
+        commit(payload) {
+            calls.push(payload);
+            return Promise.reject(new Error("missing response"));
+        },
+        epoch: () => epoch,
+        workspace: () => workspace,
+        isOpen: () => true,
+    });
+    const message = "Record the saved note\n";
+    assert.equal(await git.open("root-0/a.md"), true);
+    assert.equal((await git.submit(message)).status, "uncertain");
+    assert.equal(await git.open("root-0/b.md"), true);
+    assert.equal(git.formState(message).notice, "");
+    assert.equal((await git.submit(message)).status, "uncertain");
+    assert.match(git.formState(message).notice, /Check the branch/);
+    assert.equal(calls.length, 2);
+    assert.equal(await git.open("root-0/a.md"), true);
+    assert.match(git.formState(message).notice, /Check the branch/);
+    assert.equal((await git.submit(message)).status, "blocked");
+    assert.equal(calls.length, 2);
+    assert.equal(await git.open("root-0/b.md"), true);
+    assert.match(git.formState(message).notice, /Check the branch/);
+    assert.equal((await git.submit(message)).status, "blocked");
+
+    epoch = 9;
+    assert.equal(await git.refresh(), true);
+    assert.match(git.formState(message).notice, /Check the branch/);
+    assert.equal((await git.submit(message)).status, "blocked");
+    assert.equal(calls.length, 2);
+
+    revision = "dev:1:next";
+    assert.equal(await git.refresh(), true);
+    assert.equal((await git.submit(message)).status, "uncertain");
+    assert.equal(calls.at(-1).expectedRevision, "dev:1:next");
+    assert.equal(calls.length, 3);
+
+    workspace = "catalog-b";
+    revision = reviewed.saved_revision;
+    assert.equal(await git.open("root-0/a.md"), true);
+    assert.equal(git.formState(message).notice, "");
+    assert.equal((await git.submit(message)).status, "uncertain");
+    assert.equal(calls.at(-1).path, "root-0/a.md");
+    assert.equal(calls.length, 4);
+    workspace = "catalog-a";
+    assert.equal(await git.open("root-0/a.md"), true);
+    assert.match(git.formState(message).notice, /Check the branch/);
+    assert.equal((await git.submit(message)).status, "blocked");
+    assert.equal(calls.length, 4);
+});
+
+test("a late uncertainty warning belongs to the workspace that submitted it", async () => {
+    let workspace = "catalog-a";
+    let epoch = 1;
+    let resolveCommit;
+    const git = createGitDetails({
+        query: async () => reviewed,
+        commit: () => new Promise(resolve => { resolveCommit = resolve; }),
+        workspace: () => workspace,
+        epoch: () => epoch,
+        isOpen: () => true,
+    });
+    const path = "root-0/note.md";
+    const message = "Record the saved note";
+    await git.open(path);
+    const pending = git.submit(message);
+    git.dismiss();
+    workspace = "catalog-b";
+    epoch++;
+    resolveCommit({outcome: "uncertain"});
+    assert.equal((await pending).apply, false);
+
+    await git.open(path);
+    assert.equal(git.formState(message).notice, "");
+    assert.equal(git.formState(message).blocked, false);
+
+    workspace = "catalog-a";
+    epoch++;
+    await git.open(path);
+    assert.match(git.formState(message).notice, /Check the branch/);
+    assert.equal((await git.submit(message)).status, "blocked");
+});
+
+test("an explicit refresh after rejection allows a new review", async () => {
+    const {git, calls} = reviewedGit(() => Promise.resolve({outcome: "rejected", message: "The saved file changed."}));
+    assert.equal(await git.open("notes/a.md"), true);
+    assert.equal((await git.submit("Record the saved note\n")).status, "rejected");
+    assert.equal((await git.submit("Record the saved note\n")).status, "blocked");
+    assert.equal(await git.refresh(), true);
+    assert.equal(git.formState("Record the saved note\n").notice, "");
+    assert.equal((await git.submit("Record the saved note\n")).status, "rejected");
+    assert.equal(calls.length, 2);
 });

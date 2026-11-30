@@ -96,6 +96,39 @@ fn commit(
 }
 
 #[test]
+fn accepting_a_proposal_changes_the_file_without_creating_a_git_commit() {
+    let fixture = Fixture::new();
+    let repo = fixture.0.join("workspace");
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Offish Test")
+            .env("GIT_AUTHOR_EMAIL", "offish@example.com")
+            .env("GIT_COMMITTER_NAME", "Offish Test")
+            .env("GIT_COMMITTER_EMAIL", "offish@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["add", "--", PATH]);
+    run(&["commit", "-qm", "Baseline"]);
+    let head = fs::read(repo.join(".git/refs/heads/main")).unwrap();
+    let index = fs::read(repo.join(".git/index")).unwrap();
+    let before = fs::read(fixture.document()).unwrap();
+    let workspace = fixture.open();
+    let proposal = proposal(&workspace);
+    commit(&workspace, &proposal, "seats");
+    let after = fs::read(fixture.document()).unwrap();
+    assert_ne!(after, before);
+    assert!(String::from_utf8_lossy(&after).contains("50 confirmed"));
+    assert_eq!(fs::read(repo.join(".git/refs/heads/main")).unwrap(), head);
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+}
+
+#[test]
 fn pilot_proposal_stages_two_exact_hunks_and_returns_restored_text() {
     let fixture = Fixture::new();
     let original = format!(

@@ -6,7 +6,7 @@ mod linux {
     use offish::markdown::SourceEdits;
     use offish::markdown::table_cell::{self, TableCell, TableCellAddress};
     use offish::workspace::context::history::{HistoryStore, Message};
-    use offish::workspace::git::GitFileDetails;
+    use offish::workspace::git::{GitCommitOutcome, GitFileDetails};
     use offish::workspace::review::{Acceptance, Proposal, ReviewHistory};
     use offish::workspace::search::{SearchIndex, SearchReport, SearchRoot};
     use offish::workspace::{Document, Entry, PreviewImage, Save, TrashEntry, Workspace};
@@ -450,6 +450,7 @@ mod linux {
     #[derive(serde::Serialize)]
     struct WorkspaceState {
         name: Option<String>,
+        id: Option<u64>,
         saved: Vec<WorkspaceTile>,
         warning: Option<String>,
     }
@@ -484,6 +485,7 @@ mod linux {
         };
         Ok(WorkspaceState {
             name: current.active.as_ref().map(|active| active.record.name()),
+            id: current.active.as_ref().map(|active| active.record.id),
             saved,
             warning,
         })
@@ -633,6 +635,39 @@ mod linux {
         })
         .await
         .map_err(|_| "Could not read Git file details.")?
+    }
+
+    #[tauri::command]
+    async fn git_commit_saved_file(
+        app: AppHandle,
+        path: String,
+        branch_ref: String,
+        expected_head: String,
+        expected_revision: String,
+        message: String,
+    ) -> Response<GitCommitOutcome> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<Current>();
+            let current = state.lock().map_err(|error| error.to_string())?;
+            let workspace = current
+                .active
+                .as_ref()
+                .ok_or("Open a workspace folder first.")?;
+            let (_, root, relative) = workspace.route(&path).map_err(|error| error.to_string())?;
+            let excluded = current.private_paths.clone();
+            root.commit_saved_file(
+                relative,
+                &branch_ref,
+                &expected_head,
+                &expected_revision,
+                &message,
+                &excluded,
+            )
+            .map(GitCommitOutcome::from)
+            .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|_| "Could not finish the Git commit.")?
     }
 
     #[tauri::command]
@@ -881,6 +916,7 @@ mod linux {
                 restore_entry,
                 read_document,
                 git_file_details,
+                git_commit_saved_file,
                 save_document,
                 save_source_edits,
                 accept_review_hunk,

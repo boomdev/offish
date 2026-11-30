@@ -26,6 +26,7 @@ let choosing = false;
 let mutating = false;
 let searching = false;
 let viewEpoch = 0;
+let workspaceId = "";
 let entryAction = null;
 let treeFocusPath = null;
 let lastWorkspaceZone = "editor";
@@ -1180,22 +1181,38 @@ $("trash-empty-confirm").onclick = async () => {
 
 const gitDetails = createGitDetails({
     query: path => invoke("git_file_details", {path}),
+    commit: ({path, branchRef, expectedHead, expectedRevision, message}) => invoke("git_commit_saved_file", {
+        path, branchRef, expectedHead, expectedRevision, message,
+    }),
     epoch: () => viewEpoch,
+    workspace: () => workspaceId,
     isOpen: () => $("git-dialog").open,
 });
 let gitReturnFocus = null;
 
-function paintGitDetails() {
-    const view = gitDetails.view();
-    renderGitDetails(document, {
+function gitNodes() {
+    return {
         path: $("git-path"),
+        branch: $("git-branch"),
         compare: $("git-compare"),
         unsaved: $("git-unsaved"),
         status: $("git-status"),
         diff: $("git-diff"),
         history: $("git-history"),
         commits: $("git-commits"),
-    }, {...view, path: shownPath(view.path)});
+        form: $("git-commit-form"),
+        messagePreview: $("git-message-preview"),
+        commitStatus: $("git-commit-status"),
+        commitButton: $("git-commit"),
+        refresh: $("git-refresh"),
+        close: $("git-close"),
+    };
+}
+
+function paintGitDetails() {
+    const view = gitDetails.view();
+    renderGitDetails(document, gitNodes(), {...view, path: shownPath(view.path)},
+        gitDetails.formState($("git-message").value));
 }
 
 function trackGitDetails(pending) {
@@ -1204,18 +1221,52 @@ function trackGitDetails(pending) {
 }
 
 function showGitDetails(path, trigger) {
-    if (!workspace || choosing || mutating || document.querySelector("dialog[open]")) return;
+    if (!workspace || choosing || mutating || !gitDetails.canClose() || document.querySelector("dialog[open]")) return;
     gitReturnFocus = trigger ?? null;
     menus.close();
+    $("git-message").value = "";
     $("git-dialog").showModal();
     trackGitDetails(gitDetails.open(path));
 }
 
-$("git-refresh").onclick = () => {
-    if (!$("git-dialog").open || choosing || mutating) return;
-    trackGitDetails(gitDetails.refresh());
+async function refreshGitDetails() {
+    if (!$("git-dialog").open || choosing || mutating || !gitDetails.canRefresh()) return;
+    const pending = gitDetails.refresh();
+    paintGitDetails();
+    try {
+        if (!await pending) return;
+        paintGitDetails();
+        await reloadTree();
+    } catch (error) {
+        report(error);
+    }
+}
+
+$("git-commit-form").addEventListener("submit", event => event.preventDefault());
+$("git-message").addEventListener("input", () => paintGitDetails());
+$("git-commit").onclick = () => {
+    if (!$("git-dialog").open || choosing || mutating || !gitDetails.canClose()) return;
+    const message = $("git-message").value;
+    const pending = gitDetails.submit(message);
+    paintGitDetails();
+    pending.then(result => {
+        if (!result.apply) return;
+        if (result.clearMessage) $("git-message").value = "";
+        paintGitDetails();
+        if (result.refresh) return refreshGitDetails();
+    }).catch(report);
 };
-$("git-close").onclick = () => $("git-dialog").close();
+$("git-refresh").onclick = () => {
+    if (!$("git-dialog").open || choosing || mutating || !gitDetails.canRefresh()) return;
+    refreshGitDetails().catch(report);
+};
+$("git-close").onclick = () => {
+    if (!gitDetails.canClose()) return;
+    $("git-dialog").close();
+};
+$("git-dialog").oncancel = event => {
+    if (!gitDetails.canClose()) event.preventDefault();
+};
 $("git-dialog").onclose = () => {
     gitDetails.dismiss();
     const back = gitReturnFocus;
@@ -1352,9 +1403,10 @@ $("entry-form").onsubmit = async event => {
     }
 };
 
-function setWorkspace(name) {
+function setWorkspace(name, id = "") {
     viewEpoch++;
     workspace = name;
+    workspaceId = id == null ? "" : String(id);
     creationReviewId = null;
     if ($("creation-review").open) $("creation-review").close();
     if ($("git-dialog").open) $("git-dialog").close();
@@ -1398,8 +1450,8 @@ function renderWorkspaceHome(saved) {
 }
 
 async function loadWorkspaceState() {
-    const {name, saved, warning} = await invoke("workspace_state");
-    setWorkspace(name ?? "");
+    const {name, id, saved, warning} = await invoke("workspace_state");
+    setWorkspace(name ?? "", id ?? "");
     if (name) {
         await reloadTree();
         if (!active && document.activeElement === document.body) await focusFiles();
@@ -1425,7 +1477,10 @@ async function selectWorkspace(command, args) {
         if (!selected) return;
         status("");
         if (adding) workspace = selected;
-        else setWorkspace(selected);
+        else {
+            const state = await invoke("workspace_state");
+            setWorkspace(state.name ?? selected, state.id ?? "");
+        }
         await reloadTree();
         if (!adding) setTreeFocus(treeFocusPath, true);
     } finally { choosing = false; }
@@ -1440,7 +1495,10 @@ async function chooseFile() {
     try {
         selected = await invoke("choose_file", {preserveWorkspace: unsaved()});
         if (!selected) return;
-        if (selected.switched) setWorkspace(selected.workspace);
+        if (selected.switched) {
+            const state = await invoke("workspace_state");
+            setWorkspace(state.name ?? selected.workspace, state.id ?? "");
+        }
         const parents = ancestorFolders(selected.path);
         folder = parents.at(-1) ?? "";
         for (const parent of parents) expanded.add(parent);

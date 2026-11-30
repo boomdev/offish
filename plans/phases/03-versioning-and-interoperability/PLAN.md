@@ -193,7 +193,7 @@ claim that a power cut was tested.
 | Task | Status | Evidence or next check |
 | --- | --- | --- |
 | P3-01 | Complete on Omarchy | System `git status --porcelain=v2 --no-optional-locks` reports branch, changed, added, and untracked files. A normal folder has no marks. Ignored paths are hidden. A missing `git` program is reported as unavailable. A symlinked directory does not inherit an outside repository. |
-| P3-02 | In progress | P3-02a and P3-02b passed review. Desktop confirmation and native verification remain. |
+| P3-02 | Complete on Omarchy | P3-T02 passed. Explicit confirmation committed one reviewed saved file, preserved unrelated staging and the editor draft, and refreshed Git history and badges. Proposal acceptance left Git refs and the index unchanged. |
 | P3-03 | Complete on Omarchy | P3-T09 passed with a real Git repository, native keyboard navigation, and unchanged file, index, HEAD, and editor draft. |
 | P3-04 | Planned | Record converter commands, versions, and the license boundary. |
 | P3-05 | Planned | DOCX import fixture and loss report. |
@@ -237,6 +237,35 @@ Codex fixed a timeout on empty saved Markdown and added a regression test.
 All 25 Git tests passed. The full headless Rust suite passed 89 tests with
 four existing ignores. Formatting, the locked type check, and the diff check
 also passed. Desktop confirmation and native P3-T02 verification remain open.
+
+### P3-02c · Confirm one local commit in the desktop
+
+Extend the Markdown Git details dialog with a single-file commit review.
+Show the workspace path, reviewed branch, saved diff, and user-entered
+message before the user explicitly commits. Route the exact preview through
+the active workspace and pass the runtime's private path exclusions to the
+backend. Disable duplicate submission, distinguish verified publication
+from rejection and uncertainty, and refresh Git details and explorer marks
+after a verified commit without reloading the editor draft.
+
+P3-T02 requires a disposable native fixture with a saved change and an
+unrelated staged file. Verify cancel, explicit confirmation, stale review,
+unchanged working files, draft preservation, and no implicit Git commit on
+proposal acceptance. Cover outcome handling and duplicate submission with
+automated tests. Keep the P3-T09 read-only path and keyboard controls intact.
+
+Verified on 30 November 2026 in an isolated Omarchy session. Cancel and
+stale confirmation left HEAD unchanged. A reviewed commit updated only
+the selected file and left the working bytes, unsaved draft, and unrelated
+staging intact. The clean refresh retained the commit ID and updated the
+file badge and history. A disposable Rust fixture verified that accepting
+a proposal changed the selected file without changing HEAD or the index.
+The controller tests cover late responses and uncertain review blocks
+across files and workspace changes. After three Cursor attempts, Codex
+corrected the workspace association of late uncertainty warnings.
+All 55 Node tests and 91 Rust tests passed, with four existing Rust ignores.
+Formatting, the locked type check, the desktop build, and the diff check
+passed.
 
 ### P3-01 · Nested file badge follow-up
 

@@ -409,7 +409,11 @@ dialog::backdrop { background: #0006; }
 #git-dialog[open] { display: flex; flex-direction: column; gap: .4rem; }
 #git-dialog h2 { margin: 0; }
 #git-path { margin: 0; overflow-wrap: anywhere; }
-#git-compare, #git-unsaved, #git-status, #git-history { margin: 0; color: var(--muted); font-size: .85rem; }
+#git-branch, #git-compare, #git-unsaved, #git-status, #git-history, #git-message-preview, #git-commit-status { margin: 0; color: var(--muted); font-size: .85rem; }
+#git-message-preview { white-space: pre-wrap; }
+#git-commit-form { display: grid; gap: .35rem; }
+#git-commit-form[hidden] { display: none; }
+#git-message { width: 100%; min-height: 4.5rem; font: inherit; }
 #git-diff {
   flex: 1 1 auto;
   min-height: 4.5rem;

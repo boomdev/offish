@@ -241,12 +241,20 @@
   <dialog id="git-dialog" aria-labelledby="git-heading">
     <h2 id="git-heading">Git diff and history</h2>
     <p id="git-path"></p>
+    <p id="git-branch"></p>
     <p id="git-compare">Saved file compared with HEAD</p>
     <p id="git-unsaved">Unsaved edits are excluded.</p>
     <p id="git-status" role="status"></p>
     <pre id="git-diff" tabindex="0" spellcheck="false" aria-label="Saved file compared with HEAD" hidden></pre>
     <p id="git-history" hidden></p>
     <ol id="git-commits" aria-label="Commits"></ol>
+    <form id="git-commit-form" hidden>
+      <label for="git-message">Commit message</label>
+      <textarea id="git-message" rows="3" spellcheck="true"></textarea>
+      <p id="git-message-preview"></p>
+      <button id="git-commit" type="button">Commit saved file</button>
+    </form>
+    <p id="git-commit-status" role="status"></p>
     <div class="entry-buttons">
       <button id="git-refresh" type="button">Refresh</button>
       <button id="git-close" type="button">Close</button>

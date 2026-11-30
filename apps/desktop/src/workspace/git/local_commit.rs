@@ -1,4 +1,5 @@
 use super::super::{Workspace, descriptor, is_markdown, open, snapshot_file, stage_directory};
+use serde::Serialize;
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -22,6 +23,24 @@ pub enum LocalCommit {
     Rejected(String),
     Committed { id: String, warning: Option<String> },
     Uncertain(String),
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum GitCommitOutcome {
+    Rejected { message: String },
+    Committed { id: String, warning: Option<String> },
+    Uncertain { message: String },
+}
+
+impl From<LocalCommit> for GitCommitOutcome {
+    fn from(value: LocalCommit) -> Self {
+        match value {
+            LocalCommit::Rejected(message) => Self::Rejected { message },
+            LocalCommit::Committed { id, warning } => Self::Committed { id, warning },
+            LocalCommit::Uncertain(message) => Self::Uncertain { message },
+        }
+    }
 }
 
 enum Published {
@@ -1497,6 +1516,24 @@ mod tests {
                 "The commit may have been published. Check the branch before retrying.".into()
             )
         );
+    }
+
+    #[test]
+    fn serialized_commit_outcomes_stay_distinct() {
+        let value = |outcome| serde_json::to_value(GitCommitOutcome::from(outcome)).unwrap();
+        let rejected = value(LocalCommit::Rejected("stale <review>".into()));
+        assert_eq!(rejected["outcome"], "rejected");
+        assert_eq!(rejected["message"], "stale <review>");
+        let committed = value(LocalCommit::Committed {
+            id: "abc".into(),
+            warning: Some("index".into()),
+        });
+        assert_eq!(committed["outcome"], "committed");
+        assert_eq!(committed["id"], "abc");
+        assert_eq!(committed["warning"], "index");
+        let uncertain = value(LocalCommit::Uncertain("check".into()));
+        assert_eq!(uncertain["outcome"], "uncertain");
+        assert_eq!(uncertain["message"], "check");
     }
 
     #[test]

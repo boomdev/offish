@@ -1,7 +1,7 @@
 mod file_details;
 mod local_commit;
 pub use file_details::GitFileDetails;
-pub use local_commit::LocalCommit;
+pub use local_commit::{GitCommitOutcome, LocalCommit};
 
 use std::{
     collections::BTreeMap,
