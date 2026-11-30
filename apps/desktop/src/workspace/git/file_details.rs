@@ -35,6 +35,8 @@ pub struct GitFileDetails {
     state: State,
     diff: Option<String>,
     commits: Vec<Commit>,
+    head: Option<String>,
+    saved_revision: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,6 +52,8 @@ impl GitFileDetails {
             state,
             diff: None,
             commits: Vec::new(),
+            head: None,
+            saved_revision: None,
         }
     }
 }
@@ -69,13 +73,23 @@ impl Workspace {
         if !metadata.is_file() {
             return Err(invalid("Choose an ordinary file."));
         }
-        let saved = if metadata.len() <= FILE_LIMIT as u64 {
-            let (_, bytes) = snapshot_file(&file)?;
-            markdown_text(&bytes).then_some(bytes)
+        let (saved, saved_revision) = if metadata.len() <= FILE_LIMIT as u64 {
+            let (saved_metadata, bytes) = snapshot_file(&file)?;
+            if markdown_text(&bytes) {
+                let saved_revision = crate::workspace::revision(&saved_metadata, &bytes);
+                (Some(bytes), Some(saved_revision))
+            } else {
+                (None, None)
+            }
         } else {
-            None
+            (None, None)
         };
-        details(&descriptor(&parent), name.as_os_str(), saved.as_deref())
+        details(
+            &descriptor(&parent),
+            name.as_os_str(),
+            saved.as_deref(),
+            saved_revision,
+        )
     }
 }
 
@@ -90,7 +104,12 @@ fn object_id(value: &[u8]) -> io::Result<&str> {
     Err(io::Error::other("Git returned an invalid object ID."))
 }
 
-fn details(dir: &Path, name: &OsStr, saved: Option<&[u8]>) -> io::Result<GitFileDetails> {
+fn details(
+    dir: &Path,
+    name: &OsStr,
+    saved: Option<&[u8]>,
+    saved_revision: Option<String>,
+) -> io::Result<GitFileDetails> {
     let deadline = Instant::now() + QUERY_TIMEOUT;
     let prefix = match git(dir, ["rev-parse", "--show-prefix"], 64 * 1024, deadline) {
         Ok((status, output)) if status.success() => output,
@@ -155,10 +174,12 @@ fn details(dir: &Path, name: &OsStr, saved: Option<&[u8]>) -> io::Result<GitFile
         }
         commits
     };
-    let preview = |state, diff| GitFileDetails {
+    let preview = |state, diff, head, saved_revision| GitFileDetails {
         state,
         diff,
         commits,
+        head,
+        saved_revision,
     };
     let (status, entry) = git(
         dir,
@@ -177,34 +198,39 @@ fn details(dir: &Path, name: &OsStr, saved: Option<&[u8]>) -> io::Result<GitFile
         return Err(io::Error::other("Could not find this path at HEAD."));
     }
     if entry.is_empty() {
-        return Ok(preview(State::NotInHead, None));
+        return Ok(preview(State::NotInHead, None, None, None));
     }
     let Some((mode, id)) = tree_blob(&entry) else {
-        return Ok(preview(State::Unsupported, None));
+        return Ok(preview(State::Unsupported, None, None, None));
     };
     let (Some(saved), true) = (saved, matches!(mode, b"100644" | b"100755")) else {
-        return Ok(preview(State::Unsupported, None));
+        return Ok(preview(State::Unsupported, None, None, None));
     };
     let id = object_id(id)?;
     let base = match git(dir, ["cat-file", "blob", id], FILE_LIMIT, deadline) {
         Ok((status, bytes)) if status.success() => bytes,
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-            return Ok(preview(State::Unsupported, None));
+            return Ok(preview(State::Unsupported, None, None, None));
         }
         Ok(_) => return Err(io::Error::other("Could not read this file at HEAD.")),
         Err(error) => return Err(error),
     };
     if !markdown_text(&base) {
-        return Ok(preview(State::Unsupported, None));
+        return Ok(preview(State::Unsupported, None, None, None));
     }
     let patch = match saved_diff(&base, saved, deadline) {
         Ok(patch) => patch,
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-            return Ok(preview(State::Unsupported, None));
+            return Ok(preview(State::Unsupported, None, None, None));
         }
         Err(error) => return Err(error),
     };
-    Ok(preview(State::Ready, Some(patch)))
+    Ok(preview(
+        State::Ready,
+        Some(patch),
+        Some(head.to_owned()),
+        saved_revision,
+    ))
 }
 
 fn invalid_history() -> io::Error {

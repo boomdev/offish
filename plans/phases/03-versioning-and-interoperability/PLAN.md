@@ -193,7 +193,7 @@ claim that a power cut was tested.
 | Task | Status | Evidence or next check |
 | --- | --- | --- |
 | P3-01 | Complete on Omarchy | System `git status --porcelain=v2 --no-optional-locks` reports branch, changed, added, and untracked files. A normal folder has no marks. Ignored paths are hidden. A missing `git` program is reported as unavailable. A symlinked directory does not inherit an outside repository. |
-| P3-02 | In progress | P3-02a identifies the exact saved revision and HEAD in the existing preview. The confirmed write remains a separate work package under P3-T02. |
+| P3-02 | In progress | P3-02a passed review and Git fixture tests. The confirmed write remains a separate work package under P3-T02. |
 | P3-03 | Complete on Omarchy | P3-T09 passed with a real Git repository, native keyboard navigation, and unchanged file, index, HEAD, and editor draft. |
 | P3-04 | Planned | Record converter commands, versions, and the license boundary. |
 | P3-05 | Planned | DOCX import fixture and loss report. |
@@ -212,6 +212,12 @@ Reuse the current file snapshot and revision checks. A later commit action
 can compare these values before acting on the user's review. Test a saved
 edit with unchanged HEAD, a moved HEAD, and preservation of the index and
 saved bytes across preview reads.
+
+Verified on 30 November 2026. The fixture changed the saved revision without
+advancing HEAD, then committed only an unrelated path while the selected
+Markdown file stayed staged. The second preview reported the new HEAD and
+the same saved revision, patch, and file history. All nine Git tests,
+formatting, the locked desktop type check, and the diff check passed.
 
 ### P3-01 · Nested file badge follow-up
 

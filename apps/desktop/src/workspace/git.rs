@@ -460,8 +460,16 @@ mod tests {
         run(&repo.0, &["commit", "-qm", "Unrelated commit"]);
         let workspace = crate::workspace::Workspace::open(&nested).unwrap();
         let clean = serde_json::to_value(workspace.git_file_details(name).unwrap()).unwrap();
+        let head =
+            String::from_utf8(fs::read(repo.0.join(".git/refs/heads/main")).unwrap()).unwrap();
+        let saved = workspace.read(name).unwrap();
         assert_eq!(clean["state"], "ready");
         assert_eq!(clean["diff"], "");
+        assert_eq!(clean["head"].as_str(), Some(head.trim()));
+        assert_eq!(
+            clean["saved_revision"].as_str(),
+            Some(saved.revision.as_str())
+        );
         assert_eq!(clean["commits"].as_array().unwrap().len(), 1);
         assert_eq!(clean["commits"][0]["subject"], "First brief");
         assert_eq!(clean["commits"][0]["id"].as_str().unwrap().len(), 40);
@@ -489,18 +497,49 @@ mod tests {
         );
         run(&repo.0, &["config", "log.follow", "true"]);
         let index = fs::read(repo.0.join(".git/index")).unwrap();
-        let head = fs::read(repo.0.join(".git/refs/heads/main")).unwrap();
+        let head_bytes = fs::read(repo.0.join(".git/refs/heads/main")).unwrap();
         let changed = serde_json::to_value(workspace.git_file_details(name).unwrap()).unwrap();
         let diff = changed["diff"].as_str().unwrap();
         assert!(diff.contains("-# At HEAD"));
         assert!(diff.contains("+# Saved <em>text</em>"));
         assert!(!diff.contains("Only staged"));
+        let saved = workspace.read(name).unwrap();
+        assert_eq!(changed["head"], clean["head"]);
+        assert_ne!(changed["saved_revision"], clean["saved_revision"]);
+        assert_eq!(
+            changed["saved_revision"].as_str(),
+            Some(saved.revision.as_str())
+        );
         assert_eq!(changed["commits"], clean["commits"]);
         assert_eq!(fs::read(&file).unwrap(), b"# Saved <em>text</em>\n");
         assert_eq!(fs::read(repo.0.join(".git/index")).unwrap(), index);
-        assert_eq!(fs::read(repo.0.join(".git/refs/heads/main")).unwrap(), head);
+        assert_eq!(
+            fs::read(repo.0.join(".git/refs/heads/main")).unwrap(),
+            head_bytes
+        );
         assert!(!repo.0.join("git-view-sentinel").exists());
         assert!(!nested.join("git-view-sentinel").exists());
+        fs::write(repo.0.join("other.txt"), "other\n").unwrap();
+        run(&repo.0, &["add", "--", "other.txt"]);
+        run(
+            &repo.0,
+            &[
+                "commit",
+                "--only",
+                "-qm",
+                "Unrelated advance",
+                "--",
+                "other.txt",
+            ],
+        );
+        let advanced = serde_json::to_value(workspace.git_file_details(name).unwrap()).unwrap();
+        let advanced_head =
+            String::from_utf8(fs::read(repo.0.join(".git/refs/heads/main")).unwrap()).unwrap();
+        assert_eq!(advanced["head"].as_str(), Some(advanced_head.trim()));
+        assert_ne!(advanced["head"], changed["head"]);
+        assert_eq!(advanced["saved_revision"], changed["saved_revision"]);
+        assert_eq!(advanced["diff"], changed["diff"]);
+        assert_eq!(advanced["commits"], changed["commits"]);
     }
 
     #[test]
@@ -514,7 +553,13 @@ mod tests {
         std::os::unix::fs::symlink(&outside.0, repo.0.join("outside")).unwrap();
         let workspace = crate::workspace::Workspace::open(&repo.0).unwrap();
         let state = |name| serde_json::to_value(workspace.git_file_details(name).unwrap()).unwrap();
-        assert_eq!(state("loose.md")["state"], "no_repository");
+        let absent = |details: &serde_json::Value| {
+            assert!(details["head"].is_null());
+            assert!(details["saved_revision"].is_null());
+        };
+        let loose = state("loose.md");
+        assert_eq!(loose["state"], "no_repository");
+        absent(&loose);
         for path in [
             "link.md",
             "outside/secret.md",
@@ -524,13 +569,19 @@ mod tests {
             assert!(workspace.git_file_details(path).is_err(), "{path}");
         }
         run(&repo.0, &["init", "-q", "-b", "main"]);
-        assert_eq!(state("loose.md")["state"], "no_head");
+        let loose = state("loose.md");
+        assert_eq!(loose["state"], "no_head");
+        absent(&loose);
         fs::write(repo.0.join("existing.md"), "old\n").unwrap();
         run(&repo.0, &["add", "--", "existing.md"]);
         run(&repo.0, &["commit", "-qm", "Existing file"]);
-        assert_eq!(state("loose.md")["state"], "not_in_head");
+        let loose = state("loose.md");
+        assert_eq!(loose["state"], "not_in_head");
+        absent(&loose);
         fs::write(repo.0.join("existing.md"), [b'a', 0, b'b']).unwrap();
-        assert_eq!(state("existing.md")["state"], "unsupported");
+        let existing = state("existing.md");
+        assert_eq!(existing["state"], "unsupported");
+        absent(&existing);
         fs::write(repo.0.join("existing.md"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
         assert_eq!(state("existing.md")["state"], "unsupported");
     }
