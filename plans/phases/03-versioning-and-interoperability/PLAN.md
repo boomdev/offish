@@ -2,7 +2,7 @@
 
 Status: Draft · 29 November 2026\
 Owner: Project maintainer\
-Master requirements: GIT-01, IO-01, IO-02, SYNC-01, WS-01, WS-02, DOC-01, REF-01, CHG-01, NFR-01, NFR-03–NFR-06\
+Master requirements: GIT-01, IO-01, IO-02, SYNC-01, WS-01–WS-03, DOC-01, REF-01, AI-01, AI-02, CHG-01, NFR-01, NFR-03–NFR-06\
 [Master plan](../../MASTER_PLAN.md) · [Phase 2](../02-ai-document-editor/PLAN.md) · [Phase 0 evidence](../../research/phase-0/README.md) · [ADR-0012](../../decisions/ADR-0012-omarchy-mvp-first.md)
 
 ## 1. Objectives
@@ -13,8 +13,13 @@ enough to correct uncertain extraction through review, and export a separate
 DOCX or PDF without replacing the working file. An ordinary synced folder
 is checked before any dedicated sync connector exists.
 
-The phase is complete on Omarchy when P3-T01–T09 pass. macOS and Windows
+The phase is complete on Omarchy when P3-T01–T14 pass. macOS and Windows
 are not part of this phase.
+
+Schedule the [AI Chat follow-up](CHAT_FOLLOW_UP.md)
+after the accepted P3-02 commit work. Prioritize workspace Ask, explicit
+attachments and streaming before the optional AI correction in P3-07.
+The DOCX converter and offline PDF extraction have independent gates.
 
 ## 2. Scope
 
@@ -31,6 +36,10 @@ are not part of this phase.
   whose order is uncertain. Keep the source PDF distinct from any notes.
 - **IO-01, CHG-01.** Optional correction of a PDF extraction is a reviewed
   proposal. It cannot write the workspace by itself.
+- **AI-01, AI-02, WS-03, NFR-04, NFR-05.** Improve AI Chat on Omarchy with
+  workspace Ask, explicit inline attachments, streamed answers and private
+  chat sessions. Put file-specific controls in the center pane. See the
+  [AI Chat scope and acceptance cases](CHAT_FOLLOW_UP.md).
 - **IO-02.** Export DOCX and PDF to a separate destination. The working
   Markdown file stays in place. Overwrite requires confirmation. Report
   font and layout substitutions against one documented style mapping.
@@ -127,11 +136,16 @@ Offish data stays outside the synced tree.
 | P3-04 · Converter decision | IO-01, NFR-06 | Phase 0 P0-T14 | Maintainer | Record the DOCX and PDF commands, versions, license boundary, and failure behaviour. GPL tools stay outside the binary. |
 | P3-05 · DOCX import | IO-01, DOC-01, WS-02 | P3-04, Markdown profile | Workspace | Import produces a profile Markdown file, relative images, the preserved DOCX, and a loss report. Comments and tracked changes are reported as dropped. |
 | P3-06 · PDF text, order, and OCR | IO-01, REF-01, NFR-03 | P3-04 | Workspace | Text-layer pages and scanned pages are covered. Uncertain reading order is flagged. OCR is offline. The source PDF is unchanged. |
-| P3-07 · Reviewed PDF correction | IO-01, CHG-01, AI-01 | P3-06 | Desktop and agent | A correction is a proposal against the derivative. Rejecting it leaves both the PDF and the derivative unchanged. |
+| P3-07 · Reviewed PDF correction | IO-01, CHG-01, AI-01 | P3-06, P3-13–P3-15 | Desktop and agent | A correction is a proposal against the derivative. Rejecting it leaves both the PDF and the derivative unchanged. |
 | P3-08 · DOCX and PDF export | IO-02, NFR-03 | P3-04, P3-05 | Workspace | Export writes a separate file, asks before overwrite, leaves the Markdown unchanged, and reports style substitutions. |
 | P3-09 · Explicit Git network actions | GIT-01, NFR-04 | P3-02 | Workspace | Push, pull, and clone are separate confirmed actions. They are the only Git operations that open the network. Failure leaves the local commit in place. |
 | P3-10 · Synced-folder check | SYNC-01, WS-02 | Phase 2 save path | Workspace | One OS-synced folder survives an offline edit and a conflicting remote change without losing the unsaved draft. The sync, history, and backup note is published in this plan. |
-| P3-11 · Omarchy acceptance | NFR-01, NFR-05, NFR-06 | P3-01–P3-10 | Maintainer | The maintainer runs P3-T01–T09 on Omarchy and the results are recorded here. |
+| P3-11 · Omarchy acceptance | NFR-01, NFR-05, NFR-06 | P3-01–P3-10, P3-12–P3-16 | Maintainer | The maintainer runs P3-T01–T14 on Omarchy and records the results. |
+| [P3-12 · File footer and chat status](CHAT_FOLLOW_UP.md#p3-12--file-footer-and-chat-status) | AI-01, NFR-05 | Phase 2 editor | Desktop | File controls follow the editor. Chat shows actionable status. |
+| [P3-13 · Workspace Ask and explicit context](CHAT_FOLLOW_UP.md#p3-13--workspace-ask-and-explicit-context) | AI-01, AI-02, NFR-04 | Phase 2 approval and search | Desktop and agent | Ask without a file open and approve only the chosen context. |
+| [P3-14 · Inline file and selection attachments](CHAT_FOLLOW_UP.md#p3-14--inline-file-and-selection-attachments) | AI-01, NFR-05 | P3-13 | Desktop | Insert, edit, navigate and remove inline attachments by keyboard and pointer. |
+| [P3-15 · Stream Codex answers](CHAT_FOLLOW_UP.md#p3-15--stream-codex-answers) | AI-01, CHG-01, NFR-04 | Phase 2 Codex adapter | Desktop and agent | Stream visible answer text and validate edit candidates before review. |
+| [P3-16 · Chat tabs, history and follow-up context](CHAT_FOLLOW_UP.md#p3-16--chat-tabs-history-and-follow-up-context) | AI-01, WS-03, NFR-04 | P3-13–P3-15 | Desktop and agent | Each chat has its own resumable context, transcript and deletion action. |
 
 ## 7. Testing strategy
 
@@ -169,6 +183,8 @@ Phase 3 gate.
 | P3-T08 · Synced folder | SYNC-01, WS-02 | An offline edit and a conflicting external copy leave the unsaved draft recoverable. The published note distinguishes sync, Offish history, and backup. |
 | P3-T09 · Read-only file Git view | GIT-01, NFR-04, NFR-05 | From a file's workspace action, inspect its saved Markdown diff against HEAD and up to ten recent commits for that path. Handle clean, new, and unavailable file states. Opening, refreshing, or dismissing the view leaves the working file, draft, index, and refs unchanged. The view works by keyboard on Omarchy. |
 
+The [AI Chat acceptance cases](CHAT_FOLLOW_UP.md) define P3-T10–T14.
+
 ## 9. Risks and open questions
 
 | Risk or decision | Owner | Evidence or decision needed |
@@ -184,7 +200,7 @@ Phase 3 gate.
 Deliver the Git status and local commit flow, DOCX import, PDF extraction
 with an order flag, reviewed PDF correction, DOCX and PDF export, the
 synced-folder note, and the fixture loss reports. The maintainer accepts
-P3-T01–T09 on Omarchy before the phase is complete. Known limits at the
+P3-T01–T14 on Omarchy before the phase is complete. Known limits at the
 start of the phase are one-file review, no vendor sync connector, and no
 claim that a power cut was tested.
 
@@ -202,7 +218,8 @@ claim that a power cut was tested.
 | P3-08 | Planned | Separate DOCX and PDF export without changing the Markdown. |
 | P3-09 | Planned | Explicit push, pull, and clone. |
 | P3-10 | Planned | One OS-synced folder and the sync, history, and backup note. |
-| P3-11 | Planned | Maintainer pass of P3-T01–T09 on Omarchy. |
+| P3-11 | Planned | Maintainer pass of P3-T01–T14 on Omarchy. |
+| P3-12–P3-16 | Planned | [AI Chat tasks and verification order](CHAT_FOLLOW_UP.md). |
 
 ### P3-02a · Bind the local commit preview
 

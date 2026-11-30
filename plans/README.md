@@ -9,7 +9,7 @@ The [master plan](MASTER_PLAN.md) defines the product, requirements, architectur
 | [Phase 0](phases/00-research-and-architecture/PLAN.md) | Research and architecture · closed |
 | [Phase 1](phases/01-core-workspace/PLAN.md) | Core workspace · closed |
 | [Phase 2](phases/02-ai-document-editor/PLAN.md) | [Linux/Omarchy MVP first](decisions/ADR-0012-omarchy-mvp-first.md) · [Omarchy release tarball](decisions/ADR-0013-omarchy-release-tarball.md) · [screen readers deferred to Phase 7](decisions/ADR-0014-defer-screen-reader-verification.md) · [power-loss deferred to Phase 7](decisions/ADR-0015-defer-power-loss-verification.md) · [Linux Codex network containment](decisions/ADR-0011-linux-codex-network.md) and [generated file review](phases/02-ai-document-editor/PLAN.md#p2-09--single-file-creation-proposals) |
-| [Phase 3](phases/03-versioning-and-interoperability/PLAN.md) | Versioning and interoperability · draft |
+| [Phase 3](phases/03-versioning-and-interoperability/PLAN.md) | Versioning, interoperability and [AI Chat improvements](phases/03-versioning-and-interoperability/CHAT_FOLLOW_UP.md) · draft |
 | [Phase 4](phases/04-spreadsheets/) | AI-native spreadsheets |
 | [Phase 5](phases/05-presentations/) | AI-native presentations |
 | [Phase 6](phases/06-unified-workspace/) | Unified office workspace |
