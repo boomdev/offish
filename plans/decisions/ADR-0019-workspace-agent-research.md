@@ -34,9 +34,8 @@ operations. The [App Server documentation](https://learn.chatgpt.com/docs/app-se
 describes dynamic tools. The [pinned transport proof](../phases/03-versioning-and-interoperability/CHAT_FOLLOW_UP.md#p3-13b--agent-directed-workspace-research)
 verified two tool calls across three local synthetic Responses requests.
 The current one-request limit prevented continuation at either layer.
-Any change to the production network relay requires a separate decision
-and containment evidence under
-[ADR-0011](ADR-0011-linux-codex-network.md).
+[ADR-0020](ADR-0020-bounded-codex-research-relay.md) defines the bounded
+production continuation and its containment checks.
 
 ## Consequences
 

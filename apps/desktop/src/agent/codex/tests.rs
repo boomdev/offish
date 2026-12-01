@@ -68,7 +68,8 @@ fn only_completed_matching_turn_can_return_a_replacement() {
         json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
     ]);
     let stop = AtomicBool::new(false);
-    let mut server = Transport::spawn(&mut command, &stop, Duration::from_secs(2)).unwrap();
+    let mut server =
+        Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(2)).unwrap();
     let mut received = false;
     let output = finish_turn(&mut server, "thread", || received = true).unwrap();
     assert!(received);
@@ -80,7 +81,8 @@ fn unsolicited_server_requests_and_late_frames_are_refused() {
     let mut command =
         fixture(&[json!({"id":7,"method":"item/tool/call","params":{"message":"SECRET_CANARY"}})]);
     let stop = AtomicBool::new(false);
-    let mut server = Transport::spawn(&mut command, &stop, Duration::from_secs(2)).unwrap();
+    let mut server =
+        Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(2)).unwrap();
     let error = server.frame().unwrap_err().to_string();
     assert!(error.contains("outside this conversation"));
     assert!(!error.contains("SECRET_CANARY"));
@@ -98,8 +100,12 @@ fn pinned_binary_initializes_and_starts_an_ephemeral_thread_offline() {
     let stop = AtomicBool::new(false);
     verify_version(&binary, &stop).unwrap();
     let mut command = sandbox(&binary, None).unwrap();
-    let mut server =
-        Transport::spawn(command.args(CONFIG), &stop, Duration::from_secs(15)).unwrap();
+    let mut server = Transport::spawn(
+        command.args(CONFIG),
+        &stop,
+        Instant::now() + Duration::from_secs(15),
+    )
+    .unwrap();
     let result = open_thread(&mut server, MODEL, Mode::Edit).unwrap();
     assert!(
         result
@@ -159,7 +165,12 @@ int main(int argc, char **argv) {
             .unwrap()
             .success()
     );
-    let relay = relay::Relay::start("test").unwrap();
+    let relay = relay::Relay::start(
+        "test",
+        Instant::now() + Duration::from_secs(30),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
     let mut command = sandbox(&executable, Some(&relay)).unwrap();
     let stop = AtomicBool::new(false);
     let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -167,7 +178,7 @@ int main(int argc, char **argv) {
     let mut server = Transport::spawn(
         command.arg(&canary).arg(port.to_string()),
         &stop,
-        Duration::from_secs(3),
+        Instant::now() + Duration::from_secs(3),
     )
     .unwrap();
     assert_eq!(server.line().unwrap(), b"isolated\n");

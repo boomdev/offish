@@ -119,14 +119,28 @@ python3 -B plans/phases/03-versioning-and-interoperability/check-codex-research-
 cargo test --locked --offline --no-default-features agent::codex
 ```
 
-**P3-13b2 · Scoped research in Ask and Edit.** Use the proof to settle the
-production transport and update ADR-0011 if it changes. Then wire typed
-search and excerpt reads to the per-turn grant and report actual sources.
-Keep the sandbox, timeout, and existing single-file proposal validation.
-Scope approval describes which content may be selected during the turn.
-Explicit attachments still show exact excerpts in advance. If the pinned
-native flow fails, compare the evidenced alternatives before changing
-the pin or choosing a different transport.
+**P3-13b2a · Bounded production relay.**
+[ADR-0020](../../decisions/ADR-0020-bounded-codex-research-relay.md) defines
+the request count, cumulative byte budget and shared deadline. Verify
+sequential continuation and clean shutdown through the production launcher
+and host logic with a synthetic upstream. Preserve the one-request policy
+for all application turns in this package.
+
+Passed on 1 December 2026. A native Bubblewrap test used the built
+production launcher and host relay with a synthetic C peer and upstream.
+It read through EOF on three sequential requests and checked upstream
+failure and rejection of a truncated request. Codex restored half-close
+propagation after the final Cursor pass. The 106 offline Rust tests,
+three opt-in native tests, pinned-runtime proof with its separate fixture
+host, formatting and locked type checks passed. Five tests were ignored
+by the default suite. No live provider calls were made.
+
+**P3-13b2b · Scoped research in Ask and Edit.** Wire typed search and
+excerpt reads to the per-turn grant and report actual sources. Select
+the bounded research relay only for that grant. Keep the sandbox, timeout,
+and existing single-file proposal validation. Scope approval describes
+which content may be selected during the turn. Explicit attachments still
+show exact excerpts in advance.
 
 **P3-T11b.** A synthetic question requires a second search based on a lead
 from the first file. Verify that a sourced answer combines facts across

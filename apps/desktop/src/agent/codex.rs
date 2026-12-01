@@ -72,7 +72,11 @@ pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
 fn available_models(binary: &Path, token: &str, stop: &AtomicBool) -> io::Result<ModelCatalog> {
     let account = auth::model_catalog(token).ok();
     let mut command = sandbox(binary, None)?;
-    let mut server = Transport::spawn(command.args(CONFIG), stop, Duration::from_secs(8))?;
+    let mut server = Transport::spawn(
+        command.args(CONFIG),
+        stop,
+        Instant::now() + Duration::from_secs(8),
+    )?;
     initialize(&mut server)?;
     server
         .send(json!({"id":2,"method":"model/list","params":{"limit":100,"includeHidden":false}}))?;
@@ -396,6 +400,8 @@ fn sandbox(binary: &Path, relay: Option<&relay::Relay>) -> io::Result<Command> {
         .arg("/app/codex");
     let executable = if let Some(relay) = relay {
         command
+            .args(["--setenv", "OFFISH_RELAY_ACCEPTS"])
+            .arg(relay.accepts.to_string())
             .arg("--ro-bind")
             .arg(relay.dir.join("launcher"))
             .arg("/app/launcher")
@@ -444,7 +450,11 @@ const CONFIG: &[&str] = &[
 
 fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
     let mut command = sandbox(binary, None)?;
-    let mut server = Transport::spawn(command.arg("--version"), stop, Duration::from_secs(5))?;
+    let mut server = Transport::spawn(
+        command.arg("--version"),
+        stop,
+        Instant::now() + Duration::from_secs(5),
+    )?;
     let version = server.line().map_err(|_| io::Error::other(
         "The isolated Codex executable could not run. Check bubblewrap and the static Linux binary."
     ))?;
@@ -527,15 +537,16 @@ fn turn(
     input: Value,
     mode: Mode,
     settings: (String, Option<String>, String),
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     progress: impl FnOnce(),
 ) -> io::Result<Reply> {
-    let relay = relay::Relay::start(token)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let relay = relay::Relay::start(token, deadline, Arc::clone(stop))?;
     let mut command = sandbox(binary, Some(&relay))?;
     let mut server = Transport::spawn(
         command.env("ACCESS_TOKEN", token).args(CONFIG),
         stop,
-        Duration::from_secs(120),
+        deadline,
     )?;
     let (model, effort, tier) = settings;
     let thread = open_thread(&mut server, &model, mode)?;
@@ -661,7 +672,7 @@ struct Transport<'a> {
 }
 
 impl<'a> Transport<'a> {
-    fn spawn(command: &mut Command, stop: &'a AtomicBool, timeout: Duration) -> io::Result<Self> {
+    fn spawn(command: &mut Command, stop: &'a AtomicBool, deadline: Instant) -> io::Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -675,7 +686,7 @@ impl<'a> Transport<'a> {
             input,
             output,
             buffer: Vec::new(),
-            deadline: Instant::now() + timeout,
+            deadline,
             stop,
         };
         nonblocking(&server.input)?;

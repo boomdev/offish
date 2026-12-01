@@ -4,6 +4,9 @@ Status: Implemented and verified on Omarchy, pending release review
 Date: 2026-11-29  
 Requirements: AI-01, AI-02, NFR-04, NFR-06 · P2-07 / P2-T04
 
+[ADR-0020](ADR-0020-bounded-codex-research-relay.md) supersedes the
+one-connection limit for approved research turns once verified.
+
 This supersedes the host-network portion of [ADR-0008](ADR-0008-linux-codex-pilot.md).
 The pilot previously gave the app-server access to the host network namespace.
 A model-provider URL or process proxy environment variable configures a client

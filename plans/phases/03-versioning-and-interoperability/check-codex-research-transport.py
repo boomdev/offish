@@ -124,7 +124,10 @@ def sandbox(binary: Path, launcher: Path | None, socket_path: Path | None, accep
         "--ro-bind", str(binary), "/app/codex",
     ]
     if launcher is not None and socket_path is not None:
-        environment += ["--setenv", "ACCESS_TOKEN", "dummy-token"]
+        environment += [
+            "--setenv", "ACCESS_TOKEN", "dummy-token",
+            "--setenv", "OFFISH_RELAY_ACCEPTS", "1",
+        ]
         if accepts is not None:
             environment += ["--setenv", "OFFISH_FIXTURE_ACCEPTS", str(accepts)]
         mounts += [
