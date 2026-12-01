@@ -90,12 +90,43 @@ research to propose one new file or one change against a captured saved
 revision without requiring the user to open that file first. The review
 shows the affected path and exact proposed change before any write.
 
-Validate the pinned App Server dynamic-tool flow and relay with synthetic
-data before enabling it. Keep the sandbox and timeout guarantees. If the
-current one-request transport cannot handle continuation, record and
-verify the needed transport decision before implementation. This scope
-approval describes which content may be selected during the turn.
-Explicit attachments still show exact excerpts in advance.
+**P3-13b1 · Pinned transport proof.** Codex 0.172.0 generates the
+experimental `dynamicTools` and `item/tool/call` schema. That establishes
+protocol availability. Both Offish's in-sandbox launcher and host relay
+accept one connection, so a tool result that requires another Responses
+request reaches a boundary in the current transport. Use a disposable
+synthetic Responses fixture through the pinned runtime to verify the
+search, follow-up read and final reply sequence. Record the request count,
+required protocol fields, and evidence for the narrowest relay change.
+Verify cancellation and denial of unapproved RPCs. Keep production
+transport and account behavior as specified in ADR-0011 during the proof.
+
+Passed on 1 December 2026 using Codex 0.172.0 and a local synthetic
+Responses endpoint. The production launcher stopped after one request.
+With a sequential launcher and a one-request host cap, the host rejected
+the second request. With both fixture layers accepting sequential
+connections, three requests carried two tool results and ended in one
+structured answer citing both synthetic sources. The sentinel probe
+verified host-environment, filesystem and network isolation. Cancellation
+at the first matching call reaped the wrapper, launcher and app-server,
+and the fixture rejected a late request. Request limits and RPC
+correlation checks passed.
+
+Run the proof and focused adapter tests from the repository root.
+
+```sh
+python3 -B plans/phases/03-versioning-and-interoperability/check-codex-research-transport.py
+cargo test --locked --offline --no-default-features agent::codex
+```
+
+**P3-13b2 · Scoped research in Ask and Edit.** Use the proof to settle the
+production transport and update ADR-0011 if it changes. Then wire typed
+search and excerpt reads to the per-turn grant and report actual sources.
+Keep the sandbox, timeout, and existing single-file proposal validation.
+Scope approval describes which content may be selected during the turn.
+Explicit attachments still show exact excerpts in advance. If the pinned
+native flow fails, compare the evidenced alternatives before changing
+the pin or choosing a different transport.
 
 **P3-T11b.** A synthetic question requires a second search based on a lead
 from the first file. Verify that a sourced answer combines facts across

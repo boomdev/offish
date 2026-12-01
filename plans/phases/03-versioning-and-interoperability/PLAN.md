@@ -220,7 +220,7 @@ claim that a power cut was tested.
 | P3-10 | Planned | One OS-synced folder and the sync, history, and backup note. |
 | P3-11 | Planned | Maintainer pass of P3-T01–T14 on Omarchy. |
 | P3-12 | Complete on Omarchy | P3-T10 passed. The center footer works with long paths and keyboard checkpoint controls. Completed chats omit routine status and reference counts. |
-| P3-13 | In progress | P3-13a passed P3-T11a on Omarchy. P3-13b agent-directed research follows its pinned-runtime and containment check. |
+| P3-13 | In progress | P3-13a passed P3-T11a on Omarchy. P3-13b1 verified pinned dynamic tools and the one-request relay boundary. P3-13b2 covers the production relay and scoped workspace research. |
 | P3-14–P3-16 | Planned | [AI Chat tasks and verification order](CHAT_FOLLOW_UP.md). |
 
 ### P3-02a · Bind the local commit preview

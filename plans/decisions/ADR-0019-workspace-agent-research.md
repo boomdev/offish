@@ -31,10 +31,11 @@ preview but cannot follow leads found in a file. Giving Codex direct
 filesystem access removes Offish's ability to enforce and explain scope.
 Keep the existing isolated provider and expose only approved host
 operations. The [App Server documentation](https://learn.chatgpt.com/docs/app-server#dynamic-tool-calls-experimental)
-describes dynamic tools, but the pinned Offish runtime and its one-request
-relay have yet to demonstrate this flow. Verify both together on synthetic
-data before enabling remote research. Any change to the network relay
-requires a separate decision and containment evidence under
+describes dynamic tools. The [pinned transport proof](../phases/03-versioning-and-interoperability/CHAT_FOLLOW_UP.md#p3-13b--agent-directed-workspace-research)
+verified two tool calls across three local synthetic Responses requests.
+The current one-request limit prevented continuation at either layer.
+Any change to the production network relay requires a separate decision
+and containment evidence under
 [ADR-0011](ADR-0011-linux-codex-network.md).
 
 ## Consequences
