@@ -29,6 +29,8 @@ const PROMPT_BYTES: usize = 2048;
 const DOCUMENT_BYTES: usize = 48 * 1024;
 const REPLACEMENT_BYTES: usize = 64 * 1024;
 const MENTIONS: usize = 6;
+const INLINE_SELECTIONS: usize = 8;
+const EXPANDED_PROMPT_BYTES: usize = 32 * 1024;
 const EDIT_MODE_GUIDANCE: &str =
     "You’re in Ask mode. Switch to Edit mode and send the request again to propose this change.";
 static TURN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -46,6 +48,8 @@ pub struct Request {
     #[serde(default)]
     settings: codex::Settings,
     mentions: Vec<Mention>,
+    #[serde(default)]
+    inline: Vec<InlineAttachment>,
     #[serde(default)]
     research: Option<ResearchChoice>,
 }
@@ -78,6 +82,23 @@ struct Mention {
     directory: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum InlineAttachment {
+    File {
+        at: usize,
+        path: String,
+        directory: bool,
+    },
+    Selection {
+        at: usize,
+        path: String,
+        base: String,
+        from: usize,
+        to: usize,
+    },
+}
+
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
@@ -96,6 +117,8 @@ pub struct Prepared {
     mode: Mode,
     settings: codex::Settings,
     files: Vec<Snippet>,
+    #[serde(skip)]
+    inline_revisions: Vec<(String, String)>,
     limited: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     research: Option<ResearchView>,
@@ -300,18 +323,41 @@ impl Conversation {
             return Err(io::Error::other("Finish or cancel the active turn first."));
         }
         self.phase = Phase::Idle;
-        let prompt = request.prompt.trim();
-        if prompt.is_empty() || prompt.len() > PROMPT_BYTES || prompt.contains('\0') {
+        if (request.prompt.trim().is_empty() && request.inline.is_empty())
+            || request.prompt.len() > PROMPT_BYTES
+            || request.prompt.contains('\0')
+        {
             return Err(io::Error::other("Enter a message of up to 2 KiB."));
         }
-        if request.mentions.len() > MENTIONS {
+        let inline_selections = request
+            .inline
+            .iter()
+            .filter(|item| matches!(item, InlineAttachment::Selection { .. }))
+            .count();
+        if request.mentions.len() + (request.inline.len() - inline_selections) > MENTIONS {
             return Err(io::Error::other("Use at most six file or folder mentions."));
+        }
+        if inline_selections > INLINE_SELECTIONS {
+            return Err(io::Error::other(
+                "Use at most eight selected passages per message.",
+            ));
         }
         let mut reader = ContextReader::new(private);
         let selection = request
             .selection
             .map(|selection| capture(workspace, &mut reader, selection, request.mode))
             .transpose()?;
+        let mut mentions = request.mentions;
+        let mut inline_revisions = Vec::new();
+        let prompt = expand_prompt(
+            workspace,
+            &mut reader,
+            private,
+            &request.prompt,
+            request.inline,
+            &mut inline_revisions,
+            &mut mentions,
+        )?;
         let finding = request
             .research
             .as_ref()
@@ -360,14 +406,16 @@ impl Conversation {
             .transpose()?
             .map(|grant| std::sync::Arc::new(std::sync::Mutex::new(grant)));
         // Capture explicit files before allocating the remaining budget to folders.
-        for mention in request
-            .mentions
+        for mention in mentions
             .iter()
             .filter(|mention| !mention.directory)
-            .chain(request.mentions.iter().filter(|mention| mention.directory))
+            .chain(mentions.iter().filter(|mention| mention.directory))
         {
             let (index, root, relative) = workspace.route(&mention.path)?;
             reader.mention(root, index, relative, mention.directory)?;
+        }
+        for file in &mut reader.files {
+            file.label = Some(workspace.reference_label(&file.path)?);
         }
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -379,10 +427,11 @@ impl Conversation {
             mode: request.mode,
             settings: request.settings,
             id: format!("{}-{time}-{serial}", std::process::id()),
-            prompt: prompt.into(),
+            prompt,
             selection,
             creation_folder,
             files: reader.files,
+            inline_revisions,
             limited: reader.limited,
             research: grant.as_ref().map(|grant| {
                 let grant = grant.lock().expect("research grant");
@@ -460,6 +509,11 @@ impl Conversation {
         if let Err(error) = (|| {
             if let Some(selection) = &prepared.selection {
                 selection.current_source(workspace, private)?;
+            }
+            let mut reader = ContextReader::new(private);
+            for (path, revision) in &prepared.inline_revisions {
+                let (_, root, relative) = workspace.route(path)?;
+                checked_source(&mut reader, root, relative, Some(revision))?;
             }
             if let Some(grant) = &self.grant {
                 grant
@@ -778,6 +832,73 @@ impl Captured {
             },
         })
     }
+}
+
+fn expand_prompt(
+    workspace: &ActiveWorkspace,
+    reader: &mut ContextReader,
+    private: &[PathBuf],
+    prompt: &str,
+    attachments: Vec<InlineAttachment>,
+    revisions: &mut Vec<(String, String)>,
+    mentions: &mut Vec<Mention>,
+) -> io::Result<String> {
+    let mut expanded = String::new();
+    let mut cursor = 0;
+    let mut selection_reader = ContextReader::new(private);
+    for attachment in attachments {
+        let at = match &attachment {
+            InlineAttachment::File { at, .. } | InlineAttachment::Selection { at, .. } => *at,
+        };
+        expanded.push_str(prompt.get(cursor..at).ok_or_else(|| {
+            io::Error::other("An attachment has an invalid position in the message.")
+        })?);
+        cursor = at;
+        match attachment {
+            InlineAttachment::File {
+                path, directory, ..
+            } => {
+                let label = workspace.reference_label(&path)?;
+                let suffix = if directory { "/" } else { "" };
+                expanded.push_str(&format!("[{label}{suffix}]"));
+                mentions.push(Mention { path, directory });
+            }
+            InlineAttachment::Selection {
+                path,
+                base,
+                from,
+                to,
+                ..
+            } => {
+                let (_, root, relative) = workspace.route(&path)?;
+                let (source, revision) =
+                    checked_source(&mut selection_reader, root, relative, Some(&base))?;
+                let range = SourceMap::new(&source)?.byte_range(from..to)?;
+                if range.is_empty() {
+                    return Err(io::Error::other("Choose a nonempty passage to attach."));
+                }
+                let line = source.as_bytes()[..range.start]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count()
+                    + 1;
+                let label = workspace.reference_label(&path)?;
+                expanded.push_str(&format!("\"{}\" [{label} l{line}]", &source[range]));
+                reader.include_selection_source(&path, &source)?;
+                if !revisions.iter().any(|(existing, _)| existing == &path) {
+                    revisions.push((path, revision));
+                }
+            }
+        }
+    }
+    expanded.push_str(&prompt[cursor..]);
+    let expanded = expanded.trim();
+    if serde_json::to_string(expanded)?.len() > EXPANDED_PROMPT_BYTES {
+        return Err(io::Error::other(
+            "This message and its inline excerpts exceed 32 KiB. Remove or shorten attachments.",
+        ));
+    }
+    Ok(expanded.into())
 }
 
 fn capture(

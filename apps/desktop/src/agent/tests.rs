@@ -14,6 +14,109 @@ const REF: &str = "The pilot date moves to 14 December. REF_PRIVATE_CONTENT.";
 const CANARY: &str = "token=UNAPPROVED_CANARY";
 const PROMPT: &str = "Revise the launch schedule.";
 
+#[test]
+fn expands_inline_passages_and_files_into_the_approved_provider_message() {
+    let project = Project::new();
+    let mut conversation = Conversation::default();
+    let mut request = project.request(&[]);
+    let selection = request.selection.take().unwrap();
+    let base = selection.base.unwrap();
+    request.mode = Mode::Ask;
+    request.prompt = "Café: compare  with  and ".into();
+    let first = "Café: compare ".len();
+    let second = "Café: compare  with ".len();
+    let last = request.prompt.len();
+    let start = BRIEF.find("Café 😀").unwrap();
+    let range = SourceMap::new(BRIEF)
+        .unwrap()
+        .editor_range(start..start + "Café 😀".len())
+        .unwrap();
+    request.inline = vec![
+        InlineAttachment::Selection {
+            at: first,
+            path: selection.path.clone(),
+            base: base.clone(),
+            from: selection.from.unwrap(),
+            to: selection.to.unwrap(),
+        },
+        InlineAttachment::Selection {
+            at: second,
+            path: selection.path.clone(),
+            base,
+            from: range.start,
+            to: range.end,
+        },
+        InlineAttachment::File {
+            at: last,
+            path: "root-0/refs/assumptions.md".into(),
+            directory: false,
+        },
+    ];
+    let expected = format!(
+        "Café: compare \"{PASSAGE}\" [pilot/brief.md l6] with \"Café 😀\" [pilot/brief.md l5] and [pilot/refs/assumptions.md]"
+    );
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, request)
+        .unwrap();
+    assert_eq!(prepared.prompt, expected);
+    assert!(prepared.selection.is_none());
+    assert_eq!(prepared.files.len(), 2);
+    assert_eq!(prepared.files[0].text, BRIEF);
+    assert_eq!(prepared.files[0].label.as_deref(), Some("pilot/brief.md"));
+    assert_eq!(prepared.files[1].text, REF);
+
+    struct Verify<'a>(&'a str);
+    impl Adapter for Verify<'_> {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            assert_eq!(context.prompt, self.0);
+            assert_eq!(context.files[0].text, BRIEF);
+            assert_eq!(context.files[1].text, REF);
+            assert!(context.selection.is_none());
+            Box::new(std::iter::empty())
+        }
+    }
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &project.history(),
+            &Verify(&expected),
+        )
+        .unwrap();
+}
+
+#[test]
+fn inline_passages_are_revalidated_before_approval() {
+    let project = Project::new();
+    let mut conversation = Conversation::default();
+    let mut request = project.request(&[]);
+    let selection = request.selection.take().unwrap();
+    request.mode = Mode::Ask;
+    request.inline = vec![InlineAttachment::Selection {
+        at: 0,
+        path: selection.path,
+        base: selection.base.unwrap(),
+        from: selection.from.unwrap(),
+        to: selection.to.unwrap(),
+    }];
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, request)
+        .unwrap();
+    fs::write(project.root().join("brief.md"), "changed").unwrap();
+    let error = conversation
+        .approve(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &project.history(),
+        )
+        .err()
+        .expect("a changed attachment cannot be approved");
+    assert!(error.to_string().contains("changed on disk"));
+    assert!(project.history().load().unwrap().is_empty());
+}
+
 struct Project {
     temp: PathBuf,
     workspace: ActiveWorkspace,
@@ -74,6 +177,7 @@ impl Project {
             .editor_range(offset..offset + PASSAGE.len())
             .unwrap();
         Request {
+            inline: Vec::new(),
             provider: Provider::Offline,
             prompt: PROMPT.into(),
             mode: Mode::Edit,
@@ -659,6 +763,7 @@ fn explicit_context_is_the_only_material_the_provider_receives() {
     let mut conversation = Conversation::default();
 
     let ask = Request {
+        inline: Vec::new(),
         provider: Provider::Offline,
         prompt: "What is the schedule?".into(),
         mode: Mode::Ask,

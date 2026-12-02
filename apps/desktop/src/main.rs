@@ -8,7 +8,7 @@ mod linux {
     use offish::workspace::context::history::{HistoryStore, Message};
     use offish::workspace::git::{GitCommitOutcome, GitFileDetails};
     use offish::workspace::review::{Acceptance, Proposal, ReviewHistory};
-    use offish::workspace::search::{SearchIndex, SearchReport, SearchRoot};
+    use offish::workspace::search::{NameHit, SearchIndex, SearchReport, SearchRoot};
     use offish::workspace::{Document, Entry, PreviewImage, Save, TrashEntry, Workspace};
     use offish::workspaces::{ActiveWorkspace, CatalogStore, SavedWorkspace, canonical_roots};
     use std::{
@@ -533,6 +533,40 @@ mod linux {
     }
 
     #[tauri::command]
+    async fn find_workspace_names(
+        state: State<'_, Current>,
+        query: String,
+    ) -> Response<Vec<NameHit>> {
+        let (roots, private_paths) = {
+            let current = state.lock().map_err(|error| error.to_string())?;
+            let workspace = current
+                .active
+                .as_ref()
+                .ok_or("Open a workspace folder first.")?;
+            let roots = workspace
+                .available_roots()
+                .map(|(index, root)| {
+                    let label = root
+                        .name
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("workspace")
+                        .to_owned();
+                    Ok((SearchRoot::new(index, root)?, label))
+                })
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(|error| error.to_string())?;
+            (roots, current.private_paths.clone())
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            offish::workspace::search::find_names(&roots, &private_paths, &query)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    #[tauri::command]
     fn create_entry(
         state: State<'_, Current>,
         parent: String,
@@ -905,6 +939,7 @@ mod linux {
                 disconnect_chatgpt,
                 list_directory,
                 search_workspace,
+                find_workspace_names,
                 create_entry,
                 rename_entry,
                 move_entry,

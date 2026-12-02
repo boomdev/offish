@@ -261,6 +261,30 @@ impl ActiveWorkspace {
             .filter_map(|(index, root)| Some((index, root.as_ref()?)))
     }
 
+    pub(crate) fn reference_label(&self, path: &str) -> io::Result<String> {
+        let (index, _, relative) = self.route(path)?;
+        let root = root_label(&self.record.roots[index]);
+        let root = if root.starts_with('/') {
+            format!("root-{index}")
+        } else if self
+            .record
+            .roots
+            .iter()
+            .filter(|path| root_label(path) == root)
+            .count()
+            > 1
+        {
+            format!("{root} (root-{index})")
+        } else {
+            root
+        };
+        Ok(if relative.is_empty() {
+            root
+        } else {
+            format!("{root}/{relative}")
+        })
+    }
+
     pub fn empty_trash(&self) -> io::Result<()> {
         let mut errors = Vec::new();
         for (path, root) in self.record.roots.iter().zip(&self.roots) {

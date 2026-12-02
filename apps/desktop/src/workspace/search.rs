@@ -370,3 +370,228 @@ fn preview(before: &str, matched: &str, after: &str) -> String {
         if end.is_some() { "…" } else { "" }
     )
 }
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct NameHit {
+    pub path: String,
+    pub name: String,
+    pub directory: bool,
+    pub label: String,
+}
+
+/// Match workspace entry names without reading file contents.
+pub fn find_names(
+    roots: &[(SearchRoot, String)],
+    private_paths: &[PathBuf],
+    query: &str,
+) -> io::Result<Vec<NameHit>> {
+    let query = query.trim();
+    if query.is_empty() || query.len() > 256 || query.contains(['\r', '\n', '\0']) {
+        return Err(io::Error::other(
+            "Enter a filename of up to 256 UTF-8 bytes.",
+        ));
+    }
+    let needle = query.to_lowercase();
+    let private: Vec<_> = private_paths
+        .iter()
+        .filter_map(|path| resolved_location(path))
+        .collect();
+    let private_ids: Vec<_> = private
+        .iter()
+        .filter_map(|path| fs::metadata(path).ok().map(|metadata| identity(&metadata)))
+        .collect();
+    let mut hits = Vec::new();
+    let mut visits = 0usize;
+    for (root, label) in roots {
+        if hits.len() >= 20 || visits >= 4_000 {
+            break;
+        }
+        let root_path = match fs::read_link(descriptor(&root.directory)) {
+            Ok(path) => path,
+            Err(_) => continue,
+        };
+        if private
+            .iter()
+            .any(|excluded| root_path.starts_with(excluded))
+            || root_path
+                .components()
+                .any(|component| component.as_os_str() == ".git")
+        {
+            continue;
+        }
+        let private_relative: Vec<_> = private
+            .iter()
+            .filter_map(|excluded| {
+                excluded
+                    .strip_prefix(&root_path)
+                    .ok()?
+                    .to_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        if hits.len() < 20 && label.to_lowercase().contains(&needle) {
+            hits.push(NameHit {
+                path: format!("root-{}", root.index),
+                name: label.clone(),
+                directory: true,
+                label: label.clone(),
+            });
+        }
+        if hits.len() >= 20 || visits >= 4_000 {
+            break;
+        }
+        walk_names(
+            &root.directory,
+            root.index,
+            label,
+            "",
+            &mut Vec::new(),
+            &private_ids,
+            &private_relative,
+            &needle,
+            &mut hits,
+            &mut visits,
+            0,
+        );
+    }
+    Ok(hits)
+}
+
+fn walk_names(
+    directory: &File,
+    root: usize,
+    label: &str,
+    relative: &str,
+    rules: &mut Vec<rules::DirectoryRules>,
+    private_ids: &[(u64, u64)],
+    private_relative: &[String],
+    needle: &str,
+    hits: &mut Vec<NameHit>,
+    visits: &mut usize,
+    depth: usize,
+) {
+    if hits.len() >= 20 || *visits >= 4_000 || depth > 32 || relative.len() > 4096 {
+        return;
+    }
+    let Ok(local) = rules::DirectoryRules::read(directory, relative) else {
+        return;
+    };
+    rules.push(local);
+    let Ok(entries) = fs::read_dir(descriptor(directory)) else {
+        rules.pop();
+        return;
+    };
+    for entry in entries {
+        if hits.len() >= 20 || *visits >= 4_000 {
+            break;
+        }
+        *visits += 1;
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') || name.starts_with(".offish-save-") {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
+            continue;
+        }
+        let path = if relative.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative}/{name}")
+        };
+        if private_relative.contains(&path) || rules::excluded(rules, &path, &name, kind.is_dir()) {
+            continue;
+        }
+        let routed = format!("root-{root}/{path}");
+        if hits.len() < 20 && name.to_lowercase().contains(needle) {
+            hits.push(NameHit {
+                path: routed.clone(),
+                name: name.clone(),
+                directory: kind.is_dir(),
+                label: format!("{label}/{path}"),
+            });
+        }
+        if kind.is_dir() {
+            if let Ok(child) = open(&descriptor(directory).join(&name), true) {
+                if child
+                    .metadata()
+                    .ok()
+                    .is_some_and(|metadata| !private_ids.contains(&identity(&metadata)))
+                {
+                    walk_names(
+                        &child,
+                        root,
+                        label,
+                        &path,
+                        rules,
+                        private_ids,
+                        private_relative,
+                        needle,
+                        hits,
+                        visits,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+    }
+    rules.pop();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::Workspace;
+
+    #[test]
+    fn filename_lookup_ignores_contents_links_and_hidden_trees() {
+        let temp = std::env::temp_dir().join(format!("offish-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let root = temp.join("pilot");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".offishignore"), "secret.md\n").unwrap();
+        fs::write(root.join("notes/plain.md"), "UNIQUE-CONTENT-CANARY\n").unwrap();
+        fs::write(root.join("notes/secret.md"), "hidden\n").unwrap();
+        fs::write(root.join(".git/config"), "git\n").unwrap();
+        fs::write(root.join("my file.md"), "spaced\n").unwrap();
+        let workspace = Workspace::open(&root).unwrap();
+        let roots = vec![(SearchRoot::new(0, &workspace).unwrap(), "pilot".into())];
+        let found = find_names(&roots, &[], "plain").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "root-0/notes/plain.md");
+        assert!(!found[0].directory);
+        assert!(
+            find_names(&roots, &[], "UNIQUE-CONTENT")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(find_names(&roots, &[], "secret").unwrap().is_empty());
+        assert!(find_names(&roots, &[], "config").unwrap().is_empty());
+        assert_eq!(
+            find_names(&roots, &[], "my file").unwrap()[0].name,
+            "my file.md"
+        );
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn filename_lookup_stops_at_twenty_hits() {
+        let temp = std::env::temp_dir().join(format!("offish-names-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let root = temp.join("pilot");
+        fs::create_dir_all(&root).unwrap();
+        for index in 0..25 {
+            fs::write(root.join(format!("match-{index}.md")), "x\n").unwrap();
+        }
+        let workspace = Workspace::open(&root).unwrap();
+        let roots = vec![(SearchRoot::new(0, &workspace).unwrap(), "pilot".into())];
+        assert_eq!(find_names(&roots, &[], "match").unwrap().len(), 20);
+        let _ = fs::remove_dir_all(&temp);
+    }
+}

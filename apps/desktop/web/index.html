@@ -50,6 +50,9 @@
         </select>
       </div>
       <div id="editor">Select a file.</div>
+      <button id="add-to-chat" type="button" aria-keyshortcuts="Control+L" hidden>
+        Add to chat <kbd aria-hidden="true">Ctrl+L</kbd>
+      </button>
       <div id="document-path-bar" hidden>
         <button id="checkpoint-open" type="button" popovertarget="review-history"
           aria-haspopup="dialog" aria-label="Manage checkpoints" title="Manage checkpoints" disabled>
@@ -123,9 +126,9 @@
           <span id="conversation-target-name"></span>
           <button id="conversation-target-clear" type="button">Clear edit target</button>
         </div>
-        <ul id="conversation-mentions" aria-label="Mentioned references" hidden></ul>
-        <textarea id="conversation-prompt" aria-label="Message to offline test provider" rows="3"
-          maxlength="2048" required aria-keyshortcuts="Enter" placeholder="Ask about the document."></textarea>
+        <div id="conversation-prompt" class="composer-host"></div>
+        <div id="composer-picker" role="listbox" aria-label="Matching files" hidden></div>
+        <div id="composer-tooltip" role="tooltip" hidden></div>
         <div id="conversation-toolbar">
           <select id="conversation-mode" aria-label="Mode">
             <option value="ask">Ask</option>
@@ -161,9 +164,6 @@
             </div>
           </div>
           <button id="conversation-target-open" type="button" hidden>Edit file…</button>
-          <button id="conversation-mention" type="button" aria-label="@ Add reference" title="Add reference">
-            <span aria-hidden="true">@</span>
-          </button>
           <button id="conversation-send" type="submit" aria-label="Send message" title="Send message">
             <span aria-hidden="true">↑</span>
           </button>

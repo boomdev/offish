@@ -367,19 +367,15 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
     assert.equal(ask.request.folder, null);
     await decline();
 
-    $("conversation-mention").onclick();
-    await flush();
-    $("mention-entries").querySelector("button").onclick();
-    await flush();
-    const mentionFile = $("mention-entries").children.find(item =>
-        item.children[0].textContent === "brief.md").children[0];
-    mentionFile.onclick();
-    assert.equal($("conversation-target").hidden, true);
     $("conversation-prompt").value = "What does the brief say?";
+    $("conversation-prompt").attachFile({path: "root-0/brief.md", name: "brief.md", directory: false});
+    assert.equal($("conversation-target").hidden, true);
     await $("conversation-form").onsubmit({preventDefault() {}});
     const referenced = invoke.mock.calls.at(-1).arguments[1].request;
     assert.equal(referenced.selection, null);
-    assert.deepEqual(referenced.mentions, [{path: "root-0/brief.md", directory: false}]);
+    assert.deepEqual(referenced.inline, [{
+        kind: "file", at: referenced.prompt.length, path: "root-0/brief.md", directory: false,
+    }]);
     await decline();
 
     $("conversation-mode").value = "edit";
@@ -415,7 +411,9 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
     assert.deepEqual(editing.selection, {path: "root-0/closed.md"});
     assert.equal(editing.folder, null);
     assert.equal("from" in editing.selection, false);
-    assert.deepEqual(editing.mentions, [{path: "root-0/brief.md", directory: false}]);
+    assert.deepEqual(editing.inline, [{
+        kind: "file", at: editing.prompt.length, path: "root-0/brief.md", directory: false,
+    }]);
     await decline();
     assert.equal($("conversation-target").hidden, false);
     $("conversation-target-clear").onclick();

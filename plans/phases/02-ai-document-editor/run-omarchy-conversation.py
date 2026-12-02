@@ -65,11 +65,45 @@ def check(binary, scratch, fixture):
         def bounds(name, role=None):
             return node(name, role).get_component_iface().get_extents(Atspi.CoordType.WINDOW)
 
-        def enter_prompt(message):
-            prompt = node("Message to offline test provider", "entry")
+        def composer():
+            def match():
+                found = [item for item in descendants(app) if "Message to offline test provider" in (item.get_name() or "")]
+                for item in found:
+                    try:
+                        if item.get_component_iface().grab_focus():
+                            return item
+                    except Exception:
+                        continue
+                return None
+            return wait_for("composer", match, process)
+
+        def enter_prompt(message, replace=True):
+            prompt = composer()
             assert prompt.get_component_iface().grab_focus()
             wait_for("prompt focus", lambda: focused(app, "Message to offline test provider"), process)
-            press(process, "-M", "ctrl", "-k", "a", "-m", "ctrl", message)
+            if replace:
+                press(process, "-M", "ctrl", "-k", "a", "-m", "ctrl", message)
+            else:
+                press(process, message)
+
+        def attach(query, name):
+            prompt = composer()
+            assert prompt.get_component_iface().grab_focus()
+            press(process, f" @{query}")
+            picker = node("Matching files")
+            found = wait_for(f"Attachment {name}", lambda: next((
+                item for item in descendants(picker)
+                if item.get_role_name() in {"button", "list item", "option"}
+                and (item.get_name() or "").rstrip("/").endswith(f"/{name}")
+            ), None), process)
+            prompt_text = node("Message to offline test provider", "entry").get_text_iface()
+            caret = prompt_text.get_caret_offset()
+            anchor = prompt_text.get_character_extents(caret - 1, Atspi.CoordType.WINDOW)
+            menu = bounds("Matching files")
+            assert anchor.height > 0 and menu.height > 0 and menu.y + menu.height <= anchor.y, (
+                f"Picker bottom {menu.y + menu.height} should be above query at {anchor.y}."
+            )
+            assert found.get_action_iface().do_action(0), name
 
         def choose_edit_target(name, folders=()):
             activate("Edit file…")
@@ -126,7 +160,7 @@ def check(binary, scratch, fixture):
         transcript = bounds("Conversation history")
         prompt_box = bounds("Message to offline test provider", "entry")
         mode_box = bounds("Mode", "combo box")
-        options = [mode_box, bounds("Model settings"), bounds("@ Add reference"), bounds("Send message")]
+        options = [mode_box, bounds("Model settings"), bounds("Send message")]
         assert transcript.height > 0 and transcript.y + transcript.height <= prompt_box.y
         assert prompt_box.y + prompt_box.height <= min(control.y for control in options)
         assert max(control.y for control in options) < min(control.y + control.height for control in options)
@@ -155,6 +189,57 @@ def check(binary, scratch, fixture):
         activate("Cancel")
         show_text("Context was declined.")
         assert brief.read_bytes() == original
+
+        enter_prompt("Review the marked excerpt.")
+        activate("marked.md")
+        marked = wait_for("marked editor", lambda: focused(app, "marked.md", editable=True), process)
+        excerpt = "Keep this."
+        offset = text_of(marked).index(excerpt)
+        selection = marked.get_text_iface()
+        if Atspi.Text.get_n_selections(selection):
+            assert Atspi.Text.set_selection(selection, 0, offset, offset + len(excerpt))
+        else:
+            assert Atspi.Text.add_selection(selection, offset, offset + len(excerpt))
+        anchor = selection.get_character_extents(offset, Atspi.CoordType.WINDOW)
+        button = bounds("Add to chat", "button")
+        assert anchor.height > 0 and button.height > 0 and button.y + button.height <= anchor.y
+        press(process, "-M", "ctrl", "-k", "l", "-m", "ctrl")
+        show_text("Added the selection to chat.")
+        wait_for("Ctrl+L focuses the composer", lambda: focused(app, "Message to offline test provider"), process)
+        press(process, "-k", "Left")
+        press(process, "-k", "BackSpace")
+        wait_for("selection pill removed", lambda: not with_name(app, "Selection from marked.md"), process)
+        activate("Add to chat")
+        wait_for("Add to chat focuses the composer", lambda: focused(app, "Message to offline test provider"), process)
+        press(process, " Keep the wording.")
+        activate("Send message")
+        dialog = wait_for("marked approval", lambda: with_name(app, "Approve conversation context"), process)
+        assert with_text(dialog, 'Review the marked excerpt."Keep this." [pilot/marked.md l2] Keep the wording.')
+        assert with_text(dialog, "😀")
+        activate("Cancel")
+        show_text("Context was declined.")
+        activate("Close pilot/marked.md")
+        pill = node("Selection from marked.md", "button")
+        assert pill.get_component_iface().grab_focus()
+        press(process, "-k", "Return")
+        def marked_selection():
+            editor = focused(app, "marked.md", editable=True)
+            if not editor: return ""
+            text = editor.get_text_iface()
+            if not text or not Atspi.Text.get_n_selections(text): return ""
+            span = Atspi.Text.get_selection(text, 0)
+            return text_of(editor)[span.start_offset:span.end_offset]
+        chosen = wait_for("reopened selection", lambda: marked_selection() if excerpt in marked_selection() else None, process)
+        assert "😀" not in chosen
+        (fixture / "marked.md").write_text("Changed.\n", encoding="utf-8")
+        enter_prompt("This must stay local.", replace=False)
+        activate("Send message")
+        wait_for("the stale attachment is rejected", lambda:
+                 with_text(app, "The document changed on disk. Prepare the context again.")
+                 or with_text(app, "The attached selection is stale."), process)
+        assert not with_name(app, "Approve conversation context")
+        print("PASS Ctrl+L and Add to chat attach and focus the composer; stale selections are blocked", flush=True)
+
         choose_edit_target("brief.md")
         enter_prompt("Make the whole body uppercase.")
         activate("Send message")
@@ -177,14 +262,10 @@ def check(binary, scratch, fixture):
         show_text("Context was declined.")
         assert brief.read_bytes() == original
 
-        activate("@ Add reference")
-        activate("Browse pilot")
-        activate("Mention assumptions.md")
-        activate("@ Add reference")
-        activate("Browse pilot")
-        activate("Browse references")
-        activate("Mention this folder")
-        enter_prompt(PROMPT)
+        enter_prompt("")
+        attach("assumptions", "assumptions.md")
+        attach("references", "references")
+        enter_prompt(PROMPT, replace=False)
         activate("Send message")
         dialog = node("Approve conversation context", "dialog")
         assert with_text(dialog, "The pilot date moves to 14 December.")
@@ -285,11 +366,8 @@ def check(binary, scratch, fixture):
         create_file("happy.md")
 
         choose_edit_target("happy.md", ["references"])
-        activate("@ Add reference")
-        activate("Browse pilot")
-        activate("Browse references")
-        activate("Mention happy.md")
-        enter_prompt("Add three more lines to the poem.")
+        attach("happy", "happy.md")
+        press(process, "Add three more lines to the poem.")
         activate("Send message")
         dialog = node("Approve conversation context", "dialog")
         assert with_text(dialog, "Document body in pilot/references/happy.md")
@@ -360,6 +438,7 @@ def main():
             f"{PASSAGE}\n\nAn unselected paragraph stays in the file.\n", encoding="utf-8",
         )
         (fixture / "assumptions.md").write_text("The pilot date moves to 14 December.\n", encoding="utf-8")
+        (fixture / "marked.md").write_bytes("\ufeff😀\r\nKeep this.\r\n".encode("utf-8"))
         (references / "included.txt").write_text("Included folder reference.\n", encoding="utf-8")
         (references / "ignored.txt").write_text(CANARY, encoding="utf-8")
         (references / ".offishignore").write_text("ignored.txt\n", encoding="utf-8")

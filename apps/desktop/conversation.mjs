@@ -1,12 +1,13 @@
 // Local conversation UI. Approval grants refer to host-owned snapshots.
 
+import { createComposer } from "./composer.mjs";
+
 const $ = id => document.getElementById(id);
-const MAX_MENTIONS = 6;
 const HISTORY_LIMIT = 20;
 const POLL_DELAY = 400;
 const providerName = value => value === "codex" ? "Codex" : "Offline test provider";
 
-export function setupConversation({invoke, getEditTarget, getFolder, labelForPath, reviewProposal, onEditApproved}) {
+export function setupConversation({invoke, getEditTarget, getFolder, labelForPath, fullPathFor, reviewProposal, onEditApproved, listOpenFiles, revealAttachment, confirmSelection}) {
     const prompt = $("conversation-prompt");
     const form = $("conversation-form");
     const send = $("conversation-send");
@@ -22,7 +23,6 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     const confirmDelete = $("conversation-delete");
     let generation = 0;
     let history = [];
-    let mentions = [];
     let target = null;
     let pickerPurpose = "reference";
     let pending = null;
@@ -38,6 +38,17 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     const status = message => {
         $("conversation-status").textContent = message;
     };
+    const attachmentHooks = {
+        items: [], index: 0, navigated: false, onStatus: status,
+        onReveal: pill => revealAttachment?.(pill),
+        label: () => provider.value === "codex" ? "Message to Codex" : "Message to offline test provider",
+    };
+    const composer = createComposer(attachmentHooks, prompt.getBoundingClientRect ? prompt : null);
+    Object.defineProperty(prompt, "value", {
+        configurable: true,
+        get: () => composer.text(),
+        set: value => value ? composer.setText(value) : composer.clear(),
+    });
 
     function render() {
         const locked = busy || Boolean(pending || running);
@@ -61,7 +72,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         $("conversation-disconnect").hidden = !connected;
         $("conversation-disconnect").disabled = locked || accountBusy;
         prompt.setAttribute("aria-label", codex ? "Message to Codex" : "Message to offline test provider");
-        $("conversation-mention").disabled = locked || mentions.length === MAX_MENTIONS;
+        composer.setEditable(!locked);
         $("conversation-target-open").hidden = mode.value !== "edit";
         const findTarget = $("conversation-find-target");
         $("conversation-find-target-label").hidden = mode.value !== "edit";
@@ -75,9 +86,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         $("conversation-review").disabled = locked;
         $("context-approve").disabled = busy;
         $("context-deny").disabled = busy;
-        for (const remove of $("conversation-mentions").querySelectorAll("button")) {
-            remove.disabled = locked;
-        }
+        attachmentHooks.editable = () => !locked;
     }
 
     function renderTarget() {
@@ -91,28 +100,81 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         renderTarget();
     }
 
-    function renderMentions() {
-        const list = $("conversation-mentions");
-        list.hidden = mentions.length === 0;
-        list.replaceChildren(...mentions.map(mention => {
-            const name = labelForPath(mention.path);
-            const item = document.createElement("li");
-            const label = document.createElement("span");
-            label.textContent = `@${name}${mention.directory ? "/" : ""}`;
-            const remove = document.createElement("button");
-            remove.type = "button";
-            remove.textContent = "Remove";
-            remove.setAttribute("aria-label", `Remove @${name}`);
-            remove.onclick = () => {
-                if (busy || pending || running) return;
-                mentions = mentions.filter(existing => existing !== mention);
-                renderMentions();
-                render();
-                $("conversation-mention").focus();
+    let pickerFrame = 0;
+    function positionPicker() {
+        const list = $("composer-picker");
+        if (!list || list.hidden || pickerFrame) return;
+        pickerFrame = requestAnimationFrame(() => {
+            pickerFrame = 0;
+            if (list.hidden) return;
+            const caret = composer.caretBounds();
+            const box = prompt.getBoundingClientRect();
+            const gap = 4;
+            const visible = caret && caret.bottom > box.top && caret.top < box.bottom;
+            list.style.visibility = visible ? "" : "hidden";
+            if (!visible) return;
+            list.style.width = `${box.width}px`;
+            list.style.setProperty("--space-above-caret", `${Math.max(0, caret.top - 2 * gap)}px`);
+            list.style.left = `${box.left}px`;
+            list.style.bottom = `${window.innerHeight - caret.top + gap}px`;
+            highlightPickerOption();
+        });
+    }
+
+    if (composer.contentDOM()) {
+        const reposition = () => {
+            positionPicker();
+            positionTooltip(composer.tooltip());
+        };
+        prompt.addEventListener("scroll", reposition, true);
+        window.addEventListener("resize", reposition);
+    }
+
+    function highlightPickerOption() {
+        const list = $("composer-picker");
+        const content = composer.contentDOM();
+        const active = list?.children[attachmentHooks.index];
+        if (!content || !active) return;
+        list.querySelector('[aria-selected="true"]')?.setAttribute("aria-selected", "false");
+        active.setAttribute("aria-selected", "true");
+        content.setAttribute("aria-activedescendant", active.id);
+        const option = active.getBoundingClientRect();
+        const box = list.getBoundingClientRect();
+        if (option.top < box.top) list.scrollTop -= box.top - option.top;
+        else if (option.bottom > box.top + list.clientHeight) list.scrollTop += option.bottom - box.top - list.clientHeight;
+    }
+
+    function renderPicker() {
+        const list = $("composer-picker");
+        if (!list) return;
+        const mention = composer.mention();
+        list.hidden = !mention;
+        const content = composer.contentDOM();
+        const active = mention && attachmentHooks.items[attachmentHooks.index];
+        content?.setAttribute("aria-expanded", String(Boolean(mention)));
+        if (active) content?.setAttribute("aria-activedescendant", `composer-option-${attachmentHooks.index}`);
+        else content?.removeAttribute("aria-activedescendant");
+        if (!mention) return;
+        list.replaceChildren(...attachmentHooks.items.map((item, index) => {
+            const button = document.createElement("button");
+            button.type = "button";
+            const kind = item.directory ? "folder" : "file";
+            button.textContent = `${item.label || item.path}${item.directory ? "/" : ""}`;
+            button.setAttribute("aria-description", kind);
+            button.id = `composer-option-${index}`;
+            button.setAttribute("role", "option");
+            button.setAttribute("aria-selected", index === attachmentHooks.index ? "true" : "false");
+            button.tabIndex = -1;
+            button.onmousedown = event => event.preventDefault();
+            button.onclick = event => {
+                event.preventDefault();
+                const error = composer.insertAttachment({...item, kind: item.directory ? "folder" : "file"});
+                if (error) status(error);
+                composer.focus();
             };
-            item.append(label, remove);
-            return item;
+            return button;
         }));
+        if (content) positionPicker();
     }
 
     function historyStatus(message) {
@@ -159,16 +221,62 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         }
     }
 
-    function mention(path, isDirectory) {
-        if (mentions.length >= MAX_MENTIONS) return;
-        if (!mentions.some(entry => entry.path === path)) {
-            mentions.push({path, directory: isDirectory});
+    let pickerGeneration = 0;
+    async function refreshPicker() {
+        const mention = composer.mention();
+        const list = $("composer-picker");
+        if (!list || !mention) {
+            if (list) list.hidden = true;
+            attachmentHooks.items = [];
+            return;
         }
-        picker.close();
-        renderMentions();
-        render();
-        prompt.focus();
+        const generation = ++pickerGeneration;
+        attachmentHooks.loading = true;
+        attachmentHooks.items = [];
+        attachmentHooks.index = 0;
+        attachmentHooks.navigated = false;
+        renderPicker();
+        let items = [];
+        try {
+            items = mention.query
+                ? await invoke("find_workspace_names", {query: mention.query})
+                : (listOpenFiles?.() ?? []).slice(0, 20);
+        } catch (error) {
+            if (generation === pickerGeneration) status(String(error));
+        }
+        if (generation !== pickerGeneration) return;
+        attachmentHooks.loading = false;
+        attachmentHooks.items = items.map(item => ({...item, fullPath: fullPathFor?.(item.path)}));
+        attachmentHooks.index = Math.min(attachmentHooks.index, Math.max(items.length - 1, 0));
+        renderPicker();
     }
+    attachmentHooks.onPicker = key => {
+        if (!attachmentHooks.items.length) return;
+        attachmentHooks.navigated = true;
+        attachmentHooks.index = (attachmentHooks.index + (key === "ArrowDown" ? 1 : -1) + attachmentHooks.items.length) % attachmentHooks.items.length;
+        highlightPickerOption();
+    };
+    attachmentHooks.onDoc = () => { refreshPicker().catch(error => status(String(error))); };
+    function positionTooltip(text) {
+        const tip = $("composer-tooltip");
+        if (!tip) return;
+        tip.textContent = text || "";
+        const pill = text && prompt.querySelector(".composer-pill.focused");
+        tip.hidden = !pill;
+        if (!pill) return;
+        const anchor = pill.getBoundingClientRect();
+        const gap = 4;
+        tip.style.maxHeight = `${Math.max(0, anchor.top - 2 * gap)}px`;
+        tip.style.bottom = `${window.innerHeight - anchor.top + gap}px`;
+        tip.style.left = `${Math.max(gap, Math.min(anchor.left, window.innerWidth - tip.offsetWidth - gap))}px`;
+    }
+    attachmentHooks.onFocus = positionTooltip;
+    attachmentHooks.onDismiss = () => {
+        attachmentHooks.loading = false;
+        attachmentHooks.items = [];
+        pickerGeneration += 1;
+        renderPicker();
+    };
 
     async function listFolder(path) {
         const request = ++listing;
@@ -209,7 +317,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                         prompt.focus();
                         return;
                     }
-                    isFolder ? listFolder(child) : mention(child, false);
+                    if (isFolder) listFolder(child);
                 };
                 item.append(button);
                 return item;
@@ -222,7 +330,6 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
 
     function openPicker(purpose) {
         if (busy || pending || running) return;
-        if (purpose === "reference" && mentions.length === MAX_MENTIONS) return;
         pickerPurpose = purpose;
         $("mention-heading").textContent = purpose === "target" ? "Choose a file to edit" : "Add a reference";
         directory = "";
@@ -230,11 +337,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         picker.showModal();
         listFolder("");
     }
-    $("conversation-mention").onclick = () => openPicker("reference");
     $("conversation-target-open").onclick = () => openPicker("target");
     $("conversation-target-clear").onclick = clearTarget;
     $("mention-up").onclick = () => listFolder(directory.substring(0, directory.lastIndexOf("/")));
-    $("mention-folder").onclick = () => mention(directory, true);
+    $("mention-folder").onclick = () => {};
     $("mention-close").onclick = () => picker.close();
 
     function appendExcerpt(container, title, text) {
@@ -344,26 +450,61 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     $("conversation-connect").onclick = () => manageAccount(true);
     $("conversation-disconnect").onclick = () => manageAccount(false);
 
-    prompt.onkeydown = event => {
+    if (!composer.contentDOM()) prompt.onkeydown = event => {
         if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
             event.isComposing) return;
         event.preventDefault();
-        if (!event.repeat && !send.disabled) form.requestSubmit(send);
+        if (event.repeat || send.disabled) return;
+        if (composer.press("Enter") === "consumed") return;
+        form.requestSubmit(send);
     };
+    attachmentHooks.onSubmit = () => {
+        if (!send.disabled) form.requestSubmit(send);
+    };
+    prompt.attachSelection = attachment => {
+        const error = composer.insertAttachment({kind: "selection", ...attachment});
+        if (!error) composer.focus();
+        return error;
+    };
+    prompt.attachFile = item => composer.insertAttachment({
+        kind: item.directory ? "folder" : "file", name: item.name ?? item.path, ...item,
+    });
+    prompt.markSelectionStale = id => composer.markSelectionStale(id);
+    prompt.dismissQuery = () => composer.dismissQuery();
+    prompt.hasSelection = id => composer.selections().some(pill => pill.id === id);
+    prompt.focus = () => composer.focus();
 
     form.onsubmit = async event => {
         event.preventDefault();
-        if (busy || pending || running) return;
+        if (busy || pending || running || composer.isChoosing()) return;
         if (provider.value === "codex" && (!connected || accountBusy)) return;
         const modeValue = mode.value;
         const researchScope = $("conversation-research").value;
         const findChosen = modeValue === "edit" && Boolean(researchScope) && $("conversation-find-target").checked;
+        const attachments = composer.selections();
+        for (const attached of attachments) {
+            const stale = attached.stale || confirmSelection?.(attached);
+            if (stale) {
+                composer.markSelectionStale(attached.id);
+                status(typeof stale === "string" ? stale : "The attached selection is stale. Remove it or reattach it from the saved file.");
+                return;
+            }
+        }
         let selection = null;
-        if (modeValue === "edit" && target && !findChosen) {
-            selection = getEditTarget(target);
+        if (modeValue === "edit" && !findChosen) {
+            if (!target && attachments.length > 1) {
+                status("Choose one file to edit when attaching several passages.");
+                return;
+            }
+            const [attached] = attachments;
+            const editPath = target || attached?.path;
+            if (editPath) selection = getEditTarget(editPath);
             if (selection === undefined) {
                 status("Save the edit target and finish its cell edit or open proposal before requesting a change.");
                 return;
+            }
+            if (attachments.length === 1 && editPath === attached.path) {
+                selection = {path: attached.path, base: attached.base, from: attached.editorFrom, to: attached.editorTo};
             }
         }
         const current = generation;
@@ -372,7 +513,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         render();
         try {
             const prepared = await invoke("prepare_agent_turn", {request: {
-                prompt: prompt.value, selection, mentions, provider: provider.value, mode: modeValue,
+                ...composer.requestContent(), selection, mentions: [], provider: provider.value, mode: modeValue,
                 folder: modeValue === "edit" && !selection && !findChosen ? getFolder() : null,
                 research: researchScope ? {
                     scope: researchScope,
@@ -411,7 +552,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             if (prepared.research) {
                 appendExcerpt(items, prepared.research.find_target ? "Find one saved file" : "Research scope", prepared.research.summary);
             }
-            for (const file of prepared.files) appendExcerpt(items, labelForPath(file.path), file.text);
+            for (const file of prepared.files) appendExcerpt(items, file.label || labelForPath(file.path), file.text);
             $("context-limit").hidden = !prepared.limited;
             status("");
             context.showModal();
@@ -514,12 +655,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             staged = null;
             history = [...history, message].slice(-HISTORY_LIMIT);
             prompt.value = "";
-            mentions = [];
             clearTarget();
             $("conversation-research").value = "";
             $("conversation-find-target").checked = false;
             status(`Waiting for ${providerName(message.provider)}…`);
-            renderMentions();
             renderHistory();
             schedulePoll(message);
         } catch (error) {
@@ -615,7 +754,8 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         const current = ++generation;
         listing++;
         history = [];
-        mentions = [];
+        prompt.value = "";
+        composer.dismissQuery();
         target = null;
         pending = running = staged = null;
         busy = Boolean(enabled);
@@ -631,7 +771,6 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         }
         $("context-items").replaceChildren();
         status("");
-        renderMentions();
         renderTarget();
         renderHistory();
         render();

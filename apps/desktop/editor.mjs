@@ -10,6 +10,7 @@ import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
 
+import { sourceExcerpt } from "./composer.mjs";
 import {displayPath, editTargetSelection, gitRowLabel, isMarkdown, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
 import {createGitDetails, renderGitDetails, withGitDetailsAction} from "./git-details.mjs";
 
@@ -655,6 +656,7 @@ function focusEditorView() {
 
 function display(item, focusEditor = true) {
     if (active?.cellDraft) applyCell(active).catch(report);
+    $("add-to-chat").hidden = true;
     editor?.destroy();
     $("editor").replaceChildren();
     active = item;
@@ -680,6 +682,7 @@ function display(item, focusEditor = true) {
                     editorPreview.of(item.review ? [] : previewFor(item)),
                     history(), normalizeCrlf, keymap.of(historyKeymap),
                     saveShortcut(() => { save().catch(report); }),
+                    keymap.of([{key: "Ctrl-l", run: addSelectionToChat}]),
                     EditorState.changeFilter.of(() => {
                         if (item.review || item.reviewBusy) return false;
                         if (!editedCell(item)) return true;
@@ -688,6 +691,7 @@ function display(item, focusEditor = true) {
                     }),
                     EditorView.updateListener.of(update => {
                         item.editorState = update.state;
+                        if (update.selectionSet || update.docChanged) positionAddToChat();
                         if (!update.docChanged) return;
                         const wasDirty = dirty(item);
                         item.text = bom + update.state.sliceDoc();
@@ -707,6 +711,7 @@ function display(item, focusEditor = true) {
     renderTabs();
     renderDetails();
     updateTreeSelection();
+    positionAddToChat();
     if (focusEditor) focusEditorView();
 }
 
@@ -1441,6 +1446,7 @@ function setWorkspace(name, id = "") {
     $("search-results").replaceChildren();
     editor?.destroy();
     editor = null;
+    positionAddToChat();
     $("editor").textContent = "Select a file.";
     renderTabs();
     renderDetails();
@@ -1695,6 +1701,7 @@ $("edit-menu").onclick = () => {
         {label: "Paste", run: () => clipboardAction("paste"), disabled: !editable},
         null,
         {label: "Find in Workspace…", run: showSearch, disabled: !workspace},
+        {label: "Add selection to chat", run: addSelectionToChat, disabled: !selection || !active || !isMarkdown(active.path)},
     ]);
 };
 for (const menu of [$("file-menu"), $("edit-menu")]) {
@@ -1705,6 +1712,24 @@ for (const menu of [$("file-menu"), $("edit-menu")]) {
         }
     });
 }
+function positionAddToChat() {
+    const button = $("add-to-chat");
+    button.hidden = true;
+    if (!editor || editor.state.selection.main.empty || !active || !isMarkdown(active.path)) return;
+    const {from, to} = editor.state.selection.main;
+    const start = editor.coordsAtPos(from);
+    const end = editor.coordsAtPos(to, -1);
+    const host = $("editor-pane").getBoundingClientRect();
+    const viewport = editor.scrollDOM.getBoundingClientRect();
+    if ((!start && !end) || start?.top >= viewport.bottom || end?.bottom <= viewport.top) return;
+    button.hidden = false;
+    const left = Math.min(start?.left ?? viewport.left, host.right - button.offsetWidth);
+    const top = Math.max(start?.top ?? viewport.top, viewport.top) - button.offsetHeight - 4;
+    button.style.left = `${Math.max(host.left, left)}px`;
+    button.style.top = `${Math.max(0, top)}px`;
+}
+$("add-to-chat").onclick = () => addSelectionToChat();
+$("editor").addEventListener("scroll", positionAddToChat, true);
 $("keep").onclick = () => {
     if (active?.conflict && window.confirm("Replace the disk version with your draft?")) save(active.conflict).catch(report);
 };
@@ -1822,11 +1847,112 @@ $("undo-created-file").onclick = async () => {
     if (!active) $("conversation-prompt").focus();
 };
 
+function addSelectionToChat() {
+    const item = active;
+    if (!item || !editor || editor.state.selection.main.empty || !isMarkdown(item.path)) return false;
+    if (hasChanges(item) || item.saving || item.review || item.reviewBusy) {
+        status("Save the file before adding the selection to chat.");
+        return true;
+    }
+    const {from, to} = editor.state.selection.main;
+    let excerpt = "";
+    try {
+        excerpt = sourceExcerpt(item.text, from, to);
+    } catch (error) {
+        status(error.message);
+        return true;
+    }
+    if (new TextEncoder().encode(excerpt).length > 48 * 1024) {
+        status("This selection exceeds 48 KiB. Select a smaller passage.");
+        return true;
+    }
+    $("conversation-prompt").dismissQuery?.();
+    const error = $("conversation-prompt").attachSelection?.({
+        name: filename(item.path), path: item.path, base: item.base.revision,
+        editorFrom: from, editorTo: to, excerpt, editorExcerpt: editor.state.sliceDoc(from, to),
+        label: shownPath(item.path),
+    });
+    if (error) status(error);
+    else status("Added the selection to chat.");
+    return true;
+}
+
+async function revealAttachedSelection(pill) {
+    const epoch = viewEpoch;
+    const prompt = $("conversation-prompt");
+    const current = () => epoch === viewEpoch && prompt.hasSelection(pill.id);
+    const stale = message => {
+        if (!current()) return;
+        status(message);
+        prompt.markSelectionStale(pill.id);
+    };
+    let item = documents.get(pill.path);
+    if (!item) {
+        try {
+            item = await open(pill.path, "markdown");
+        } catch (error) {
+            stale("The attached file is unavailable. Remove the selection or attach it again.");
+            return;
+        }
+        if (!current()) return;
+        if (!item || item.path !== pill.path) {
+            stale("The attached file is unavailable. Remove the selection or attach it again.");
+            return;
+        }
+    }
+    if (hasChanges(item) || item.base?.revision !== pill.base) {
+        stale("The attached selection no longer matches the saved file. Remove it or attach the current revision.");
+        return;
+    }
+    if (active !== item) display(item);
+    const view = editor;
+    if (!view || view.state.sliceDoc(pill.editorFrom, pill.editorTo) !== pill.editorExcerpt) {
+        stale("The attached selection no longer matches the saved file. Remove it or attach the current revision.");
+        return;
+    }
+    view.dispatch({
+        selection: {anchor: pill.editorFrom, head: pill.editorTo},
+        effects: EditorView.scrollIntoView(pill.editorFrom, {y: "center"}),
+    });
+    view.focus();
+}
+
+async function revealAttachment(pill) {
+    try {
+        if (pill.kind === "selection") {
+            await revealAttachedSelection(pill);
+        } else if (pill.kind === "folder") {
+            folder = pill.path;
+            for (const parent of ancestorFolders(folder)) expanded.add(parent);
+            expanded.add(folder);
+            await reloadTree();
+            setTreeFocus(folder, true);
+        } else {
+            await open(pill.path, isMarkdown(pill.path) ? "markdown" : "reference");
+        }
+    } catch (error) {
+        report(error);
+    }
+}
+
 const resetConversation = setupConversation({
     invoke,
     labelForPath: shownPath,
+    fullPathFor: path => workspaceFilePath(path, branches.get("") ?? []),
     onEditApproved: dismissCreationUndoFor,
     getFolder: () => folder || null,
+    listOpenFiles: () => [...documents.values()].filter(item => item.text !== null).map(item => ({
+        path: item.path, name: filename(item.path), label: shownPath(item.path), directory: false,
+    })),
+    revealAttachment,
+    confirmSelection(attached) {
+        if (!attached) return "";
+        const item = documents.get(attached.path);
+        if (item && (hasChanges(item) || item.base?.revision !== attached.base)) {
+            return "The attached selection is stale. Remove it or attach the current revision.";
+        }
+        return "";
+    },
     getEditTarget(path) {
         const roots = branches.get("") ?? [];
         const views = fileViews();

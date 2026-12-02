@@ -175,33 +175,57 @@ undo and interrupted publication before enabling writes across files.
 
 ## P3-14 · Inline file and selection attachments
 
-- Typing `@` in the composer opens a floating picker with open files. Typing
+- Typing `@` in the composer opens a floating picker above the caret with open files. Typing
   after it filters workspace files by name using existing workspace search.
   Remove the separate mention button. Preserve existing explicit folder
   references within the same disclosure policy.
 - In the picker, Up and Down move, Tab, Enter or Space select the highlighted
-  result, and Escape closes the picker. In normal text entry, Space remains
+  result, and Escape closes the picker. The list scrolls to the highlight
+  and shows workspace-relative paths. In normal text entry, Space remains
   available for typing, including filenames with spaces. Selecting a file
   inserts an inline `@file` pill and places the caret after it for continued
   typing.
 - Click or use the arrow keys to focus a file pill. Show its full path on
-  focus. Remove it with its × control or Backspace. Enter converts it back
-  to editable `@filename` text with the caret at the end. Typing filters again.
+  focus. Remove it with its × control or Backspace. Enter or double-click
+  opens the file. F2 converts the pill to editable `@filename` text.
   Escape during this edit restores the original file pill and its focus.
 - Selecting text in the center editor offers a floating **Add to chat**
-  action, including a keyboard route. It adds a selection pill with the
-  first and last few characters separated by an ellipsis. Click or move
+  action above the selection with a **Ctrl+L** shortcut hint. It adds a selection pill with the
+  first and last few characters separated by an ellipsis and focuses the
+  composer immediately after the pill. Click or move
   onto the pill with arrows to focus it and reveal the full selected text.
-  Its × button or Backspace removes it. Enter focuses the source document
+  Its × button or Backspace removes it. Enter or double-click focuses the source document
   and selects the attached range. Define and test behavior when the source
   changed, disappeared, or the selection includes unsaved text. Keep the
   captured excerpt and source location distinct. Show exactly what will be
   disclosed and handle oversized selections explicitly.
 
+Allow up to eight saved, revision-bound passages alongside file and folder
+references. Ask the user to save a dirty source before attaching. If the
+saved revision changes or the source disappears, require reattachment or
+removal. Prepare and approve the expanded message with each full passage
+quoted inline and cited by workspace path and starting line. File pills
+expand to bracketed workspace paths. Include each passage's full source
+once, within the same reference limits as `@`. Multiple passages in Edit
+require an explicit file target or Find one saved file. A single passage can
+still be the Edit target.
+
 **P3-T12.** Verify typing before and after each pill, every requested
 keyboard action, Escape restoration, accessible focus and tooltips, names
 with spaces or Unicode, IME composition, duplicate filenames, and stale
 source selection. Confirm an unattached selection sends no text.
+
+The synthetic Omarchy conversation probe verified file and folder approval,
+exclusion of a highlight that was never attached, approval of a saved excerpt
+from a BOM/CRLF document with preceding emoji, reopening a closed source tab,
+and rejection after the source changed. Composer regressions covered spaced
+queries, keyboard editing and Escape with multiple pills, literal pasted
+markers, and undo isolation after clearing the draft.
+
+The host regression verifies that the approved provider message preserves
+inline order and UTF-8 positions, cites saved passages by line, and sends
+each source once. The native picker probe verified scrolling to the
+keyboard highlight and opening its file from the pill.
 
 ## P3-15 · Stream Codex answers
 

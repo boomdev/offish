@@ -22,6 +22,8 @@ const PATH_DEPTH: usize = 32;
 pub struct Snippet {
     pub path: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 pub struct ContextReader {
@@ -66,6 +68,23 @@ impl ContextReader {
         self.check_handle(&file, &root, &metadata, false)?;
         self.selection_id = Some(identity(&metadata));
         Ok(document(&metadata, bytes))
+    }
+
+    pub(crate) fn include_selection_source(&mut self, path: &str, text: &str) -> io::Result<()> {
+        if self.files.iter().any(|file| file.path == path) {
+            return Ok(());
+        }
+        if self.files.len() >= FILES || text.len() as u64 > FILE_BYTES || text.contains('\0') {
+            return Err(io::Error::other(
+                "The full source of a selection must fit the reference limits: eight UTF-8 text files of 4 KiB each.",
+            ));
+        }
+        self.files.push(Snippet {
+            path: path.into(),
+            text: text.into(),
+            label: None,
+        });
+        Ok(())
     }
 
     pub(crate) fn creation_parent(
@@ -280,7 +299,11 @@ impl ContextReader {
             .ok()
             .filter(|text| !text.contains('\0'))
             .ok_or_else(|| io::Error::other("References must be UTF-8 text."))?;
-        self.files.push(Snippet { path, text });
+        self.files.push(Snippet {
+            path,
+            text,
+            label: None,
+        });
         Ok(())
     }
 }
