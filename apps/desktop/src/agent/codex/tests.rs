@@ -95,6 +95,116 @@ fn unsolicited_server_requests_and_late_frames_are_refused() {
 
 #[test]
 #[ignore = "requires the pinned static Codex binary and a Linux bubblewrap installation"]
+fn pinned_research_turn_uses_the_production_transport_offline() {
+    use crate::{
+        workspace::research::Grant,
+        workspaces::{ActiveWorkspace, SavedWorkspace},
+    };
+
+    let scratch = env::temp_dir().join(format!(
+        "offish-native-research-{}",
+        auth::random().unwrap()
+    ));
+    fs::create_dir(&scratch).unwrap();
+    let _cleanup = Cleanup(scratch.clone());
+    let notes = scratch.join("notes");
+    fs::create_dir(&notes).unwrap();
+    fs::write(notes.join("alpha.md"), "Launch note: follow BETA-KEY.\n").unwrap();
+    fs::write(notes.join("beta.md"), "BETA-KEY confirms 14 December.\n").unwrap();
+    let workspace = ActiveWorkspace::open(
+        SavedWorkspace {
+            id: 1,
+            roots: vec![notes],
+            custom_name: None,
+        },
+        &scratch.join("recovery"),
+    );
+    let grant = Arc::new(Mutex::new(
+        Grant::prepare(&workspace, &[], "workspace", None, false).unwrap(),
+    ));
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../plans/phases/03-versioning-and-interoperability/check-codex-research-transport.py",
+    );
+    let fixture = Command::new("python3")
+        .arg("-B")
+        .arg("-c")
+        .arg(r#"
+import json, runpy, sys
+f = runpy.run_path(sys.argv[1])
+responses = [
+    f["function_call"]("search_text", {"query": "Launch note"}, "search"),
+    f["function_call"]("read_excerpt", {"path": "root-0/beta.md", "start_line": 1, "end_line": 1}, "read"),
+    f["final_message"](json.dumps({
+        "summary": "The launch note points to BETA-KEY, which confirms 14 December (root-0/alpha.md:1, root-0/beta.md:1).",
+        "requires_edit": False,
+    })),
+]
+print(json.dumps([reply.decode() for reply in responses]))
+"#)
+        .arg(script)
+        .output()
+        .unwrap();
+    assert!(fixture.status.success());
+    let responses: Vec<String> = serde_json::from_slice(&fixture.stdout).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = calls.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let relay = relay::Relay::start_synthetic(
+        relay::Policy::Research,
+        deadline,
+        stop.clone(),
+        Arc::new(move |body| {
+            let body = String::from_utf8_lossy(body);
+            let index = observed.fetch_add(1, Ordering::AcqRel);
+            match index {
+                0 if body.contains("search_text") && !body.contains("BETA-KEY") => (),
+                1 if body.contains("root-0/alpha.md") && body.contains("follow BETA-KEY") => (),
+                2 if body.contains("root-0/beta.md")
+                    && body.contains("BETA-KEY confirms 14 December") =>
+                {
+                    ()
+                }
+                _ => return Err(protocol_error()),
+            }
+            Ok(responses[index].as_bytes().to_vec())
+        }),
+    )
+    .unwrap();
+    let mut command = sandbox(&binary().unwrap(), Some(&relay)).unwrap();
+    let mut server = Transport::spawn(
+        command.env("ACCESS_TOKEN", "synthetic").args(CONFIG),
+        &stop,
+        deadline,
+    )
+    .unwrap();
+    server.research = Some(grant.clone());
+    let start = open_thread(&mut server, MODEL, Mode::Ask, true, false, false, false).unwrap();
+    let thread = start["thread"]["id"].as_str().unwrap();
+    server.send(json!({"id":3,"method":"turn/start","params":{
+        "threadId":thread,
+        "input":[{"type":"text","text":"Follow the clue in the launch note.","text_elements":[]}],
+        "outputSchema":reply_schema(Mode::Ask)
+    }})).unwrap();
+    let answer = finish_turn(&mut server, thread, || {}).unwrap();
+    assert!(answer.summary.contains("14 December"));
+    assert!(answer.summary.contains("root-0/alpha.md:1"));
+    assert!(answer.summary.contains("root-0/beta.md:1"));
+    assert_eq!(calls.load(Ordering::Acquire), 3);
+    let grant = grant.lock().unwrap();
+    assert_eq!(
+        grant
+            .sources
+            .iter()
+            .map(|source| source.path.as_str())
+            .collect::<Vec<_>>(),
+        ["root-0/alpha.md", "root-0/beta.md"],
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned static Codex binary and a Linux bubblewrap installation"]
 fn pinned_binary_initializes_and_starts_an_ephemeral_thread_offline() {
     let binary = binary().unwrap();
     let stop = AtomicBool::new(false);
@@ -106,7 +216,7 @@ fn pinned_binary_initializes_and_starts_an_ephemeral_thread_offline() {
         Instant::now() + Duration::from_secs(15),
     )
     .unwrap();
-    let result = open_thread(&mut server, MODEL, Mode::Edit).unwrap();
+    let result = open_thread(&mut server, MODEL, Mode::Edit, false, false, false, false).unwrap();
     assert!(
         result
             .pointer("/thread/id")
@@ -169,6 +279,7 @@ int main(int argc, char **argv) {
         "test",
         Instant::now() + Duration::from_secs(30),
         Arc::new(AtomicBool::new(false)),
+        relay::Policy::Ordinary,
     )
     .unwrap();
     let mut command = sandbox(&executable, Some(&relay)).unwrap();
@@ -227,17 +338,35 @@ fn model_options_combine_account_visibility_with_runtime_capabilities() {
 fn codex_edit_contract_accepts_one_creation_and_ask_rejects_it() {
     let source = r#"{"summary":"Poem ready for review","replacement":null,"create":{"path":"pilot/assets/happy.md","text":"First\nSecond\nThird\n"}}"#;
     let reply: Reply = serde_json::from_str(source).unwrap();
-    let event = candidate_event(Mode::Edit, None, reply.replacement, reply.create).unwrap();
+    let event = candidate_event(
+        Mode::Edit,
+        None,
+        reply.replacement,
+        reply.create,
+        None,
+        None,
+    )
+    .unwrap();
     let Event::Create(file) = event else {
         panic!("expected create candidate");
     };
     assert_eq!(file.path, "pilot/assets/happy.md");
     assert_eq!(file.text, "First\nSecond\nThird\n");
     let reply: Reply = serde_json::from_str(source).unwrap();
-    assert!(candidate_event(Mode::Ask, None, None, reply.create).is_err());
+    assert!(candidate_event(Mode::Ask, None, None, reply.create, None, None).is_err());
     let reply: Reply = serde_json::from_str(source).unwrap();
-    assert!(candidate_event(Mode::Edit, None, Some("replace".into()), reply.create).is_err());
-    assert!(candidate_event(Mode::Edit, None, Some("replace".into()), None).is_err());
+    assert!(
+        candidate_event(
+            Mode::Edit,
+            None,
+            Some("replace".into()),
+            reply.create,
+            None,
+            None
+        )
+        .is_err()
+    );
+    assert!(candidate_event(Mode::Edit, None, Some("replace".into()), None, None, None).is_err());
     assert!(
         reply_schema(Mode::Ask)["properties"]
             .get("create")

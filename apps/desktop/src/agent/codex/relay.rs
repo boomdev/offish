@@ -18,7 +18,6 @@ const UPLOAD_LIMIT: u64 = 110;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Policy {
     Ordinary,
-    #[cfg(test)]
     Research,
 }
 
@@ -26,7 +25,6 @@ impl Policy {
     pub(super) fn accepts(self) -> usize {
         match self {
             Policy::Ordinary => 1,
-            #[cfg(test)]
             Policy::Research => 6,
         }
     }
@@ -75,8 +73,13 @@ pub(super) struct Relay {
 }
 
 impl Relay {
-    pub(super) fn start(token: &str, deadline: Instant, stop: Arc<AtomicBool>) -> io::Result<Self> {
-        Self::build(token, Policy::Ordinary, deadline, Upstream::Live, stop)
+    pub(super) fn start(
+        token: &str,
+        deadline: Instant,
+        stop: Arc<AtomicBool>,
+        policy: Policy,
+    ) -> io::Result<Self> {
+        Self::build(token, policy, deadline, Upstream::Live, stop)
     }
 
     #[cfg(test)]
@@ -998,6 +1001,7 @@ int main(int argc, char **argv) {
             Mode::Ask,
             (MODEL.into(), None, "default".into()),
             &stop,
+            None,
             || {},
         )
         .unwrap();

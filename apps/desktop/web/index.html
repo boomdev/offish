@@ -146,6 +146,15 @@
               <label id="conversation-effort-label" hidden>Effort <select id="conversation-effort"></select></label>
               <label id="conversation-fast-label" hidden><input id="conversation-fast" type="checkbox"> Fast mode</label>
             </div>
+            <label for="conversation-research">Research scope</label>
+            <select id="conversation-research" aria-label="Research scope">
+              <option value="">No research</option>
+              <option value="folder">Selected folder</option>
+              <option value="workspace">Workspace</option>
+            </select>
+            <label id="conversation-find-target-label" hidden>
+              <input id="conversation-find-target" type="checkbox"> Find one saved file
+            </label>
             <div id="conversation-account" class="entry-buttons" hidden>
               <button id="conversation-connect" type="button" data-oai-siwc-button>Continue with ChatGPT</button>
               <button id="conversation-disconnect" type="button" hidden>Disconnect ChatGPT</button>

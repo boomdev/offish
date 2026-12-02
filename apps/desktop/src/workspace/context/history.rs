@@ -14,7 +14,7 @@ use std::{
 const HISTORY_LIMIT: usize = 20;
 const HISTORY_BYTES: u64 = 1024 * 1024;
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     #[default]
@@ -41,6 +41,8 @@ pub struct Message {
     pub answer: String,
     pub references: usize,
     pub outcome: Outcome,
+    #[serde(default)]
+    pub sources: Vec<crate::workspace::research::SourceRef>,
 }
 
 pub struct HistoryStore {

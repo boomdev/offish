@@ -212,6 +212,8 @@ h2 { font-size: .9rem; }
   resize: vertical;
 }
 #conversation-toolbar { display: flex; align-items: stretch; gap: .2rem; font-size: .85rem; }
+#conversation-find-target-label { display: flex; align-items: center; gap: .25rem; margin-block: .2rem .55rem; }
+#conversation-find-target-label[hidden] { display: none; }
 #conversation-toolbar > button { padding: .15rem .35rem; }
 #conversation-mode { font: inherit; }
 #conversation-model-open { flex: 1; min-width: 0; text-align: start; }

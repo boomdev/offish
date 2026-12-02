@@ -140,7 +140,10 @@ excerpt reads to the per-turn grant and report actual sources. Select
 the bounded research relay only for that grant. Keep the sandbox, timeout,
 and existing single-file proposal validation. Scope approval describes
 which content may be selected during the turn. Explicit attachments still
-show exact excerpts in advance.
+show exact excerpts in advance. Edit can use research as context for a
+creation or an explicitly chosen file, or the user can ask it to find one
+existing edit target. In that case the host binds the proposal to one
+eligible saved Markdown body captured inside the approved scope.
 
 **P3-T11b.** A synthetic question requires a second search based on a lead
 from the first file. Verify that a sourced answer combines facts across
@@ -148,6 +151,19 @@ files. Exercise folder and root scopes, ignored and private canaries,
 symlink and path confinement, limits, denial, cancellation, stale results,
 and scoped no-file Edit review. Confirm the provider can only see the
 approved attachments and permitted tool responses and cannot write.
+
+Passed on 2 December 2026 on Omarchy. A native test used the real pinned
+app-server, production launcher and relay, and real Offish search and
+excerpt handlers with a synthetic upstream. The second call depended on
+the first result. The test verified three outbound requests and two
+source locations. The host fixture separately verified the discovered
+Edit capture and explicit acceptance. The desktop conversation runner
+passed with the offline provider. Codex tightened private-root exclusion
+and reply accounting after the third Cursor attempt and added the native
+pinned transport test. All 60 Node tests, 112 default Rust tests, builds,
+and locked type and formatting checks passed. Six Rust tests were ignored
+by default, including the native pinned research test, which passed when
+selected explicitly. No live provider calls were made.
 
 ### Multi-file Edit
 

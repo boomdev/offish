@@ -92,6 +92,7 @@ impl Project {
                     directory: *directory,
                 })
                 .collect(),
+            research: None,
         }
     }
 
@@ -668,6 +669,7 @@ fn explicit_context_is_the_only_material_the_provider_receives() {
             path: "root-0/brief.md".into(),
             directory: false,
         }],
+        research: None,
     };
     let prepared = conversation
         .prepare(&project.workspace, &project.private, ask)
@@ -877,4 +879,288 @@ fn edit_approval_rejects_the_other_candidate_and_an_unbound_range() {
     }
     assert!(!project.root().join("notes.md").exists());
     assert_eq!(fs::read(&brief).unwrap(), saved);
+}
+
+#[test]
+fn research_grant_is_named_at_approval_and_denial_leaves_disk_unchanged() {
+    let project = Project::new();
+    let history = project.history();
+    let brief = project.root().join("brief.md");
+    let saved = fs::read(&brief).unwrap();
+    let mut conversation = Conversation::default();
+    let mut request = project.request(&[]);
+    request.mode = Mode::Ask;
+    request.selection = None;
+    request.prompt = "Where is the pilot date?".into();
+    request.research = Some(ResearchChoice {
+        scope: "folder".into(),
+        folder: Some("root-0/refs".into()),
+        find_target: false,
+    });
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, request)
+        .unwrap();
+    let summary = prepared.research.unwrap().summary;
+    assert!(summary.contains("refs"));
+    assert!(summary.contains("offline test provider"));
+    assert!(!summary.contains(project.root().to_string_lossy().as_ref()));
+    conversation.cancel(&prepared.id, &history).unwrap();
+    assert!(conversation.grant.is_none());
+    assert_eq!(fs::read(&brief).unwrap(), saved);
+    conversation
+        .prepare(&project.workspace, &project.private, {
+            let mut again = project.request(&[]);
+            again.mode = Mode::Ask;
+            again.selection = None;
+            again.research = Some(ResearchChoice {
+                scope: "workspace".into(),
+                folder: None,
+                find_target: false,
+            });
+            again
+        })
+        .unwrap();
+    conversation.clear_turn();
+    assert!(conversation.grant.is_none());
+}
+
+struct DiscoveredEdit;
+
+impl Adapter for DiscoveredEdit {
+    fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        let grant = context.research.clone().expect("grant");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let frame = |call: &str, tool: &str, arguments: serde_json::Value| {
+            serde_json::json!({
+                "id": call,
+                "method": "item/tool/call",
+                "params": {
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "callId": call,
+                    "tool": tool,
+                    "arguments": arguments,
+                }
+            })
+        };
+        assert!(
+            codex::research_call(
+                &grant,
+                None,
+                None,
+                &frame(
+                    "early",
+                    "search_text",
+                    serde_json::json!({"query": "SEE-BETA"})
+                ),
+                &stop,
+                deadline,
+            )
+            .is_err()
+        );
+        let lead = codex::research_call(
+            &grant,
+            Some("thread-1"),
+            Some("turn-1"),
+            &frame(
+                "lead",
+                "search_text",
+                serde_json::json!({"query": "SEE-BETA"}),
+            ),
+            &stop,
+            deadline,
+        )
+        .unwrap();
+        let lead_text = lead["result"]["contentItems"][0]["text"].as_str().unwrap();
+        assert!(lead_text.contains("root-0/notes/alpha.md"));
+        let body = codex::research_call(
+            &grant,
+            Some("thread-1"),
+            Some("turn-1"),
+            &frame(
+                "body",
+                "read_excerpt",
+                serde_json::json!({"path": "root-0/notes/beta.md", "start_line": 1, "end_line": 400}),
+            ),
+            &stop,
+            deadline,
+        )
+        .unwrap();
+        let body_text = body["result"]["contentItems"][0]["text"].as_str().unwrap();
+        let capture_id = body_text.rsplit("capture_id=").next().unwrap().to_owned();
+        let capture = grant.lock().unwrap().capture.clone().unwrap();
+        assert!(
+            codex::candidate_event(
+                Mode::Edit,
+                None,
+                Some("other\n".into()),
+                None,
+                Some(capture.clone()),
+                Some("other-id".into()),
+            )
+            .is_err()
+        );
+        assert!(
+            codex::candidate_event(
+                Mode::Edit,
+                None,
+                None,
+                Some(creation::Candidate {
+                    path: "notes/new.md".into(),
+                    text: "no\n".into(),
+                }),
+                Some(capture.clone()),
+                Some(capture_id.clone()),
+            )
+            .is_err()
+        );
+        let event = codex::candidate_event(
+            Mode::Edit,
+            None,
+            Some("Beta confirms the revised date.\n".into()),
+            None,
+            Some(capture),
+            Some(capture_id),
+        )
+        .unwrap();
+        Box::new(
+            [
+                Event::Text("The date is in root-0/notes/beta.md:1-1.".into()),
+                event,
+            ]
+            .into_iter(),
+        )
+    }
+}
+
+#[test]
+fn discovered_edit_follows_the_lead_and_writes_only_after_acceptance() {
+    let project = Project::new();
+    fs::create_dir(project.root().join("notes")).unwrap();
+    let alpha = project.root().join("notes/alpha.md");
+    let beta = project.root().join("notes/beta.md");
+    fs::write(&alpha, "The lead says SEE-BETA.\n").unwrap();
+    let original = "\u{feff}---\nowner: metadata\n---\nBeta confirms the pilot date.\n";
+    fs::write(&beta, original).unwrap();
+    let history = project.history();
+    let mut conversation = Conversation::default();
+    let mut ask = project.request(&[]);
+    ask.mode = Mode::Ask;
+    ask.selection = None;
+    ask.research = Some(ResearchChoice {
+        scope: "folder".into(),
+        folder: Some("root-0/notes".into()),
+        find_target: true,
+    });
+    assert!(
+        conversation
+            .prepare(&project.workspace, &project.private, ask)
+            .is_err()
+    );
+    let mut request = project.request(&[]);
+    request.mode = Mode::Edit;
+    request.selection = None;
+    request.folder = None;
+    request.prompt = "Revise the date named by the lead.".into();
+    request.research = Some(ResearchChoice {
+        scope: "folder".into(),
+        folder: Some("root-0/notes".into()),
+        find_target: true,
+    });
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, request)
+        .unwrap();
+    assert!(prepared.research.unwrap().find_target);
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &DiscoveredEdit,
+        )
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut conversation, &prepared.id),
+        Update::Delta { .. }
+    ));
+    let Update::Done { message, staged } = project.poll(&mut conversation, &prepared.id) else {
+        panic!("expected a staged edit");
+    };
+    assert!(conversation.grant.is_none());
+    assert!(
+        message
+            .sources
+            .iter()
+            .any(|source| source.path.ends_with("alpha.md"))
+    );
+    assert!(
+        message
+            .sources
+            .iter()
+            .any(|source| source.path.ends_with("beta.md"))
+    );
+    assert!(!message.answer.contains("SEE-BETA"));
+    let Staged::Edit { path, proposal } = staged.unwrap() else {
+        panic!("expected an edit proposal");
+    };
+    fs::write(&beta, "changed underneath\n").unwrap();
+    let (_, root, _) = project.workspace.route(&path).unwrap();
+    assert!(matches!(
+        root.accept_proposal(&proposal, &["document".into()])
+            .unwrap(),
+        Acceptance::Conflict { .. }
+    ));
+    assert_eq!(fs::read_to_string(&beta).unwrap(), "changed underneath\n");
+    fs::remove_file(&beta).unwrap();
+    assert!(
+        root.accept_proposal(&proposal, &["document".into()])
+            .is_err()
+    );
+    assert!(!beta.exists());
+    fs::write(&beta, original).unwrap();
+    let mut again = Conversation::default();
+    let mut request = project.request(&[]);
+    request.mode = Mode::Edit;
+    request.selection = None;
+    request.prompt = "Revise the date named by the lead.".into();
+    request.research = Some(ResearchChoice {
+        scope: "folder".into(),
+        folder: Some("root-0/notes".into()),
+        find_target: true,
+    });
+    let prepared = again
+        .prepare(&project.workspace, &project.private, request)
+        .unwrap();
+    again
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &DiscoveredEdit,
+        )
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut again, &prepared.id),
+        Update::Delta { .. }
+    ));
+    let Update::Done { staged, .. } = project.poll(&mut again, &prepared.id) else {
+        panic!("expected a second staged edit");
+    };
+    let Staged::Edit { path, proposal } = staged.unwrap() else {
+        panic!("expected an edit proposal");
+    };
+    let (_, root, _) = project.workspace.route(&path).unwrap();
+    root.accept_proposal(&proposal, &["document".into()])
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&beta).unwrap(),
+        "\u{feff}---\nowner: metadata\n---\nBeta confirms the revised date.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&alpha).unwrap(),
+        "The lead says SEE-BETA.\n"
+    );
 }

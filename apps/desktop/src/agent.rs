@@ -46,6 +46,18 @@ pub struct Request {
     #[serde(default)]
     settings: codex::Settings,
     mentions: Vec<Mention>,
+    #[serde(default)]
+    research: Option<ResearchChoice>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResearchChoice {
+    scope: String,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    find_target: bool,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +97,14 @@ pub struct Prepared {
     settings: codex::Settings,
     files: Vec<Snippet>,
     limited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    research: Option<ResearchView>,
+}
+
+#[derive(Clone, Serialize)]
+struct ResearchView {
+    summary: String,
+    find_target: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -106,6 +126,7 @@ struct ProviderContext<'a> {
     mode: Mode,
     settings: &'a codex::Settings,
     files: &'a [Snippet],
+    research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
 }
 
 trait Adapter {
@@ -125,6 +146,23 @@ struct Fixture;
 
 impl Adapter for Fixture {
     fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        let researching = context.research.is_some();
+        let finding = context
+            .research
+            .as_ref()
+            .is_some_and(|grant| grant.lock().ok().is_some_and(|grant| grant.find_target));
+        if researching && (context.mode == Mode::Ask || finding && context.selection.is_none()) {
+            return Box::new(
+                [
+                    Event::Text(
+                        "The offline test provider does not search the workspace or choose a file."
+                            .into(),
+                    ),
+                    Event::Complete,
+                ]
+                .into_iter(),
+            );
+        }
         if let Some(path) = context
             .prompt
             .strip_prefix("Create Markdown file ")
@@ -199,6 +237,7 @@ struct Running {
     creation_folder: Option<creation::Folder>,
     mode: Mode,
     message: Message,
+    research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
     stream: Box<dyn Iterator<Item = Event> + Send>,
 }
 
@@ -239,6 +278,7 @@ pub struct Conversation {
     phase: Phase,
     creation: Option<creation::Pending>,
     receipt: Option<creation::Receipt>,
+    grant: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
 }
 
 #[derive(Default)]
@@ -272,21 +312,53 @@ impl Conversation {
             .selection
             .map(|selection| capture(workspace, &mut reader, selection, request.mode))
             .transpose()?;
+        let finding = request
+            .research
+            .as_ref()
+            .is_some_and(|choice| choice.find_target);
+        if finding && request.mode != Mode::Edit {
+            return Err(io::Error::other(
+                "Finding a saved file is available in Edit mode.",
+            ));
+        }
+        if finding && (selection.is_some() || request.folder.is_some()) {
+            return Err(io::Error::other(
+                "Choose an existing file, a new file, or research that finds one file.",
+            ));
+        }
         if request.mode == Mode::Edit && selection.is_some() && request.folder.is_some() {
             return Err(io::Error::other(
                 "Choose either an existing file or a folder for a new file.",
             ));
         }
-        let creation_folder = if request.mode == Mode::Edit && selection.is_none() {
+        let creation_folder = if request.mode == Mode::Edit && selection.is_none() && !finding {
             creation::Folder::for_request(workspace, request.folder.as_deref())
         } else {
             None
         };
-        if request.mode == Mode::Edit && selection.is_none() && creation_folder.is_none() {
+        if request.mode == Mode::Edit
+            && selection.is_none()
+            && creation_folder.is_none()
+            && !finding
+        {
             return Err(io::Error::other(
                 "Open a workspace folder to request a change.",
             ));
         }
+        let grant = request
+            .research
+            .as_ref()
+            .map(|choice| {
+                crate::workspace::research::Grant::prepare(
+                    workspace,
+                    private,
+                    &choice.scope,
+                    choice.folder.as_deref(),
+                    choice.find_target,
+                )
+            })
+            .transpose()?
+            .map(|grant| std::sync::Arc::new(std::sync::Mutex::new(grant)));
         // Capture explicit files before allocating the remaining budget to folders.
         for mention in request
             .mentions
@@ -312,7 +384,23 @@ impl Conversation {
             creation_folder,
             files: reader.files,
             limited: reader.limited,
+            research: grant.as_ref().map(|grant| {
+                let grant = grant.lock().expect("research grant");
+                let summary = if request.provider == Provider::Codex {
+                    grant.summary("OpenAI using your ChatGPT plan")
+                } else {
+                    format!(
+                        "The offline test provider does not search the workspace or receive excerpts. Scope: {}.",
+                        grant.label
+                    )
+                };
+                ResearchView {
+                    summary,
+                    find_target: grant.find_target,
+                }
+            }),
         };
+        self.grant = grant;
         self.creation = None;
         self.phase = Phase::AwaitingApproval(prepared.clone());
         Ok(prepared)
@@ -369,8 +457,20 @@ impl Conversation {
         let Phase::AwaitingApproval(prepared) = std::mem::take(&mut self.phase) else {
             unreachable!()
         };
-        if let Some(selection) = &prepared.selection {
-            selection.current_source(workspace, private)?;
+        if let Err(error) = (|| {
+            if let Some(selection) = &prepared.selection {
+                selection.current_source(workspace, private)?;
+            }
+            if let Some(grant) = &self.grant {
+                grant
+                    .lock()
+                    .map_err(|_| io::Error::other("The research grant has expired."))?
+                    .revalidate(workspace)?;
+            }
+            Ok(())
+        })() {
+            self.grant = None;
+            return Err(error);
         }
         let message = Message {
             provider: prepared.provider,
@@ -379,6 +479,7 @@ impl Conversation {
             answer: String::new(),
             references: prepared.files.len(),
             outcome: Outcome::Interrupted,
+            sources: Vec::new(),
         };
         history.append(message.clone())?;
         let stream = adapter.start(ProviderContext {
@@ -388,12 +489,14 @@ impl Conversation {
             mode: prepared.mode,
             settings: &prepared.settings,
             files: &prepared.files,
+            research: self.grant.clone(),
         });
         self.phase = Phase::Streaming(Box::new(Running {
             selection: prepared.selection,
             creation_folder: prepared.creation_folder,
             mode: prepared.mode,
             message: message.clone(),
+            research: self.grant.clone(),
             stream,
         }));
         Ok(message)
@@ -431,7 +534,25 @@ impl Conversation {
         let approved_folder = turn.creation_folder.is_some();
         let staged = match event {
             Some(Event::Candidate(edit)) if turn.mode == Mode::Edit => {
-                if !approved_file {
+                if turn.selection.is_none() {
+                    if let Some(capture) = turn
+                        .research
+                        .as_ref()
+                        .and_then(|grant| grant.lock().ok())
+                        .and_then(|grant| grant.capture.clone())
+                    {
+                        turn.selection = Some(Captured {
+                            path: capture.path,
+                            base: capture.revision,
+                            from: capture.from,
+                            to: capture.to,
+                            whole: true,
+                            crlf: capture.crlf,
+                            text: capture.text,
+                        });
+                    }
+                }
+                if turn.selection.is_none() {
                     return self.fail(
                         history,
                         "The provider proposed an edit without an approved document.".into(),
@@ -494,6 +615,10 @@ impl Conversation {
         } else {
             Outcome::Stale
         };
+        if let Some(grant) = turn.research.as_ref().and_then(|grant| grant.lock().ok()) {
+            turn.message.sources = grant.sources.clone();
+        }
+        self.grant = None;
         history.finish(&turn.message)?;
         Ok(Update::Done {
             message: turn.message,
@@ -506,6 +631,7 @@ impl Conversation {
             unreachable!()
         };
         turn.message.outcome = Outcome::Failed;
+        self.grant = None;
         history.finish(&turn.message)?;
         Ok(Update::Failed {
             message: turn.message,
@@ -524,6 +650,7 @@ impl Conversation {
         match &self.phase {
             Phase::AwaitingApproval(prepared) if prepared.id == id => {
                 self.phase = Phase::Idle;
+                self.grant = None;
                 Ok(None)
             }
             Phase::Streaming(turn) if turn.message.id == id => {
@@ -531,6 +658,7 @@ impl Conversation {
                     unreachable!()
                 };
                 turn.message.outcome = Outcome::Cancelled;
+                self.grant = None;
                 history.finish(&turn.message)?;
                 Ok(Some(turn.message))
             }
@@ -545,6 +673,7 @@ impl Conversation {
     pub fn clear_turn(&mut self) {
         self.phase = Phase::Idle;
         self.creation = None;
+        self.grant = None;
     }
 
     pub fn resolve_creation(

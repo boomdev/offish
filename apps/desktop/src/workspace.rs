@@ -1,5 +1,6 @@
 pub mod context;
 pub mod git;
+pub mod research;
 pub mod review;
 pub mod search;
 mod trash;

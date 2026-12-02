@@ -1,7 +1,7 @@
 # ADR-0019 — Mediate workspace research and require explicit document context
 
-Status: Product direction accepted for Phase 3. Native Codex tool transport
-remains subject to P3-T11b verification.  
+Status: Implemented and verified on Omarchy with a synthetic upstream
+under P3-T11b.\
 Date: 2026-11-30  
 Requirements: AI-01, AI-02, CHG-01, NFR-04 · P3-13
 
@@ -23,6 +23,16 @@ ignore, private-path and document-type checks at read time. Scope gives no
 write permission. Record consulted sources for the answer without putting
 raw tool replies in the durable transcript or diagnostic logs. Reject late
 requests and results after cancellation or workspace change.
+
+The first research turn allows five tool calls, up to 2,000 visited
+entries and 8 MiB read from disk across the turn. Limit ordinary tool
+responses to 8 KiB each and all tool responses to 64 KiB combined. An
+explicitly requested existing-file Edit may capture one eligible saved
+Markdown body up to the existing document limit within that combined
+budget. Use a host-issued identifier to bind the candidate to those
+captured bytes and revision. Keep creating a file, editing an explicitly
+chosen file, and finding one existing edit target distinct in approval.
+Revisit these initial limits with measured tasks.
 
 ## Alternatives and evidence
 

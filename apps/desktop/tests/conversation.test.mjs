@@ -424,3 +424,58 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
     $("conversation-mode").onchange();
     assert.equal($("conversation-target-open").hidden, true);
 });
+
+test("history labels consulted sources with workspace paths and actual line ranges", async t => {
+    const $ = fixtureDOM(t);
+    await setupConversation({
+        ...setting,
+        labelForPath: path => path.replace("root-0/", "Pilot/"),
+        invoke: async command => {
+            assert.equal(command, "conversation_history");
+            return [{
+                id: "sourced", prompt: "Find the date.", answer: "14 December.", outcome: "complete",
+                sources: [{path: "root-0/notes.md", line: 2, end_line: 4},
+                    {path: "root-0/date.md", line: 1, end_line: 1}],
+            }];
+        },
+    })(true);
+    const row = $("conversation-history").children[0];
+    assert.equal(row.children.at(-1).textContent, "Sources: Pilot/notes.md:2–4, Pilot/date.md:1");
+});
+
+test("Find target is captured before the busy render and named at approval", async t => {
+    const $ = fixtureDOM(t);
+    const invoke = t.mock.fn(async (command, args) => {
+        switch (command) {
+            case "conversation_history": return [];
+            case "prepare_agent_turn":
+                return {
+                    id: "turn", mode: args.request.mode, prompt: args.request.prompt, selection: null,
+                    creation_folder: null, files: [],
+                    research: args.request.research?.find_target ? {
+                        summary: "Find one saved file in Pilot.", find_target: true,
+                    } : null,
+                };
+            default: assert.fail(command);
+        }
+    });
+    await setupConversation({...setting, invoke})(true);
+    $("conversation-mode").value = "edit";
+    $("conversation-mode").onchange();
+    $("conversation-research").value = "folder";
+    $("conversation-research").onchange();
+    $("conversation-find-target").checked = true;
+    $("conversation-prompt").value = "Revise the dated note.";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    const request = invoke.mock.calls.at(-1).arguments[1].request;
+    assert.equal(request.mode, "edit");
+    assert.equal(request.selection, null);
+    assert.equal(request.folder, null);
+    assert.deepEqual(request.research, {scope: "folder", folder: "root-0", find_target: true});
+    assert.equal($("conversation-find-target").checked, true);
+    assert.ok($("context-items").children.some(node => node.textContent === "Find one saved file"));
+    assert.ok($("context-items").children.some(node => node.textContent === "Find one saved file in Pilot."));
+    $("conversation-mode").value = "ask";
+    $("conversation-mode").onchange();
+    assert.equal($("conversation-find-target").checked, false);
+});

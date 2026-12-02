@@ -63,6 +63,9 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         prompt.setAttribute("aria-label", codex ? "Message to Codex" : "Message to offline test provider");
         $("conversation-mention").disabled = locked || mentions.length === MAX_MENTIONS;
         $("conversation-target-open").hidden = mode.value !== "edit";
+        const findTarget = $("conversation-find-target");
+        $("conversation-find-target-label").hidden = mode.value !== "edit";
+        findTarget.disabled = locked || !$("conversation-research").value;
         $("conversation-target-open").disabled = locked;
         $("conversation-target-clear").disabled = locked;
         $("conversation-clear").hidden = history.length === 0;
@@ -135,6 +138,15 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             reply.hidden = !message.answer;
             const status = historyStatus(message);
             entry.append(text, reply);
+            if (message.sources?.length) {
+                const sources = document.createElement("small");
+                const locations = message.sources.map(({path, line, end_line}) => {
+                    const range = end_line > line ? `${line}–${end_line}` : line;
+                    return `${labelForPath(path)}:${range}`;
+                });
+                sources.textContent = `Sources: ${locations.join(", ")}`;
+                entry.append(sources);
+            }
             if (status) {
                 const summary = document.createElement("small");
                 summary.textContent = status;
@@ -191,6 +203,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 button.onclick = () => {
                     if (editable) {
                         target = child;
+                        $("conversation-find-target").checked = false;
                         picker.close();
                         renderTarget();
                         prompt.focus();
@@ -276,8 +289,19 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         render();
     };
     mode.onchange = () => {
-        if (mode.value !== "edit") clearTarget();
+        if (mode.value !== "edit") {
+            clearTarget();
+            $("conversation-find-target").checked = false;
+        }
         prompt.placeholder = mode.value === "edit" ? "Describe an edit or a new file." : "Ask a question.";
+        render();
+    };
+    $("conversation-research").onchange = () => {
+        if (!$("conversation-research").value) $("conversation-find-target").checked = false;
+        render();
+    };
+    $("conversation-find-target").onchange = () => {
+        if ($("conversation-find-target").checked) clearTarget();
         render();
     };
 
@@ -331,8 +355,11 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         event.preventDefault();
         if (busy || pending || running) return;
         if (provider.value === "codex" && (!connected || accountBusy)) return;
+        const modeValue = mode.value;
+        const researchScope = $("conversation-research").value;
+        const findChosen = modeValue === "edit" && Boolean(researchScope) && $("conversation-find-target").checked;
         let selection = null;
-        if (mode.value === "edit" && target) {
+        if (modeValue === "edit" && target && !findChosen) {
             selection = getEditTarget(target);
             if (selection === undefined) {
                 status("Save the edit target and finish its cell edit or open proposal before requesting a change.");
@@ -345,8 +372,13 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         render();
         try {
             const prepared = await invoke("prepare_agent_turn", {request: {
-                prompt: prompt.value, selection, mentions, provider: provider.value, mode: mode.value,
-                folder: mode.value === "edit" && !selection ? getFolder() : null,
+                prompt: prompt.value, selection, mentions, provider: provider.value, mode: modeValue,
+                folder: modeValue === "edit" && !selection && !findChosen ? getFolder() : null,
+                research: researchScope ? {
+                    scope: researchScope,
+                    folder: researchScope === "folder" ? getFolder() : null,
+                    find_target: findChosen,
+                } : null,
                 settings: provider.value === "codex" ? {
                     model: model.value || null, effort: effort.value || null, fast: fast.checked,
                 } : {},
@@ -375,6 +407,9 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             }
             if (prepared.creation_folder) {
                 appendExcerpt(items, "Default folder for new files", prepared.creation_folder.label);
+            }
+            if (prepared.research) {
+                appendExcerpt(items, prepared.research.find_target ? "Find one saved file" : "Research scope", prepared.research.summary);
             }
             for (const file of prepared.files) appendExcerpt(items, labelForPath(file.path), file.text);
             $("context-limit").hidden = !prepared.limited;
@@ -481,6 +516,8 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             prompt.value = "";
             mentions = [];
             clearTarget();
+            $("conversation-research").value = "";
+            $("conversation-find-target").checked = false;
             status(`Waiting for ${providerName(message.provider)}…`);
             renderMentions();
             renderHistory();
@@ -584,6 +621,8 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         busy = Boolean(enabled);
         provider.value = "offline";
         mode.value = "ask";
+        $("conversation-research").value = "";
+        $("conversation-find-target").checked = false;
         mode.onchange();
         prompt.value = "";
         settings.hidePopover();

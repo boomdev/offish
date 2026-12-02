@@ -1,0 +1,1041 @@
+//! Bounded search and excerpt reads inside one approved research scope.
+
+use super::search::rules;
+use super::{descriptor, identity, is_markdown, open, revision};
+use crate::workspaces::ActiveWorkspace;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+const CALLS: u8 = 5;
+const VISITS: usize = 2_000;
+const DISK: u64 = 8 * 1024 * 1024;
+const RESULT: usize = 8 * 1024;
+const TOTAL: usize = 64 * 1024;
+const QUERY: usize = 256;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SourceRef {
+    pub path: String,
+    pub line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Clone)]
+pub struct Capture {
+    pub id: String,
+    pub path: String,
+    pub revision: String,
+    pub text: String,
+    pub from: usize,
+    pub to: usize,
+    pub crlf: bool,
+}
+
+pub struct Grant {
+    roots: Vec<ScopeRoot>,
+    private: Vec<PathBuf>,
+    private_ids: Vec<(u64, u64)>,
+    pub label: String,
+    pub find_target: bool,
+    calls: u8,
+    visited: usize,
+    disk: u64,
+    result_bytes: usize,
+    seen_calls: Vec<String>,
+    pub sources: Vec<SourceRef>,
+    pub capture: Option<Capture>,
+}
+
+struct ScopeRoot {
+    index: usize,
+    prefix: String,
+    root_dir: File,
+    root_path: PathBuf,
+    root_identity: (u64, u64),
+    expected: PathBuf,
+    scope_identity: (u64, u64),
+}
+
+impl Grant {
+    pub fn prepare(
+        workspace: &ActiveWorkspace,
+        private_paths: &[PathBuf],
+        scope: &str,
+        folder: Option<&str>,
+        find_target: bool,
+    ) -> io::Result<Self> {
+        let private: Vec<_> = private_paths
+            .iter()
+            .filter_map(|path| crate::workspace::search::resolved_location(path))
+            .collect();
+        let private_ids = private
+            .iter()
+            .filter_map(|path| fs::metadata(path).ok().map(|metadata| identity(&metadata)))
+            .collect();
+        let roots = match scope {
+            "workspace" => workspace_roots(workspace)?,
+            "folder" => folder_root(
+                workspace,
+                folder.ok_or_else(|| {
+                    io::Error::other("Choose a saved folder before researching it.")
+                })?,
+            )?,
+            _ => {
+                return Err(io::Error::other(
+                    "Choose no research, a saved folder, or the workspace.",
+                ));
+            }
+        };
+        if roots.is_empty() {
+            return Err(io::Error::other(
+                "Open a workspace folder before researching.",
+            ));
+        }
+        let grant = Self {
+            roots,
+            private,
+            private_ids,
+            label: String::new(),
+            find_target,
+            calls: 0,
+            visited: 0,
+            disk: 0,
+            result_bytes: 0,
+            seen_calls: Vec::new(),
+            sources: Vec::new(),
+            capture: None,
+        };
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        for index in 0..grant.roots.len() {
+            grant.open_scope(index, "", true, &stop, deadline)?;
+        }
+        let label = grant
+            .roots
+            .iter()
+            .map(|root| display_scope(workspace, root))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(Self { label, ..grant })
+    }
+
+    pub fn revalidate(&self, workspace: &ActiveWorkspace) -> io::Result<()> {
+        for root in &self.roots {
+            let route = root.route();
+            let (_, current, relative) = workspace.route(&route)?;
+            if relative != root.prefix {
+                return Err(changed());
+            }
+            let live = fs::read_link(descriptor(&current.root))?;
+            if live != root.root_path || identity(&current.root.metadata()?) != root.root_identity {
+                return Err(changed());
+            }
+            let mut handle = current.root.try_clone()?;
+            if !root.prefix.is_empty() {
+                for name in root.prefix.split('/') {
+                    handle = open(&descriptor(&handle).join(name), true)?;
+                }
+            }
+            if fs::read_link(descriptor(&handle))? != root.expected
+                || identity(&handle.metadata()?) != root.scope_identity
+            {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn summary(&self, destination: &str) -> String {
+        let intent = if self.find_target {
+            " Codex may choose one saved Markdown file inside this scope."
+        } else {
+            ""
+        };
+        format!(
+            "Codex may receive excerpts it chooses from {} for this turn.{intent} Destination: {destination}.",
+            self.label
+        )
+    }
+
+    pub fn search(
+        &mut self,
+        call_id: &str,
+        query: &str,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<String> {
+        self.begin(call_id, stop, deadline)?;
+        if query.is_empty() || query.len() > QUERY || query.chars().any(|char| char.is_control()) {
+            return Err(io::Error::other("The search query is invalid."));
+        }
+        let mut hits = Vec::new();
+        let mut sources = Vec::new();
+        let mut reply_len = 0usize;
+        let mut limited = false;
+        for index in 0..self.roots.len() {
+            self.walk(index, "", stop, deadline, &mut |grant, path, text| {
+                if hits.len() >= 8 {
+                    limited = true;
+                    return false;
+                }
+                let Some(line) = text.lines().position(|line| line.contains(query)) else {
+                    return true;
+                };
+                let excerpt = text.lines().nth(line).unwrap_or("");
+                let Some((piece, end_line)) = grant.preview(&path, line + 1, line + 1, excerpt)
+                else {
+                    limited = true;
+                    return false;
+                };
+                let extra = usize::from(reply_len > 0);
+                if reply_len + extra + piece.len() > RESULT
+                    || grant.result_bytes + reply_len + extra + piece.len() > TOTAL
+                {
+                    limited = true;
+                    return false;
+                }
+                reply_len += extra + piece.len();
+                sources.push(SourceRef {
+                    path,
+                    line: line + 1,
+                    end_line,
+                });
+                hits.push(piece);
+                if hits.len() >= 8 {
+                    limited = true;
+                    return false;
+                }
+                true
+            })?;
+            if limited {
+                break;
+            }
+        }
+        self.ready(stop, deadline)?;
+        let mut reply = if hits.is_empty() {
+            "No matches.".to_owned()
+        } else {
+            hits.join("\n")
+        };
+        if limited
+            && reply.len() + "\n[truncated]".len() <= RESULT
+            && self.result_bytes + reply.len() + "\n[truncated]".len() <= TOTAL
+        {
+            reply.push_str("\n[truncated]");
+        }
+        let reply = self.bounded_reply(reply)?;
+        self.sources.extend(sources);
+        Ok(reply)
+    }
+
+    pub fn read(
+        &mut self,
+        call_id: &str,
+        path: &str,
+        start_line: usize,
+        end_line: usize,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<String> {
+        self.begin(call_id, stop, deadline)?;
+        if start_line == 0 || end_line < start_line {
+            return Err(io::Error::other("The line range is invalid."));
+        }
+        let (text, metadata) = self.load(path, stop, deadline)?;
+        let line_count = text.lines().count();
+        let full = start_line == 1 && end_line >= line_count && line_count > 0;
+        if (!full || !self.find_target) && end_line - start_line > 40 {
+            return Err(io::Error::other("The line range is invalid."));
+        }
+        self.ready(stop, deadline)?;
+        if self.find_target && full && self.capture.is_none() {
+            return self.capture_reply(path, &text, &metadata);
+        }
+        let excerpt = text
+            .lines()
+            .skip(start_line - 1)
+            .take(end_line - start_line + 1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if excerpt.is_empty() {
+            return self.bounded_reply("No matching lines.".into());
+        }
+        let Some((shown, end_line)) =
+            self.preview(path, start_line, end_line.min(line_count), &excerpt)
+        else {
+            return self.bounded_reply("[truncated]".into());
+        };
+        if self.result_bytes + shown.len() > TOTAL {
+            return self.bounded_reply("[truncated]".into());
+        }
+        let shown = self.bounded_reply(shown)?;
+        self.sources.push(SourceRef {
+            path: path.to_owned(),
+            line: start_line,
+            end_line,
+        });
+        Ok(shown)
+    }
+
+    fn begin(&mut self, call_id: &str, stop: &AtomicBool, deadline: Instant) -> io::Result<()> {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::other("Research was cancelled."));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("Codex timed out."));
+        }
+        if call_id.is_empty()
+            || call_id.len() > 128
+            || self.seen_calls.iter().any(|seen| seen == call_id)
+        {
+            return Err(io::Error::other("The tool call is invalid or repeated."));
+        }
+        if self.calls >= CALLS {
+            return Err(io::Error::other("The research budget is exhausted."));
+        }
+        self.calls += 1;
+        self.seen_calls.push(call_id.to_owned());
+        Ok(())
+    }
+
+    fn ready(&self, stop: &AtomicBool, deadline: Instant) -> io::Result<()> {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::other("Research was cancelled."));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("Codex timed out."));
+        }
+        Ok(())
+    }
+
+    fn preview(
+        &self,
+        path: &str,
+        line: usize,
+        end_line: usize,
+        text: &str,
+    ) -> Option<(String, usize)> {
+        let header = format!("{path}:{line}-{end_line} ");
+        let notice = " [truncated]";
+        if header.len() >= RESULT {
+            return None;
+        }
+        let mut room = RESULT - header.len();
+        let truncated = text.len() > room;
+        if truncated && room > notice.len() {
+            room -= notice.len();
+        }
+        let body = trim_utf8(text, room);
+        let end_line = line + body.lines().count().saturating_sub(1);
+        let rendered = format!(
+            "{path}:{line}-{end_line} {body}{}",
+            if truncated { notice } else { "" }
+        );
+        (!body.is_empty() && rendered.len() <= RESULT).then_some((rendered, end_line))
+    }
+
+    fn bounded_reply(&mut self, reply: String) -> io::Result<String> {
+        if self.result_bytes + reply.len() > TOTAL {
+            return Err(io::Error::other("The research result budget is exhausted."));
+        }
+        self.result_bytes += reply.len();
+        Ok(reply)
+    }
+
+    fn capture_reply(
+        &mut self,
+        path: &str,
+        text: &str,
+        metadata: &std::fs::Metadata,
+    ) -> io::Result<String> {
+        if !is_markdown(Path::new(path)) {
+            return self.bounded_reply("No eligible saved file.".into());
+        }
+        let Some((from, to)) = editable_span(text) else {
+            return self.bounded_reply("No eligible saved file.".into());
+        };
+        let body = &text[from..to];
+        if body.len() > 48 * 1024 {
+            return self
+                .bounded_reply("The saved file does not fit in the research budget.".into());
+        }
+        let start_line = text[..from].lines().count() + 1;
+        let occupied = body.lines().count().max(1);
+        let end_line = start_line + occupied - 1;
+        let id = format!("capture-{}", self.calls);
+        let reply = format!("{path}:{start_line}-{end_line}\n{body}\ncapture_id={id}");
+        if self.result_bytes + reply.len() > TOTAL {
+            return self
+                .bounded_reply("The saved file does not fit in the research budget.".into());
+        }
+        let reply = self.bounded_reply(reply)?;
+        self.sources.push(SourceRef {
+            path: path.to_owned(),
+            line: start_line,
+            end_line,
+        });
+        self.capture = Some(Capture {
+            id,
+            path: path.to_owned(),
+            revision: revision(metadata, text.as_bytes()),
+            text: body.to_owned(),
+            from,
+            to,
+            crlf: text.contains("\r\n"),
+        });
+        Ok(reply)
+    }
+
+    fn load(
+        &mut self,
+        path: &str,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<(String, std::fs::Metadata)> {
+        let (index, relative) = self.locate(path)?;
+        let (file, _) = self.open_scope(index, &relative, false, stop, deadline)?;
+        let metadata = file.metadata()?;
+        if !supported_text(path) {
+            return Err(io::Error::other("That file is not supported text."));
+        }
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::other("That path is not a readable file."));
+        }
+        let room = DISK.saturating_sub(self.disk);
+        if metadata.len() > room {
+            return Err(io::Error::other("The research disk budget is exhausted."));
+        }
+        let mut bytes = Vec::new();
+        file.try_clone()?
+            .take(metadata.len().saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        self.disk = self.disk.saturating_add(bytes.len() as u64);
+        if self.disk > DISK {
+            return Err(io::Error::other("The research disk budget is exhausted."));
+        }
+        let text = stable_text(&file, &metadata, bytes)?;
+        Ok((text, metadata))
+    }
+
+    fn locate(&self, path: &str) -> io::Result<(usize, String)> {
+        let index = self
+            .roots
+            .iter()
+            .position(|root| {
+                path == root.route() || path.starts_with(&format!("{}/", root.route()))
+            })
+            .ok_or_else(|| io::Error::other("That path is outside the research scope."))?;
+        let scope = &self.roots[index];
+        let relative = path
+            .strip_prefix(&scope.route())
+            .unwrap_or("")
+            .trim_start_matches('/');
+        if relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(io::Error::other("That path is outside the research scope."));
+        }
+        Ok((index, relative.to_owned()))
+    }
+
+    fn walk(
+        &mut self,
+        index: usize,
+        directory: &str,
+        stop: &AtomicBool,
+        deadline: Instant,
+        visit: &mut dyn FnMut(&mut Self, String, &str) -> bool,
+    ) -> io::Result<()> {
+        let mut pending = vec![directory.to_owned()];
+        while let Some(relative) = pending.pop() {
+            self.ready(stop, deadline)?;
+            let (directory_handle, rules) =
+                match self.open_scope(index, &relative, true, stop, deadline) {
+                    Ok(opened) => opened,
+                    Err(error) if excluded_error(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+            let entries = fs::read_dir(descriptor(&directory_handle))?;
+            for entry in entries {
+                self.ready(stop, deadline)?;
+                let entry = entry?;
+                self.visited += 1;
+                if self.visited > VISITS {
+                    return Err(io::Error::other("The research visit budget is exhausted."));
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !visible(name) {
+                    continue;
+                }
+                let path = if relative.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{relative}/{name}")
+                };
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
+                    continue;
+                }
+                let is_dir = kind.is_dir();
+                let root_relative = self.roots[index].full(&path);
+                if rules::excluded(&rules, &root_relative, name, is_dir) {
+                    continue;
+                }
+                let routed = self.roots[index].routed(&path);
+                if is_dir {
+                    pending.push(path);
+                    continue;
+                }
+                if !supported_text(&path) {
+                    continue;
+                }
+                let (file, _) = match self.open_scope(index, &path, false, stop, deadline) {
+                    Ok(opened) => opened,
+                    Err(error) if excluded_error(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+                let metadata = file.metadata()?;
+                if !metadata.is_file() || metadata.nlink() != 1 {
+                    continue;
+                }
+                let room = DISK.saturating_sub(self.disk);
+                if metadata.len() > room {
+                    return Err(io::Error::other("The research disk budget is exhausted."));
+                }
+                let mut bytes = Vec::new();
+                file.try_clone()?.take(room).read_to_end(&mut bytes)?;
+                self.disk = self.disk.saturating_add(bytes.len() as u64);
+                let Ok(text) = stable_text(&file, &metadata, bytes) else {
+                    continue;
+                };
+                if !visit(self, routed, &text) {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn open_scope(
+        &self,
+        index: usize,
+        relative: &str,
+        directory: bool,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<(File, Vec<rules::DirectoryRules>)> {
+        self.ready(stop, deadline)?;
+        let scope = &self.roots[index];
+        let live = fs::read_link(descriptor(&scope.root_dir))?;
+        let metadata = scope.root_dir.metadata()?;
+        if scope
+            .root_path
+            .components()
+            .any(|part| part.as_os_str() == ".git")
+            || self.private.iter().any(|private| live.starts_with(private))
+            || self.private_ids.contains(&identity(&metadata))
+        {
+            return Err(io::Error::other("That path is excluded."));
+        }
+        if live != scope.root_path || identity(&metadata) != scope.root_identity {
+            return Err(changed());
+        }
+        let mut handle = scope.root_dir.try_clone()?;
+        let mut rules = vec![rules::DirectoryRules::read(&handle, "")?];
+        let mut prefix = String::new();
+        if !scope.prefix.is_empty() {
+            let names: Vec<_> = scope.prefix.split('/').collect();
+            for name in names {
+                descend(
+                    self,
+                    scope,
+                    &mut handle,
+                    &mut rules,
+                    &mut prefix,
+                    name,
+                    true,
+                )?;
+            }
+        }
+        if fs::read_link(descriptor(&handle))? != scope.expected
+            || identity(&handle.metadata()?) != scope.scope_identity
+        {
+            return Err(changed());
+        }
+        if relative.is_empty() {
+            return Ok((handle, rules));
+        }
+        let names: Vec<_> = relative.split('/').collect();
+        for (step, name) in names.iter().enumerate() {
+            descend(
+                self,
+                scope,
+                &mut handle,
+                &mut rules,
+                &mut prefix,
+                name,
+                step + 1 < names.len() || directory,
+            )?;
+        }
+        Ok((handle, rules))
+    }
+}
+
+fn descend(
+    grant: &Grant,
+    scope: &ScopeRoot,
+    handle: &mut File,
+    rules: &mut Vec<rules::DirectoryRules>,
+    prefix: &mut String,
+    name: &str,
+    is_dir: bool,
+) -> io::Result<()> {
+    if !visible(name) {
+        return Err(io::Error::other("That path is outside the research scope."));
+    }
+    let next = if prefix.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{prefix}/{name}")
+    };
+    if rules::excluded(rules, &next, name, is_dir) {
+        return Err(io::Error::other("That path is excluded."));
+    }
+    *handle = open(&descriptor(&*handle).join(name), is_dir)
+        .map_err(|_| io::Error::other("That path is outside the research scope."))?;
+    let location = fs::read_link(descriptor(handle))?;
+    let metadata = handle.metadata()?;
+    let inside = location == scope.expected || location.starts_with(&scope.expected);
+    let inside_root = location.starts_with(&scope.root_path);
+    if !inside_root
+        || grant
+            .private
+            .iter()
+            .any(|private| location.starts_with(private))
+        || grant.private_ids.contains(&identity(&metadata))
+        || (prefix.len() >= scope.prefix.len() && !inside)
+        || if is_dir {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file()
+        }
+    {
+        return Err(io::Error::other("That path is outside the research scope."));
+    }
+    *prefix = next;
+    if is_dir {
+        rules.push(rules::DirectoryRules::read(handle, prefix)?);
+    }
+    Ok(())
+}
+
+impl ScopeRoot {
+    fn route(&self) -> String {
+        if self.prefix.is_empty() {
+            format!("root-{}", self.index)
+        } else {
+            format!("root-{}/{}", self.index, self.prefix)
+        }
+    }
+
+    fn full(&self, relative: &str) -> String {
+        if self.prefix.is_empty() {
+            relative.to_owned()
+        } else if relative.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}/{relative}", self.prefix)
+        }
+    }
+
+    fn routed(&self, relative: &str) -> String {
+        if self.prefix.is_empty() {
+            format!("root-{}/{relative}", self.index)
+        } else if relative.is_empty() {
+            format!("root-{}/{}", self.index, self.prefix)
+        } else {
+            format!("root-{}/{}/{relative}", self.index, self.prefix)
+        }
+    }
+}
+
+fn workspace_roots(workspace: &ActiveWorkspace) -> io::Result<Vec<ScopeRoot>> {
+    let mut roots = Vec::new();
+    for (index, current) in workspace.available_roots() {
+        roots.push(bind_root(index, current, "")?);
+    }
+    Ok(roots)
+}
+
+fn folder_root(workspace: &ActiveWorkspace, folder: &str) -> io::Result<Vec<ScopeRoot>> {
+    let (index, current, relative) = workspace.route(folder)?;
+    Ok(vec![bind_root(index, current, relative)?])
+}
+
+fn bind_root(index: usize, current: &super::Workspace, prefix: &str) -> io::Result<ScopeRoot> {
+    let root_dir = current.root.try_clone()?;
+    let root_path = fs::read_link(descriptor(&root_dir))?;
+    let root_identity = identity(&root_dir.metadata()?);
+    let mut handle = root_dir.try_clone()?;
+    if !prefix.is_empty() {
+        for name in prefix.split('/') {
+            handle = open(&descriptor(&handle).join(name), true)?;
+        }
+    }
+    Ok(ScopeRoot {
+        index,
+        prefix: prefix.to_owned(),
+        root_dir,
+        root_path,
+        root_identity,
+        expected: fs::read_link(descriptor(&handle))?,
+        scope_identity: identity(&handle.metadata()?),
+    })
+}
+
+fn changed() -> io::Error {
+    io::Error::other("The research scope changed. Prepare the context again.")
+}
+
+fn excluded_error(error: &io::Error) -> bool {
+    error.to_string() == "That path is excluded."
+}
+
+fn supported_text(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    is_markdown(Path::new(name)) || name.ends_with(".txt")
+}
+
+fn editable_span(source: &str) -> Option<(usize, usize)> {
+    if source.contains('\0') {
+        return None;
+    }
+    let metadata_end = crate::markdown::front_matter_range(source)
+        .map(|range| range.end)
+        .unwrap_or(if source.starts_with('\u{feff}') { 3 } else { 0 });
+    (metadata_end <= source.len()).then_some((metadata_end, source.len()))
+}
+
+fn stable_text(file: &File, metadata: &std::fs::Metadata, bytes: Vec<u8>) -> io::Result<String> {
+    let after = file.metadata()?;
+    if metadata.len() != after.len()
+        || metadata.mtime() != after.mtime()
+        || metadata.mtime_nsec() != after.mtime_nsec()
+        || metadata.ctime() != after.ctime()
+        || metadata.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err(io::Error::other(
+            "File changed while being read. Try again.",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| io::Error::other("The file is not UTF-8."))?;
+    if text.contains('\0') {
+        return Err(io::Error::other("The file is not UTF-8 text."));
+    }
+    Ok(text)
+}
+
+fn trim_utf8(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn display_scope(workspace: &ActiveWorkspace, root: &ScopeRoot) -> String {
+    let entries = workspace.root_entries();
+    let label = entries
+        .get(root.index)
+        .and_then(|entry| entry.label.clone())
+        .unwrap_or_else(|| format!("root-{}", root.index));
+    if root.prefix.is_empty() {
+        label
+    } else {
+        format!("{label}/{}", root.prefix)
+    }
+}
+
+fn visible(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains('\0')
+        && name != "."
+        && name != ".."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspaces::{ActiveWorkspace, SavedWorkspace};
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    #[test]
+    fn a_second_search_follows_the_lead_and_skips_canaries() {
+        let temp = std::env::temp_dir().join(format!("offish-research-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let root = temp.join("pilot");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(root.join("notes/alpha.md"), "The lead says SEE-BETA.\n").unwrap();
+        fs::write(
+            root.join("notes/beta.md"),
+            "Beta confirms the pilot date.\n",
+        )
+        .unwrap();
+        fs::write(root.join("notes/secret.md"), "PRIVATE-CANARY\n").unwrap();
+        fs::write(root.join(".offishignore"), "notes/secret.md\n").unwrap();
+        fs::write(root.join("outside.txt"), "OUTSIDE-CANARY\n").unwrap();
+        symlink(root.join("outside.txt"), root.join("notes/link.md")).unwrap();
+        fs::write(temp.join("private.txt"), "PRIVATE-PATH\n").unwrap();
+        let workspace = ActiveWorkspace::open(
+            SavedWorkspace {
+                id: 7,
+                roots: vec![root.clone()],
+                custom_name: None,
+            },
+            &temp.join("recovery"),
+        );
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut grant = Grant::prepare(
+            &workspace,
+            &[temp.join("private.txt")],
+            "workspace",
+            None,
+            false,
+        )
+        .unwrap();
+        let first = grant.search("c1", "SEE-BETA", &stop, deadline).unwrap();
+        assert!(first.contains("root-0/notes/alpha.md"));
+        assert!(!first.contains("PRIVATE-CANARY"));
+        assert!(!first.contains("OUTSIDE-CANARY"));
+        let second = grant.search("c2", "pilot date", &stop, deadline).unwrap();
+        assert!(second.contains("root-0/notes/beta.md"));
+        let read = grant
+            .read("c3", "root-0/notes/beta.md", 1, 1, &stop, deadline)
+            .unwrap();
+        assert!(read.contains("Beta confirms"));
+        assert!(
+            grant
+                .read("c3", "root-0/notes/beta.md", 1, 1, &stop, deadline)
+                .is_err()
+        );
+        assert!(
+            grant
+                .read("c4", "root-0/notes/link.md", 1, 1, &stop, deadline)
+                .is_err()
+        );
+        assert!(
+            grant
+                .read("c5", "root-0/../outside.txt", 1, 1, &stop, deadline)
+                .is_err()
+        );
+        stop.store(true, Ordering::Release);
+        assert!(grant.search("c6", "pilot", &stop, deadline).is_err());
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn folder_scope_ignores_siblings_hidden_names_and_hard_links() {
+        let temp =
+            std::env::temp_dir().join(format!("offish-research-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let root = temp.join("pilot");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(root.join("notes/alpha.md"), "Folder lead SEE-BETA.\n").unwrap();
+        fs::write(root.join("sibling.md"), "Sibling SEE-BETA.\n").unwrap();
+        fs::write(root.join("notes/.hidden.md"), "HIDDEN-CANARY\n").unwrap();
+        fs::write(temp.join("outside.txt"), "HARD-CANARY\n").unwrap();
+        fs::hard_link(temp.join("outside.txt"), root.join("notes/hard.md")).unwrap();
+        let workspace = ActiveWorkspace::open(
+            SavedWorkspace {
+                id: 8,
+                roots: vec![root.clone()],
+                custom_name: Some("Pilot".into()),
+            },
+            &temp.join("recovery"),
+        );
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut grant =
+            Grant::prepare(&workspace, &[], "folder", Some("root-0/notes"), true).unwrap();
+        let summary = grant.summary("the offline test provider");
+        assert!(summary.contains("notes"), "{summary}");
+        assert!(summary.contains("offline test provider"), "{summary}");
+        let found = grant.search("s1", "SEE-BETA", &stop, deadline).unwrap();
+        assert!(found.contains("root-0/notes/alpha.md"));
+        assert!(!found.contains("sibling.md"));
+        assert!(!found.contains("HIDDEN-CANARY"));
+        assert!(!found.contains("HARD-CANARY"));
+        assert!(grant.search("s1", "SEE-BETA", &stop, deadline).is_err());
+        assert!(
+            grant
+                .search("long", &"q".repeat(300), &stop, deadline)
+                .is_err()
+        );
+        let captured = grant
+            .read("s2", "root-0/notes/alpha.md", 1, 1, &stop, deadline)
+            .unwrap();
+        assert!(captured.contains("Folder lead"));
+        assert_eq!(
+            grant.capture.as_ref().unwrap().path,
+            "root-0/notes/alpha.md"
+        );
+        let bytes = fs::read(root.join("notes/alpha.md")).unwrap();
+        assert_eq!(grant.capture.as_ref().unwrap().text.as_bytes(), bytes);
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn one_root_ancestor_ignore_moved_scope_and_utf8_budget() {
+        let temp =
+            std::env::temp_dir().join(format!("offish-research-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let first = temp.join("a");
+        let second = temp.join("b");
+        fs::create_dir_all(first.join("notes")).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join(".offishignore"), "notes/hidden.md\n").unwrap();
+        fs::write(first.join("notes/hidden.md"), "ANCESTOR-IGNORE-CANARY\n").unwrap();
+        fs::write(first.join("notes/visible.md"), "Visible lead.\n").unwrap();
+        fs::write(second.join("other.md"), "UNAPPROVED-ROOT-CANARY\n").unwrap();
+        fs::write(
+            first.join("notes/utf8.md"),
+            format!("A{}", "é".repeat(4096)),
+        )
+        .unwrap();
+        let workspace = ActiveWorkspace::open(
+            SavedWorkspace {
+                id: 9,
+                roots: vec![first.clone(), second],
+                custom_name: None,
+            },
+            &temp.join("recovery"),
+        );
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut root_grant =
+            Grant::prepare(&workspace, &[], "folder", Some("root-0"), false).unwrap();
+        assert!(
+            root_grant
+                .read("r1", "root-1/other.md", 1, 1, &stop, deadline)
+                .is_err()
+        );
+        let mut notes =
+            Grant::prepare(&workspace, &[], "folder", Some("root-0/notes"), false).unwrap();
+        assert!(
+            notes
+                .read("n1", "root-0/notes/hidden.md", 1, 1, &stop, deadline)
+                .is_err()
+        );
+        let found = notes.search("n2", "Visible", &stop, deadline).unwrap();
+        assert!(found.contains("root-0/notes/visible.md"));
+        assert!(!found.contains("ANCESTOR-IGNORE-CANARY"));
+        let excerpt = notes
+            .read("n3", "root-0/notes/utf8.md", 1, 1, &stop, deadline)
+            .unwrap();
+        assert!(excerpt.len() <= 8 * 1024);
+        assert!(excerpt.is_char_boundary(excerpt.len()));
+        fs::rename(first.join("notes"), first.join("moved")).unwrap();
+        assert!(
+            notes
+                .read("n4", "root-0/notes/visible.md", 1, 1, &stop, deadline)
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn reply_budget_git_root_and_editable_capture_stay_bounded() {
+        let temp =
+            std::env::temp_dir().join(format!("offish-research-bounds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let root = temp.join("pilot");
+        let git = root.join(".git");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::create_dir_all(&git).unwrap();
+        fs::write(git.join("config"), "GIT-INTERNAL-CANARY\n").unwrap();
+        fs::write(
+            root.join("notes/budget-a.md"),
+            format!("BUDGET {}\n", "x".repeat(5000)),
+        )
+        .unwrap();
+        fs::write(
+            root.join("notes/budget-b.md"),
+            format!("BUDGET {}\n", "y".repeat(5000)),
+        )
+        .unwrap();
+        fs::write(root.join("notes/key.pem"), "UNSUPPORTED-TEXT-FILE-CANARY\n").unwrap();
+        let body = format!("Body line\r\n{}", "More\r\n".repeat(50));
+        fs::write(
+            root.join("notes/front.md"),
+            format!("\u{feff}---\r\nowner: metadata\r\n---\r\n{body}"),
+        )
+        .unwrap();
+        let workspace = ActiveWorkspace::open(
+            SavedWorkspace {
+                id: 11,
+                roots: vec![root.clone()],
+                custom_name: None,
+            },
+            &temp.join("recovery"),
+        );
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut budget =
+            Grant::prepare(&workspace, &[], "folder", Some("root-0/notes"), false).unwrap();
+        let reply = budget.search("budget", "BUDGET", &stop, deadline).unwrap();
+        assert!(reply.len() <= 8 * 1024, "{}", reply.len());
+        assert_eq!(budget.result_bytes, reply.len());
+        assert!(reply.contains("budget-a.md") || reply.contains("[truncated]"));
+        assert!(!reply.contains("UNSUPPORTED"));
+        assert!(
+            budget
+                .read("pem", "root-0/notes/key.pem", 1, 1, &stop, deadline)
+                .is_err()
+        );
+        let excerpt = budget
+            .read("range", "root-0/notes/budget-a.md", 1, 41, &stop, deadline)
+            .unwrap();
+        assert!(excerpt.starts_with("root-0/notes/budget-a.md:1-1 "));
+        assert_eq!(budget.sources.last().unwrap().end_line, 1);
+        assert!(Grant::prepare(&workspace, &[root], "folder", Some("root-0"), false).is_err());
+        let mut edit =
+            Grant::prepare(&workspace, &[], "folder", Some("root-0/notes"), true).unwrap();
+        let captured = edit
+            .read("capture", "root-0/notes/front.md", 1, 80, &stop, deadline)
+            .unwrap();
+        let capture = edit.capture.unwrap();
+        assert!(captured.contains("capture_id="));
+        assert!(!capture.text.starts_with('\u{feff}'));
+        assert!(!capture.text.contains("owner: metadata"));
+        assert!(capture.text.starts_with("Body line\r\n"));
+        assert!(capture.crlf);
+        assert!(capture.from > 0);
+        assert!(capture.text.lines().count() > 41);
+        let git_workspace = ActiveWorkspace::open(
+            SavedWorkspace {
+                id: 12,
+                roots: vec![git],
+                custom_name: None,
+            },
+            &temp.join("recovery-git"),
+        );
+        assert!(
+            Grant::prepare(&git_workspace, &[], "workspace", None, false)
+                .and_then(|mut grant| grant.read("git", "root-0/config", 1, 1, &stop, deadline))
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(&temp);
+    }
+}
