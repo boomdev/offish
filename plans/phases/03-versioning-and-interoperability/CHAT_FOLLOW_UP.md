@@ -243,6 +243,12 @@ app-server on Omarchy. [Codex App Server](https://learn.chatgpt.com/docs/app-ser
 before the final event, a single correct final message, no structured
 proposal data in the stream, and no new output or write after cancellation.
 
+Codex 0.172.0 streamed “Visible prepared answer” through the production
+launcher and relay while the synthetic upstream withheld its final event.
+The final summary matched. The native conversation probe verified the
+transcript, cancellation and Edit review with the offline provider.
+Streams with uncertain answer identity use the validated final reply.
+
 ## P3-16 · Chat tabs, history and follow-up context
 
 Give each chat its own transcript, composer state, attachments and follow-up

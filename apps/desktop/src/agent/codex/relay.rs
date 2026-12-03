@@ -43,6 +43,15 @@ enum Upstream {
     Live,
     #[cfg(test)]
     Synthetic(Arc<dyn Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync>),
+    #[cfg(test)]
+    Staged(Arc<dyn Fn(&[u8]) -> io::Result<StagedResponse> + Send + Sync>),
+}
+
+#[cfg(test)]
+pub(super) struct StagedResponse {
+    pub head: Vec<u8>,
+    pub tail: Vec<u8>,
+    pub release: Arc<AtomicBool>,
 }
 
 struct OwnedDir(PathBuf);
@@ -94,6 +103,22 @@ impl Relay {
             policy,
             deadline,
             Upstream::Synthetic(upstream),
+            stop,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_staged(
+        policy: Policy,
+        deadline: Instant,
+        stop: Arc<AtomicBool>,
+        upstream: Arc<dyn Fn(&[u8]) -> io::Result<StagedResponse> + Send + Sync>,
+    ) -> io::Result<Self> {
+        Self::build(
+            "synthetic",
+            policy,
+            deadline,
+            Upstream::Staged(upstream),
             stop,
         )
     }
@@ -362,6 +387,23 @@ fn forward(
             if http_failed(&response) {
                 return Err(protocol_error());
             }
+        }
+        #[cfg(test)]
+        Upstream::Staged(handler) => {
+            let staged = handler(&body)?;
+            ready(deadline, stop, shutdown)?;
+            let mut stream = stream;
+            stream.write_all(&staged.head)?;
+            stream.flush()?;
+            if http_failed(&staged.head) {
+                return Err(protocol_error());
+            }
+            while !staged.release.load(Ordering::Acquire) {
+                ready(deadline, stop, shutdown)?;
+                thread::sleep(super::RECHECK);
+            }
+            stream.write_all(&staged.tail)?;
+            stream.flush()?;
         }
     }
     Ok(body.len())
@@ -1002,7 +1044,7 @@ int main(int argc, char **argv) {
             (MODEL.into(), None, "default".into()),
             &stop,
             None,
-            || {},
+            |_| {},
         )
         .unwrap();
         assert!(reply.summary.contains('4') && reply.requires_edit == Some(false));

@@ -160,6 +160,7 @@ enum Event {
     Pending,
     Complete,
     Text(String),
+    Answer(String),
     Candidate(SourceEdit),
     Create(creation::Candidate),
     Failed(String),
@@ -262,6 +263,7 @@ struct Running {
     message: Message,
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
     stream: Box<dyn Iterator<Item = Event> + Send>,
+    held: Option<Event>,
 }
 
 #[derive(Serialize)]
@@ -552,6 +554,7 @@ impl Conversation {
             message: message.clone(),
             research: self.grant.clone(),
             stream,
+            held: None,
         }));
         Ok(message)
     }
@@ -569,19 +572,70 @@ impl Conversation {
         if turn.message.id != id {
             return Ok(Update::Revoked);
         }
-        let event = turn.stream.next();
-        if matches!(event, Some(Event::Pending)) {
-            return Ok(Update::Waiting);
-        }
-        if let Some(Event::Failed(error)) = event {
-            return self.fail(history, error);
-        }
-        if let Some(Event::Text(text)) = event {
-            if turn.message.answer.len().saturating_add(text.len()) <= 4096 {
-                turn.message.answer.push_str(&text);
-                return Ok(Update::Delta { text });
+        let mut preview = String::new();
+        let mut exhausted = false;
+        let terminal = loop {
+            let event = if let Some(event) = turn.held.take() {
+                event
+            } else {
+                match turn.stream.next() {
+                    Some(event) => event,
+                    None => {
+                        exhausted = true;
+                        break None;
+                    }
+                }
+            };
+            match event {
+                Event::Pending => break None,
+                Event::Text(text) => {
+                    let room = 4096usize.saturating_sub(preview.len());
+                    if room == 0 {
+                        turn.held = Some(Event::Text(text));
+                        break None;
+                    }
+                    if text.len() <= room {
+                        preview.push_str(&text);
+                    } else {
+                        let mut end = room;
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        preview.push_str(&text[..end]);
+                        turn.held = Some(Event::Text(text[end..].to_owned()));
+                        break None;
+                    }
+                }
+                Event::Answer(text) => {
+                    if preview.is_empty() {
+                        turn.message.answer = text;
+                    } else {
+                        turn.held = Some(Event::Answer(text));
+                        break None;
+                    }
+                }
+                other => {
+                    if preview.is_empty() {
+                        break Some(other);
+                    }
+                    turn.held = Some(other);
+                    break None;
+                }
+            }
+        };
+        if !preview.is_empty() {
+            if turn.message.answer.len().saturating_add(preview.len()) <= 4096 {
+                turn.message.answer.push_str(&preview);
+                return Ok(Update::Delta { text: preview });
             }
             return self.finish(history, None, false);
+        }
+        if terminal.is_none() && !exhausted {
+            return Ok(Update::Waiting);
+        }
+        let event = terminal;
+        if let Some(Event::Failed(error)) = event {
+            return self.fail(history, error);
         }
         let answered = matches!(event, Some(Event::Complete)) && turn.mode == Mode::Ask;
         let approved_file = turn.selection.is_some();

@@ -178,7 +178,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     }
 
     function historyStatus(message) {
-        if (running?.id === message.id) return "Streaming";
+        if (running?.id === message.id) return message.answer ? "Streaming" : "Waiting";
         return {
             interrupted: "Interrupted",
             cancelled: "Cancelled",
@@ -187,38 +187,118 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         }[message.outcome] ?? "";
     }
 
+    function childAt(nodes, index) {
+        if (!nodes || index < 0 || index >= nodes.length) return null;
+        return nodes.item(index);
+    }
+
+    function followHistory(list) {
+        const height = Number(list.clientHeight) || 0;
+        const top = Number(list.scrollTop) || 0;
+        const scroll = Number(list.scrollHeight) || 0;
+        if (!height) return true;
+        return scroll - top - height <= 48;
+    }
+
+    let scrollQueued = false;
+    let scrollFollow = false;
+    let scrollAnchor = 0;
+    function noteScroll(list) {
+        const top = Number(list.scrollTop) || 0;
+        if (!scrollQueued) {
+            scrollQueued = true;
+            scrollFollow = followHistory(list);
+            scrollAnchor = top;
+            requestAnimationFrame(() => {
+                scrollQueued = false;
+                if (!scrollFollow || !history.length) return;
+                if ((Number(list.scrollTop) || 0) !== scrollAnchor) return;
+                const height = Number(list.clientHeight) || 0;
+                list.scrollTop = height ? Math.max(0, list.scrollHeight - height) : list.scrollHeight;
+            });
+            return;
+        }
+        if (top !== scrollAnchor) scrollFollow = false;
+    }
+
+    function sourceLabel(message) {
+        const locations = message.sources.map(({path, line, end_line}) => {
+            const range = end_line > line ? `${line}–${end_line}` : line;
+            return `${labelForPath(path)}:${range}`;
+        });
+        return `Sources: ${locations.join(", ")}`;
+    }
+
+    function namedChild(entry, className) {
+        for (let index = 0; index < entry.children.length; index += 1) {
+            const child = entry.children.item(index);
+            if (child.className === className) return child;
+        }
+        return null;
+    }
+
+    function paintHistoryRow(entry, message) {
+        const reply = entry.children.item(1);
+        reply.textContent = message.answer ?? "";
+        reply.hidden = !message.answer;
+        const status = historyStatus(message);
+        let statusNode = namedChild(entry, "conversation-turn-status");
+        if (status) {
+            if (!statusNode) {
+                statusNode = document.createElement("small");
+                statusNode.className = "conversation-turn-status";
+                entry.append(statusNode);
+            }
+            statusNode.textContent = status;
+        } else if (statusNode) statusNode.remove();
+        let sourcesNode = namedChild(entry, "conversation-sources");
+        if (message.sources?.length) {
+            if (!sourcesNode) {
+                sourcesNode = document.createElement("small");
+                sourcesNode.className = "conversation-sources";
+                entry.append(sourcesNode);
+            }
+            sourcesNode.textContent = sourceLabel(message);
+        } else if (sourcesNode) sourcesNode.remove();
+    }
+
+    function historyRow(message) {
+        const entry = document.createElement("li");
+        entry.turnId = message.id;
+        const text = document.createElement("p");
+        text.className = "conversation-user-prompt";
+        text.textContent = message.prompt;
+        const reply = document.createElement("p");
+        reply.textContent = message.answer ?? "";
+        reply.hidden = !message.answer;
+        entry.append(text, reply);
+        if (message.sources?.length) {
+            const sources = document.createElement("small");
+            sources.className = "conversation-sources";
+            sources.textContent = sourceLabel(message);
+            entry.append(sources);
+        }
+        const status = historyStatus(message);
+        if (status) {
+            const summary = document.createElement("small");
+            summary.className = "conversation-turn-status";
+            summary.textContent = status;
+            entry.append(summary);
+        }
+        return entry;
+    }
+
     function renderHistory() {
         const list = $("conversation-history");
+        noteScroll(list);
         list.hidden = history.length === 0;
-        list.replaceChildren(...history.map(message => {
-            const entry = document.createElement("li");
-            const text = document.createElement("p");
-            text.className = "conversation-user-prompt";
-            text.textContent = message.prompt;
-            const reply = document.createElement("p");
-            reply.textContent = message.answer ?? "";
-            reply.hidden = !message.answer;
-            const status = historyStatus(message);
-            entry.append(text, reply);
-            if (message.sources?.length) {
-                const sources = document.createElement("small");
-                const locations = message.sources.map(({path, line, end_line}) => {
-                    const range = end_line > line ? `${line}–${end_line}` : line;
-                    return `${labelForPath(path)}:${range}`;
-                });
-                sources.textContent = `Sources: ${locations.join(", ")}`;
-                entry.append(sources);
-            }
-            if (status) {
-                const summary = document.createElement("small");
-                summary.textContent = status;
-                entry.append(summary);
-            }
-            return entry;
-        }));
-        if (history.length) {
-            requestAnimationFrame(() => { list.scrollTop = list.scrollHeight; });
+        const live = history[history.length - 1];
+        const row = childAt(list.children, list.children.length - 1);
+        if (live && row?.turnId === live.id && list.children.length === history.length) {
+            paintHistoryRow(row, live);
+            return;
         }
+        list.replaceChildren(...history.map(historyRow));
     }
 
     let pickerGeneration = 0;

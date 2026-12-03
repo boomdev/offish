@@ -247,8 +247,10 @@ impl Adapter for Codex {
                     settings,
                     &worker_stop,
                     research_grant,
-                    || {
-                        let _ = send.send(Event::Text("Codex is working. ".into()));
+                    |text| {
+                        if !text.is_empty() {
+                            let _ = send.send(Event::Text(text.to_owned()));
+                        }
                     },
                 )?;
                 if response.summary.contains(&token)
@@ -275,7 +277,7 @@ impl Adapter for Codex {
                     response.capture_id,
                 )?;
                 check(&worker_stop)?;
-                send.send(Event::Text(reply_text(
+                send.send(Event::Answer(reply_text(
                     mode,
                     response.requires_edit,
                     response.summary,
@@ -600,7 +602,7 @@ fn turn(
     settings: (String, Option<String>, String),
     stop: &Arc<AtomicBool>,
     research: Option<Arc<Mutex<crate::workspace::research::Grant>>>,
-    progress: impl FnOnce(),
+    progress: impl FnMut(&str),
 ) -> io::Result<Reply> {
     let deadline = Instant::now() + Duration::from_secs(120);
     let relay = relay::Relay::start(
@@ -646,7 +648,7 @@ fn turn(
         "threadId":thread, "input":[{"type":"text","text":input.to_string(),"text_elements":[]}],
         "effort": effort, "serviceTierForTurn": tier, "outputSchema": schema
     }}))?;
-    finish_turn(&mut server, thread, progress)
+    finish_turn(&mut server, thread, token, progress)
 }
 
 fn initialize(server: &mut Transport<'_>, research: bool) -> io::Result<()> {
@@ -700,10 +702,470 @@ fn open_thread(
     server.result(2)
 }
 
+const PREVIEW_SCAN_LIMIT: usize = 64 * 1024;
+const MAX_PREVIEW_DEPTH: u32 = 8;
+const SUMMARY_LIMIT: usize = 3800;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nest {
+    Object,
+    Array,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Start,
+    Key,
+    Colon,
+    Value,
+    After,
+    String,
+    Literal,
+    Number,
+}
+
+struct SummaryPreview {
+    summary: String,
+    emitted: usize,
+    blocked: bool,
+    closed: bool,
+    summary_done: bool,
+    scanned: usize,
+    depth: u32,
+    stack: Vec<Nest>,
+    mode: ScanMode,
+    summary_string: bool,
+    collecting_key: bool,
+    key: String,
+    escape: u8,
+    high: Option<u16>,
+    hex: String,
+    literal: &'static str,
+    literal_at: usize,
+    saw_digit: bool,
+    after_comma: bool,
+}
+
+impl Default for SummaryPreview {
+    fn default() -> Self {
+        Self {
+            summary: String::new(),
+            emitted: 0,
+            blocked: false,
+            closed: false,
+            summary_done: false,
+            scanned: 0,
+            depth: 0,
+            stack: Vec::new(),
+            mode: ScanMode::Start,
+            summary_string: false,
+            collecting_key: false,
+            key: String::new(),
+            escape: 0,
+            high: None,
+            hex: String::new(),
+            literal: "",
+            literal_at: 0,
+            saw_digit: false,
+            after_comma: false,
+        }
+    }
+}
+
+impl SummaryPreview {
+    fn close(&mut self) {
+        self.closed = true;
+    }
+
+    fn push(&mut self, delta: &str, secret: &str) -> Option<String> {
+        if self.blocked || self.closed || delta.is_empty() {
+            return None;
+        }
+        for ch in delta.chars() {
+            self.scanned = self.scanned.saturating_add(ch.len_utf8());
+            if !self.summary_string && !self.summary_done && self.scanned > PREVIEW_SCAN_LIMIT {
+                self.blocked = true;
+                return None;
+            }
+            if self.feed(ch).is_err() {
+                self.blocked = true;
+                return None;
+            }
+            if self.closed {
+                break;
+            }
+        }
+        self.emit(secret)
+    }
+
+    fn emit(&mut self, secret: &str) -> Option<String> {
+        if !secret.is_empty() && self.summary.contains(secret) {
+            self.blocked = true;
+            return None;
+        }
+        let hold = if self.summary_done || secret.is_empty() {
+            0
+        } else {
+            trailing_secret_prefix(&self.summary, secret)
+        };
+        let mut end = self.summary.len().saturating_sub(hold);
+        while end > 0 && !self.summary.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < self.emitted || !self.summary.is_char_boundary(self.emitted) {
+            self.blocked = true;
+            return None;
+        }
+        let next = self.summary[self.emitted..end].to_owned();
+        self.emitted = end;
+        if next.is_empty() { None } else { Some(next) }
+    }
+
+    fn feed(&mut self, ch: char) -> Result<(), ()> {
+        let mut pending = Some(ch);
+        while let Some(current) = pending.take() {
+            pending = self.step(current)?;
+            if self.closed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, ch: char) -> Result<Option<char>, ()> {
+        if ch.is_ascii_whitespace()
+            && !matches!(
+                self.mode,
+                ScanMode::String | ScanMode::Literal | ScanMode::Number
+            )
+        {
+            return Ok(None);
+        }
+        match self.mode {
+            ScanMode::Start => {
+                if ch != '{' {
+                    return Err(());
+                }
+                self.enter(Nest::Object)?;
+                Ok(None)
+            }
+            ScanMode::Key => {
+                if ch == '}' && !self.after_comma && self.key.is_empty() {
+                    self.leave()?;
+                    return Ok(None);
+                }
+                if ch != '"' {
+                    return Err(());
+                }
+                self.collecting_key = true;
+                self.key.clear();
+                self.begin_string();
+                Ok(None)
+            }
+            ScanMode::Colon => {
+                if ch != ':' {
+                    return Err(());
+                }
+                self.mode = ScanMode::Value;
+                Ok(None)
+            }
+            ScanMode::Value => self.begin_value(ch),
+            ScanMode::After => match ch {
+                ',' => {
+                    self.after_comma = true;
+                    self.mode = if self.stack.last() == Some(&Nest::Array) {
+                        ScanMode::Value
+                    } else {
+                        ScanMode::Key
+                    };
+                    Ok(None)
+                }
+                '}' | ']' => self.leave_with(ch),
+                _ => Err(()),
+            },
+            ScanMode::String => {
+                if self.string_char(ch)? {
+                    self.finish_string()?;
+                }
+                Ok(None)
+            }
+            ScanMode::Literal => {
+                let expected = self.literal.as_bytes()[self.literal_at] as char;
+                if ch != expected {
+                    return Err(());
+                }
+                self.literal_at += 1;
+                if self.literal_at == self.literal.len() {
+                    self.mode = ScanMode::After;
+                    self.after_comma = false;
+                }
+                Ok(None)
+            }
+            ScanMode::Number => {
+                if ch.is_ascii_digit() {
+                    self.saw_digit = true;
+                    return Ok(None);
+                }
+                if matches!(ch, '-' | '+' | '.' | 'e' | 'E') {
+                    return Ok(None);
+                }
+                if !self.saw_digit {
+                    return Err(());
+                }
+                self.mode = ScanMode::After;
+                self.after_comma = false;
+                Ok(Some(ch))
+            }
+        }
+    }
+
+    fn begin_value(&mut self, ch: char) -> Result<Option<char>, ()> {
+        self.after_comma = false;
+        match ch {
+            '"' => {
+                self.summary_string = self.depth == 1
+                    && self.stack.last() == Some(&Nest::Object)
+                    && self.key == "summary";
+                self.collecting_key = false;
+                self.begin_string();
+                Ok(None)
+            }
+            '{' => {
+                self.enter(Nest::Object)?;
+                Ok(None)
+            }
+            '[' => {
+                self.enter(Nest::Array)?;
+                self.mode = ScanMode::Value;
+                Ok(None)
+            }
+            't' => self.begin_literal("true", ch),
+            'f' => self.begin_literal("false", ch),
+            'n' => self.begin_literal("null", ch),
+            '-' | '0'..='9' => {
+                self.mode = ScanMode::Number;
+                self.saw_digit = ch.is_ascii_digit();
+                Ok(None)
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn begin_literal(&mut self, word: &'static str, ch: char) -> Result<Option<char>, ()> {
+        self.literal = word;
+        self.literal_at = 0;
+        self.mode = ScanMode::Literal;
+        self.step(ch)
+    }
+
+    fn begin_string(&mut self) {
+        self.mode = ScanMode::String;
+        self.escape = 0;
+        self.hex.clear();
+    }
+
+    fn finish_string(&mut self) -> Result<(), ()> {
+        if self.high.is_some() {
+            return Err(());
+        }
+        if self.collecting_key {
+            self.collecting_key = false;
+            self.mode = ScanMode::Colon;
+            return Ok(());
+        }
+        let summary = self.summary_string;
+        self.summary_string = false;
+        self.mode = ScanMode::After;
+        self.after_comma = false;
+        if summary {
+            self.summary_done = true;
+            self.closed = true;
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self, kind: Nest) -> Result<(), ()> {
+        if self.depth >= MAX_PREVIEW_DEPTH {
+            return Err(());
+        }
+        self.depth += 1;
+        self.stack.push(kind);
+        self.mode = if kind == Nest::Object {
+            ScanMode::Key
+        } else {
+            ScanMode::Value
+        };
+        self.after_comma = false;
+        self.key.clear();
+        Ok(())
+    }
+
+    fn leave(&mut self) -> Result<(), ()> {
+        self.stack.pop().ok_or(())?;
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 && !self.summary_done {
+            return Err(());
+        }
+        self.mode = ScanMode::After;
+        self.after_comma = false;
+        Ok(())
+    }
+
+    fn leave_with(&mut self, ch: char) -> Result<Option<char>, ()> {
+        let expected = match self.stack.last() {
+            Some(Nest::Object) if ch == '}' => true,
+            Some(Nest::Array) if ch == ']' => true,
+            _ => false,
+        };
+        if !expected {
+            return Err(());
+        }
+        self.leave()?;
+        Ok(None)
+    }
+
+    fn string_char(&mut self, ch: char) -> Result<bool, ()> {
+        match self.escape {
+            1 => {
+                self.escape = 0;
+                if ch == 'u' {
+                    self.escape = 2;
+                    self.hex.clear();
+                    return Ok(false);
+                }
+                if self.high.is_some() {
+                    return Err(());
+                }
+                let decoded = match ch {
+                    '"' | '\\' | '/' => ch,
+                    'b' => '\u{0008}',
+                    'f' => '\u{000c}',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    _ => return Err(()),
+                };
+                self.push_decoded(decoded)?;
+                Ok(false)
+            }
+            2 => {
+                if !ch.is_ascii_hexdigit() {
+                    return Err(());
+                }
+                self.hex.push(ch);
+                if self.hex.len() < 4 {
+                    return Ok(false);
+                }
+                let code = u16::from_str_radix(&self.hex, 16).map_err(|_| ())?;
+                self.hex.clear();
+                self.escape = 0;
+                self.push_code(code)?;
+                Ok(false)
+            }
+            _ => {
+                if ch == '\\' {
+                    self.escape = 1;
+                    return Ok(false);
+                }
+                if ch == '"' {
+                    return Ok(true);
+                }
+                if (ch as u32) < 0x20 || self.high.is_some() {
+                    return Err(());
+                }
+                self.push_decoded(ch)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn push_code(&mut self, code: u16) -> Result<(), ()> {
+        if (0xD800..=0xDBFF).contains(&code) {
+            if self.high.is_some() {
+                return Err(());
+            }
+            self.high = Some(code);
+            return Ok(());
+        }
+        if (0xDC00..=0xDFFF).contains(&code) {
+            let Some(high) = self.high.take() else {
+                return Err(());
+            };
+            let point = 0x10000 + (((high as u32 - 0xD800) << 10) | (code as u32 - 0xDC00));
+            let Some(decoded) = char::from_u32(point) else {
+                return Err(());
+            };
+            return self.push_decoded(decoded);
+        }
+        if self.high.is_some() {
+            return Err(());
+        }
+        let Some(decoded) = char::from_u32(code as u32) else {
+            return Err(());
+        };
+        self.push_decoded(decoded)
+    }
+
+    fn push_decoded(&mut self, ch: char) -> Result<(), ()> {
+        if self.collecting_key {
+            if self.key.len() >= 64 {
+                return Err(());
+            }
+            self.key.push(ch);
+        } else if self.summary_string {
+            if self.summary.len().saturating_add(ch.len_utf8()) > SUMMARY_LIMIT {
+                return Err(());
+            }
+            self.summary.push(ch);
+        }
+        Ok(())
+    }
+}
+
+fn trailing_secret_prefix(text: &str, secret: &str) -> usize {
+    if secret.len() < 2 || text.is_empty() {
+        return 0;
+    }
+    let text_bytes = text.as_bytes();
+    let secret_bytes = secret.as_bytes();
+    let max = (secret_bytes.len() - 1).min(text_bytes.len());
+    for size in (1..=max).rev() {
+        let start = text_bytes.len() - size;
+        if text.is_char_boundary(start) && secret_bytes.starts_with(&text_bytes[start..]) {
+            return size;
+        }
+    }
+    0
+}
+
+fn answer_phase(item: &Value) -> Option<&str> {
+    item["phase"].as_str().filter(|phase| !phase.is_empty())
+}
+
+fn is_final_phase(phase: &str) -> bool {
+    matches!(phase, "final_answer" | "finalAnswer")
+}
+
+fn accepts_untracked_answer(item: &Value) -> bool {
+    match answer_phase(item) {
+        None => true,
+        Some(phase) => is_final_phase(phase),
+    }
+}
+
+fn completed_text(item: &Value) -> io::Result<String> {
+    let text = item["text"].as_str().ok_or_else(protocol_error)?;
+    if text.len() > MAX_REPLY {
+        return Err(protocol_error());
+    }
+    Ok(text.to_owned())
+}
+
 fn finish_turn(
     server: &mut Transport<'_>,
     thread: &str,
-    progress: impl FnOnce(),
+    secret: &str,
+    mut progress: impl FnMut(&str),
 ) -> io::Result<Reply> {
     let started = server.result(3)?;
     let turn_id = started
@@ -716,7 +1178,10 @@ fn finish_turn(
     }
     server.thread_id = Some(thread.to_owned());
     server.turn_id = Some(turn_id.clone());
-    let mut progress = Some(progress);
+    // The pinned app-server copies `phase` from the upstream message item.
+    // Only `final_answer` (and the fixture spelling `finalAnswer`) is positive
+    // evidence. A missing, commentary, or unfamiliar phase stays final-only.
+    let mut answer: Option<(String, SummaryPreview)> = None;
     let mut final_text = None;
     loop {
         let frame = server.frame()?;
@@ -724,38 +1189,69 @@ fn finish_turn(
         if params["threadId"].as_str() != Some(thread) {
             continue;
         }
-        if matches!(
-            frame["method"].as_str(),
-            Some("item/started" | "item/completed")
-        ) && !matches!(
-            params["item"]["type"].as_str(),
-            Some("agentMessage" | "userMessage" | "reasoning" | "plan")
-        ) && !(server.research.is_some()
-            && params["item"]["type"].as_str() == Some("dynamicToolCall"))
+        let same_turn = params["turnId"].as_str() == Some(turn_id.as_str());
+        if same_turn
+            && matches!(
+                frame["method"].as_str(),
+                Some("item/started" | "item/completed")
+            )
+            && !matches!(
+                params["item"]["type"].as_str(),
+                Some("agentMessage" | "userMessage" | "reasoning" | "plan")
+            )
+            && !(server.research.is_some()
+                && params["item"]["type"].as_str() == Some("dynamicToolCall"))
         {
             return Err(io::Error::other(
                 "Codex attempted a tool outside this conversation.",
             ));
         }
         match frame["method"].as_str() {
-            Some("item/agentMessage/delta")
-                if params["turnId"].as_str() == Some(turn_id.as_str()) =>
-            {
-                if let Some(announce) = progress.take() {
-                    announce();
+            Some("item/started") if same_turn => {
+                let item = &params["item"];
+                let phase = item["phase"].as_str().unwrap_or("");
+                let id = item["id"].as_str().unwrap_or("");
+                if item["type"].as_str() == Some("agentMessage")
+                    && matches!(phase, "final_answer" | "finalAnswer")
+                    && !id.is_empty()
+                    && answer.is_none()
+                {
+                    final_text = None;
+                    answer = Some((id.to_owned(), SummaryPreview::default()));
                 }
             }
-            Some("item/completed")
-                if params["turnId"].as_str() == Some(turn_id.as_str())
-                    && params["item"]["type"] == "agentMessage" =>
-            {
+            Some("item/agentMessage/delta") if same_turn => {
+                let id = params["itemId"].as_str().filter(|id| !id.is_empty());
+                if let (Some(id), Some((answer_id, preview))) = (id, answer.as_mut()) {
+                    if id == answer_id {
+                        if let Some(delta) = params["delta"].as_str() {
+                            if let Some(text) = preview.push(delta, secret) {
+                                progress(&text);
+                            }
+                        }
+                    }
+                }
+            }
+            Some("item/completed") if same_turn && params["item"]["type"] == "agentMessage" => {
                 let item = &params["item"];
-                if item["phase"] != "commentary" {
-                    let text = item["text"].as_str().ok_or_else(protocol_error)?;
-                    if text.len() > MAX_REPLY {
+                let id = item["id"].as_str().filter(|id| !id.is_empty());
+                if let Some((tracked, preview)) = answer.as_mut() {
+                    if id == Some(tracked.as_str()) {
+                        preview.close();
+                        if answer_phase(item).is_some_and(|phase| !is_final_phase(phase)) {
+                            return Err(protocol_error());
+                        }
+                        let text = completed_text(item)?;
+                        if final_text.as_ref().is_some_and(|earlier| earlier != &text) {
+                            return Err(protocol_error());
+                        }
+                        final_text = Some(text);
+                    }
+                } else if accepts_untracked_answer(item) {
+                    if final_text.is_some() {
                         return Err(protocol_error());
                     }
-                    final_text = Some(text.to_owned());
+                    final_text = Some(completed_text(item)?);
                 }
             }
             Some("turn/completed") if params["turn"]["id"].as_str() == Some(turn_id.as_str()) => {
@@ -766,7 +1262,7 @@ fn finish_turn(
                 }
                 let reply: Reply = serde_json::from_str(&final_text.ok_or_else(protocol_error)?)
                     .map_err(|_| protocol_error())?;
-                if reply.summary.len() > 3800
+                if reply.summary.len() > SUMMARY_LIMIT
                     || reply
                         .replacement
                         .as_ref()

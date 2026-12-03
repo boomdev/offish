@@ -60,20 +60,250 @@ fn only_completed_matching_turn_can_return_a_replacement() {
         json!({"summary":"Schedule revised.", "replacement":"Plan for December."}).to_string();
     let mut command = fixture(&[
         json!({"id":3,"result":{"turn":{"id":"turn"}}}),
-        json!({"method":"item/agentMessage/delta","params":{"threadId":"other","turnId":"turn","delta":"ignored"}}),
-        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","delta":"approved progress"}}),
-        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn",
-            "item":{"type":"agentMessage","phase":"finalAnswer","text":reply}}}),
-        json!({"method":"turn/completed","params":{"threadId":"other","turn":{"id":"turn","status":"failed"}}}),
-        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn",
+            "item":{"id":"answer","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"other","turnId":"turn","itemId":"answer","delta":"ignored"}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn",
+            "item":{"id":"note","type":"agentMessage","phase":"commentary"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"note","delta":"{\"summary\":\"commentary\"}"}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn",
+            "item":{"id":"answer","type":"agentMessage","phase":"final_answer"}}}),
     ]);
+    for (index, chunk) in reply.as_bytes().chunks(9).enumerate() {
+        let delta = String::from_utf8(chunk.to_vec()).unwrap();
+        command.arg(
+            json!({"method":"item/agentMessage/delta","params":{
+                "threadId":"thread","turnId":"turn","itemId":"answer","delta":delta
+            }})
+            .to_string(),
+        );
+        if index == 0 {
+            command.arg(json!({"method":"item/agentMessage/delta","params":{
+                "threadId":"thread","turnId":"late","itemId":"answer","delta":"{\"summary\":\"late\"}"
+            }}).to_string());
+        }
+    }
+    command.arg(
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn",
+        "item":{"id":"answer","type":"agentMessage","phase":"finalAnswer","text":reply}}})
+        .to_string(),
+    );
+    command.arg(json!({"method":"turn/completed","params":{"threadId":"other","turn":{"id":"turn","status":"failed"}}}).to_string());
+    command.arg(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}).to_string());
     let stop = AtomicBool::new(false);
     let mut server =
         Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(2)).unwrap();
-    let mut received = false;
-    let output = finish_turn(&mut server, "thread", || received = true).unwrap();
-    assert!(received);
+    let mut preview = String::new();
+    let output = finish_turn(&mut server, "thread", "", |text| preview.push_str(text)).unwrap();
+    assert_eq!(preview, "Schedule revised.");
+    assert!(!preview.contains("Plan for December."));
+    assert!(!preview.contains("commentary"));
+    assert!(!preview.contains("late"));
+    assert_eq!(output.summary, "Schedule revised.");
     assert_eq!(output.replacement.as_deref(), Some("Plan for December."));
+}
+
+#[test]
+fn summary_preview_decodes_split_escapes_and_suppresses_credentials() {
+    let raw = r#"{"requires_edit":false,"summary":"A\nB\\C\"D\u0045\uD83D\uDE00"}"#;
+    let expected = "A\nB\\C\"D\u{0045}\u{1F600}";
+    for boundary in 0..=raw.len() {
+        let mut preview = SummaryPreview::default();
+        let mut shown = String::new();
+        for part in [&raw[..boundary], &raw[boundary..]] {
+            if let Some(next) = preview.push(part, "") {
+                shown.push_str(&next);
+            }
+        }
+        assert_eq!(shown, expected, "split at {boundary}");
+    }
+    assert!(!expected.contains('{'));
+
+    let mut leaked = String::new();
+    let escaped = r#"{"summary":"prefix \u0073ekret-token"}"#;
+    for boundary in 0..=escaped.len() {
+        let mut hidden = SummaryPreview::default();
+        leaked.clear();
+        for part in [&escaped[..boundary], &escaped[boundary..]] {
+            if let Some(next) = hidden.push(part, "sekret-token") {
+                leaked.push_str(&next);
+            }
+        }
+        assert!(
+            !leaked.contains("sekret-token"),
+            "escaped split at {boundary}"
+        );
+    }
+    let secret = "k".repeat(180);
+    let shown = SummaryPreview::default()
+        .push(r#"{"summary":"Hi"}"#, &secret)
+        .unwrap();
+    assert_eq!(shown, "Hi");
+    assert!(
+        SummaryPreview::default()
+            .push("{\"summary\":\"bad\nb\"}", "")
+            .is_none()
+    );
+    assert!(
+        SummaryPreview::default()
+            .push(r#"{"summary":{"nested":true}}"#, "")
+            .is_none()
+    );
+    let mut huge = SummaryPreview::default();
+    assert!(huge.push(&" ".repeat(PREVIEW_SCAN_LIMIT + 1), "").is_none());
+    let exact = format!("{{\"summary\":\"{}\"}}", "a".repeat(SUMMARY_LIMIT));
+    assert_eq!(
+        SummaryPreview::default().push(&exact, "").unwrap(),
+        "a".repeat(SUMMARY_LIMIT)
+    );
+    let over = format!("{{\"summary\":\"{}é\"}}", "a".repeat(SUMMARY_LIMIT - 1));
+    assert!(SummaryPreview::default().push(&over, "").is_none());
+}
+
+#[test]
+fn preview_requires_a_final_answer_phase_and_a_matching_item() {
+    let reply = r#"{"summary":"Safe answer.","requires_edit":false}"#;
+    let frames = vec![
+        json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+        json!({"method":"item/started","params":{"threadId":"other","turnId":"turn","item":{"id":"foreign","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","delta":"{\"summary\":\"missing id\"}"}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"bare","type":"agentMessage"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"bare","delta":"{\"summary\":\"no phase\"}"}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"odd","type":"agentMessage","phase":"draft"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"odd","delta":"{\"summary\":\"unfamiliar\"}"}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"note","type":"agentMessage","phase":"commentary"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"note","delta":"{\"summary\":\"commentary\"}"}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"answer","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"think","type":"reasoning"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"answer","delta":reply}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"second","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"second","delta":"{\"summary\":\"duplicate\"}"}}),
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"answer","type":"agentMessage","phase":"final_answer","text":reply}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"answer","delta":"{\"summary\":\"late\"}"}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+    ];
+    let mut command = fixture(&frames);
+    let stop = AtomicBool::new(false);
+    let mut server =
+        Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(2)).unwrap();
+    let mut preview = String::new();
+    let output = finish_turn(&mut server, "thread", "sekret-token", |text| {
+        preview.push_str(text)
+    })
+    .unwrap();
+    assert_eq!(preview, "Safe answer.");
+    assert_eq!(output.summary, "Safe answer.");
+}
+
+fn finish_fixture(frames: &[Value]) -> io::Result<Reply> {
+    let mut command = fixture(frames);
+    let stop = AtomicBool::new(false);
+    let mut server =
+        Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(2)).unwrap();
+    finish_turn(&mut server, "thread", "", |_| {})
+}
+
+#[test]
+fn the_terminal_reply_stays_bound_to_the_tracked_answer() {
+    let tracked = r#"{"summary":"Tracked answer.","requires_edit":false}"#;
+    let other = r#"{"summary":"Other answer.","requires_edit":false}"#;
+    let output = finish_fixture(&[
+        json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"answer","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"other","type":"agentMessage","phase":"final_answer","text":other}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"answer","type":"agentMessage","phase":"final_answer","text":tracked}}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+    ])
+    .unwrap();
+    assert_eq!(output.summary, "Tracked answer.");
+
+    let Err(missing) = finish_fixture(&[
+        json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"answer","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"other","type":"agentMessage","phase":"final_answer","text":other}}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+    ]) else {
+        panic!("a different item must not complete the tracked answer");
+    };
+    let missing = missing.to_string();
+    assert_eq!(
+        missing,
+        "The pinned Codex app-server could not complete the protocol."
+    );
+
+    let fallback = finish_fixture(&[
+        json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"legacy","type":"agentMessage","text":tracked}}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+    ])
+    .unwrap();
+    assert_eq!(fallback.summary, "Tracked answer.");
+
+    for phase in ["commentary", "draft"] {
+        let Err(rejected) = finish_fixture(&[
+            json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+            json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"note","type":"agentMessage","phase":phase,"text":tracked}}}),
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+        ]) else {
+            panic!("phase {phase} must not become the final answer");
+        };
+        let rejected = rejected.to_string();
+        assert_eq!(
+            rejected,
+            "The pinned Codex app-server could not complete the protocol."
+        );
+    }
+}
+
+#[test]
+fn a_tracked_answer_cannot_finish_with_an_earlier_fallback_reply() {
+    let reply = r#"{"summary":"Earlier reply.","requires_edit":false}"#;
+    let result = finish_fixture(&[
+        json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"legacy","type":"agentMessage","text":reply}}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"answer","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"answer","delta":"{\"summary\":\"Tracked preview\"}"}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+    ]);
+    assert!(result.is_err());
+}
+
+#[test]
+fn conflicting_completion_frames_for_the_tracked_answer_fail() {
+    let first = r#"{"summary":"First completion.","requires_edit":false}"#;
+    let other = r#"{"summary":"Conflicting completion.","requires_edit":false}"#;
+    let result = finish_fixture(&[
+        json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"answer","type":"agentMessage","phase":"final_answer"}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"answer","type":"agentMessage","phase":"final_answer","text":first}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"answer","type":"agentMessage","phase":"final_answer","text":other}}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+    ]);
+    assert!(result.is_err());
+}
+
+#[test]
+fn a_foreign_turn_tool_does_not_fail_the_active_answer() {
+    let reply = r#"{"summary":"Still here.","requires_edit":false}"#;
+    let output = finish_fixture(&[
+        json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"other","item":{"id":"cmd","type":"commandExecution"}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"legacy","type":"agentMessage","text":reply}}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
+    ])
+    .unwrap();
+    assert_eq!(output.summary, "Still here.");
+
+    let Err(active) = finish_fixture(&[
+        json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+        json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"cmd","type":"commandExecution"}}}),
+    ]) else {
+        panic!("an active-turn tool must fail the turn");
+    };
+    let active = active.to_string();
+    assert!(active.contains("outside this conversation"));
+    assert!(!active.contains("commandExecution"));
 }
 
 #[test]
@@ -187,7 +417,7 @@ print(json.dumps([reply.decode() for reply in responses]))
         "input":[{"type":"text","text":"Follow the clue in the launch note.","text_elements":[]}],
         "outputSchema":reply_schema(Mode::Ask)
     }})).unwrap();
-    let answer = finish_turn(&mut server, thread, || {}).unwrap();
+    let answer = finish_turn(&mut server, thread, "synthetic", |_| {}).unwrap();
     assert!(answer.summary.contains("14 December"));
     assert!(answer.summary.contains("root-0/alpha.md:1"));
     assert!(answer.summary.contains("root-0/beta.md:1"));
@@ -201,6 +431,134 @@ print(json.dumps([reply.decode() for reply in responses]))
             .collect::<Vec<_>>(),
         ["root-0/alpha.md", "root-0/beta.md"],
     );
+}
+
+fn chunked(body: &str) -> String {
+    format!("{:X}\r\n{body}\r\n", body.len())
+}
+
+fn sse(events: &[(&str, Value)]) -> String {
+    events
+        .iter()
+        .map(|(name, payload)| format!("event: {name}\ndata: {payload}\n\n"))
+        .collect()
+}
+
+#[test]
+#[ignore = "requires the pinned static Codex binary and a Linux bubblewrap installation"]
+fn pinned_answer_streams_before_the_final_completion() {
+    let visible = "Visible prepared answer";
+    let answer = format!(r#"{{"summary":"{visible}","requires_edit":false}}"#);
+    let visible_at = answer.find(visible).unwrap();
+    let prefix = &answer[..visible_at];
+    let suffix = &answer[visible_at + visible.len()..];
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&release);
+    let stop = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+        chunked(&sse(&[
+            (
+                "response.created",
+                json!({"type":"response.created","response":{"id":"resp_stream","status":"in_progress"}})
+            ),
+            (
+                "response.output_item.added",
+                json!({"type":"response.output_item.added","output_index":0,"item":{
+                    "type":"message","id":"msg_final","role":"assistant","status":"in_progress",
+                    "phase":"final_answer",
+                    "content":[{"type":"output_text","text":"","annotations":[]}]
+                }})
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type":"response.output_text.delta","item_id":"msg_final","output_index":0,"content_index":0,"delta":prefix})
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type":"response.output_text.delta","item_id":"msg_final","output_index":0,"content_index":0,"delta":visible})
+            ),
+        ]))
+    );
+    let tail = format!(
+        "{}0\r\n\r\n",
+        chunked(&sse(&[
+            (
+                "response.output_text.delta",
+                json!({"type":"response.output_text.delta","item_id":"msg_final","output_index":0,"content_index":0,"delta":suffix})
+            ),
+            (
+                "response.output_text.done",
+                json!({"type":"response.output_text.done","item_id":"msg_final","output_index":0,"content_index":0,"text":answer})
+            ),
+            (
+                "response.output_item.done",
+                json!({"type":"response.output_item.done","output_index":0,"item":{
+                "type":"message","id":"msg_final","role":"assistant","status":"completed",
+                "phase":"final_answer",
+                "content":[{"type":"output_text","text":answer,"annotations":[]}]
+                }})
+            ),
+            (
+                "response.completed",
+                json!({"type":"response.completed","response":{
+                    "id":"resp_stream","status":"completed","output":[{
+                "type":"message","id":"msg_final","role":"assistant","status":"completed",
+                "phase":"final_answer",
+                "content":[{"type":"output_text","text":answer,"annotations":[]}]
+                    }]
+                }})
+            ),
+        ]))
+    );
+    let relay = relay::Relay::start_staged(
+        relay::Policy::Ordinary,
+        deadline,
+        stop.clone(),
+        Arc::new(move |_| {
+            Ok(relay::StagedResponse {
+                head: head.clone().into_bytes(),
+                tail: tail.clone().into_bytes(),
+                release: Arc::clone(&gate),
+            })
+        }),
+    )
+    .unwrap();
+    let mut command = sandbox(&binary().unwrap(), Some(&relay)).unwrap();
+    let mut server = Transport::spawn(
+        command.env("ACCESS_TOKEN", "synthetic").args(CONFIG),
+        &stop,
+        deadline,
+    )
+    .unwrap();
+    let start = open_thread(&mut server, MODEL, Mode::Ask, false, false, false, false).unwrap();
+    let thread = start["thread"]["id"].as_str().unwrap();
+    server
+        .send(json!({"id":3,"method":"turn/start","params":{
+            "threadId":thread,
+            "input":[{"type":"text","text":"Say the synthetic answer.","text_elements":[]}],
+            "outputSchema":reply_schema(Mode::Ask)
+        }}))
+        .unwrap();
+    let mut shown = String::new();
+    let mut preview_before_completion = false;
+    let final_answer = finish_turn(&mut server, thread, "synthetic", |text| {
+        if !release.load(Ordering::Acquire) {
+            preview_before_completion = true;
+        }
+        shown.push_str(text);
+        if !shown.is_empty() {
+            release.store(true, Ordering::Release);
+        }
+    })
+    .unwrap_or_else(|error| panic!("{error}; preview={shown:?}"));
+    assert!(preview_before_completion);
+    assert_eq!(shown, visible);
+    assert!(!shown.contains("requires_edit"));
+    assert!(!shown.contains("replacement"));
+    assert_eq!(final_answer.summary, visible);
+    assert_eq!(final_answer.requires_edit, Some(false));
 }
 
 #[test]

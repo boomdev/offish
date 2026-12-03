@@ -222,7 +222,8 @@ claim that a power cut was tested.
 | P3-12 | Complete on Omarchy | P3-T10 passed. The center footer works with long paths and keyboard checkpoint controls. Completed chats omit routine status and reference counts. |
 | P3-13 | Complete on Omarchy | P3-T11a/b passed. Pinned Codex followed a lead across two scoped sources through the production relay with a synthetic upstream. Host tests verified discovered Edit and explicit acceptance. |
 | P3-14 | Completed | P3-T12 passed with the native offline conversation probe and composer regressions. [Inline file and selection attachments](CHAT_FOLLOW_UP.md#p3-14--inline-file-and-selection-attachments). |
-| P3-15–P3-16 | Planned | [AI Chat tasks and verification order](CHAT_FOLLOW_UP.md). |
+| P3-15 | Completed | P3-T13 passed with the pinned offline runtime and native conversation probe. [Stream Codex answers](CHAT_FOLLOW_UP.md#p3-15--stream-codex-answers). |
+| P3-16 | Planned | [Chat tabs, history and follow-up context](CHAT_FOLLOW_UP.md#p3-16--chat-tabs-history-and-follow-up-context). |
 
 ### P3-02a · Bind the local commit preview
 

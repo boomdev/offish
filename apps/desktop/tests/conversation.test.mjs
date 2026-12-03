@@ -2,20 +2,46 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setupConversation } from "../conversation.mjs";
 
+function lastChild(nodes) {
+    return nodes.item(nodes.length - 1);
+}
+
+function childList(items) {
+    const nodes = {
+        length: items.length,
+        item(index) { return index >= 0 && index < items.length ? items[index] : null; },
+        *[Symbol.iterator]() { yield* items; },
+    };
+    items.forEach((item, index) => { nodes[index] = item; });
+    return nodes;
+}
+
 function fixtureDOM(t, frames = []) {
     const nodes = new Map();
     function element(tag = "") {
         const handlers = new Map();
-        return {
-            tag, open: false, hidden: false, disabled: false, value: "", children: [],
+        const items = [];
+        const node = {
+            tag, open: false, hidden: false, disabled: false, value: "",
+            get children() { return childList(items); },
             setAttribute() {},
             focus() { document.activeElement = this; },
-            append(...children) { this.children.push(...children); },
+            append(...children) {
+                for (const child of children) {
+                    child.parentNode = node;
+                    items.push(child);
+                }
+            },
+            remove() {
+                const parent = this.parentNode;
+                if (!parent) return;
+                parent.replaceChildren(...[...parent.children].filter(child => child !== this));
+            },
             querySelector(selector) {
-                const walk = nodes => {
-                    for (const node of nodes) {
-                        if (node.tag === selector) return node;
-                        const found = walk(node.children ?? []);
+                const walk = current => {
+                    for (const child of current) {
+                        if (child.tag === selector || child.className === selector) return child;
+                        const found = walk(child.children);
                         if (found) return found;
                     }
                     return null;
@@ -23,7 +49,10 @@ function fixtureDOM(t, frames = []) {
                 return walk(this.children);
             },
             querySelectorAll() { return []; },
-            replaceChildren(...children) { this.children = children; },
+            replaceChildren(...children) {
+                items.length = 0;
+                this.append(...children);
+            },
             addEventListener(type, action) { handlers.set(type, action); },
             hidePopover() { this.open = false; },
             showModal() { this.open = true; },
@@ -32,6 +61,7 @@ function fixtureDOM(t, frames = []) {
                 return handlers.get("close")?.();
             },
         };
+        return node;
     }
     const original = globalThis.document;
     const originalFrame = globalThis.requestAnimationFrame;
@@ -90,7 +120,7 @@ test("history boxes prompts and scrolls after layout for a new turn and streamed
     await $("conversation-form").onsubmit({preventDefault() {}});
     await $("context-approve").onclick();
     assert.equal(list.scrollTop, 0);
-    assert.equal(list.children.at(-1).children[0].textContent, "New prompt");
+    assert.equal(lastChild(list.children).children[0].textContent, "New prompt");
     list.scrollHeight = 300;
     assert.equal(frames.length, 1);
     frames.shift()();
@@ -102,7 +132,7 @@ test("history boxes prompts and scrolls after layout for a new turn and streamed
     await delta.promise;
     await Promise.resolve();
     assert.equal(list.scrollTop, 0);
-    assert.equal(list.children.at(-1).children[1].textContent, "New reply");
+    assert.equal(lastChild(list.children).children[1].textContent, "New reply");
     list.scrollHeight = 400;
     assert.equal(frames.length, 1);
     frames.shift()();
@@ -130,12 +160,12 @@ test("history shows streaming and exceptions without a routine success line", as
     await setupConversation({...setting, invoke})(true);
     const rows = $("conversation-history").children;
     assert.equal(rows[0].children.length, 2);
-    assert.equal(rows[0].children.some(child => child.tagName === "small" || child.textContent?.includes("reference")), false);
+    assert.equal([...rows[0].children].some(child => child.tagName === "small" || child.textContent?.includes("reference")), false);
     assert.equal(rows[0].children[1].textContent, "Ready");
-    assert.equal(rows[1].children.at(-1).textContent, "Interrupted");
-    assert.equal(rows[2].children.at(-1).textContent, "Cancelled");
-    assert.equal(rows[3].children.at(-1).textContent, "Failed");
-    assert.equal(rows[4].children.at(-1).textContent, "Proposal unavailable");
+    assert.equal(lastChild(rows[1].children).textContent, "Interrupted");
+    assert.equal(lastChild(rows[2].children).textContent, "Cancelled");
+    assert.equal(lastChild(rows[3].children).textContent, "Failed");
+    assert.equal(lastChild(rows[4].children).textContent, "Proposal unavailable");
     assert.equal(rows[5].children.length, 2);
     for (const row of rows) {
         assert.equal([...row.children].some(child => String(child.textContent).includes("reference")), false);
@@ -145,10 +175,271 @@ test("history shows streaming and exceptions without a routine success line", as
     $("conversation-prompt").value = running.prompt;
     await $("conversation-form").onsubmit({preventDefault() {}});
     await $("context-approve").onclick();
-    const live = $("conversation-history").children.at(-1);
+    const live = lastChild($("conversation-history").children);
     assert.equal(live.children[0].textContent, "Stream");
-    assert.equal(live.children.at(-1).textContent, "Streaming");
-    assert.equal(live.children.at(-1).textContent.includes("reference"), false);
+    assert.equal(lastChild(live.children).textContent, "Waiting");
+    assert.equal(lastChild(live.children).textContent.includes("reference"), false);
+});
+
+test("a live answer streams before the final text and cancellation drops later output", async t => {
+    const frames = [];
+    const $ = fixtureDOM(t, frames);
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const polls = [
+        {type: "delta", text: "Hel"},
+        {type: "delta", text: "lo"},
+        {type: "done", message: {id: "turn", prompt: "Ask", answer: "Hello", outcome: "complete"}, staged: null},
+    ];
+    const invoke = command => {
+        if (command === "conversation_history") return [{id: "old", prompt: "Earlier", answer: "Kept", outcome: "complete"}];
+        if (command === "prepare_agent_turn") return {id: "turn", prompt: "Ask", files: []};
+        if (command === "approve_agent_turn") return {id: "turn", prompt: "Ask", answer: ""};
+        if (command === "poll_agent_turn") return polls.shift();
+        if (command === "cancel_agent_turn") return {id: "turn", prompt: "Ask", answer: "Hel", outcome: "cancelled"};
+        assert.fail(command);
+    };
+    await setupConversation({...setting, invoke})(true);
+    const list = $("conversation-history");
+    $("conversation-prompt").value = "Ask";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    await $("context-approve").onclick();
+    frames.splice(0).forEach(frame => frame());
+    list.clientHeight = 120;
+    list.scrollHeight = 400;
+    list.scrollTop = 0;
+    const row = lastChild(list.children);
+    assert.equal(lastChild(row.children).textContent, "Waiting");
+    const focused = $("conversation-cancel");
+    focused.focus();
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(row.children[1].textContent, "Hel");
+    assert.equal(lastChild(row.children).textContent, "Streaming");
+    assert.equal(document.activeElement, focused);
+    frames.splice(0).forEach(frame => frame());
+    assert.equal(list.scrollTop, 0);
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(lastChild(list.children).children[1].textContent, "Hello");
+    assert.equal([...lastChild(list.children).children].filter(child => child.textContent === "Hello").length, 1);
+    assert.equal(list.children[0].children[1].textContent, "Kept");
+});
+
+test("cancellation before or after the first delta drops queued output", async t => {
+    const $ = fixtureDOM(t);
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    let polls = [];
+    let release = () => {};
+    const invoke = command => {
+        if (command === "conversation_history") return [];
+        if (command === "prepare_agent_turn") return {id: "turn", prompt: "Ask", files: []};
+        if (command === "approve_agent_turn") return {id: "turn", prompt: "Ask", answer: ""};
+        if (command === "poll_agent_turn") return polls.shift();
+        if (command === "cancel_agent_turn") return {id: "turn", prompt: "Ask", answer: "Seen", outcome: "cancelled"};
+        assert.fail(command);
+    };
+    await setupConversation({...setting, invoke})(true);
+    async function approve() {
+        $("conversation-prompt").value = "Ask";
+        await $("conversation-form").onsubmit({preventDefault() {}});
+        await $("context-approve").onclick();
+    }
+    polls = [new Promise(resolve => { release = resolve; })];
+    await approve();
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await $("conversation-cancel").onclick();
+    release({type: "delta", text: "too late"});
+    release({type: "done", message: {id: "turn", answer: "too late", outcome: "complete"}, staged: {kind: "edit"}});
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(lastChild(lastChild($("conversation-history").children).children).textContent, "Cancelled");
+    assert.equal($("conversation-status").textContent, "Turn cancelled.");
+    assert.equal([...lastChild($("conversation-history").children).children].some(child => child.textContent?.includes("too late")), false);
+
+    polls = [{type: "delta", text: "Seen"}];
+    await approve();
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(lastChild($("conversation-history").children).children[1].textContent, "Seen");
+    await $("conversation-cancel").onclick();
+    polls = [{type: "delta", text: " STAGED-ONLY"}, {type: "done", message: {id: "turn", answer: "Seen STAGED-ONLY", outcome: "complete"}, staged: {kind: "edit"}}];
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    const row = lastChild($("conversation-history").children);
+    assert.equal(row.children[1].textContent, "Seen");
+    assert.equal(lastChild(row.children).textContent, "Cancelled");
+    assert.equal($("conversation-status").textContent, "Turn cancelled.");
+});
+
+test("completion, failure, and cancellation update the live row without jumping upward", async t => {
+    const frames = [];
+    const $ = fixtureDOM(t, frames);
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const polls = [
+        {type: "delta", text: "Partial"},
+        {type: "done", message: {
+            id: "turn", prompt: "Ask", answer: "You’re in Ask mode. Switch to Edit mode and send the request again to propose this change.",
+            outcome: "complete", sources: [{path: "root-0/notes.md", line: 2, end_line: 4}],
+        }, staged: null},
+        {type: "delta", text: "Working"},
+        {type: "failed", message: {id: "turn", prompt: "Ask", answer: "", outcome: "failed"}, error: "Codex could not finish this turn."},
+    ];
+    const invoke = command => {
+        if (command === "conversation_history") return [];
+        if (command === "prepare_agent_turn") return {id: "turn", prompt: "Ask", files: []};
+        if (command === "approve_agent_turn") return {id: "turn", prompt: "Ask", answer: ""};
+        if (command === "poll_agent_turn") return polls.shift();
+        if (command === "cancel_agent_turn") return {id: "turn", prompt: "Ask", answer: "Working", outcome: "cancelled"};
+        assert.fail(command);
+    };
+    await setupConversation({...setting, labelForPath: path => path, invoke})(true);
+    const list = $("conversation-history");
+    async function start() {
+        $("conversation-prompt").value = "Ask";
+        await $("conversation-form").onsubmit({preventDefault() {}});
+        await $("context-approve").onclick();
+        frames.splice(0);
+        list.clientHeight = 80;
+        list.scrollHeight = 300;
+        list.scrollTop = 0;
+    }
+    await start();
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    frames.forEach(frame => frame());
+    const done = lastChild(list.children);
+    assert.equal(done.children.item(1).textContent, "You’re in Ask mode. Switch to Edit mode and send the request again to propose this change.");
+    assert.equal([...done.children].some(child => child.textContent === "Waiting" || child.textContent === "Streaming"), false);
+    assert.equal([...done.children].some(child => child.textContent === "Sources: root-0/notes.md:2–4"), true);
+    assert.equal(list.scrollTop, 0);
+
+    await start();
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    frames.forEach(frame => frame());
+    const failed = lastChild(list.children);
+    assert.equal(lastChild(failed.children).textContent, "Failed");
+    assert.equal([...failed.children].some(child => child.textContent === "Streaming"), false);
+    assert.equal(list.scrollTop, 0);
+
+    polls.push({type: "delta", text: "Working"});
+    await start();
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    await $("conversation-cancel").onclick();
+    frames.forEach(frame => frame());
+    const cancelled = lastChild(list.children);
+    assert.equal(cancelled.children.item(1).textContent, "Working");
+    assert.equal(lastChild(cancelled.children).textContent, "Cancelled");
+    assert.equal(list.scrollTop, 0);
+});
+
+test("growth follows the reader only while they remain at the bottom", async t => {
+    const frames = [];
+    const $ = fixtureDOM(t, frames);
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const polls = [];
+    const invoke = command => {
+        if (command === "conversation_history") return [];
+        if (command === "prepare_agent_turn") return {id: "turn", prompt: "Ask", files: []};
+        if (command === "approve_agent_turn") return {id: "turn", prompt: "Ask", answer: ""};
+        if (command === "poll_agent_turn") return polls.shift();
+        if (command === "cancel_agent_turn") return {id: "turn", prompt: "Ask", answer: "x".repeat(13), outcome: "cancelled"};
+        assert.fail(command);
+    };
+    await setupConversation({...setting, invoke})(true);
+    const list = $("conversation-history");
+    const answerOf = () => list.children.length ? lastChild(list.children).children.item(1).textContent : "";
+    Object.defineProperty(list, "scrollHeight", {
+        get() {
+            const answer = answerOf();
+            if (!list.children.length) return 0;
+            return answer ? 200 + answer.length * 10 : 200;
+        },
+    });
+    list.clientHeight = 100;
+    frames.splice(0).forEach(frame => frame());
+    $("conversation-prompt").value = "Ask";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    await $("context-approve").onclick();
+    frames.splice(0).forEach(frame => frame());
+    assert.equal(list.scrollHeight, 200);
+    assert.equal(list.scrollTop, 100);
+
+    const wrapped = "x".repeat(13);
+    polls.push({type: "delta", text: wrapped});
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    frames.splice(0).forEach(frame => frame());
+    assert.equal(list.scrollHeight, 330);
+    assert.equal(list.scrollTop, 230);
+
+    polls.push({type: "delta", text: "xxxx"}, {type: "delta", text: "xxxxxx"});
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    frames.splice(0).forEach(frame => frame());
+    assert.equal(answerOf().length, 23);
+    assert.equal(list.scrollTop, list.scrollHeight - list.clientHeight);
+
+    polls.push({type: "delta", text: "z"});
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    list.scrollTop = 15;
+    frames.splice(0).forEach(frame => frame());
+    assert.equal(list.scrollTop, 15);
+
+    list.scrollTop = list.scrollHeight - list.clientHeight;
+    polls.push({type: "done", message: {
+        id: "turn", prompt: "Ask", answer: "y".repeat(20), outcome: "complete",
+        sources: [{path: "root-0/notes.md", line: 1, end_line: 1}],
+    }, staged: null});
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    frames.splice(0).forEach(frame => frame());
+    const done = lastChild(list.children);
+    assert.equal(done.children.item(1).textContent, "y".repeat(20));
+    assert.equal(list.scrollTop, list.scrollHeight - list.clientHeight);
+    assert.equal([...done.children].some(child => child.textContent === "Waiting" || child.textContent === "Streaming"), false);
+    assert.equal([...done.children].some(child => child.textContent === "Sources: root-0/notes.md:1"), true);
+
+    $("conversation-prompt").value = "Ask";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    await $("context-approve").onclick();
+    frames.splice(0).forEach(frame => frame());
+    list.scrollTop = list.scrollHeight - list.clientHeight;
+    polls.push({type: "delta", text: wrapped});
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    frames.splice(0).forEach(frame => frame());
+    await $("conversation-cancel").onclick();
+    frames.splice(0).forEach(frame => frame());
+    const cancelled = lastChild(list.children);
+    assert.equal(lastChild(cancelled.children).textContent, "Cancelled");
+    assert.equal(list.scrollTop, list.scrollHeight - list.clientHeight);
 });
 
 test("Enter prepares context for approval and declining starts no provider", async t => {
@@ -187,7 +478,7 @@ test("Enter prepares context for approval and declining starts no provider", asy
     assert.equal($("context-dialog").open, true);
     prompt.onkeydown({key: "Enter", preventDefault});
     assert.equal(form.requestSubmit.mock.callCount(), 1);
-    assert.ok($("context-items").children.some(node => node.textContent === "<private>"));
+    assert.ok([...$("context-items").children].some(node => node.textContent === "<private>"));
     assert.deepEqual(invoke.mock.calls.map(call => call.arguments[0]),
         ["conversation_history", "prepare_agent_turn"]);
     await $("context-deny").onclick();
@@ -316,7 +607,7 @@ test("an Edit result opens inline review automatically and a whole document need
     assert.match($("conversation-target-name").textContent, /brief\.md/);
     $("conversation-prompt").value = entry.prompt;
     await $("conversation-form").onsubmit({preventDefault() {}});
-    assert.ok($("context-items").children.some(node => node.textContent === "Document body in root-0/brief.md"));
+    assert.ok([...$("context-items").children].some(node => node.textContent === "Document body in root-0/brief.md"));
     assert.equal(onEditApproved.mock.callCount(), 0);
     await $("context-approve").onclick();
     assert.deepEqual(onEditApproved.mock.calls.map(call => call.arguments), [[captured.path]]);
@@ -385,7 +676,7 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
     const created = invoke.mock.calls.at(-1).arguments[1].request;
     assert.equal(created.selection, null);
     assert.equal(created.folder, "root-0");
-    assert.ok($("context-items").children.some(node =>
+    assert.ok([...$("context-items").children].some(node =>
         node.textContent === "Pilot" && node.tag === "pre"));
     await decline();
 
@@ -394,8 +685,8 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
     await flush();
     $("mention-entries").querySelector("button").onclick();
     await flush();
-    $("mention-entries").children.find(item =>
-        item.children[0].textContent === "Set closed.md as edit target").children[0].onclick();
+    [...$("mention-entries").children].find(item =>
+        item.children.item(0).textContent === "Set closed.md as edit target").children.item(0).onclick();
     $("conversation-prompt").value = "Revise the closed file.";
     await $("conversation-form").onsubmit({preventDefault() {}});
     assert.match($("conversation-status").textContent, /Save the edit target/);
@@ -438,7 +729,7 @@ test("history labels consulted sources with workspace paths and actual line rang
         },
     })(true);
     const row = $("conversation-history").children[0];
-    assert.equal(row.children.at(-1).textContent, "Sources: Pilot/notes.md:2–4, Pilot/date.md:1");
+    assert.equal(lastChild(row.children).textContent, "Sources: Pilot/notes.md:2–4, Pilot/date.md:1");
 });
 
 test("Find target is captured before the busy render and named at approval", async t => {
@@ -471,8 +762,8 @@ test("Find target is captured before the busy render and named at approval", asy
     assert.equal(request.folder, null);
     assert.deepEqual(request.research, {scope: "folder", folder: "root-0", find_target: true});
     assert.equal($("conversation-find-target").checked, true);
-    assert.ok($("context-items").children.some(node => node.textContent === "Find one saved file"));
-    assert.ok($("context-items").children.some(node => node.textContent === "Find one saved file in Pilot."));
+    assert.ok([...$("context-items").children].some(node => node.textContent === "Find one saved file"));
+    assert.ok([...$("context-items").children].some(node => node.textContent === "Find one saved file in Pilot."));
     $("conversation-mode").value = "ask";
     $("conversation-mode").onchange();
     assert.equal($("conversation-find-target").checked, false);

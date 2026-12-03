@@ -307,12 +307,12 @@ fn approved_snapshot_is_immutable_and_stages_an_exact_review_edit() {
         .approve(&prepared.id, &project.workspace, &project.private, &history)
         .unwrap();
     let mut answer = String::new();
-    for _ in 0..3 {
-        match project.poll(&mut conversation, &prepared.id) {
-            Update::Delta { text } => answer.push_str(&text),
-            _ => panic!("expected an incremental response"),
-        }
-    }
+    let Update::Delta { text } = project.poll(&mut conversation, &prepared.id) else {
+        panic!("expected the coalesced preview");
+    };
+    answer.push_str(&text);
+    assert!(answer.contains("prepared a revision"));
+    assert!(answer.contains("Checking the edit"));
     let Update::Done {
         message,
         staged: Some(Staged::Edit {
@@ -461,12 +461,10 @@ fn revocation_and_stale_or_out_of_selection_candidates_produce_no_edits() {
         .unwrap();
     let external = format!("{BRIEF}\r\nExternal update.\r\n");
     fs::write(project.root().join("brief.md"), &external).unwrap();
-    for _ in 0..3 {
-        assert!(matches!(
-            project.poll(&mut conversation, &prepared.id),
-            Update::Delta { .. }
-        ));
-    }
+    assert!(matches!(
+        project.poll(&mut conversation, &prepared.id),
+        Update::Delta { .. }
+    ));
     assert!(matches!(
         project.poll(&mut conversation, &prepared.id),
         Update::Done { staged: None, .. }
@@ -1268,4 +1266,171 @@ fn discovered_edit_follows_the_lead_and_writes_only_after_acceptance() {
         fs::read_to_string(&alpha).unwrap(),
         "The lead says SEE-BETA.\n"
     );
+}
+
+struct Listed(Vec<Event>);
+
+impl Adapter for Listed {
+    fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        let _ = context;
+        Box::new(
+            self.0
+                .clone()
+                .into_iter()
+                .chain(std::iter::repeat(Event::Pending)),
+        )
+    }
+}
+
+impl Clone for Event {
+    fn clone(&self) -> Self {
+        match self {
+            Event::Pending => Event::Pending,
+            Event::Complete => Event::Complete,
+            Event::Text(text) => Event::Text(text.clone()),
+            Event::Answer(text) => Event::Answer(text.clone()),
+            Event::Candidate(edit) => Event::Candidate(SourceEdit {
+                from: edit.from,
+                to: edit.to,
+                expected: edit.expected.clone(),
+                replacement: edit.replacement.clone(),
+            }),
+            Event::Create(_) | Event::Failed(_) => Event::Pending,
+        }
+    }
+}
+
+#[test]
+fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() {
+    let project = Project::new();
+    let history = project.history();
+    let saved = fs::read(project.root().join("brief.md")).unwrap();
+    let mut conversation = Conversation::default();
+    let mut request = project.request(&[]);
+    request.mode = Mode::Ask;
+    request.selection = None;
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, request)
+        .unwrap();
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &Listed(vec![
+                Event::Text("Partial summary".into()),
+                Event::Pending,
+                Event::Answer(EDIT_MODE_GUIDANCE.into()),
+                Event::Complete,
+            ]),
+        )
+        .unwrap();
+    match project.poll(&mut conversation, &prepared.id) {
+        Update::Delta { text } => assert_eq!(text, "Partial summary"),
+        _ => panic!("expected the preview before completion"),
+    }
+    match project.poll(&mut conversation, &prepared.id) {
+        Update::Done { message, staged } => {
+            assert!(staged.is_none());
+            assert_eq!(message.answer, EDIT_MODE_GUIDANCE);
+            assert!(!message.answer.contains("Partial summary"));
+            assert!(matches!(message.outcome, Outcome::Complete));
+        }
+        _ => panic!("expected the guidance to replace the preview"),
+    }
+
+    let prepared = project.prepare(&mut conversation, &[]);
+    let selection = prepared.selection.as_ref().unwrap();
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &Listed(vec![
+                Event::Text("Visible summary".into()),
+                Event::Pending,
+                Event::Answer("Visible summary".into()),
+                Event::Candidate(SourceEdit {
+                    from: selection.from,
+                    to: selection.to,
+                    expected: selection.text.clone(),
+                    replacement: "STAGED-ONLY".into(),
+                }),
+            ]),
+        )
+        .unwrap();
+    match project.poll(&mut conversation, &prepared.id) {
+        Update::Delta { text } => assert!(!text.contains("STAGED-ONLY")),
+        _ => panic!("expected a summary preview"),
+    }
+    match project.poll(&mut conversation, &prepared.id) {
+        Update::Done {
+            message,
+            staged: Some(Staged::Edit { proposal, .. }),
+        } => {
+            assert_eq!(message.answer, "Visible summary");
+            assert_eq!(proposal.hunks[0].edit.replacement, "STAGED-ONLY");
+            assert!(!message.answer.contains("STAGED-ONLY"));
+        }
+        _ => panic!("expected a staged edit from the final reply"),
+    }
+    assert_eq!(fs::read(project.root().join("brief.md")).unwrap(), saved);
+
+    for early in [true, false] {
+        let prepared = project.prepare(&mut conversation, &[]);
+        let events = if early {
+            vec![
+                Event::Pending,
+                Event::Text("late output".into()),
+                Event::Complete,
+            ]
+        } else {
+            vec![
+                Event::Text("seen".into()),
+                Event::Pending,
+                Event::Text("late output".into()),
+                Event::Candidate(SourceEdit {
+                    from: 0,
+                    to: 1,
+                    expected: "x".into(),
+                    replacement: "STAGED-ONLY".into(),
+                }),
+            ]
+        };
+        conversation
+            .approve_with(
+                &prepared.id,
+                &project.workspace,
+                &project.private,
+                &history,
+                &Listed(events),
+            )
+            .unwrap();
+        let first = project.poll(&mut conversation, &prepared.id);
+        if early {
+            assert!(matches!(first, Update::Waiting));
+        } else {
+            assert!(matches!(first, Update::Delta { text } if text == "seen"));
+        }
+        let cancelled = conversation
+            .cancel(&prepared.id, &history)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(cancelled.outcome, Outcome::Cancelled));
+        assert!(!cancelled.answer.contains("late output"));
+        assert!(matches!(
+            project.poll(&mut conversation, &prepared.id),
+            Update::Revoked
+        ));
+        assert_eq!(fs::read(project.root().join("brief.md")).unwrap(), saved);
+        let stored = history.load().unwrap();
+        let saved_turn = stored
+            .iter()
+            .find(|message| message.id == prepared.id)
+            .unwrap();
+        assert!(matches!(saved_turn.outcome, Outcome::Cancelled));
+        assert!(!saved_turn.answer.contains("late output"));
+    }
 }
