@@ -507,7 +507,11 @@ fn history_caps_turns_and_deletion_cannot_be_undone_by_late_completion() {
     history.clear().unwrap();
     conversation.cancel(&prepared.id, &history).unwrap();
     assert!(history.load().unwrap().is_empty());
-    assert!(!project.temp.join("chat/1.json").exists());
+    assert!(
+        !fs::read_to_string(project.temp.join("chat/1.json"))
+            .unwrap()
+            .contains(PROMPT)
+    );
 }
 
 #[test]
@@ -1433,4 +1437,171 @@ fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() 
         assert!(matches!(saved_turn.outcome, Outcome::Cancelled));
         assert!(!saved_turn.answer.contains("late output"));
     }
+}
+
+#[test]
+fn separate_chats_replay_only_their_approved_transcript() {
+    use crate::workspace::context::history::ChatAction;
+
+    let project = Project::new();
+    let a = project.history();
+    let second = a.change(None, ChatAction::New).unwrap().active.unwrap();
+    let b = project.history().for_chat(second);
+    let mut conversations = [Conversation::default(), Conversation::default()];
+
+    for ((history, fact), conversation) in [
+        (&a, "The project is called Alder."),
+        (&b, "The project is called Birch."),
+    ]
+    .into_iter()
+    .zip(&mut conversations)
+    {
+        let mut request = project.request(&[]);
+        request.mode = Mode::Ask;
+        let selection = request.selection.take().unwrap();
+        request.prompt = fact.into();
+        if fact.contains("Alder") {
+            request.inline.push(InlineAttachment::Selection {
+                at: fact.len(),
+                path: selection.path,
+                base: selection.base.unwrap(),
+                from: selection.from.unwrap(),
+                to: selection.to.unwrap(),
+            });
+        }
+        let prepared = conversation
+            .prepare_in_chat(&project.workspace, &project.private, request, history)
+            .unwrap();
+        assert!(prepared.followup.is_empty());
+        conversation
+            .approve(&prepared.id, &project.workspace, &project.private, history)
+            .unwrap();
+        loop {
+            let update = conversation
+                .poll(&prepared.id, &project.workspace, &project.private, history)
+                .unwrap();
+            if matches!(update, Update::Done { .. }) {
+                break;
+            }
+            assert!(matches!(update, Update::Delta { .. } | Update::Waiting));
+        }
+    }
+
+    for ((history, expected, other), conversation) in
+        [(&a, "Alder", "Birch"), (&b, "Birch", "Alder")]
+            .into_iter()
+            .zip(&mut conversations)
+    {
+        let mut request = project.request(&[]);
+        request.mode = Mode::Ask;
+        request.selection = None;
+        request.prompt = "What did I say in my previous message?".into();
+        let prepared = conversation
+            .prepare_in_chat(&project.workspace, &project.private, request, history)
+            .unwrap();
+        assert!(prepared.files.is_empty() && prepared.selection.is_none());
+        assert_eq!(prepared.followup.len(), 1);
+        assert!(prepared.followup[0].prompt.contains(expected));
+        assert!(!prepared.followup[0].prompt.contains(other));
+        assert!(!prepared.followup[0].prompt.contains(PASSAGE));
+        assert!(
+            !serde_json::to_string(&history.load().unwrap())
+                .unwrap()
+                .contains(PASSAGE)
+        );
+        conversation
+            .approve(&prepared.id, &project.workspace, &project.private, history)
+            .unwrap();
+        loop {
+            match conversation
+                .poll(&prepared.id, &project.workspace, &project.private, history)
+                .unwrap()
+            {
+                Update::Done {
+                    message,
+                    staged: None,
+                } => {
+                    assert!(message.answer.contains(expected));
+                    assert!(!message.answer.contains(other));
+                    break;
+                }
+                Update::Delta { .. } | Update::Waiting => {}
+                _ => panic!("the follow-up should finish as an answer"),
+            }
+        }
+    }
+
+    let workspace_two = ActiveWorkspace::open(
+        SavedWorkspace {
+            id: 2,
+            roots: vec![project.root().into()],
+            custom_name: None,
+        },
+        &project.temp.join("recovery"),
+    );
+    let other = HistoryStore::new(&project.temp.join("chat"), &workspace_two).unwrap();
+    assert!(other.followup().unwrap().1.is_empty());
+    assert_eq!(
+        a.change(Some(second), ChatAction::Close).unwrap().active,
+        Some(1)
+    );
+    assert_eq!(project.history().list().unwrap().active, Some(1));
+    assert_eq!(
+        a.change(Some(second), ChatAction::Open).unwrap().active,
+        Some(second)
+    );
+    assert_eq!(b.load().unwrap().len(), 2);
+
+    let mut late = b.load().unwrap().pop().unwrap();
+    late.answer = "Late output".into();
+    a.change(Some(second), ChatAction::Delete).unwrap();
+    assert!(b.finish(&late).is_err());
+    assert!(b.append(late, None).is_err());
+    let new_id = a.change(None, ChatAction::New).unwrap().active.unwrap();
+    assert_ne!(new_id, second);
+    assert_eq!(a.load().unwrap().len(), 2);
+    assert!(
+        !fs::read_to_string(project.temp.join("chat/1.json"))
+            .unwrap()
+            .contains("Birch")
+    );
+}
+
+#[test]
+fn legacy_history_migrates_but_is_excluded_from_followups() {
+    let project = Project::new();
+    let history = project.history();
+    history.list().unwrap();
+    let path = project.temp.join("chat/1.json");
+    fs::write(&path, r#"[{"id":"old","prompt":"Legacy transcript text","answer":"Legacy answer","references":1,"outcome":"complete"}]"#).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let list = history.list().unwrap();
+    assert_eq!(list.active, Some(1));
+    assert_eq!(list.chats.len(), 1);
+    assert_eq!(history.load().unwrap()[0].answer, "Legacy answer");
+    assert!(history.followup().unwrap().1.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()["version"],
+        1
+    );
+}
+
+#[test]
+fn clearing_history_revokes_prepared_followup_approval() {
+    let project = Project::new();
+    let history = project.history();
+    let mut conversation = Conversation::default();
+    let mut request = project.request(&[]);
+    request.mode = Mode::Ask;
+    request.selection = None;
+    let prepared = conversation
+        .prepare_in_chat(&project.workspace, &project.private, request, &history)
+        .unwrap();
+    history.clear().unwrap();
+    assert!(
+        conversation
+            .approve(&prepared.id, &project.workspace, &project.private, &history)
+            .is_err()
+    );
+    assert!(history.load().unwrap().is_empty());
 }

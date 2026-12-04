@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { setupConversation } from "../conversation.mjs";
+import { setupConversation as setupChatConversation } from "../conversation.mjs";
+
+function setupConversation({invoke, ...options}) {
+    return setupChatConversation({...options, invoke(command, args) {
+        if (command === "list_chats") return Promise.resolve({
+            scope: 1, active: 1, chats: [{id: 1, open: true, title: "Chat 1"}],
+        });
+        return invoke(command, args);
+    }});
+}
 
 function lastChild(nodes) {
     return nodes.item(nodes.length - 1);
@@ -28,6 +37,7 @@ function fixtureDOM(t, frames = []) {
             focus() { document.activeElement = this; },
             append(...children) {
                 for (const child of children) {
+                    if (child.parentNode && child.parentNode !== node) child.remove();
                     child.parentNode = node;
                     items.push(child);
                 }
@@ -455,7 +465,7 @@ test("Enter prepares context for approval and declining starts no provider", asy
             };
         }
         assert.equal(command, "cancel_agent_turn");
-        assert.deepEqual(args, {id: "turn"});
+        assert.deepEqual(args, {scope: 1, chatId: 1, id: "turn"});
     });
     await setupConversation({...setting, invoke})(true);
     const prompt = $("conversation-prompt");
@@ -538,7 +548,7 @@ test("Codex approval discloses the external destination and approves the prepare
                     selection: {path: "root-0/brief.md", text: "Approved excerpt."}, files: [],
                 };
             case "approve_agent_turn":
-                assert.deepEqual(args, {id: "codex-turn"});
+                assert.deepEqual(args, {scope: 1, chatId: 1, id: "codex-turn"});
                 return {id: "codex-turn", provider: "codex", prompt: "Revise.", answer: "",
                     references: 0, outcome: "interrupted"};
             default: assert.fail(command);
@@ -767,4 +777,101 @@ test("Find target is captured before the busy render and named at approval", asy
     $("conversation-mode").value = "ask";
     $("conversation-mode").onchange();
     assert.equal($("conversation-find-target").checked, false);
+});
+
+test("switching and closing chats isolate drafts, late replies and approvals", async t => {
+    const $ = fixtureDOM(t);
+    const deferred = Promise.withResolvers();
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    let active = 1;
+    let entries = [{id: 1, title: "Alder", open: true}, {id: 2, title: "Birch", open: true}];
+    const request = [];
+    const scope = 9;
+    const reset = setupChatConversation({...setting, invoke(command, args) {
+        switch (command) {
+            case "list_chats": return {...structuredClone({active, chats: entries}), scope};
+            case "conversation_history": return args.chatId === 1 ? [] : [{
+                id: "birch", prompt: "Birch fact", answer: "Birch answer", outcome: "complete",
+            }];
+            case "change_chat":
+                assert.equal(args.scope, scope);
+                if (args.action === "delete") entries = entries.filter(entry => entry.id !== args.chatId);
+                if (args.action === "new") entries.push({id: 3, title: "Chat 3", open: true});
+                if (args.action === "close") entries.find(entry => entry.id === args.chatId).open = false;
+                if (args.action === "open") entries.find(entry => entry.id === args.chatId).open = true;
+                active = args.action === "open" ? args.chatId : entries.find(entry => entry.open)?.id ?? null;
+                return structuredClone({active, chats: entries});
+            case "prepare_agent_turn":
+                request.push(args);
+                return {id: "alder-turn", prompt: args.request.prompt, files: [],
+                    followup: args.chatId === 2 ? [{prompt: "Birch fact", answer: "Birch answer"}] : []};
+            case "approve_agent_turn":
+                assert.equal(args.chatId, 1);
+                return {id: "alder-turn", prompt: "Alder fact", answer: "", outcome: "interrupted"};
+            case "poll_agent_turn":
+                assert.deepEqual(args, {scope, chatId: 1, id: "alder-turn"});
+                return deferred.promise;
+            case "cancel_agent_turn": return null;
+            default: assert.fail(command);
+        }
+    }});
+    await reset(true, "workspace-one");
+    const prompt = $("conversation-prompt");
+    const transcript = $("conversation-history");
+    const tab = index => $("conversation-tabs").children.item(index).children.item(0);
+
+    prompt.value = "Alder fact";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    await $("context-approve").onclick();
+    t.mock.timers.tick(400);
+    await tab(1).onclick();
+    prompt.value = "Birch draft";
+    prompt.attachFile({kind: "file", path: "root-0/brief.md", name: "brief.md"});
+    await $("conversation-tabs").children.item(1).children.item(1).onclick();
+    assert.equal(active, 1);
+
+    // Reopen the closed chat and restore both its prose and its attachment.
+    await $("chat-library-list").children.item(1).children.item(0).onclick();
+    assert.equal(prompt.value, "Birch draft");
+
+    deferred.resolve({type: "done", message: {id: "alder-turn", prompt: "Alder fact",
+        answer: "Alder completed in the background", outcome: "complete"}, staged: null});
+    await deferred.promise;
+    await Promise.resolve();
+    assert.equal(transcript.children.length, 1);
+    assert.equal(transcript.children.item(0).children.item(1).textContent, "Birch answer");
+
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    assert.equal(request.at(-1).chatId, 2);
+    assert.equal(request.at(-1).request.inline[0].path, "root-0/brief.md");
+    assert.ok([...$("context-items").children].some(node => node.textContent === "Birch answer"));
+    assert.ok(![...$("context-items").children].some(node => /Alder/.test(node.textContent)));
+    await $("context-deny").onclick();
+
+    await tab(0).onclick();
+    assert.equal(transcript.children.item(0).children.item(1).textContent, "Alder completed in the background");
+    $("chat-library-list").children.item(1).children.item(1).onclick();
+    $("conversation-delete").returnValue = "delete";
+    await $("conversation-delete").close();
+    assert.deepEqual(entries.map(entry => entry.id), [1]);
+    assert.equal($("chat-library-list").children.length, 1);
+    await $("conversation-tabs").children.item(0).children.item(1).onclick();
+    assert.equal($("chat-bar").hidden, true);
+    assert.equal($("conversation-form").hidden, true);
+    assert.equal($("chat-empty").hidden, false);
+    assert.equal(document.activeElement, $("chat-empty-new"));
+    const historyButton = $("chat-library-open");
+    assert.equal(historyButton.parentNode, $("chat-empty"));
+    assert.equal(historyButton.hidden, false);
+    $("chat-library-list").children.item(0).children.item(1).onclick();
+    $("conversation-delete").returnValue = "delete";
+    await $("conversation-delete").close();
+    assert.equal(historyButton.hidden, true);
+    await $("chat-empty-new").onclick();
+    assert.equal($("chat-bar").hidden, false);
+    assert.equal($("conversation-form").hidden, false);
+    assert.equal($("chat-empty").hidden, true);
+    assert.equal(historyButton.parentNode, $("chat-bar"));
+    assert.equal(historyButton.hidden, false);
+    assert.equal($("chat-empty").children.length, 0);
 });

@@ -252,36 +252,39 @@ Streams with uncertain answer identity use the validated final reply.
 ## P3-16 · Chat tabs, history and follow-up context
 
 Give each chat its own transcript, composer state, attachments and follow-up
-context. Add keyboard-operable tabs that can be focused and closed. Put a
-history button to their right. Its popup lists saved chats and lets the user
+context. Use the file-tab style for keyboard-operable chat tabs and place a
+`+` tab after the open chats. Anchor the history icon at the far right of
+the full-width tab row. With no open tabs, center **New chat** in the pane, show the
+history icon beside it when saved chats exist, and hide the composer and its
+options. The history popup lists saved chats and lets the user
 reopen a closed tab or explicitly confirm permanent deletion. Close keeps the
 chat for reopening. Migrate the current workspace transcript into one chat
 and guard against late messages recreating a deleted chat.
 
-Decide whether to continue a contained provider thread or send bounded,
-approved conversation history from Offish. The current Codex integration
-launches a new ephemeral thread per turn through a one-request relay. Review
-the effect of continuation on that isolation and on retention, cancellation
-and deletion before changing it. Clearly identify any conversation history
-included in approval. Preserve fresh approval for references and selections,
-and keep raw captures out of durable history under the existing retention
-policy. Define what deletion removes locally and verify any provider-side
-deletion before promising it. Measure cache reuse only where the pinned
-runtime exposes relevant usage counters. Continuity and cache reuse have
-separate acceptance criteria.
+Offish keeps the current ephemeral provider threads and includes a bounded
+transcript from the selected chat at approval. [ADR-0021](../../decisions/ADR-0021-private-chat-tabs-and-follow-up.md)
+records local retention, migration, deletion and fresh context approval.
+Continuity and provider cache reuse are independent.
 
 **P3-T14.** Verify two chats with distinct facts, follow-ups within each chat,
 isolation across tabs and workspaces, switching while a turn completes,
 close/reopen, restart and migration, deletion and late output. Confirm that
 old file and selection grants cannot silently authorize a new disclosure.
 
+The native Omarchy chat-tabs probe verified isolated follow-ups, keyboard
+navigation, completion in a closed tab, restart, reopening and permanent
+local deletion. It also checked the history icon, tab-strip layout, and
+centered **New chat** action with the composer hidden. Host tests verified
+cross-workspace isolation, legacy migration, late-write rejection and the
+absence of reused attachment snapshots. The pinned app-server regression
+suite ran offline.
+
 ## Decision updates
 
 [ADR-0005](../../decisions/ADR-0005-mediated-agent-integration.md) remains
 the containment and approval baseline. [ADR-0019](../../decisions/ADR-0019-workspace-agent-research.md) records
-the P3-13 context change. Before P3-16, record the retention and session
-model that supersedes
-[ADR-0007](../../decisions/ADR-0007-pilot-conversation-retention.md).
-Revisit [ADR-0011](../../decisions/ADR-0011-linux-codex-network.md) if the
-P3-13b tool flow or P3-16 continuation needs to change the one-request
-transport.
+the P3-13 context change. [ADR-0021](../../decisions/ADR-0021-private-chat-tabs-and-follow-up.md)
+supersedes [ADR-0007](../../decisions/ADR-0007-pilot-conversation-retention.md)
+for local chat retention. The transport follows
+[ADR-0011](../../decisions/ADR-0011-linux-codex-network.md) and
+[ADR-0020](../../decisions/ADR-0020-bounded-codex-research-relay.md).

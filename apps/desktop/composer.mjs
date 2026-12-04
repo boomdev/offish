@@ -115,11 +115,18 @@ export function createComposer(hooks = {}, parent = null) {
             }));
         },
         clear() {
+            api.restoreDraft();
+        },
+        saveDraft() {
+            api.dismissQuery();
+            return api.state.update({effects: setFocus.of(null)}).state;
+        },
+        restoreDraft(draft) {
             api.query = null;
             api.editing = null;
             api.lastKey = "";
             const wasEditable = api.state.facet(EditorView.editable);
-            state = EditorState.create({extensions});
+            state = draft ?? EditorState.create({extensions});
             if (view) view.setState(state);
             api.setEditable(wasEditable);
             hooks.onDismiss?.();

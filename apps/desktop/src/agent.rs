@@ -5,7 +5,7 @@ use crate::{
     workspace::{
         context::{
             ContextReader, Snippet,
-            history::{HistoryStore, Message, Outcome, Provider},
+            history::{FollowUp, HistoryStore, Message, Outcome, Provider},
         },
         review::{Hunk, Proposal},
     },
@@ -21,7 +21,7 @@ use std::{
 
 pub mod codex;
 mod creation;
-pub use creation::Created;
+pub use creation::{Created, Receipt as CreationReceipt};
 #[cfg(test)]
 mod tests;
 
@@ -112,6 +112,12 @@ pub struct Prepared {
     provider: Provider,
     id: String,
     prompt: String,
+    #[serde(skip)]
+    stored_prompt: String,
+    #[serde(skip)]
+    history_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    followup: Vec<FollowUp>,
     selection: Option<Captured>,
     creation_folder: Option<creation::Folder>,
     mode: Mode,
@@ -144,6 +150,7 @@ struct Captured {
 
 struct ProviderContext<'a> {
     prompt: &'a str,
+    followup: &'a [FollowUp],
     selection: Option<&'a Captured>,
     creation_folder: Option<&'a creation::Folder>,
     mode: Mode,
@@ -186,6 +193,13 @@ impl Adapter for Fixture {
                 ]
                 .into_iter(),
             );
+        }
+        if context.mode == Mode::Ask && context.prompt == "What did I say in my previous message?" {
+            let answer = context.followup.last().map_or_else(
+                || "There is no approved earlier message in this chat.".into(),
+                |turn| format!("Your previous message was: {}", turn.prompt),
+            );
+            return Box::new([Event::Text(answer), Event::Complete].into_iter());
         }
         if let Some(path) = context
             .prompt
@@ -321,6 +335,26 @@ impl Conversation {
         private: &[PathBuf],
         request: Request,
     ) -> io::Result<Prepared> {
+        self.prepare_with_history(workspace, private, request, None)
+    }
+
+    pub fn prepare_in_chat(
+        &mut self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        request: Request,
+        history: &HistoryStore,
+    ) -> io::Result<Prepared> {
+        self.prepare_with_history(workspace, private, request, Some(history.followup()?))
+    }
+
+    fn prepare_with_history(
+        &mut self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        request: Request,
+        history: Option<(u64, Vec<FollowUp>)>,
+    ) -> io::Result<Prepared> {
         if matches!(self.phase, Phase::Streaming(_)) {
             return Err(io::Error::other("Finish or cancel the active turn first."));
         }
@@ -351,7 +385,7 @@ impl Conversation {
             .transpose()?;
         let mut mentions = request.mentions;
         let mut inline_revisions = Vec::new();
-        let prompt = expand_prompt(
+        let (prompt, stored_prompt) = expand_prompt(
             workspace,
             &mut reader,
             private,
@@ -424,12 +458,19 @@ impl Conversation {
             .unwrap_or_default()
             .as_nanos();
         let serial = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let (history_revision, followup) = history.map_or_else(
+            || (None, Vec::new()),
+            |(revision, turns)| (Some(revision), turns),
+        );
         let prepared = Prepared {
             provider: request.provider,
             mode: request.mode,
             settings: request.settings,
             id: format!("{}-{time}-{serial}", std::process::id()),
             prompt,
+            stored_prompt,
+            history_revision,
+            followup,
             selection,
             creation_folder,
             files: reader.files,
@@ -531,15 +572,20 @@ impl Conversation {
         let message = Message {
             provider: prepared.provider,
             id: prepared.id,
-            prompt: prepared.prompt,
+            prompt: prepared.stored_prompt,
             answer: String::new(),
             references: prepared.files.len(),
+            shareable: true,
             outcome: Outcome::Interrupted,
             sources: Vec::new(),
         };
-        history.append(message.clone())?;
+        if let Err(error) = history.append(message.clone(), prepared.history_revision) {
+            self.grant = None;
+            return Err(error);
+        }
         let stream = adapter.start(ProviderContext {
-            prompt: &message.prompt,
+            prompt: &prepared.prompt,
+            followup: &prepared.followup,
             selection: prepared.selection.as_ref(),
             creation_folder: prepared.creation_folder.as_ref(),
             mode: prepared.mode,
@@ -698,7 +744,9 @@ impl Conversation {
                             text: pending.text.clone(),
                         };
                         let update = self.finish(history, Some(staged), false)?;
-                        self.creation = Some(pending);
+                        if matches!(update, Update::Done { .. }) {
+                            self.creation = Some(pending);
+                        }
                         return Ok(update);
                     }
                     Err(error) => return self.fail(history, error.to_string()),
@@ -727,7 +775,9 @@ impl Conversation {
             turn.message.sources = grant.sources.clone();
         }
         self.grant = None;
-        history.finish(&turn.message)?;
+        if !history.finish(&turn.message)? {
+            return Ok(Update::Revoked);
+        }
         Ok(Update::Done {
             message: turn.message,
             staged,
@@ -740,7 +790,9 @@ impl Conversation {
         };
         turn.message.outcome = Outcome::Failed;
         self.grant = None;
-        history.finish(&turn.message)?;
+        if !history.finish(&turn.message)? {
+            return Ok(Update::Revoked);
+        }
         Ok(Update::Failed {
             message: turn.message,
             error,
@@ -767,8 +819,7 @@ impl Conversation {
                 };
                 turn.message.outcome = Outcome::Cancelled;
                 self.grant = None;
-                history.finish(&turn.message)?;
-                Ok(Some(turn.message))
+                Ok(history.finish(&turn.message)?.then_some(turn.message))
             }
             _ => Ok(history.load()?.into_iter().find(|message| message.id == id)),
         }
@@ -804,6 +855,16 @@ impl Conversation {
         self.creation = None;
         self.receipt = Some(receipt);
         Ok(Some(created))
+    }
+
+    pub fn owns_creation(&self, id: &str) -> bool {
+        self.creation
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+    }
+
+    pub fn take_creation_receipt(&mut self) -> Option<CreationReceipt> {
+        self.receipt.take()
     }
 
     pub fn undo_creation(
@@ -896,17 +957,20 @@ fn expand_prompt(
     attachments: Vec<InlineAttachment>,
     revisions: &mut Vec<(String, String)>,
     mentions: &mut Vec<Mention>,
-) -> io::Result<String> {
+) -> io::Result<(String, String)> {
     let mut expanded = String::new();
+    let mut stored = String::new();
     let mut cursor = 0;
     let mut selection_reader = ContextReader::new(private);
     for attachment in attachments {
         let at = match &attachment {
             InlineAttachment::File { at, .. } | InlineAttachment::Selection { at, .. } => *at,
         };
-        expanded.push_str(prompt.get(cursor..at).ok_or_else(|| {
+        let segment = prompt.get(cursor..at).ok_or_else(|| {
             io::Error::other("An attachment has an invalid position in the message.")
-        })?);
+        })?;
+        expanded.push_str(segment);
+        stored.push_str(segment);
         cursor = at;
         match attachment {
             InlineAttachment::File {
@@ -914,7 +978,9 @@ fn expand_prompt(
             } => {
                 let label = workspace.reference_label(&path)?;
                 let suffix = if directory { "/" } else { "" };
-                expanded.push_str(&format!("[{label}{suffix}]"));
+                let citation = format!("[{label}{suffix}]");
+                expanded.push_str(&citation);
+                stored.push_str(&citation);
                 mentions.push(Mention { path, directory });
             }
             InlineAttachment::Selection {
@@ -938,6 +1004,7 @@ fn expand_prompt(
                     + 1;
                 let label = workspace.reference_label(&path)?;
                 expanded.push_str(&format!("\"{}\" [{label} l{line}]", &source[range]));
+                stored.push_str(&format!("[{label} l{line}]"));
                 reader.include_selection_source(&path, &source)?;
                 if !revisions.iter().any(|(existing, _)| existing == &path) {
                     revisions.push((path, revision));
@@ -946,13 +1013,14 @@ fn expand_prompt(
         }
     }
     expanded.push_str(&prompt[cursor..]);
+    stored.push_str(&prompt[cursor..]);
     let expanded = expanded.trim();
     if serde_json::to_string(expanded)?.len() > EXPANDED_PROMPT_BYTES {
         return Err(io::Error::other(
             "This message and its inline excerpts exceed 32 KiB. Remove or shorten attachments.",
         ));
     }
-    Ok(expanded.into())
+    Ok((expanded.into(), stored.trim().into()))
 }
 
 fn capture(

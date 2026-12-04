@@ -1,6 +1,6 @@
 # ADR-0007 — Keep bounded pilot conversations in private local storage
 
-Status: Implemented for the Phase 2 pilot. Maintainer review pending for release.\
+Status: Implemented for the Phase 2 pilot. Superseded for P3-16 by [ADR-0021](ADR-0021-private-chat-tabs-and-follow-up.md).\
 Date: 2026-11-28\
 Requirements and phase: AI-01, AI-02, NFR-04 · P2-06\
 Related decisions: [ADR-0002](ADR-0002-proposals-and-recovery.md), [ADR-0005](ADR-0005-mediated-agent-integration.md), [ADR-0006](ADR-0006-phase-1-search-index.md)

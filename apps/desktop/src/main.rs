@@ -2,16 +2,17 @@
 mod linux {
     use gtk::{gdk, glib::Propagation, prelude::*};
     use offish::agent::codex::auth::AccountStore;
-    use offish::agent::{Conversation, Prepared, Request, Update};
+    use offish::agent::{Conversation, CreationReceipt, Prepared, Request, Update};
     use offish::markdown::SourceEdits;
     use offish::markdown::table_cell::{self, TableCell, TableCellAddress};
-    use offish::workspace::context::history::{HistoryStore, Message};
+    use offish::workspace::context::history::{ChatAction, ChatList, HistoryStore, Message};
     use offish::workspace::git::{GitCommitOutcome, GitFileDetails};
     use offish::workspace::review::{Acceptance, Proposal, ReviewHistory};
     use offish::workspace::search::{NameHit, SearchIndex, SearchReport, SearchRoot};
     use offish::workspace::{Document, Entry, PreviewImage, Save, TrashEntry, Workspace};
     use offish::workspaces::{ActiveWorkspace, CatalogStore, SavedWorkspace, canonical_roots};
     use std::{
+        collections::HashMap,
         io,
         path::PathBuf,
         sync::{Arc, Mutex},
@@ -25,7 +26,9 @@ mod linux {
         catalog: CatalogStore,
         recovery: PathBuf,
         chat: PathBuf,
-        conversation: Conversation,
+        conversations: HashMap<u32, Conversation>,
+        chat_scope: u64,
+        creation_receipt: Option<CreationReceipt>,
         accounts: AccountStore,
         active: Option<ActiveWorkspace>,
         warning: Option<String>,
@@ -42,7 +45,9 @@ mod linux {
         }
 
         fn replace_workspace(&mut self, workspace: Option<ActiveWorkspace>) {
-            self.conversation.revoke();
+            self.conversations.clear();
+            self.chat_scope += 1;
+            self.creation_receipt = None;
             self.active = workspace;
             self.search = Arc::default();
         }
@@ -53,8 +58,20 @@ mod linux {
         }
     }
 
+    fn chat_workspace(current: &Runtime, scope: u64) -> Response<&ActiveWorkspace> {
+        if current.chat_scope != scope {
+            return Err("The conversation workspace changed.".into());
+        }
+        current
+            .active
+            .as_ref()
+            .ok_or_else(|| "Open a workspace folder first.".into())
+    }
+
     fn with_conversation<T>(
         state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
         call: impl FnOnce(
             &mut Conversation,
             &ActiveWorkspace,
@@ -65,52 +82,142 @@ mod linux {
         let mut current = state
             .lock()
             .map_err(|_| "Conversation state is unavailable.")?;
+        chat_workspace(&current, scope)?;
         let Runtime {
             active,
             chat,
             private_paths,
-            conversation,
+            conversations,
             ..
         } = &mut *current;
         let workspace = active.as_ref().ok_or("Open a workspace folder first.")?;
-        let history = HistoryStore::new(chat, workspace).map_err(|error| error.to_string())?;
+        let history = HistoryStore::new(chat, workspace)
+            .map_err(|error| error.to_string())?
+            .for_chat(chat_id);
+        let conversation = match conversations.entry(chat_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                history.load().map_err(|error| error.to_string())?;
+                entry.insert(Conversation::default())
+            }
+        };
         call(conversation, workspace, private_paths, &history).map_err(|error| error.to_string())
     }
 
-    #[tauri::command]
-    fn conversation_history(state: State<'_, Current>) -> Response<Vec<Message>> {
-        with_conversation(state, |_, _, _, history| history.load())
+    #[derive(serde::Serialize)]
+    struct ScopedChats {
+        scope: u64,
+        #[serde(flatten)]
+        list: ChatList,
     }
 
     #[tauri::command]
-    fn clear_conversation(state: State<'_, Current>) -> Response<()> {
-        with_conversation(state, |conversation, _, _, history| {
-            conversation.clear_turn();
-            history.clear()
+    fn list_chats(state: State<'_, Current>, workspace_id: String) -> Response<ScopedChats> {
+        let current = state
+            .lock()
+            .map_err(|_| "Conversation state is unavailable.")?;
+        let workspace = current
+            .active
+            .as_ref()
+            .ok_or("Open a workspace folder first.")?;
+        if workspace.record.id.to_string() != workspace_id {
+            return Err("The conversation workspace changed.".into());
+        }
+        let history =
+            HistoryStore::new(&current.chat, workspace).map_err(|error| error.to_string())?;
+        let list = history.list().map_err(|error| error.to_string())?;
+        Ok(ScopedChats {
+            scope: current.chat_scope,
+            list,
         })
     }
 
     #[tauri::command]
-    async fn prepare_agent_turn(app: AppHandle, request: Request) -> Response<Prepared> {
+    fn change_chat(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: Option<u32>,
+        action: ChatAction,
+    ) -> Response<ChatList> {
+        let mut current = state
+            .lock()
+            .map_err(|_| "Conversation state is unavailable.")?;
+        let workspace = chat_workspace(&current, scope)?;
+        let history =
+            HistoryStore::new(&current.chat, workspace).map_err(|error| error.to_string())?;
+        let deleting = matches!(action, ChatAction::Delete);
+        let list = history
+            .change(chat_id, action)
+            .map_err(|error| error.to_string())?;
+        if let Some(id) = chat_id.filter(|_| deleting) {
+            current.conversations.remove(&id);
+        }
+        Ok(list)
+    }
+
+    #[tauri::command]
+    fn conversation_history(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
+    ) -> Response<Vec<Message>> {
+        with_conversation(state, scope, chat_id, |_, _, _, history| history.load())
+    }
+
+    #[tauri::command]
+    fn clear_conversation(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
+    ) -> Response<ChatList> {
+        with_conversation(state, scope, chat_id, |conversation, _, _, history| {
+            history.clear()?;
+            conversation.clear_turn();
+            history.list()
+        })
+    }
+
+    #[tauri::command]
+    async fn prepare_agent_turn(
+        app: AppHandle,
+        scope: u64,
+        chat_id: u32,
+        request: Request,
+    ) -> Response<Prepared> {
         tauri::async_runtime::spawn_blocking(move || {
-            with_conversation(app.state(), |conversation, workspace, private, _| {
-                conversation.prepare(workspace, private, request)
-            })
+            with_conversation(
+                app.state(),
+                scope,
+                chat_id,
+                |conversation, workspace, private, history| {
+                    conversation.prepare_in_chat(workspace, private, request, history)
+                },
+            )
         })
         .await
         .map_err(|_| "Could not prepare context.")?
     }
 
     #[tauri::command]
-    fn approve_agent_turn(state: State<'_, Current>, id: String) -> Response<Message> {
+    fn approve_agent_turn(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
+        id: String,
+    ) -> Response<Message> {
         let accounts = state
             .lock()
             .map_err(|_| "Conversation state is unavailable.")?
             .accounts
             .clone();
-        with_conversation(state, |conversation, workspace, private, history| {
-            conversation.approve_with_account(&id, workspace, private, history, Some(&accounts))
-        })
+        with_conversation(
+            state,
+            scope,
+            chat_id,
+            |conversation, workspace, private, history| {
+                conversation.approve_with_account(&id, workspace, private, history, Some(&accounts))
+            },
+        )
     }
 
     async fn account_operation<T: Send + 'static>(
@@ -156,15 +263,30 @@ mod linux {
     }
 
     #[tauri::command]
-    fn poll_agent_turn(state: State<'_, Current>, id: String) -> Response<Update> {
-        with_conversation(state, |conversation, workspace, private, history| {
-            conversation.poll(&id, workspace, private, history)
-        })
+    fn poll_agent_turn(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
+        id: String,
+    ) -> Response<Update> {
+        with_conversation(
+            state,
+            scope,
+            chat_id,
+            |conversation, workspace, private, history| {
+                conversation.poll(&id, workspace, private, history)
+            },
+        )
     }
 
     #[tauri::command]
-    fn cancel_agent_turn(state: State<'_, Current>, id: String) -> Response<Option<Message>> {
-        with_conversation(state, |conversation, _, _, history| {
+    fn cancel_agent_turn(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
+        id: String,
+    ) -> Response<Option<Message>> {
+        with_conversation(state, scope, chat_id, |conversation, _, _, history| {
             conversation.cancel(&id, history)
         })
     }
@@ -175,9 +297,32 @@ mod linux {
         id: String,
         accept: bool,
     ) -> Response<Option<offish::agent::Created>> {
-        with_conversation(state, |conversation, workspace, private, _| {
-            conversation.resolve_creation(&id, accept, workspace, private)
-        })
+        let mut current = state
+            .lock()
+            .map_err(|_| "Conversation state is unavailable.")?;
+        let Runtime {
+            active,
+            chat,
+            conversations,
+            private_paths,
+            creation_receipt,
+            ..
+        } = &mut *current;
+        let workspace = active.as_ref().ok_or("Open a workspace folder first.")?;
+        let (owner, conversation) = conversations
+            .iter_mut()
+            .find(|(_, chat)| chat.owns_creation(&id))
+            .ok_or("This file proposal has expired.")?;
+        HistoryStore::new(chat, workspace)
+            .and_then(|store| store.for_chat(*owner).load())
+            .map_err(|error| error.to_string())?;
+        let result = conversation
+            .resolve_creation(&id, accept, workspace, private_paths)
+            .map_err(|error| error.to_string())?;
+        if result.is_some() {
+            *creation_receipt = conversation.take_creation_receipt();
+        }
+        Ok(result)
     }
 
     #[tauri::command]
@@ -185,9 +330,23 @@ mod linux {
         state: State<'_, Current>,
         path: String,
     ) -> Response<offish::agent::Created> {
-        with_conversation(state, |conversation, workspace, _, _| {
-            conversation.undo_creation(&path, workspace)
-        })
+        let mut current = state
+            .lock()
+            .map_err(|_| "Conversation state is unavailable.")?;
+        let Runtime {
+            active,
+            creation_receipt,
+            ..
+        } = &mut *current;
+        let workspace = active.as_ref().ok_or("Open a workspace folder first.")?;
+        let receipt = creation_receipt
+            .as_ref()
+            .ok_or("The creation undo action has expired.")?;
+        let result = receipt
+            .undo(workspace, &path)
+            .map_err(|error| error.to_string())?;
+        *creation_receipt = None;
+        Ok(result)
     }
 
     fn with_workspace<T>(
@@ -881,7 +1040,9 @@ mod linux {
                     catalog: CatalogStore::new(config.clone()),
                     recovery: data.join("recovery"),
                     chat: data.join("chat"),
-                    conversation: Conversation::default(),
+                    conversations: HashMap::new(),
+                    chat_scope: 1,
+                    creation_receipt: None,
                     accounts: AccountStore::new(data.join("siwc")),
                     active: None,
                     warning: None,
@@ -925,6 +1086,8 @@ mod linux {
                 open_saved_workspace,
                 rename_workspace,
                 close_workspace,
+                list_chats,
+                change_chat,
                 conversation_history,
                 clear_conversation,
                 prepare_agent_turn,

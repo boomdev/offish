@@ -77,12 +77,30 @@
     </main>
     <div id="details-divider" data-focus-zone="details-divider" class="pane-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Details pane" aria-controls="details-pane"></div>
     <aside id="details-pane" data-focus-zone="details" aria-label="Conversation and document details">
-      <section id="conversation" aria-labelledby="conversation-heading">
-        <div class="conversation-heading">
-          <h2 id="conversation-heading">Conversation</h2>
-          <button id="conversation-clear" type="button" hidden>Clear history</button>
+      <section id="conversation" aria-label="Conversation">
+        <div id="chat-bar" class="chat-bar" hidden>
+          <div class="chat-tab-strip">
+            <div id="conversation-tabs" role="tablist" aria-label="Open chats"></div>
+            <div class="tab chat-add-tab">
+              <button id="chat-new" type="button" aria-label="New chat" title="New chat">+</button>
+            </div>
+          </div>
+          <button id="chat-library-open" class="icon-button" type="button"
+            popovertarget="chat-library" aria-haspopup="dialog" aria-label="Chat history" title="Chat history">
+            <span aria-hidden="true">◷</span>
+          </button>
         </div>
-        <ol id="conversation-history" aria-label="Conversation history" tabindex="0" hidden></ol>
+        <div id="chat-library" popover role="dialog" aria-label="Saved chats">
+          <p id="chat-library-empty" hidden>No saved chats.</p>
+          <ul id="chat-library-list"></ul>
+        </div>
+        <div id="chat-panel" role="tabpanel" aria-label="Selected chat">
+          <ol id="conversation-history" aria-label="Conversation history" tabindex="0" hidden></ol>
+        </div>
+        <div id="chat-empty" hidden>
+          <button id="chat-empty-new" type="button">New chat</button>
+          <p id="chat-empty-status" role="status" hidden></p>
+        </div>
       </section>
       <section id="document-details" aria-labelledby="details-heading" hidden>
         <h2 id="details-heading">Details</h2>
@@ -113,7 +131,7 @@
           <button id="keep">Keep draft and save</button>
         </section>
       </section>
-      <form id="conversation-form" aria-label="Compose a message">
+      <form id="conversation-form" aria-label="Compose a message" hidden>
         <p id="conversation-status" role="status"></p>
         <button id="conversation-review" type="button" hidden>Review proposed edit</button>
         <div id="creation-undo" hidden>
@@ -197,11 +215,11 @@
   </dialog>
   <dialog id="conversation-delete" aria-labelledby="conversation-delete-title">
     <form method="dialog">
-      <h2 id="conversation-delete-title">Clear this workspace’s conversation?</h2>
-      <p>This deletes its saved messages from Offish.</p>
+      <h2 id="conversation-delete-title">Delete chat?</h2>
+      <p>This permanently removes the saved history from Offish on this device.</p>
       <div class="entry-buttons">
         <button value="cancel" autofocus>Cancel</button>
-        <button value="clear">Clear conversation</button>
+        <button value="delete">Delete chat</button>
       </div>
     </form>
   </dialog>

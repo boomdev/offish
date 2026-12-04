@@ -1431,7 +1431,7 @@ function setWorkspace(name, id = "") {
     if ($("git-dialog").open) $("git-dialog").close();
     $("creation-text").textContent = "";
     setCreationUndo(null);
-    resetConversation(Boolean(workspace)).catch(report);
+    resetConversation(Boolean(workspace), workspaceId).catch(report);
     $("workspace-layout").hidden = !name;
     $("workspace-home").hidden = Boolean(name);
     lastWorkspaceZone = "editor";

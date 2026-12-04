@@ -87,7 +87,7 @@ pub struct Created {
     pub warning: Option<String>,
 }
 
-pub(super) struct Receipt {
+pub struct Receipt {
     path: String,
     parent: (u64, u64),
     revision: String,
@@ -159,7 +159,7 @@ impl Pending {
 }
 
 impl Receipt {
-    pub(super) fn undo(&self, workspace: &ActiveWorkspace, path: &str) -> io::Result<Created> {
+    pub fn undo(&self, workspace: &ActiveWorkspace, path: &str) -> io::Result<Created> {
         if self.path != path {
             return Err(io::Error::other("The undo action is for a different file."));
         }

@@ -22,21 +22,31 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     const picker = $("mention-dialog");
     const confirmDelete = $("conversation-delete");
     let generation = 0;
-    let history = [];
+    const tabs = $("conversation-tabs");
+    const chatBar = $("chat-bar");
+    const emptyChat = $("chat-empty");
+    const library = $("chat-library");
+    const historyButton = $("chat-library-open");
+    const chats = new Map();
+    let catalog = {active: null, chats: []};
+    let scope;
+    let chat = newChat(null);
     let target = null;
     let pickerPurpose = "reference";
     let pending = null;
-    let running = null;
-    let staged = null;
     let busy = false;
     let directory = "";
     let listing = 0;
-    let deleteGeneration = -1;
+    let deletion = null;
     let accountBusy = false;
     let connected = false;
     let models = [];
     const status = message => {
+        chat.status = message;
         $("conversation-status").textContent = message;
+        const emptyStatus = $("chat-empty-status");
+        emptyStatus.textContent = message;
+        emptyStatus.hidden = !message;
     };
     const attachmentHooks = {
         items: [], index: 0, navigated: false, onStatus: status,
@@ -51,8 +61,16 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     });
 
     function render() {
-        const locked = busy || Boolean(pending || running);
+        const empty = chat.id === null;
+        const locked = empty || busy || Boolean(pending || chat.running);
         const codex = provider.value === "codex";
+        form.hidden = empty;
+        chatBar.hidden = empty;
+        emptyChat.hidden = !empty;
+        const historyHost = empty ? emptyChat : chatBar;
+        if (historyButton.parentNode !== historyHost) historyHost.append(historyButton);
+        historyButton.hidden = empty && catalog.chats.length === 0;
+        $("chat-empty-new").disabled = $("chat-new").disabled = scope === undefined || busy || Boolean(pending) || accountBusy;
         prompt.readOnly = locked;
         provider.disabled = locked || accountBusy;
         mode.disabled = locked;
@@ -64,7 +82,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         modelButton.setAttribute("aria-description", modelLabel);
         model.disabled = effort.disabled = fast.disabled = locked || accountBusy;
         send.disabled = locked || (codex && (!connected || accountBusy));
-        send.hidden = Boolean(running);
+        send.hidden = Boolean(chat.running);
         $("conversation-model-options").hidden = !codex || !connected;
         $("conversation-account").hidden = !codex;
         $("conversation-connect").disabled = locked || accountBusy;
@@ -79,10 +97,8 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         findTarget.disabled = locked || !$("conversation-research").value;
         $("conversation-target-open").disabled = locked;
         $("conversation-target-clear").disabled = locked;
-        $("conversation-clear").hidden = history.length === 0;
-        $("conversation-clear").disabled = locked;
-        $("conversation-cancel").hidden = !running;
-        $("conversation-review").hidden = !staged;
+        $("conversation-cancel").hidden = !chat.running;
+        $("conversation-review").hidden = !chat.staged;
         $("conversation-review").disabled = locked;
         $("context-approve").disabled = busy;
         $("context-deny").disabled = busy;
@@ -178,7 +194,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     }
 
     function historyStatus(message) {
-        if (running?.id === message.id) return message.answer ? "Streaming" : "Waiting";
+        if (chat.running?.id === message.id) return message.answer ? "Streaming" : "Waiting";
         return {
             interrupted: "Interrupted",
             cancelled: "Cancelled",
@@ -200,25 +216,23 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         return scroll - top - height <= 48;
     }
 
-    let scrollQueued = false;
-    let scrollFollow = false;
-    let scrollAnchor = 0;
+    let scrollRequest = null;
     function noteScroll(list) {
         const top = Number(list.scrollTop) || 0;
-        if (!scrollQueued) {
-            scrollQueued = true;
-            scrollFollow = followHistory(list);
-            scrollAnchor = top;
+        if (!scrollRequest || scrollRequest.owner !== chat) {
+            const request = {owner: chat, follow: followHistory(list), top};
+            scrollRequest = request;
             requestAnimationFrame(() => {
-                scrollQueued = false;
-                if (!scrollFollow || !history.length) return;
-                if ((Number(list.scrollTop) || 0) !== scrollAnchor) return;
+                if (scrollRequest !== request) return;
+                scrollRequest = null;
+                if (request.owner !== chat || !request.follow || !chat.history.length) return;
+                if ((Number(list.scrollTop) || 0) !== request.top) return;
                 const height = Number(list.clientHeight) || 0;
                 list.scrollTop = height ? Math.max(0, list.scrollHeight - height) : list.scrollHeight;
             });
             return;
         }
-        if (top !== scrollAnchor) scrollFollow = false;
+        if (top !== scrollRequest.top) scrollRequest.follow = false;
     }
 
     function sourceLabel(message) {
@@ -290,15 +304,15 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
 
     function renderHistory() {
         const list = $("conversation-history");
-        noteScroll(list);
-        list.hidden = history.length === 0;
-        const live = history[history.length - 1];
+        if (chat.history.length) noteScroll(list);
+        list.hidden = chat.history.length === 0;
+        const live = chat.history.at(-1);
         const row = childAt(list.children, list.children.length - 1);
-        if (live && row?.turnId === live.id && list.children.length === history.length) {
+        if (live && row?.turnId === live.id && list.children.length === chat.history.length) {
             paintHistoryRow(row, live);
             return;
         }
-        list.replaceChildren(...history.map(historyRow));
+        list.replaceChildren(...chat.history.map(historyRow));
     }
 
     let pickerGeneration = 0;
@@ -409,7 +423,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     }
 
     function openPicker(purpose) {
-        if (busy || pending || running) return;
+        if (chat.id === null || busy || pending || chat.running) return;
         pickerPurpose = purpose;
         $("mention-heading").textContent = purpose === "target" ? "Choose a file to edit" : "Add a reference";
         directory = "";
@@ -450,6 +464,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     }
 
     async function loadModels() {
+        const current = generation;
         models = [];
         model.replaceChildren(option("", "Pilot default"));
         model.value = "";
@@ -457,6 +472,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         if (!connected) return;
         try {
             const catalog = await invoke("codex_models");
+            if (current !== generation) return;
             models = catalog.models;
             model.replaceChildren(option("", "Pilot default"),
                 ...models.map(entry => option(entry.model, entry.name)));
@@ -466,7 +482,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 status("Using the Codex model catalog. ChatGPT checks access when you send.");
             }
         } catch (error) {
-            status(String(error));
+            if (current === generation) status(String(error));
         }
     }
 
@@ -492,38 +508,49 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     };
 
     provider.onchange = async () => {
+        const current = generation;
         status("");
         render();
         if (provider.value !== "codex") return;
         accountBusy = true;
         render();
         try {
-            connected = await invoke("chatgpt_connected");
+            const available = await invoke("chatgpt_connected");
+            if (current !== generation) return;
+            connected = available;
             await loadModels();
         } catch (error) {
-            connected = false;
-            status(String(error));
+            if (current === generation) {
+                connected = false;
+                status(String(error));
+            }
         } finally {
-            accountBusy = false;
-            render();
+            if (current === generation) {
+                accountBusy = false;
+                render();
+            }
         }
     };
 
     async function manageAccount(connect) {
-        if (busy || pending || running || accountBusy) return;
+        if (chat.id === null || busy || pending || chat.running || accountBusy) return;
+        const current = generation;
         accountBusy = true;
         if (connect) status("Finish signing in to ChatGPT in your browser.");
         render();
         try {
             await invoke(connect ? "connect_chatgpt" : "disconnect_chatgpt");
+            if (current !== generation) return;
             connected = connect;
             status(connect ? "ChatGPT connected." : "ChatGPT disconnected.");
             await loadModels();
         } catch (error) {
-            status(String(error));
+            if (current === generation) status(String(error));
         } finally {
-            accountBusy = false;
-            render();
+            if (current === generation) {
+                accountBusy = false;
+                render();
+            }
         }
     }
 
@@ -556,7 +583,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
 
     form.onsubmit = async event => {
         event.preventDefault();
-        if (busy || pending || running || composer.isChoosing()) return;
+        if (chat.id === null || busy || pending || chat.running || composer.isChoosing()) return;
         if (provider.value === "codex" && (!connected || accountBusy)) return;
         const modeValue = mode.value;
         const researchScope = $("conversation-research").value;
@@ -592,7 +619,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         status("Preparing context…");
         render();
         try {
-            const prepared = await invoke("prepare_agent_turn", {request: {
+            const prepared = await invoke("prepare_agent_turn", {scope, chatId: chat.id, request: {
                 ...composer.requestContent(), selection, mentions: [], provider: provider.value, mode: modeValue,
                 folder: modeValue === "edit" && !selection && !findChosen ? getFolder() : null,
                 research: researchScope ? {
@@ -621,6 +648,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             const items = $("context-items");
             items.replaceChildren();
             appendExcerpt(items, "Message", prepared.prompt);
+            for (const [index, turn] of (prepared.followup ?? []).entries()) {
+                appendExcerpt(items, `Earlier message ${index + 1} in this chat`, turn.prompt);
+                appendExcerpt(items, `Earlier answer ${index + 1} in this chat`, turn.answer);
+            }
             if (prepared.selection) {
                 const label = prepared.selection.whole ?
                     (prepared.mode === "edit" ? "Document body" : "Whole document") : "Selection";
@@ -659,7 +690,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         busy = true;
         render();
         try {
-            await invoke("cancel_agent_turn", {id});
+            await invoke("cancel_agent_turn", {scope, chatId: chat.id, id});
             if (current === generation) status("Context was declined.");
         } catch (error) {
             if (current === generation) status(String(error));
@@ -672,48 +703,47 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         }
     });
 
-    function schedulePoll(message) {
+    function schedulePoll(owner, message, workspaceScope = scope) {
+        const current = () => scope === workspaceScope && chats.get(owner.id) === owner && owner.running === message;
         setTimeout(async () => {
-            if (running !== message) return;
+            if (!current()) return;
             try {
-                const update = await invoke("poll_agent_turn", {id: message.id});
-                if (running !== message) return;
-                if (update.type === "waiting") {
-                    schedulePoll(message);
-                    return;
-                }
-                if (update.type === "delta") {
-                    message.answer += update.text;
-                    renderHistory();
-                    schedulePoll(message);
-                    return;
-                }
-                const wasFocused = document.activeElement === $("conversation-cancel");
-                running = null;
-                if (update.type === "done") {
-                    history[history.indexOf(message)] = update.message;
-                    staged = update.staged;
-                    if (staged) {
-                        renderHistory();
-                        await showStaged();
-                        return;
+                const update = await invoke("poll_agent_turn", {scope: workspaceScope, chatId: owner.id, id: message.id});
+                if (!current()) return;
+                if (update.type === "waiting" || update.type === "delta") {
+                    if (update.type === "delta") {
+                        message.answer += update.text;
+                        if (owner === chat) renderHistory();
                     }
-                    status(update.message.outcome === "complete" ? "Answer ready." :
-                        "No change proposal was available. Check the reply or try again.");
-                } else if (update.type === "failed") {
-                    history[history.indexOf(message)] = update.message;
-                    status(update.error);
-                } else {
-                    status("The turn was interrupted.");
+                    schedulePoll(owner, message, workspaceScope);
+                    return;
                 }
+                owner.running = null;
+                if (update.message) owner.history[owner.history.indexOf(message)] = update.message;
+                if (update.type === "done") {
+                    owner.staged = update.staged;
+                    owner.status = owner.staged ? "Proposal ready." :
+                        update.message.outcome === "complete" ? "Answer ready." :
+                        "No change proposal was available. Check the reply or try again.";
+                } else {
+                    if (!update.message) message.outcome = "interrupted";
+                    owner.status = update.type === "failed" ? update.error : "The turn was interrupted.";
+                }
+                if (owner !== chat) return;
+                const wasFocused = document.activeElement === $("conversation-cancel");
+                status(owner.status);
                 renderHistory();
                 render();
-                if (wasFocused) (staged ? $("conversation-review") : prompt).focus();
+                if (owner.staged && !busy) await showStaged();
+                if (wasFocused && owner === chat) (owner.staged ? $("conversation-review") : prompt).focus();
             } catch (error) {
-                if (running !== message) return;
-                running = null;
-                invoke("cancel_agent_turn", {id: message.id}).catch(() => {});
-                status(String(error));
+                if (!current()) return;
+                owner.running = null;
+                message.outcome = "interrupted";
+                invoke("cancel_agent_turn", {scope: workspaceScope, chatId: owner.id, id: message.id}).catch(() => {});
+                owner.status = String(error);
+                if (owner !== chat) return;
+                status(owner.status);
                 renderHistory();
                 render();
                 prompt.focus();
@@ -728,19 +758,27 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         busy = true;
         render();
         try {
-            const message = await invoke("approve_agent_turn", {id});
+            const message = await invoke("approve_agent_turn", {scope, chatId: chat.id, id});
             if (current !== generation) return;
             if (editPath) onEditApproved(editPath);
-            running = message;
-            staged = null;
-            history = [...history, message].slice(-HISTORY_LIMIT);
+            chat.running = message;
+            chat.staged = null;
+            chat.history = [...chat.history, message].slice(-HISTORY_LIMIT);
+            if (chat.history.length === 1) {
+                const entry = catalog.chats.find(entry => entry.id === chat.id);
+                if (entry && message.prompt) {
+                    const chars = Array.from(message.prompt.trim().replace(/\s+/g, " "));
+                    entry.title = chars.slice(0, 32).join("") + (chars.length > 32 ? "…" : "");
+                    renderChats();
+                }
+            }
             prompt.value = "";
             clearTarget();
             $("conversation-research").value = "";
             $("conversation-find-target").checked = false;
             status(`Waiting for ${providerName(message.provider)}…`);
             renderHistory();
-            schedulePoll(message);
+            schedulePoll(chat, message);
         } catch (error) {
             if (current === generation) status(String(error));
         } finally {
@@ -749,22 +787,22 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 busy = false;
                 context.close();
                 render();
-                (running ? $("conversation-cancel") : prompt).focus();
+                (chat.running ? $("conversation-cancel") : prompt).focus();
             }
         }
     };
 
     $("conversation-cancel").onclick = async () => {
-        if (!running) return;
-        const message = running;
+        if (!chat.running) return;
+        const message = chat.running;
         const current = generation;
-        running = null;
+        chat.running = null;
         busy = true;
         render();
         try {
-            const result = await invoke("cancel_agent_turn", {id: message.id});
+            const result = await invoke("cancel_agent_turn", {scope, chatId: chat.id, id: message.id});
             if (current !== generation) return;
-            if (result) history[history.indexOf(message)] = result;
+            if (result) chat.history[chat.history.indexOf(message)] = result;
             status(result?.outcome === "complete" ?
                 "The turn finished before cancellation. Its proposal was dismissed." : "Turn cancelled.");
         } catch (error) {
@@ -780,7 +818,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     };
 
     async function showStaged() {
-        const proposal = staged;
+        const proposal = chat.staged;
         const current = generation;
         if (!proposal || busy) return;
         busy = true;
@@ -788,7 +826,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         try {
             await reviewProposal(proposal);
             if (current === generation) {
-                staged = null;
+                chat.staged = null;
                 status(proposal.kind === "create" ? "" : "Proposal opened in the editor.");
             }
         } catch (error) {
@@ -802,64 +840,204 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     }
     $("conversation-review").onclick = showStaged;
 
-    $("conversation-clear").onclick = () => {
-        deleteGeneration = generation;
-        confirmDelete.returnValue = "cancel";
-        confirmDelete.showModal();
-    };
-    confirmDelete.addEventListener("close", async () => {
-        if (confirmDelete.returnValue !== "clear" || deleteGeneration !== generation) return;
+    function newChat(id) {
+        return {id, history: [], running: null, staged: null, status: "", loaded: false, draft: null, controls: null};
+    }
+
+    function chatButton(label, text, action) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = text;
+        button.setAttribute("aria-label", label);
+        button.onclick = action;
+        return button;
+    }
+
+    function renderChats() {
+        const open = catalog.chats.filter(entry => entry.open);
+        tabs.replaceChildren(...open.map((entry, index) => {
+            const item = document.createElement("div");
+            item.className = entry.id === catalog.active ? "tab active" : "tab";
+            const tab = chatButton(entry.title, entry.title, () => changeChat("open", entry.id));
+            tab.className = "tab-title";
+            tab.id = `chat-tab-${entry.id}`;
+            tab.title = entry.title;
+            tab.setAttribute("role", "tab");
+            tab.setAttribute("aria-controls", "chat-panel");
+            tab.setAttribute("aria-selected", String(entry.id === catalog.active));
+            tab.tabIndex = entry.id === catalog.active ? 0 : -1;
+            tab.onkeydown = event => {
+                if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+                const keys = ["ArrowLeft", "ArrowRight", "Home", "End", "Delete"];
+                if (!keys.includes(event.key)) return;
+                event.preventDefault();
+                if (event.key === "Delete") {
+                    changeChat("close", entry.id);
+                    return;
+                }
+                const destination = event.key === "Home" ? 0 : event.key === "End" ? open.length - 1 :
+                    (index + (event.key === "ArrowRight" ? 1 : -1) + open.length) % open.length;
+                changeChat("open", open[destination].id);
+            };
+            const close = chatButton(`Close chat ${entry.title}`, "×", () => changeChat("close", entry.id));
+            close.className = "tab-close";
+            close.title = `Close chat ${entry.title}`;
+            close.tabIndex = -1;
+            item.append(tab, close);
+            return item;
+        }));
+        $("chat-library-list").replaceChildren(...catalog.chats.map(entry => {
+            const item = document.createElement("li");
+            const open = chatButton(`${entry.open ? "Open" : "Reopen"} chat ${entry.title}`, entry.title, () => {
+                library.hidePopover();
+                changeChat("open", entry.id);
+            });
+            open.title = entry.title;
+            item.append(open, chatButton(`Delete chat ${entry.title}`, "Delete", () => {
+                if (busy || pending || accountBusy) return;
+                library.hidePopover();
+                confirmHistoryDeletion(entry);
+            }));
+            return item;
+        }));
+        $("chat-library-empty").hidden = catalog.chats.length !== 0;
+    }
+
+    function saveActiveChat() {
+        if (chats.get(chat.id) !== chat) return;
+        chat.draft = composer.saveDraft();
+        chat.controls = {
+            provider: provider.value, mode: mode.value, model: model.value, effort: effort.value, fast: fast.checked,
+            target, research: $("conversation-research").value, find: $("conversation-find-target").checked,
+        };
+        chat.scrollTop = $("conversation-history").scrollTop || 0;
+    }
+
+    function mountChat(next) {
+        if (chat === next) return;
+        saveActiveChat();
+        chat = next;
+        settings.hidePopover();
+        const controls = chat.controls;
+        provider.value = controls?.provider ?? "offline";
+        mode.value = controls?.mode ?? "ask";
+        model.value = controls?.model ?? "";
+        updateEffort();
+        effort.value = controls?.effort ?? "";
+        fast.checked = controls?.fast ?? false;
+        target = controls?.target ?? null;
+        $("conversation-research").value = controls?.research ?? "";
+        $("conversation-find-target").checked = controls?.find ?? false;
+        composer.restoreDraft(chat.draft);
+        const transcript = $("conversation-history");
+        transcript.replaceChildren();
+        renderHistory();
+        transcript.scrollTop = chat.scrollTop ?? 0;
+        status(chat.status);
+        renderTarget();
+        render();
+    }
+
+    async function applyCatalog(next, current) {
+        catalog = next;
+        if (next.active !== null && !chats.has(next.active)) chats.set(next.active, newChat(next.active));
+        mountChat(chats.get(next.active) ?? newChat(null));
+        renderChats();
+        if (chat.id === null || chat.loaded) return;
+        const stored = await invoke("conversation_history", {scope, chatId: chat.id});
+        if (current !== generation) return;
+        chat.history = stored;
+        chat.loaded = true;
+        renderHistory();
+        const transcript = $("conversation-history");
+        transcript.scrollTop = Number(transcript.scrollHeight) || 0;
+    }
+
+    function focusActiveTab() {
+        const tab = chat.id === null ? null : $(`chat-tab-${chat.id}`);
+        (tab ?? $("chat-empty-new")).focus();
+        tab?.scrollIntoView?.({block: "nearest", inline: "nearest"});
+    }
+
+    async function changeChat(action, id = null) {
+        if (scope === undefined || busy || pending || accountBusy || document.querySelector?.("dialog[open]")) return;
+        if (action === "open" && chat.id === id && chat.loaded) {
+            focusActiveTab();
+            return;
+        }
         const current = generation;
         busy = true;
         render();
+        let changed = false;
         try {
-            await invoke("clear_conversation");
+            const next = await invoke("change_chat", {scope, chatId: id, action});
             if (current !== generation) return;
-            staged = null;
-            history = [];
-            renderHistory();
-            status("Conversation cleared.");
+            if (action === "delete") chats.delete(id);
+            await applyCatalog(next, current);
+            changed = true;
         } catch (error) {
             if (current === generation) status(String(error));
         } finally {
             if (current === generation) {
                 busy = false;
                 render();
-                prompt.focus();
+                if (changed) {
+                    if (action === "new") prompt.focus();
+                    else focusActiveTab();
+                }
             }
+        }
+    }
+
+    $("chat-new").onclick = () => changeChat("new");
+    $("chat-empty-new").onclick = () => changeChat("new");
+    library.addEventListener("beforetoggle", event => {
+        if (event.newState !== "open" || !composer.contentDOM()) return;
+        const box = historyButton.getBoundingClientRect();
+        library.style.right = `${Math.max(4, window.innerWidth - box.right)}px`;
+        library.style.top = `${box.bottom + 4}px`;
+        library.style.maxHeight = `${Math.max(0, window.innerHeight - box.bottom - 8)}px`;
+    });
+
+    function confirmHistoryDeletion(entry) {
+        deletion = {id: entry.id, generation};
+        $("conversation-delete-title").textContent = `Delete chat “${entry.title}”?`;
+        confirmDelete.returnValue = "cancel";
+        confirmDelete.showModal();
+    }
+
+    confirmDelete.addEventListener("close", async () => {
+        const requested = deletion;
+        deletion = null;
+        if (requested && confirmDelete.returnValue === "delete" && requested.generation === generation) {
+            await changeChat("delete", requested.id);
         }
     });
 
-    return async function reset(enabled) {
+    return async function reset(enabled, workspaceId) {
         const current = ++generation;
         listing++;
-        history = [];
-        prompt.value = "";
-        composer.dismissQuery();
-        target = null;
-        pending = running = staged = null;
+        scope = undefined;
+        catalog = {active: null, chats: []};
+        chats.clear();
+        pending = null;
+        accountBusy = false;
+        deletion = null;
         busy = Boolean(enabled);
-        provider.value = "offline";
-        mode.value = "ask";
-        $("conversation-research").value = "";
-        $("conversation-find-target").checked = false;
-        mode.onchange();
-        prompt.value = "";
         settings.hidePopover();
+        library.hidePopover();
         for (const dialog of [picker, context, confirmDelete]) {
             if (dialog.open) dialog.close();
         }
         $("context-items").replaceChildren();
-        status("");
-        renderTarget();
-        renderHistory();
-        render();
+        mountChat(newChat(null));
+        renderChats();
         if (!enabled) return;
         try {
-            const stored = await invoke("conversation_history");
+            const next = await invoke("list_chats", {workspaceId});
             if (current !== generation) return;
-            history = stored;
-            renderHistory();
+            scope = next.scope;
+            await applyCatalog(next, current);
         } catch (error) {
             if (current === generation) status(String(error));
         } finally {

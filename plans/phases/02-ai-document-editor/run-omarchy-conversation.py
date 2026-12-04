@@ -407,15 +407,8 @@ def check(binary, scratch, fixture):
         wait_for("stored prompt", lambda: with_text(app, PROMPT), process)
         wait_for("stored cancellation", lambda: with_text(app, "Cancelled"), process)
         assert not with_text(app, DENY_PROMPT)
-        clear = wait_for("clear history", lambda: with_name(app, "Clear history"), process)
-        assert clear.get_action_iface().do_action(0)
-        confirm = wait_for("clear conversation confirmation", lambda: next(
-            (node for node in descendants(app) if node.get_name() == "Clear conversation"
-             and node.get_role_name() == "button"), None), process)
-        assert confirm.get_action_iface().do_action(0)
-        wait_for("cleared conversation", lambda: with_text(app, "Conversation cleared."), process)
-        assert not list((scratch / "data").rglob("chat/*.json"))
-        print("PASS local transcript survives restart and clears on request", flush=True)
+        assert not with_name(app, "Clear history")
+        print("PASS local transcript survives restart", flush=True)
 
 
 def main():

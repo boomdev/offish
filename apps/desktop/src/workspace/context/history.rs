@@ -6,13 +6,16 @@ use crate::workspaces::ActiveWorkspace;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
 const HISTORY_LIMIT: usize = 20;
-const HISTORY_BYTES: u64 = 1024 * 1024;
+const HISTORY_BYTES: u64 = 32 * 1024 * 1024;
+const CHAT_LIMIT: usize = 32;
+const FOLLOWUP_LIMIT: usize = 4;
+const FOLLOWUP_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,14 +43,145 @@ pub struct Message {
     pub prompt: String,
     pub answer: String,
     pub references: usize,
+    #[serde(default)]
+    pub shareable: bool,
     pub outcome: Outcome,
     #[serde(default)]
     pub sources: Vec<crate::workspace::research::SourceRef>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FollowUp {
+    pub prompt: String,
+    pub answer: String,
+}
+
+#[derive(Serialize)]
+pub struct ChatList {
+    pub active: Option<u32>,
+    pub chats: Vec<ChatSummary>,
+}
+
+#[derive(Serialize)]
+pub struct ChatSummary {
+    pub id: u32,
+    pub open: bool,
+    pub title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatAction {
+    New,
+    Open,
+    Close,
+    Delete,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Chat {
+    id: u32,
+    open: bool,
+    #[serde(default)]
+    revision: u64,
+    messages: Vec<Message>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Catalog {
+    version: u8,
+    #[serde(skip)]
+    needs_upgrade: bool,
+    next: u32,
+    active: Option<u32>,
+    chats: Vec<Chat>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Catalog(Catalog),
+    Legacy(Vec<Message>),
+}
+
+impl Catalog {
+    fn first(messages: Vec<Message>) -> Self {
+        Self {
+            version: 1,
+            needs_upgrade: false,
+            next: 2,
+            active: Some(1),
+            chats: vec![Chat {
+                id: 1,
+                open: true,
+                revision: 0,
+                messages,
+            }],
+        }
+    }
+
+    fn view(&self) -> ChatList {
+        ChatList {
+            active: self.active,
+            chats: self
+                .chats
+                .iter()
+                .map(|chat| {
+                    let title = chat
+                        .messages
+                        .first()
+                        .map(|message| {
+                            let line = message
+                                .prompt
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let mut chars = line.chars();
+                            let mut title: String = chars.by_ref().take(32).collect();
+                            if chars.next().is_some() {
+                                title.push('…');
+                            }
+                            title
+                        })
+                        .filter(|title| !title.is_empty())
+                        .unwrap_or_else(|| format!("Chat {}", chat.id));
+                    ChatSummary {
+                        id: chat.id,
+                        open: chat.open,
+                        title,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn chat(&self, id: u32) -> io::Result<&Chat> {
+        self.chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .ok_or_else(missing_chat)
+    }
+
+    fn chat_mut(&mut self, id: u32) -> io::Result<&mut Chat> {
+        self.chats
+            .iter_mut()
+            .find(|chat| chat.id == id)
+            .ok_or_else(missing_chat)
+    }
+
+    fn next_open(&self, index: usize) -> Option<u32> {
+        self.chats[index..]
+            .iter()
+            .chain(self.chats[..index].iter().rev())
+            .find(|chat| chat.open)
+            .map(|chat| chat.id)
+    }
+}
+
 pub struct HistoryStore {
     path: PathBuf,
     workspace_id: u64,
+    chat_id: u32,
 }
 
 impl HistoryStore {
@@ -64,41 +198,132 @@ impl HistoryStore {
         Ok(Self {
             path: location,
             workspace_id: workspace.record.id,
+            chat_id: 1,
+        })
+    }
+
+    pub fn for_chat(mut self, id: u32) -> Self {
+        self.chat_id = id;
+        self
+    }
+
+    pub fn list(&self) -> io::Result<ChatList> {
+        let (directory, target) = self.lock()?;
+        let catalog = Self::read(&target)?;
+        if catalog.needs_upgrade {
+            Self::write(&directory, &target, &catalog)?;
+        }
+        Ok(catalog.view())
+    }
+
+    pub fn change(&self, id: Option<u32>, action: ChatAction) -> io::Result<ChatList> {
+        self.update(|catalog| {
+            match action {
+                ChatAction::New => {
+                    if catalog.chats.len() >= CHAT_LIMIT {
+                        return Err(io::Error::other("This workspace has 32 saved chats. Delete a chat before creating another."));
+                    }
+                    let id = catalog.next;
+                    catalog.next = id.checked_add(1).ok_or_else(storage_error)?;
+                    catalog.chats.push(Chat {id, open: true, revision: 0, messages: Vec::new()});
+                    catalog.active = Some(id);
+                }
+                ChatAction::Open => {
+                    let id = id.ok_or_else(missing_chat)?;
+                    catalog.chat_mut(id)?.open = true;
+                    catalog.active = Some(id);
+                }
+                ChatAction::Close | ChatAction::Delete => {
+                    let id = id.ok_or_else(missing_chat)?;
+                    let index = catalog.chats.iter().position(|chat| chat.id == id).ok_or_else(missing_chat)?;
+                    if matches!(action, ChatAction::Delete) { catalog.chats.remove(index); }
+                    else { catalog.chats[index].open = false; }
+                    if catalog.active == Some(id) {
+                        catalog.active = catalog.next_open(index);
+                    }
+                }
+            }
+            Ok(catalog.view())
         })
     }
 
     pub fn load(&self) -> io::Result<Vec<Message>> {
         let (_directory, target) = self.lock()?;
-        Self::read(&target)
+        let mut catalog = Self::read(&target)?;
+        Ok(std::mem::take(
+            &mut catalog.chat_mut(self.chat_id)?.messages,
+        ))
     }
 
-    pub fn append(&self, message: Message) -> io::Result<()> {
-        self.update(|messages| {
-            messages.push(message);
-            if messages.len() > HISTORY_LIMIT {
-                messages.remove(0);
+    pub fn followup(&self) -> io::Result<(u64, Vec<FollowUp>)> {
+        let (_directory, target) = self.lock()?;
+        let catalog = Self::read(&target)?;
+        let chat = catalog.chat(self.chat_id)?;
+        let mut turns = Vec::new();
+        let mut bytes = 0;
+        for message in chat
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| {
+                message.shareable
+                    && matches!(message.outcome, Outcome::Complete)
+                    && !message.answer.is_empty()
+            })
+            .take(FOLLOWUP_LIMIT)
+        {
+            let turn = FollowUp {
+                prompt: message.prompt.clone(),
+                answer: message.answer.clone(),
+            };
+            bytes += serde_json::to_vec(&turn)?.len() + 1;
+            if bytes > FOLLOWUP_BYTES {
+                break;
             }
+            turns.push(turn);
+        }
+        turns.reverse();
+        Ok((chat.revision, turns))
+    }
+
+    pub fn append(&self, message: Message, revision: Option<u64>) -> io::Result<()> {
+        self.update(|catalog| {
+            let chat = catalog.chat_mut(self.chat_id)?;
+            if revision.is_some_and(|expected| expected != chat.revision) {
+                return Err(io::Error::other(
+                    "This chat’s history changed. Prepare the message again.",
+                ));
+            }
+            chat.messages.push(message);
+            if chat.messages.len() > HISTORY_LIMIT {
+                chat.messages.remove(0);
+            }
+            Ok(())
         })
     }
 
-    pub fn finish(&self, completed: &Message) -> io::Result<()> {
-        self.update(|messages| {
-            if let Some(saved) = messages
+    pub fn finish(&self, completed: &Message) -> io::Result<bool> {
+        self.update(|catalog| {
+            let chat = catalog.chat_mut(self.chat_id)?;
+            if let Some(saved) = chat
+                .messages
                 .iter_mut()
                 .find(|message| message.id == completed.id)
             {
                 saved.clone_from(completed);
+                return Ok(true);
             }
+            Ok(false)
         })
     }
 
     pub fn clear(&self) -> io::Result<()> {
-        let (directory, target) = self.lock()?;
-        match fs::remove_file(target) {
-            Ok(()) => directory.sync_all().map_err(|_| storage_error()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            _ => Err(storage_error()),
-        }
+        self.update(|catalog| {
+            let chat = catalog.chat_mut(self.chat_id)?;
+            chat.revision = chat.revision.checked_add(1).ok_or_else(storage_error)?;
+            chat.messages.clear();
+            Ok(())
+        })
     }
 
     fn lock(&self) -> io::Result<(File, PathBuf)> {
@@ -129,10 +354,12 @@ impl HistoryStore {
         Ok((directory, target))
     }
 
-    fn read(target: &Path) -> io::Result<Vec<Message>> {
+    fn read(target: &Path) -> io::Result<Catalog> {
         let file = match open(target, false) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Catalog::first(Vec::new()));
+            }
             _ => return Err(storage_error()),
         };
         let metadata = file.metadata().map_err(|_| storage_error())?;
@@ -144,29 +371,63 @@ impl HistoryStore {
         {
             return Err(storage_error());
         }
-        let messages: Vec<Message> =
+        let saved: Stored =
             serde_json::from_reader(file.take(HISTORY_BYTES + 1)).map_err(|_| storage_error())?;
-        if messages.len() > HISTORY_LIMIT {
+        let catalog = match saved {
+            Stored::Catalog(catalog) => catalog,
+            Stored::Legacy(mut messages) => {
+                for message in &mut messages {
+                    message.shareable = message.references == 0;
+                }
+                let mut catalog = Catalog::first(messages);
+                catalog.needs_upgrade = true;
+                catalog
+            }
+        };
+        let mut ids = std::collections::HashSet::new();
+        if catalog.version != 1
+            || catalog.chats.len() > CHAT_LIMIT
+            || catalog.next < 2
+            || catalog.chats.iter().any(|chat| {
+                chat.id == 0
+                    || chat.id >= catalog.next
+                    || !ids.insert(chat.id)
+                    || chat.messages.len() > HISTORY_LIMIT
+            })
+            || catalog
+                .active
+                .is_some_and(|id| !catalog.chats.iter().any(|chat| chat.id == id && chat.open))
+        {
             return Err(storage_error());
         }
-        Ok(messages)
+        Ok(catalog)
     }
 
-    fn update(&self, update: impl FnOnce(&mut Vec<Message>)) -> io::Result<()> {
+    fn update<T>(&self, update: impl FnOnce(&mut Catalog) -> io::Result<T>) -> io::Result<T> {
         let (directory, target) = self.lock()?;
-        let mut messages = Self::read(&target)?;
-        update(&mut messages);
-        if messages.is_empty() {
-            return Ok(());
+        let mut catalog = Self::read(&target)?;
+        let result = update(&mut catalog)?;
+        Self::write(&directory, &target, &catalog)?;
+        Ok(result)
+    }
+
+    fn write(directory: &File, target: &Path, catalog: &Catalog) -> io::Result<()> {
+        let bytes = serde_json::to_vec(catalog).map_err(|_| storage_error())?;
+        if bytes.len() as u64 > HISTORY_BYTES {
+            return Err(storage_error());
         }
-        let (file, stage) = stage_file(&directory).map_err(|_| storage_error())?;
-        serde_json::to_writer(&file, &messages).map_err(|_| storage_error())?;
+        let (mut file, stage) = stage_file(directory).map_err(|_| storage_error())?;
+        file.write_all(&bytes).map_err(|_| storage_error())?;
         file.sync_all().map_err(|_| storage_error())?;
-        stage.replace(&target).map_err(|_| storage_error())?;
+        stage.replace(target).map_err(|_| storage_error())?;
         directory.sync_all().map_err(|_| storage_error())
     }
 }
 
 fn storage_error() -> io::Error {
     io::Error::other("Private conversation history is unavailable.")
+}
+
+fn missing_chat() -> io::Error {
+    io::Error::other("This chat is no longer available.")
 }
