@@ -57,3 +57,7 @@ behavior ships. Keep [ADR-0005](ADR-0005-mediated-agent-integration.md),
 single-file review baseline. Multi-file Edit requires the existing CHG-02
 recovery gate. Revisit the grant and budgets if new file types, persistent
 tool access or multi-file writes are introduced.
+
+[ADR-0022](ADR-0022-native-provider-sessions.md) approves prototyping
+session and workspace read grants alongside turn grants. The implemented
+grant remains turn-scoped until that policy qualifies for rollout.

@@ -1,0 +1,358 @@
+# Persistent AI provider sessions
+
+Architecture approved for prototyping · Rollout pending  
+Requirements · AI-01, AI-02, WS-03, CHG-01, NFR-04, NFR-05, NFR-06  
+[Phase 3](PLAN.md) · [Chat follow-up](CHAT_FOLLOW_UP.md) · [Current chat retention decision](../../decisions/ADR-0021-private-chat-tabs-and-follow-up.md)
+
+## Current behavior and provider capabilities
+
+P3-16 persists Offish chat IDs, tabs and visible transcripts locally. The Codex
+adapter starts a fresh contained, ephemeral App Server thread for every
+approved turn. Offish sends up to four eligible completed exchanges, within
+8 KiB, as approved follow-up text. Saving an Offish chat therefore preserves
+its transcript across restarts, while its usable conversation history can
+drop earlier facts, user decisions and rationale. Review and workspace
+authority already live in Offish. Closing a tab preserves its chat. Deletion
+removes the Offish transcript and does not undo applied document changes.
+[ADR-0021](../../decisions/ADR-0021-private-chat-tabs-and-follow-up.md)
+
+Offish currently pins Codex 0.172.0. The official latest release resolved to
+0.174.0 on the review date. Both binaries advertise persistent
+`thread/start`, `thread/resume`, `thread/read`, `thread/turns/list`,
+`thread/delete`, `thread/compact/start` and `thread/tokenUsage/updated`
+in their generated App Server schemas. Persistent threads have a
+provider-managed local rollout. A fresh process can resume the same ID with
+its state available. Resume can omit turns from its RPC response, which
+keeps thread loading separate from history display. Compaction is
+asynchronous. Observe its completion through turn and item notifications.
+Usage notifications expose last and total input, cached input, output and
+reasoning token counts with a thread and turn ID. Persisted dynamic tools
+can be restored on resume. Offish must enforce its own tool authority on
+every invocation. Archive and local deletion have different meanings.
+App Server deletion does not establish upstream data erasure.
+[Official release](https://github.com/openai/codex/releases/tag/rust-v0.174.0) ·
+[App Server lifecycle, compaction and events](https://learn.chatgpt.com/docs/app-server)
+
+## Benchmark evidence
+
+Run [the offline comparison](benchmark-codex-sessions.py) from a checkout
+with the existing Linux fixture prerequisites. Pass `--binary` to test a
+different real Codex binary. Each arm ran 14 turns with the same model
+configuration, scripted responses and one request per turn. Both arms
+restarted App Server between every turn. The baseline reproduces Offish's
+bounded replay with a synthetic turn envelope. The native arm adds a
+disposable per-chat Codex state directory to the contained fixture. The
+benchmark uses the production launcher with a local Responses fixture.
+No user data or account access is involved.
+
+| Codex | Arm | Early fact and rejection in turn 14 input | Old and current document revision in turn 14 input | Median request body | Median first delta | Median end-to-end |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| 0.172.0 | Bounded replay | Neither | Current only | 31,896 bytes | 20.0 ms | 82.6 ms |
+| 0.172.0 | Native resume | Both | Both | 34,144 bytes | 26.0 ms | 80.3 ms |
+| 0.174.0 | Bounded replay | Neither | Current only | 30,929 bytes | 15.9 ms | 74.4 ms |
+| 0.174.0 | Native resume | Both | Both | 33,177 bytes | 21.2 ms | 69.6 ms |
+
+First delta is measured from `turn/start` to the first non-empty answer
+delta. End-to-end includes per-turn process start, thread setup and turn
+completion. The table shows one localhost run per binary. The fixture
+checks which facts reached the model-facing request.
+It cannot measure whether a live model will honor a rejection, prefer the
+current revision or retain information after compaction. In this fixture,
+native resumption included more request bytes. A persistent App Server
+thread does not imply server-side prompt retention or cache savings.
+
+Native resumption worked after process restart on both versions.
+An independent chat received none of the first chat's markers, and each
+state directory refused the other's thread ID. Local
+`thread/delete` succeeded and subsequent resume failed. The fixture
+emitted 400 input, 120 cached input and 50 output tokens per response.
+All 14 turns in each arm surfaced usage notifications. Those counts
+validate telemetry plumbing and are synthetic. Live token consumption,
+answer quality, time to first token and total provider latency remain
+unmeasured. Three pinned transport tests and the existing chat replay
+isolation and workspace sandbox tests also passed. Those regressions
+cover the current runtime. The production persistent path still needs
+its own permission and recovery verification.
+
+## Approved direction and planned design
+
+### One active native session per Offish chat
+
+Each chat has at most one active provider session bound to its workspace,
+chat ID, provider, account and generation. Offish stores opaque handles and
+uses a single writer per native session. Closing and reopening a tab
+preserves the binding. Generation checks discard late events after reset,
+switch or deletion.
+
+The provider manages conversational context for inference, including
+earlier exchanges, explanations, task discussion and native compaction.
+Offish remains the source of truth for the visible transcript, working
+state, permissions and document integrity. Start with a provider-neutral
+contract for start, resume, turn streaming and cancellation. Add
+reconciliation, cleanup, compaction and usage capability distinctions as
+the Codex adapter or fallback needs them. Keep App Server thread IDs, rollout
+paths and RPC details inside the adapter. Reuse approval-aware Offish
+reconstruction for unsupported providers, provider switches and unavailable
+sessions. Indicate when a chat resumes with limited context. Use the existing
+bounded replay after eligibility checks. Defer custom conversation
+summarization, semantic retrieval, vector storage and general-purpose memory.
+
+### Resource authorization and change approval
+
+A read grant defines which named resources and read operations Offish may
+expose, for how long and to which provider account. Select the least broad
+scope that matches the user's intent.
+
+| Scope | Lifetime and boundary | Default or deliberate choice |
+| --- | --- | --- |
+| Turn | Ends when the current request completes, is cancelled or is interrupted. | Default for first-time references, selected text, unsaved captures and broad research. Opening, selecting or focusing a file confers no grant. |
+| Session | Bound to this Offish chat session and provider account. Survives tab closure, application restart and recovery of the same session until revoked. A deliberate reset ends it. | Offer for documents or named folders the user expects to revisit in this chat. Require an explicit selection of this scope. |
+| Workspace | Persists across chats and restarts in this workspace for explicitly named files or folders and the authorized provider account. | Explicit choice only. An entire workspace root requires the user to select it deliberately. |
+
+Use the existing attachment, research and approval surfaces to show and
+choose scope. Display the effective scope, resource and audience where the
+user is about to send, with an accessible way to inspect, narrow, expand or
+revoke grants through chat or workspace settings. Reuse valid grants
+without asking for the same access again. The existing interaction can
+still review a new disclosure or approve a proposed change. Use inline
+controls and keyboard access. Scope changes should not require a separate
+modal.
+
+Bind durable grants to the workspace and canonical resource or folder
+scope, permitted read operation, provider/account, and chat session for
+session grants. Recheck path containment, exclusions and resource identity
+at read time, including alias and symlink handling. Deny a resource explicitly
+excluded by the user even if a broader grant otherwise covers it. Fail
+closed on a changed workspace root or ambiguous identity. A provider or
+account switch does not inherit authority for the previous audience.
+Intersect valid grants with the current turn's task and resource scope.
+Granting a folder does not automatically attach its contents to every prompt.
+Separate read operations from edit targeting and proposal authorization.
+A read grant never lets the provider write or accept a change. Offish
+continues to own the diff, explicit acceptance and commit-time validation.
+
+Revocation takes effect for future reads and disclosures immediately.
+Invalidate queued outbound data relying on the grant and cancel an active
+operation when it can no longer run within the remaining scope. Clearly
+distinguish data already sent from future access. Revocation does not erase
+past disclosures. Offer **Reset provider context** when the user wants a
+fresh session. If retention authorization is withdrawn, retire the affected
+binding before dispatching another turn that could reuse the data. A reset
+cannot recall information already received upstream.
+
+### Authoritative working state and event delivery
+
+Maintain a lightweight structured view of the current application state
+using Offish's existing sources of truth and minimal durable metadata.
+Record active document references and their current saved revisions,
+proposal IDs and states (pending, accepted, rejected, superseded) with an
+explicit applied outcome, current user decisions and constraints with
+supersession links, and effective read, disclosure and retention policies.
+Historical model replies never set any of those fields.
+
+Derive a deterministic, bounded projection on every relevant turn. Use
+the selected or referenced documents, active proposal IDs, and explicit
+chat-level and document-level decisions in scope. Include the latest
+effective decisions, unresolved review state, and revision invalidation
+markers for historical snapshots. Filter paths, metadata and content
+through current disclosure and retention policy. Send only provider-safe
+facts. If necessary facts cannot fit or cannot be disclosed, narrow the
+operation or request the missing authorization. An unrelated turn should
+carry no unrelated working-state metadata. Resolve documents and decisions
+by their application identifiers, without semantic search.
+
+Deliver pending changes as ordered, idempotent application events alongside
+that projection. Separate both from user prose and historical documents.
+Include event and proposal IDs, real applied outcome, and permitted prior
+and current revisions. Advance the per-binding event watermark only after
+reconciling delivery. The projection independently restates relevant current
+facts after restart, recovery or compaction even if the corresponding events
+were acknowledged earlier. Current Offish state takes precedence over
+historical context. Superseded decisions never become active again.
+A rejected proposal cannot be applied, and an old snapshot is historical.
+If current text is needed, read it under a valid grant or show the inline
+authorization action.
+
+Validate proposal scope and revision before review and again before write.
+Recheck bindings and any changed policy before dispatching or disclosing
+data, and validate pending proposal and revision state at acceptance. A
+recovered, duplicate or late result cannot apply a change on the user's behalf.
+
+### Containment, retention and provenance
+
+For Codex, give each binding its own Offish-owned private provider state
+directory. Mount only that directory as provider state, with no Offish chat
+store, workspace, user Codex home or other session's state exposed. Keep
+credentials and egress in the host. A persisted dynamic tool definition
+conveys no authority. Validate account, workspace, binding generation, turn,
+operation and path against Offish policy for each invocation. Maintain
+existing sandbox rules, restricted endpoints and cancellation behavior.
+Verify permissions, cleanup, and behavior on shared or unsupported storage
+before enabling real workspaces. Use only synthetic documents in controlled
+workspaces with the prototype switch until security and retention qualify.
+
+Track read permission independently of permission for approved material
+to persist in provider session history. Default document-derived material
+to turn-only disclosure unless the user explicitly permits persistent
+context for that material. Collect that choice inline at attachment or
+grant time, separately from grant lifetime. Reuse a still-valid retention
+choice within its resource and audience boundaries. Disclose that local
+Offish history, native provider session state and upstream provider data
+have different retention and deletion guarantees. When the user needs
+turn-only handling, continue under contained ephemeral execution if the
+provider cannot exclude the material from native state. Turn-only handling
+limits Offish's session reuse and does not change upstream retention.
+Resume the native session on a later eligible turn. Explain this mode in
+the chat. An
+ephemeral result cannot automatically flow back into a native turn.
+
+Store lightweight provenance and eligibility metadata beside artifacts
+Offish already stores. Track source capture or resource/revision IDs,
+derived artifact IDs where known, provider audience, session generation,
+and explicit retention eligibility. A conservative dependency set per
+turn is sufficient initially. Inherit restrictions from inputs, authorized
+source reads and any retained native context that could influence the turn.
+If the origin of a reply, user quotation, generated proposal, summary or
+application event cannot be bounded more precisely, inherit the broader set or
+mark the artifact unknown. Treat legacy items without adequate provenance
+as unknown. Do not rely on quote detection, redaction heuristics or model
+self-report to establish eligibility. Apply the same rules to event
+payloads, working-state text and material prepared for reconstruction.
+
+Filter automatic reconstruction against source restrictions, current
+retention policy, provider audience and the session reset boundary.
+Exclude restricted and unknown artifacts by default. Where policy permits,
+let the user review and explicitly authorize the exact excluded item for
+inclusion through the existing context preview. A restored reference or
+retained transcript entry is insufficient authorization by itself. A
+forgetting reset adds a durable context boundary and never seeds the new
+session with pre-reset material automatically, including derivative
+artifacts and free-text constraints. Keep visible history local where
+permitted. Reissue only currently applicable, eligible working state,
+such as a proposal's status without its sensitive body. The user can
+explicitly reattach allowed material as new context. Compaction is a
+provider context operation and offers no selective erasure guarantee.
+[Current research grants](../../decisions/ADR-0019-workspace-agent-research.md)
+
+### Host transport and execution budgets
+
+Use a host-selected policy per provider capability and authorized operation
+type. Resolve request count, per-request and aggregate bytes, execution
+duration and permitted endpoints before starting. Include operation kinds
+for ordinary turns, authorized research, maintenance such as compaction,
+and explicitly authorized agentic workflows as actual requirements arise.
+Treat tool-response and disk-read bounds as separate policies. An agent's
+request for more work never enlarges either budget. Enforce the applicable
+limits in the host and existing transport layers, with a monotonic deadline,
+cancellation and actionable budget exhaustion. Keep limits separate from
+the provider-neutral session contract.
+
+Start with the existing ordinary and research limits of one and six
+requests respectively, 1 MiB per request, 3 MiB aggregate and the shared
+turn deadline. The offline restart probe demonstrated native continuation
+within the ordinary one-request fixture. It did not qualify compaction.
+Measure approved automatic and explicit compaction with the pinned
+runtime, recording endpoint, request count, body size, duration and
+cancellation. Give a maintenance exchange a separate bounded policy only
+if the operation is authorized and measured evidence requires it. Count
+automatic compaction exchanges against the active authorization and the
+applicable budgets. A separate profile cannot become ambient egress or an
+escape from the turn deadline. Keep the existing fixed endpoint and
+transport controls until a validated decision approves a narrower
+operation-specific change. If a necessary operation exceeds policy,
+stop with a clear recovery option. Document every changed value and
+failure behavior before rollout.
+[Current relay decision](../../decisions/ADR-0020-bounded-codex-research-relay.md)
+
+### Migration, resumption and cleanup
+
+Version the local catalog additively. Keep existing chat IDs, tab order and
+visible transcripts. Acquire a binding on the next authorized send after
+migration. Apply the provenance rules above to any one-time seed. Historical
+turn grants do not become durable grants. Do not seed old tool results or
+captured text. A switch of provider or account retires the old binding and
+starts a new one with separately authorized context for the new audience.
+Missing or expired sessions use eligible reconstruction and show the
+continuity change. Restart of an unchanged chat session preserves valid
+session grants.
+
+Persist an intent before dispatch with local turn ID, binding generation
+and context version. Persist the provider turn ID when known. After a
+restart, reconcile the original result at most once against the local
+turn and authoritative working state. If correlation is ambiguous, mark
+the operation interrupted and offer an explicit retry. Cancel and retire
+the old generation when appropriate. A reset starts a new binding when
+needed and applies the context boundary above.
+
+Deletion writes a local tombstone before cancelling and draining the active
+turn and removing the transcript, its session grants and provider-owned
+local state. Retry failed cleanup after restart and keep the affected chat
+unavailable. Qualify upstream deletion only where a provider documents and
+demonstrates its scope. Applied edits and checkpoints remain in the
+workspace. Keep rollback available through the feature switch and verify
+catalog downgrade and fallback behavior before default rollout.
+
+## Delivery sequence and acceptance
+
+| Slice | Work | Acceptance |
+| --- | --- | --- |
+| 1 · Minimal native session prototype | Define the small provider-neutral contract. Implement Codex start, resume, streaming and cancellation under a feature switch. Set up dedicated provider state and preserve the existing sandbox, turn grants, review and retention boundaries. Use controlled synthetic workspaces and explicitly authorize the synthetic material that can persist. | A real Offish chat continues across a full application restart. The worker cannot see another chat's state or the workspace directly. Existing grant, cancellation and write containment checks pass. The switch leaves the existing route available. The prototype cannot enable native persistence for real workspaces. |
+| 2 · Validate the editing experience | Run short ordinary and realistic long editing conversations. Exercise restart, accepted and rejected edits, revision changes, and working-state projection before and after automatic and explicit compaction. Prototype all three grant scopes and in-place controls in the controlled workspaces. Measure authorization friction, actual latency, tokens and caching using the paired benchmark below. | The functional benchmark and user workflow checks pass. Record any compaction or transport changes with evidence, provenance gaps and measured trade-offs before expanding scope. |
+| 3 · Production hardening | Complete lifecycle capabilities and catalog migration. Harden cancellation, deletion, reset, interrupted-turn recovery, account/provider switching, retention controls, and fallback eligibility. Fault-inject sends and cleanup, exercise security boundaries and verify rollback. | Legacy chats remain visible, writes and recovery are idempotent, grants and retention policies are enforced on every path, and production isolation, revocation, reconstruction and restart gates pass. Real workspaces stay off the prototype route until qualified. |
+| 4 · Default rollout | Enable native persistence by default only for qualified providers, retaining eligible reconstruction as fallback. Publish the evidence, user-facing retention guarantees and approved policy changes. | All release gates pass. The maintainer verifies reopening, migration, switching, offline recovery, deletion and fallback on Omarchy. Rollback preserves local chats and documents and cannot resume retired bindings. |
+
+This work follows P3-16 and can proceed independently of import/export.
+Use the session contract as a prerequisite for future reuse of AI Chat
+across document types. Multi-file proposal delivery remains in Phase 6.
+[ADR-0022](../../decisions/ADR-0022-native-provider-sessions.md) records
+the approved direction. The current research, relay and ephemeral
+retention ADRs remain authoritative for shipped behavior pending qualified
+rollout and explicit updates to their affected decisions.
+
+## Live comparison and release gates
+
+Run at least ten paired scenarios for initial functional qualification,
+with the same synthetic workspaces, model, effort, version, user inputs
+and scoring rubric. Cover short ordinary edits with no useful history and
+long edits with useful early context. Alternate arm order and separate
+cold launch, warm follow-up and full application restart. Score continuity
+before and after automatic and explicit compaction, including restart
+after compaction. Compare authorization flows separately with equivalent
+resource exposure when a scoped-grant flow does not have a baseline
+equivalent.
+
+Record per-turn outcomes, total response time and time from send or final
+approval to first visible answer delta. Measure process startup and provider
+latency separately where available. Record actual input, cached input,
+output and reasoning tokens and request count. Report failure usage and
+compaction and maintenance latency and costs separately from the interactive
+turn, then include them in a whole-session total. Validate the semantics of
+`last` and cumulative `total` across resume and multi-request operations
+before deduplicating by binding, turn and request. Use null for missing
+telemetry. Keep raw source text, request bodies, credentials and rollout
+data out of published measurements.
+
+Report independent scenario and paired observation counts by workload and
+cold/warm/restart stratum. With ten pairs, report observed values, medians
+and variability as preliminary. Treat repeated turns from one chat as
+clustered observations. Collect a larger independent sample for any p95
+used in a rollout decision, with an uncertainty interval and a prespecified
+precision target for the paired comparison. If the evidence is too sparse
+or unstable to resolve the proposed threshold, report the result as
+inconclusive. Prioritize answer quality, user experience, correctness and
+security when interpreting any cost difference.
+
+| Dimension | Probe and gate |
+| --- | --- |
+| Long conversation | Score early facts and instructions beyond the replay window, before and after automatic and explicit compaction, and after restart. Target at least 90% correct on scored native continuity probes and improvement over replay on late probes. |
+| User decisions and document staleness | Accept, reject and supersede proposals and decisions. Change a file outside Offish and restore a revision. Ask with and without authorized current text. Target at least 90% correct on decision probes. Require current revision or a request for fresh access in all scripted stale-source cases, with zero stale writes, duplicate applications or use of expired approvals. |
+| Short edits and efficiency | Compare answer quality, time to first delta, completion latency, request count and tokens on ordinary edits where older context adds no value. Report latency, tokens and cache coverage for both workloads and separate cold, warm and restart results. Investigate a warm p95 first-delta or completion regression over 20% before default rollout once the estimate is sufficiently supported. Explain any added cost in ordinary workflows. |
+| Authorization and usability | Count all prompts and unnecessary repeats per scenario. An unnecessary prompt repeats an already-valid resource and audience authorization without a scope change. Require zero repeats on scripted eligible turns and zero silent expansions. Verify in-place, keyboard-accessible inspection, modification and revocation. Exercise session grants across restart, workspace grants across chats, narrower exclusions under broader grants, and revocation while requests are queued or streaming. |
+| Retention and reconstruction | Seed distinctive source text into replies, user quotations, proposals, summaries and structured events. Test normal fallback, provider/account switch, forgetting reset, missing provenance and app restart. Require zero automatic reuse of excluded raw or derived data. Verify the inline exact-content approval route for otherwise eligible items of unknown origin and require that cancelled or denied inclusion sends nothing. |
+| Isolation and recovery | Interleave chats, change account and workspace, interrupt at persistence boundaries, and try deleted and foreign bindings. Use sentinel checks and assert requests, reads and writes directly. Require zero unauthorized disclosures or writes and deterministic reconciliation or explicit fallback in every restart case. |
+
+The offline benchmark satisfies only its matching transport assertions.
+Default rollout requires the live and native-desktop gates. Open questions
+for the prototype include actual compaction transport and retained context,
+how often mixed-retention turns need ephemeral execution, and the cost of
+resumption on short editing tasks.

@@ -38,3 +38,7 @@ outstanding approval made against its old history.
 The existing sandbox and relay isolation continue to apply. Follow-up
 continuity is independent of provider cache reuse. The desktop does not
 claim persistent provider threads, cache hits or provider-side deletion.
+
+[ADR-0022](ADR-0022-native-provider-sessions.md) approves prototyping
+native sessions with provenance-aware fallback. This ADR describes shipped
+chat behavior pending qualified rollout.

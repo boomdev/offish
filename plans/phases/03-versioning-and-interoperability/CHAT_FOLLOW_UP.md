@@ -11,6 +11,9 @@ this as Phase 3 work on Omarchy. Start with P3-12, then prioritize
 P3-13–P3-15 before P3-07 introduces another AI review surface. P3-04–P3-06
 converter and extraction work can proceed independently. Schedule chat tabs
 after the context and composer contracts settle.
+The [native provider sessions plan](AI_PROVIDER_SESSIONS.md) builds
+on the local chat catalog delivered by P3-16. Its prototype and rollout
+gates are separate from the completed P3-T14 checks.
 
 | Work package | Timing | Acceptance |
 | --- | --- | --- |

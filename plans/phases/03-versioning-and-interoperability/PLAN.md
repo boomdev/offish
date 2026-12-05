@@ -20,6 +20,10 @@ Schedule the [AI Chat follow-up](CHAT_FOLLOW_UP.md)
 after the accepted P3-02 commit work. Prioritize workspace Ask, explicit
 attachments and streaming before the optional AI correction in P3-07.
 The DOCX converter and offline PDF extraction have independent gates.
+The [native provider sessions plan](AI_PROVIDER_SESSIONS.md) follows
+P3-16. The architecture is approved for prototyping under
+[ADR-0022](../../decisions/ADR-0022-native-provider-sessions.md) and has
+separate implementation and rollout gates.
 
 ## 2. Scope
 

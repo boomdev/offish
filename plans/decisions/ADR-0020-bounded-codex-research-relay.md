@@ -50,3 +50,7 @@ This supersedes only the one-connection constraint of
 disclosure. Verify the production path with the pinned runtime and
 synthetic data before enabling research. Revisit the limits with measured
 multi-source tasks or if the provider transport changes.
+
+[ADR-0022](ADR-0022-native-provider-sessions.md) calls for host-selected
+budgets by operation type. The current caps remain in force until a
+measured and approved change qualifies.
