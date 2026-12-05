@@ -410,7 +410,18 @@ print(json.dumps([reply.decode() for reply in responses]))
     )
     .unwrap();
     server.research = Some(grant.clone());
-    let start = open_thread(&mut server, MODEL, Mode::Ask, true, false, false, false).unwrap();
+    let start = open_thread(
+        &mut server,
+        MODEL,
+        Mode::Ask,
+        true,
+        false,
+        false,
+        false,
+        None,
+        true,
+    )
+    .unwrap();
     let thread = start["thread"]["id"].as_str().unwrap();
     server.send(json!({"id":3,"method":"turn/start","params":{
         "threadId":thread,
@@ -532,7 +543,18 @@ fn pinned_answer_streams_before_the_final_completion() {
         deadline,
     )
     .unwrap();
-    let start = open_thread(&mut server, MODEL, Mode::Ask, false, false, false, false).unwrap();
+    let start = open_thread(
+        &mut server,
+        MODEL,
+        Mode::Ask,
+        false,
+        false,
+        false,
+        false,
+        None,
+        true,
+    )
+    .unwrap();
     let thread = start["thread"]["id"].as_str().unwrap();
     server
         .send(json!({"id":3,"method":"turn/start","params":{
@@ -574,7 +596,18 @@ fn pinned_binary_initializes_and_starts_an_ephemeral_thread_offline() {
         Instant::now() + Duration::from_secs(15),
     )
     .unwrap();
-    let result = open_thread(&mut server, MODEL, Mode::Edit, false, false, false, false).unwrap();
+    let result = open_thread(
+        &mut server,
+        MODEL,
+        Mode::Edit,
+        false,
+        false,
+        false,
+        false,
+        None,
+        true,
+    )
+    .unwrap();
     assert!(
         result
             .pointer("/thread/id")
@@ -762,4 +795,168 @@ fn codex_ask_redirects_change_requests_and_preserves_ordinary_answers() {
             .get("requires_edit")
             .is_none()
     );
+}
+
+#[test]
+fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
+    let followup = vec![crate::workspace::context::history::FollowUp {
+        prompt: "Remember REPLAY-WINDOW-MARKER.".into(),
+        answer: "Stored.".into(),
+    }];
+    let settings = Settings::default();
+    let files = Vec::new();
+    let ephemeral = ProviderContext {
+        prompt: "Recall the approved term.",
+        followup: &followup,
+        selection: None,
+        creation_folder: None,
+        mode: Mode::Ask,
+        settings: &settings,
+        files: &files,
+        research: None,
+        native: None,
+    };
+    let replay = provider_input(&ephemeral);
+    assert!(
+        replay["conversation_history"]
+            .to_string()
+            .contains("REPLAY-WINDOW-MARKER")
+    );
+    let native = super::super::native::Turn {
+        root: PathBuf::from("/tmp/offish-native-root"),
+        workspace_root: PathBuf::from("/tmp/offish-native-workspace"),
+        workspace_id: 1,
+        chat_id: 1,
+        generation: 1,
+        handle: Some("thread-one".into()),
+        state_dir: PathBuf::from("/tmp/offish-native-root/state/chat"),
+        profile: PathBuf::from("/tmp/offish-native-profile"),
+        owner: "turn".into(),
+        canary: "CANARY-SESSION-0000000000000001".into(),
+        replay_marker: "REPLAY-WINDOW-0000000000000001".into(),
+        recall_prompt: "Recall the approved term.".into(),
+        evidence: PathBuf::from("/tmp/offish-native-root/evidence.json"),
+    };
+    let mut resumed = ephemeral;
+    resumed.native = Some(native);
+    let fresh = provider_input(&resumed);
+    assert!(fresh.get("conversation_history").is_none());
+    assert_eq!(fresh["request"], "Recall the approved term.");
+
+    let matched = json!({"thread":{"id":"thread-one"}});
+    assert_eq!(
+        accepted_thread(&matched, Some("thread-one")).unwrap(),
+        "thread-one"
+    );
+    let foreign = accepted_thread(&json!({"thread":{"id":"thread-two"}}), Some("thread-one"))
+        .unwrap_err()
+        .to_string();
+    assert!(foreign.contains("did not match"), "{foreign}");
+
+    let frames = [
+        json!({"id":1,"result":{}}),
+        json!({"id":2,"result":{"thread":{"id":"thread-two"}}}),
+    ];
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("printf '%s\\n' \"$1\" \"$2\"; cat >/dev/null")
+        .arg("codex-fixture")
+        .arg(frames[0].to_string())
+        .arg(frames[1].to_string());
+    let stop = AtomicBool::new(false);
+    let mut server =
+        Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(2)).unwrap();
+    let resumed = open_thread(
+        &mut server,
+        MODEL,
+        Mode::Ask,
+        false,
+        false,
+        false,
+        false,
+        Some("thread-one"),
+        false,
+    )
+    .unwrap();
+    assert!(accepted_thread(&resumed, Some("thread-one")).is_err());
+}
+
+#[test]
+fn native_sandbox_mounts_only_the_chat_provider_state() {
+    let scratch = env::temp_dir().join(format!("offish-native-mount-{}", std::process::id()));
+    fs::create_dir(&scratch).unwrap();
+    let _cleanup = Cleanup(scratch.clone());
+    let state = scratch.join("state-one");
+    let other = scratch.join("state-two");
+    let workspace = scratch.join("ordinary-workspace");
+    let catalog = scratch.join("chat-catalog");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&catalog).unwrap();
+    let canary = workspace.join("sentinel.txt");
+    fs::write(&canary, "workspace-only-sentinel").unwrap();
+    fs::write(other.join("secret.txt"), "other-chat-state").unwrap();
+    let command = sandbox_in(Path::new("/usr/bin/bwrap"), None, Some(&state)).unwrap();
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert!(args.windows(3).any(|item| {
+        item[0] == "--bind" && item[1] == state.to_string_lossy() && item[2] == "/tmp/codex"
+    }));
+    assert!(args.iter().any(|arg| arg == "--unshare-all"));
+    for hidden in [&workspace, &catalog, &other] {
+        assert!(
+            args.iter()
+                .all(|arg| !arg.contains(&hidden.to_string_lossy().as_ref())),
+            "{hidden:?} leaked into {args:?}"
+        );
+    }
+
+    let source = scratch.join("probe.c");
+    let executable = scratch.join("probe");
+    fs::write(
+        &source,
+        r#"
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc != 3) return 1;
+    if (open(argv[1], O_RDONLY) != -1) return 2;
+    if (open(argv[2], O_RDONLY) != -1) return 3;
+    int scratch = open("/tmp/codex/probe-ok", O_WRONLY | O_CREAT, 0600);
+    if (scratch == -1) return 4;
+    close(scratch);
+    puts("isolated");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let compiled = Command::new("cc")
+        .arg("-static")
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .status()
+        .unwrap();
+    assert!(compiled.success());
+    let mut command = sandbox_in(&executable, None, Some(&state)).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut server = Transport::spawn(
+        command.arg(&canary).arg(other.join("secret.txt")),
+        &stop,
+        Instant::now() + Duration::from_secs(3),
+    )
+    .unwrap();
+    assert_eq!(server.line().unwrap(), b"isolated\n");
+    assert_eq!(
+        fs::read_to_string(&canary).unwrap(),
+        "workspace-only-sentinel"
+    );
+    assert!(state.join("probe-ok").is_file());
+    assert!(!other.join("probe-ok").exists());
 }

@@ -224,6 +224,11 @@ mod linux {
         state: State<'_, Current>,
         run: impl FnOnce(&AccountStore) -> io::Result<T> + Send + 'static,
     ) -> Response<T> {
+        if offish::agent::native_fixture_enabled() {
+            return Err(
+                "ChatGPT account operations are unavailable in native session fixture mode.".into(),
+            );
+        }
         let accounts = state
             .lock()
             .map_err(|_| "ChatGPT account state is unavailable.")?
@@ -234,6 +239,24 @@ mod linux {
         })
         .await
         .map_err(|_| "The ChatGPT account operation failed.")?
+    }
+
+    #[tauri::command]
+    fn native_fixture_status(state: State<'_, Current>) -> Option<bool> {
+        if !offish::agent::native_fixture_enabled() {
+            return None;
+        }
+        let Ok(current) = state.lock() else {
+            return Some(false);
+        };
+        let Some(workspace) = current.active.as_ref() else {
+            return Some(false);
+        };
+        Some(
+            HistoryStore::new(&current.chat, workspace)
+                .map(|history| offish::agent::native_fixture_ready(workspace, &history))
+                .unwrap_or(false),
+        )
     }
 
     #[tauri::command]
@@ -1096,6 +1119,7 @@ mod linux {
                 cancel_agent_turn,
                 resolve_agent_creation,
                 undo_agent_creation,
+                native_fixture_status,
                 chatgpt_connected,
                 codex_models,
                 connect_chatgpt,
@@ -1180,6 +1204,10 @@ mod linux {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = offish::agent::startup_driver() {
+        std::process::exit(code);
+    }
     #[cfg(target_os = "linux")]
     linux::run();
     #[cfg(not(target_os = "linux"))]

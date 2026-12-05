@@ -41,6 +41,7 @@ impl Policy {
 
 enum Upstream {
     Live,
+    Fixture(Arc<dyn Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync>),
     #[cfg(test)]
     Synthetic(Arc<dyn Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync>),
     #[cfg(test)]
@@ -89,6 +90,21 @@ impl Relay {
         policy: Policy,
     ) -> io::Result<Self> {
         Self::build(token, policy, deadline, Upstream::Live, stop)
+    }
+
+    pub(super) fn start_fixture(
+        policy: Policy,
+        deadline: Instant,
+        stop: Arc<AtomicBool>,
+        upstream: Arc<dyn Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync>,
+    ) -> io::Result<Self> {
+        Self::build(
+            "synthetic",
+            policy,
+            deadline,
+            Upstream::Fixture(upstream),
+            stop,
+        )
     }
 
     #[cfg(test)]
@@ -347,7 +363,6 @@ fn waited(error: &io::Error) -> bool {
     )
 }
 
-#[cfg(test)]
 fn http_failed(response: &[u8]) -> bool {
     let mut lines = response.split(|&byte| byte == b'\n');
     let status = lines.next().unwrap_or_default();
@@ -378,6 +393,15 @@ fn forward(
     ready(deadline, stop, shutdown)?;
     match upstream {
         Upstream::Live => upload_live(stream, token, &body, stop, shutdown, deadline)?,
+        Upstream::Fixture(handler) => {
+            let response = handler(&body)?;
+            ready(deadline, stop, shutdown)?;
+            let mut stream = stream;
+            stream.write_all(&response)?;
+            if http_failed(&response) {
+                return Err(protocol_error());
+            }
+        }
         #[cfg(test)]
         Upstream::Synthetic(handler) => {
             let response = handler(&body)?;
@@ -1045,6 +1069,9 @@ int main(int argc, char **argv) {
             &stop,
             None,
             |_| {},
+            None,
+            &mut super::NativeProgress::NotStarted,
+            &mut |_| {},
         )
         .unwrap();
         assert!(reply.summary.contains('4') && reply.requires_edit == Some(false));

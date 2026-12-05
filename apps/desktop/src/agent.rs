@@ -21,6 +21,22 @@ use std::{
 
 pub mod codex;
 mod creation;
+mod native;
+
+pub fn startup_driver() -> Option<i32> {
+    native::startup_driver()
+}
+
+pub fn native_fixture_ready(
+    workspace: &crate::workspaces::ActiveWorkspace,
+    history: &crate::workspace::context::history::HistoryStore,
+) -> bool {
+    native::ready(workspace, history)
+}
+
+pub fn native_fixture_enabled() -> bool {
+    native::fixture_switch()
+}
 pub use creation::{Created, Receipt as CreationReceipt};
 #[cfg(test)]
 mod tests;
@@ -157,6 +173,7 @@ struct ProviderContext<'a> {
     settings: &'a codex::Settings,
     files: &'a [Snippet],
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
+    native: Option<native::Turn>,
 }
 
 trait Adapter {
@@ -170,6 +187,7 @@ enum Event {
     Answer(String),
     Candidate(SourceEdit),
     Create(creation::Candidate),
+    Bound(String),
     Failed(String),
 }
 
@@ -276,6 +294,7 @@ struct Running {
     mode: Mode,
     message: Message,
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
+    native: Option<native::Turn>,
     stream: Box<dyn Iterator<Item = Event> + Send>,
     held: Option<Event>,
 }
@@ -569,6 +588,15 @@ impl Conversation {
             self.grant = None;
             return Err(error);
         }
+        let native = native::begin_turn(
+            workspace,
+            history,
+            prepared.provider,
+            prepared.mode,
+            self.grant.is_some(),
+            prepared.history_revision.is_some(),
+            &prepared.id,
+        )?;
         let message = Message {
             provider: prepared.provider,
             id: prepared.id,
@@ -580,6 +608,9 @@ impl Conversation {
             sources: Vec::new(),
         };
         if let Err(error) = history.append(message.clone(), prepared.history_revision) {
+            if let Some(turn) = &native {
+                let _ = native::release(turn, None);
+            }
             self.grant = None;
             return Err(error);
         }
@@ -592,6 +623,7 @@ impl Conversation {
             settings: &prepared.settings,
             files: &prepared.files,
             research: self.grant.clone(),
+            native: native.clone(),
         });
         self.phase = Phase::Streaming(Box::new(Running {
             selection: prepared.selection,
@@ -599,6 +631,7 @@ impl Conversation {
             mode: prepared.mode,
             message: message.clone(),
             research: self.grant.clone(),
+            native,
             stream,
             held: None,
         }));
@@ -634,6 +667,20 @@ impl Conversation {
             };
             match event {
                 Event::Pending => break None,
+                Event::Bound(handle) => {
+                    if turn.native.as_ref().is_some_and(|native| {
+                        native
+                            .handle
+                            .as_ref()
+                            .is_some_and(|expected| expected != &handle)
+                    }) {
+                        return self.fail(
+                            history,
+                            "The provider session did not match this chat.".into(),
+                        );
+                    }
+                    continue;
+                }
                 Event::Text(text) => {
                     let room = 4096usize.saturating_sub(preview.len());
                     if room == 0 {

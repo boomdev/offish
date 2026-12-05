@@ -207,6 +207,14 @@ impl HistoryStore {
         self
     }
 
+    pub fn chat_id(&self) -> u32 {
+        self.chat_id
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.path
+    }
+
     pub fn list(&self) -> io::Result<ChatList> {
         let (directory, target) = self.lock()?;
         let catalog = Self::read(&target)?;

@@ -537,6 +537,7 @@ test("Codex approval discloses the external destination and approves the prepare
         switch (command) {
             case "conversation_history": return [];
             case "chatgpt_connected": return true;
+            case "native_fixture_status": return null;
             case "codex_models": return {account_specific: true, models: [
                 {model: "sample", name: "Sample model", efforts: ["high"], default_effort: "high", fast: true},
             ]};
@@ -569,6 +570,47 @@ test("Codex approval discloses the external destination and approves the prepare
     assert.ok(!invoke.mock.calls.some(call => call.arguments[0] === "approve_agent_turn"));
     await $("context-approve").onclick();
     assert.equal(invoke.mock.calls.at(-1).arguments[0], "approve_agent_turn");
+});
+
+test("native fixture mode skips account access and ignores stale workspace readiness", async t => {
+    const $ = fixtureDOM(t);
+    const delayed = Promise.withResolvers();
+    let fixtureStatus = true;
+    const invoke = t.mock.fn(async command => {
+        switch (command) {
+            case "conversation_history": return [];
+            case "native_fixture_status": return fixtureStatus;
+            default: assert.fail(command);
+        }
+    });
+    const reset = setupConversation({...setting, invoke});
+    const provider = $("conversation-provider");
+    const send = $("conversation-send");
+    const mode = $("conversation-mode");
+    await reset(true, 1);
+    provider.value = "codex";
+    await provider.onchange();
+    assert.equal(send.disabled, false);
+    assert.equal($("conversation-account").hidden, true);
+    mode.value = "edit";
+    mode.onchange();
+    assert.equal(send.disabled, true);
+    mode.value = "ask";
+    $("conversation-research").value = "workspace";
+    $("conversation-research").onchange();
+    assert.equal(send.disabled, true);
+    await $("conversation-connect").onclick();
+
+    fixtureStatus = delayed.promise;
+    const stale = provider.onchange();
+    await reset(true, 2);
+    provider.value = "codex";
+    fixtureStatus = false;
+    await provider.onchange();
+    delayed.resolve(true);
+    await stale;
+    assert.equal(send.disabled, true);
+    assert.match($("conversation-status").textContent, /unavailable in native session fixture mode/);
 });
 
 test("an Edit result opens inline review automatically and a whole document needs no selection", async t => {

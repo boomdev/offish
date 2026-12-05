@@ -1299,6 +1299,7 @@ impl Clone for Event {
                 expected: edit.expected.clone(),
                 replacement: edit.replacement.clone(),
             }),
+            Event::Bound(handle) => Event::Bound(handle.clone()),
             Event::Create(_) | Event::Failed(_) => Event::Pending,
         }
     }
@@ -1604,4 +1605,504 @@ fn clearing_history_revokes_prepared_followup_approval() {
             .is_err()
     );
     assert!(history.load().unwrap().is_empty());
+}
+
+struct NativeScript(Vec<Event>);
+
+struct ScriptStream {
+    events: std::vec::IntoIter<Event>,
+    turn: Option<native::Turn>,
+    bound: Option<String>,
+}
+
+impl Iterator for ScriptStream {
+    type Item = Event;
+    fn next(&mut self) -> Option<Event> {
+        if let Some(event) = self.events.next() {
+            if let Event::Bound(handle) = &event {
+                self.bound = Some(handle.clone());
+            }
+            return Some(event);
+        }
+        Some(Event::Pending)
+    }
+}
+
+impl Drop for ScriptStream {
+    fn drop(&mut self) {
+        if let Some(turn) = self.turn.take() {
+            let _ = native::release(&turn, self.bound.as_deref());
+        }
+    }
+}
+
+impl Adapter for NativeScript {
+    fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        assert!(context.native.is_some());
+        assert!(context.mode == Mode::Ask);
+        Box::new(ScriptStream {
+            events: self.0.clone().into_iter(),
+            turn: context.native.clone(),
+            bound: None,
+        })
+    }
+}
+
+fn native_request(prompt: &str) -> Request {
+    Request {
+        provider: Provider::Codex,
+        prompt: prompt.into(),
+        selection: None,
+        folder: None,
+        mode: Mode::Ask,
+        settings: codex::Settings::default(),
+        mentions: Vec::new(),
+        inline: Vec::new(),
+        research: None,
+    }
+}
+
+#[test]
+fn native_ask_streams_and_cancel_does_not_complete_or_cross_chats() {
+    let harness = native::Harness::provision(true);
+    let workspace = harness.open();
+    let private = vec![harness.app_data.clone()];
+    let history = HistoryStore::new(&harness.app_data.join("chat"), &workspace).unwrap();
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &workspace,
+            &private,
+            native_request("Remember a synthetic fact."),
+            &history,
+        )
+        .unwrap();
+    conversation
+        .approve_with(
+            &prepared.id,
+            &workspace,
+            &private,
+            &history,
+            &NativeScript(vec![
+                Event::Bound("thread-one".into()),
+                Event::Text("Partial ".into()),
+            ]),
+        )
+        .unwrap();
+    assert!(matches!(
+        conversation
+            .poll(&prepared.id, &workspace, &private, &history)
+            .unwrap(),
+        Update::Delta { .. }
+    ));
+    let cancelled = conversation
+        .cancel(&prepared.id, &history)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(cancelled.outcome, Outcome::Cancelled));
+    assert!(matches!(
+        conversation
+            .poll(&prepared.id, &workspace, &private, &history)
+            .unwrap(),
+        Update::Revoked
+    ));
+    assert_eq!(
+        native::active_handle(&harness.app_data, &workspace, 1)
+            .unwrap()
+            .as_deref(),
+        Some("thread-one")
+    );
+
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &workspace,
+            &private,
+            native_request("Continue the synthetic exercise."),
+            &history,
+        )
+        .unwrap();
+    let message = conversation
+        .approve_with(
+            &prepared.id,
+            &workspace,
+            &private,
+            &history,
+            &NativeScript(vec![
+                Event::Bound("thread-two".into()),
+                Event::Answer("Wrong chat".into()),
+                Event::Complete,
+            ]),
+        )
+        .unwrap();
+    let update = conversation
+        .poll(&message.id, &workspace, &private, &history)
+        .unwrap();
+    let Update::Failed { error, .. } = update else {
+        panic!("a foreign thread must be rejected");
+    };
+    assert!(error.contains("did not match"), "{error}");
+    assert_eq!(
+        native::active_handle(&harness.app_data, &workspace, 1)
+            .unwrap()
+            .as_deref(),
+        Some("thread-one")
+    );
+    assert!(
+        native::active_handle(&harness.app_data, &workspace, 2)
+            .unwrap()
+            .is_none()
+    );
+}
+
+struct DrainAdapter {
+    gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    saved: std::sync::Arc<std::sync::Mutex<Option<native::Turn>>>,
+}
+
+#[test]
+fn polling_an_uncertain_native_failure_does_not_release_the_chat() {
+    struct UncertainAdapter;
+    impl Adapter for UncertainAdapter {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            assert!(context.native.is_some());
+            // The worker could not confirm what happened. It retains the reservation.
+            Box::new(std::iter::once(Event::Failed(
+                "Provider status unknown.".into(),
+            )))
+        }
+    }
+
+    let harness = native::Harness::provision(true);
+    let workspace = harness.open();
+    let private = vec![harness.app_data.clone()];
+    let history = HistoryStore::new(&harness.app_data.join("chat"), &workspace).unwrap();
+    let mut conversation = Conversation::default();
+    let first = conversation
+        .prepare_in_chat(
+            &workspace,
+            &private,
+            native_request("Start the fixture."),
+            &history,
+        )
+        .unwrap();
+    conversation
+        .approve_with(&first.id, &workspace, &private, &history, &UncertainAdapter)
+        .unwrap();
+    assert!(matches!(
+        conversation.poll(&first.id, &workspace, &private, &history).unwrap(),
+        Update::Failed { error, .. } if error == "Provider status unknown."
+    ));
+    let next = conversation
+        .prepare_in_chat(
+            &workspace,
+            &private,
+            native_request("Send another turn."),
+            &history,
+        )
+        .unwrap();
+    let result =
+        conversation.approve_with(&next.id, &workspace, &private, &history, &UncertainAdapter);
+    assert!(matches!(result, Err(error) if error.to_string().contains("interrupted native turn")));
+    assert!(
+        history
+            .load()
+            .unwrap()
+            .iter()
+            .all(|message| message.id != next.id)
+    );
+}
+
+struct DrainStream {
+    events: std::sync::mpsc::Receiver<Event>,
+}
+
+impl Iterator for DrainStream {
+    type Item = Event;
+    fn next(&mut self) -> Option<Event> {
+        match self.events.try_recv() {
+            Ok(event) => Some(event),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Some(Event::Pending),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        }
+    }
+}
+
+impl Adapter for DrainAdapter {
+    fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        let turn = context.native.clone().expect("native turn");
+        *self.saved.lock().expect("saved turn") = Some(turn.clone());
+        let gate = self.gate.clone();
+        let (send, events) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(Event::Bound("thread-drain".into()));
+            let _ = send.send(Event::Text("Partial".into()));
+            while !gate.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = native::release(&turn, Some("thread-drain"));
+            let _ = send.send(Event::Answer("Late answer".into()));
+            let _ = send.send(Event::Complete);
+        });
+        Box::new(DrainStream { events })
+    }
+}
+
+#[test]
+fn cancelled_native_turn_keeps_its_reservation_until_the_worker_drains() {
+    let harness = native::Harness::provision(true);
+    let workspace = harness.open();
+    let private = vec![harness.app_data.clone()];
+    let history = HistoryStore::new(&harness.app_data.join("chat"), &workspace).unwrap();
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saved = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &workspace,
+            &private,
+            native_request("Remember a synthetic fact."),
+            &history,
+        )
+        .unwrap();
+    conversation
+        .approve_with(
+            &prepared.id,
+            &workspace,
+            &private,
+            &history,
+            &DrainAdapter {
+                gate: gate.clone(),
+                saved: saved.clone(),
+            },
+        )
+        .unwrap();
+    let mut streamed = false;
+    for _ in 0..50 {
+        match conversation
+            .poll(&prepared.id, &workspace, &private, &history)
+            .unwrap()
+        {
+            Update::Delta { .. } => {
+                streamed = true;
+                break;
+            }
+            Update::Waiting => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Update::Failed { error, .. } => panic!("{error}"),
+            Update::Done { .. } | Update::Revoked => panic!("the draining turn ended early"),
+        }
+    }
+    assert!(streamed);
+    let started = std::time::Instant::now();
+    let cancelled = conversation
+        .cancel(&prepared.id, &history)
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_millis(250));
+    assert!(matches!(cancelled.outcome, Outcome::Cancelled));
+    let mut again = Conversation::default();
+    let retry = again
+        .prepare_in_chat(
+            &workspace,
+            &private,
+            native_request("Send this while the first worker is draining."),
+            &history,
+        )
+        .unwrap();
+    let error = match again.approve_with(
+        &retry.id,
+        &workspace,
+        &private,
+        &history,
+        &NativeScript(vec![Event::Bound("thread-two".into()), Event::Complete]),
+    ) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("a draining reservation must reject resubmission"),
+    };
+    assert!(error.contains("interrupted native turn"), "{error}");
+    assert!(
+        history
+            .load()
+            .unwrap()
+            .iter()
+            .all(|message| message.id != retry.id)
+    );
+    gate.store(true, std::sync::atomic::Ordering::Release);
+    let mut resumed = None;
+    for _ in 0..100 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let mut next = Conversation::default();
+        let prepared = next
+            .prepare_in_chat(
+                &workspace,
+                &private,
+                native_request("Continue after drain."),
+                &history,
+            )
+            .unwrap();
+        if next
+            .approve_with(
+                &prepared.id,
+                &workspace,
+                &private,
+                &history,
+                &NativeScript(vec![
+                    Event::Bound("thread-drain".into()),
+                    Event::Answer("Ready".into()),
+                    Event::Complete,
+                ]),
+            )
+            .is_ok()
+        {
+            loop {
+                match next
+                    .poll(&prepared.id, &workspace, &private, &history)
+                    .unwrap()
+                {
+                    Update::Waiting | Update::Delta { .. } => {}
+                    Update::Done { .. } => break,
+                    Update::Failed { error, .. } => panic!("{error}"),
+                    Update::Revoked => panic!("revoked"),
+                }
+            }
+            resumed = Some(prepared.id);
+            break;
+        }
+    }
+    let resumed = resumed.expect("the reservation clears after worker teardown");
+    let stale = saved.lock().expect("saved").clone().expect("first turn");
+    native::release(&stale, Some("thread-replaced")).unwrap();
+    assert_eq!(
+        native::active_handle(&harness.app_data, &workspace, 1)
+            .unwrap()
+            .as_deref(),
+        Some("thread-drain")
+    );
+    let saved = history.load().unwrap();
+    assert!(saved.iter().any(|message| {
+        message.id == cancelled.id && matches!(message.outcome, Outcome::Cancelled)
+    }));
+    assert!(saved.iter().all(|message| message.answer != "Late answer"));
+    assert!(
+        saved
+            .iter()
+            .any(|message| message.id == resumed && message.answer == "Ready")
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned Codex binary, bubblewrap, and the simulated fixture transport"]
+fn native_session_resumes_after_offish_restarts() {
+    if std::env::var_os("OFFISH_NATIVE_SESSION_DRIVER").is_some() {
+        std::process::exit(startup_driver().unwrap_or(1));
+    }
+    codex::check_runtime().expect("pinned Codex binary is unavailable");
+    let harness = native::Harness::provision(false);
+    let workspace = harness.open();
+    let history = HistoryStore::new(&harness.app_data.join("chat"), &workspace).unwrap();
+    for role in ["start", "follow"] {
+        let child = native_child(&harness, role);
+        assert!(
+            child.status.success(),
+            "{role} stderr {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+    let started: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            harness
+                .app_data
+                .join("native-session-prototype/report-start.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let thread = started["thread"].as_str().unwrap().to_owned();
+    assert_eq!(started["answer"], "Acknowledged.");
+    assert!(!started["history_field"].as_bool().unwrap());
+    assert!(!started["workspace_sentinel_reached"].as_bool().unwrap());
+    for index in 0..4 {
+        history
+            .append(
+                Message {
+                    provider: Provider::Codex,
+                    id: format!("filler-{index}"),
+                    prompt: format!("{} filler {index}", harness.replay_marker),
+                    answer: "filler answer".into(),
+                    references: 0,
+                    shareable: true,
+                    outcome: Outcome::Complete,
+                    sources: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let child = native_child(&harness, "recall");
+    assert!(
+        child.status.success(),
+        "recall stderr {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let recall: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            harness
+                .app_data
+                .join("native-session-prototype/report-recall.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recall["thread"], thread);
+    assert_eq!(
+        recall["answer"],
+        format!("The approved term is {}.", harness.canary)
+    );
+    assert!(recall["canary_reached"].as_bool().unwrap());
+    assert!(!recall["replay_marker_reached"].as_bool().unwrap());
+    assert!(!recall["history_field"].as_bool().unwrap());
+    assert!(!recall["workspace_sentinel_reached"].as_bool().unwrap());
+    let child = native_child(&harness, "other");
+    assert!(
+        child.status.success(),
+        "other stderr {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let other: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            harness
+                .app_data
+                .join("native-session-prototype/report-other.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(other["thread"], thread);
+    assert!(!other["canary_reached"].as_bool().unwrap());
+    assert!(!other["replay_marker_reached"].as_bool().unwrap());
+    assert!(!other["workspace_sentinel_reached"].as_bool().unwrap());
+    let stored = fs::read_to_string(
+        harness
+            .app_data
+            .join("native-session-prototype/bindings.json"),
+    )
+    .unwrap();
+    assert!(!stored.contains("synthetic"));
+    assert!(!stored.contains(&harness.canary));
+    assert!(!stored.contains(&harness.sentinel));
+}
+
+fn native_child(harness: &native::Harness, role: &str) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "agent::tests::native_session_resumes_after_offish_restarts",
+            "--nocapture",
+        ])
+        .env("OFFISH_NATIVE_SESSION_DRIVER", role)
+        .env("OFFISH_NATIVE_SESSION_FIXTURE", "1")
+        .env("OFFISH_NATIVE_SESSION_PROFILE", &harness.app_data)
+        .output()
+        .unwrap()
 }

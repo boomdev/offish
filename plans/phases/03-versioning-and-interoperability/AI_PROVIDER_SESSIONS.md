@@ -309,6 +309,26 @@ the approved direction. The current research, relay and ephemeral
 retention ADRs remain authoritative for shipped behavior pending qualified
 rollout and explicit updates to their affected decisions.
 
+### Slice 1 acceptance
+
+The [desktop restart harness](run-omarchy-native-session.py) passed on
+Omarchy in a separate desktop and D-Bus session with simulated Responses
+and pinned Codex 0.172.0. It verified that the restored tab kept its thread
+handle across normal Offish restarts, retained an early fact without
+Offish transcript replay, and isolated a second chat. No Secret Service
+lookup was observed on the fixture route. Rust regressions cover rejection
+of unsupported and unverified fixture requests, same-chat cancellation
+while the worker drains, and an uncertain provider failure that leaves the
+binding blocked. There were 137 passing headless Rust tests, five targeted
+offline native tests and 76 frontend tests. The offline desktop build,
+format check and diff check passed.
+
+The prototype accepts synthetic Ask only and is disabled by default.
+An unresolved operation leaves its binding unavailable. Interactive
+recovery and real workspace support require the later policy and recovery
+work. The live quality, latency, usage and compaction benchmarks remain
+open for Slice 2.
+
 ## Live comparison and release gates
 
 Run at least ten paired scenarios for initial functional qualification,

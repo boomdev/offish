@@ -40,6 +40,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     let deletion = null;
     let accountBusy = false;
     let connected = false;
+    let fixtureStatus = null;
     let models = [];
     const status = message => {
         chat.status = message;
@@ -81,10 +82,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         modelButton.title = `Model settings · ${modelLabel}`;
         modelButton.setAttribute("aria-description", modelLabel);
         model.disabled = effort.disabled = fast.disabled = locked || accountBusy;
-        send.disabled = locked || (codex && (!connected || accountBusy));
+        send.disabled = locked || (codex && !canSendCodex());
         send.hidden = Boolean(chat.running);
         $("conversation-model-options").hidden = !codex || !connected;
-        $("conversation-account").hidden = !codex;
+        $("conversation-account").hidden = !codex || fixtureStatus !== null;
         $("conversation-connect").disabled = locked || accountBusy;
         $("conversation-connect").textContent = connected ? "Reconnect ChatGPT" : "Continue with ChatGPT";
         $("conversation-disconnect").hidden = !connected;
@@ -463,13 +464,19 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         $("conversation-fast-label").hidden = !choice?.fast;
     }
 
+    function canSendCodex() {
+        if (accountBusy) return false;
+        if (fixtureStatus === null) return connected;
+        return fixtureStatus && mode.value === "ask" && !$("conversation-research").value;
+    }
+
     async function loadModels() {
         const current = generation;
         models = [];
         model.replaceChildren(option("", "Pilot default"));
         model.value = "";
         updateEffort();
-        if (!connected) return;
+        if (fixtureStatus !== null || !connected) return;
         try {
             const catalog = await invoke("codex_models");
             if (current !== generation) return;
@@ -515,9 +522,17 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         accountBusy = true;
         render();
         try {
-            const available = await invoke("chatgpt_connected");
+            const fixture = await invoke("native_fixture_status");
             if (current !== generation) return;
-            connected = available;
+            fixtureStatus = fixture;
+            connected = false;
+            if (fixtureStatus === null) {
+                const available = await invoke("chatgpt_connected");
+                if (current !== generation) return;
+                connected = available;
+            } else if (!fixtureStatus) {
+                status("This workspace is unavailable in native session fixture mode.");
+            }
             await loadModels();
         } catch (error) {
             if (current === generation) {
@@ -533,7 +548,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     };
 
     async function manageAccount(connect) {
-        if (chat.id === null || busy || pending || chat.running || accountBusy) return;
+        if (fixtureStatus !== null || chat.id === null || busy || pending || chat.running || accountBusy) return;
         const current = generation;
         accountBusy = true;
         if (connect) status("Finish signing in to ChatGPT in your browser.");
@@ -584,7 +599,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     form.onsubmit = async event => {
         event.preventDefault();
         if (chat.id === null || busy || pending || chat.running || composer.isChoosing()) return;
-        if (provider.value === "codex" && (!connected || accountBusy)) return;
+        if (provider.value === "codex" && !canSendCodex()) return;
         const modeValue = mode.value;
         const researchScope = $("conversation-research").value;
         const findChosen = modeValue === "edit" && Boolean(researchScope) && $("conversation-find-target").checked;
@@ -633,9 +648,9 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             }});
             if (current !== generation) return;
             pending = {id: prepared.id, editPath: prepared.mode === "edit" ? prepared.selection?.path : undefined};
-            $("context-intro").textContent = prepared.provider === "codex" ?
-                "This turn sends your message and the exact text shown here to OpenAI using your ChatGPT plan." :
-                "The offline test provider receives the message and exact text shown here.";
+            $("context-intro").textContent = prepared.provider === "codex" && fixtureStatus === null
+                ? "This turn sends your message and the exact text shown here to OpenAI using your ChatGPT plan."
+                : "The offline test provider receives the message and exact text shown here.";
             const task = [prepared.mode === "edit" ? "Edit" : "Ask"];
             if (prepared.provider === "codex") {
                 const settings = prepared.settings;
@@ -1022,6 +1037,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         chats.clear();
         pending = null;
         accountBusy = false;
+        connected = false;
+        fixtureStatus = null;
+        models = [];
+        model.replaceChildren(option("", "Pilot default"));
         deletion = null;
         busy = Boolean(enabled);
         settings.hidePopover();
