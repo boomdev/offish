@@ -80,8 +80,9 @@ that accepting a proposal has no Git side effect
 [ADR-0002](../../decisions/ADR-0002-proposals-and-recovery.md)).
 Phase 0 already passed a Git root, status, and ignore probe (P0-T09) and a
 DOCX and PDF baseline (P0-T14). Those probes are constraints, not the
-phase result. The two-column PDF came out in the wrong order, so reading
-order is still an open threshold.
+phase result. [ADR-0023](../../decisions/ADR-0023-converter-toolchain.md)
+records the P3-04 converter decision and the reading-order threshold for
+the misordered Phase 0 fixture.
 
 GPL-family Pandoc and Poppler stay outside the application, as recorded in
 Phase 0. Tesseract and its English data may be invoked as separate local
@@ -92,9 +93,11 @@ before it is packaged ([ADR-0004](../../decisions/ADR-0004-project-license.md)).
 
 Rust owns path checks, conversion requests, loss reports, and Git
 operations that change the workspace. The desktop shows status, reports,
-and review. A converter or `git` runs as a separate process with a bounded
-workspace view, a timeout, and no network unless the task is an explicit
-push, pull, or clone.
+and review. Converters run offline with read-only input snapshots and
+bounded output under [ADR-0023](../../decisions/ADR-0023-converter-toolchain.md).
+Only Offish publishes validated results. Git commands run as separate
+processes with a bounded workspace view and a timeout. Only explicit
+push, pull, or clone can open the network.
 
 **Git.** Discover the repository root that contains each workspace root.
 Do not follow a symlink out of the workspace to decide that root. Status
@@ -107,8 +110,8 @@ and the rest of the editor still works.
 **Import.** The original DOCX or PDF remains in place and is labelled as
 the source. The Markdown derivative is a new file. The loss report names
 the converter and version, the source hash, extracted assets, and each
-unsupported feature that was dropped. Import does not open the result as
-a silent overwrite of an existing note.
+unsupported feature that was dropped. Publish the new derivative, assets,
+and report together as an import directory using a no-replace rename.
 
 **PDF.** Prefer the embedded text layer when it is present. OCR runs only
 for pages without a usable text layer, and only through a local engine.
@@ -137,14 +140,14 @@ Offish data stays outside the synced tree.
 | P3-01 · Git detection and status | GIT-01, WS-01 | Phase 2 explorer | Workspace | A workspace inside a repository shows branch and changed, added, and untracked files. A normal folder shows no Git marks. Ignore rules hide ignored paths. Missing `git` is an explicit empty state. |
 | P3-02 · Local commit | GIT-01, NFR-04 | P3-01 | Workspace | The user reviews the paths and message, then creates one commit. Accepting a proposal does not commit. Private Offish data is not in the commit. |
 | P3-03 · History and diff | GIT-01 | P3-01 | Desktop | A selected file shows its Git diff and a short list of commits that touched it. This view does not change the file. |
-| P3-04 · Converter decision | IO-01, NFR-06 | Phase 0 P0-T14 | Maintainer | Record the DOCX and PDF commands, versions, license boundary, and failure behaviour. GPL tools stay outside the binary. |
-| P3-05 · DOCX import | IO-01, DOC-01, WS-02 | P3-04, Markdown profile | Workspace | Import produces a profile Markdown file, relative images, the preserved DOCX, and a loss report. Comments and tracked changes are reported as dropped. |
+| P3-04 · Converter decision | IO-01, IO-02, NFR-03, NFR-06 | Phase 0 P0-T14 | Maintainer | [ADR-0023](../../decisions/ADR-0023-converter-toolchain.md) records the converter commands, reference package versions, license boundary, containment and publication requirements, and reading-order threshold. Qualify the toolchain on native Omarchy. |
+| P3-05 · DOCX import | IO-01, DOC-01, WS-02 | P3-04, Markdown profile | Workspace | Import produces a profile Markdown file, relative images, the preserved DOCX, and a loss report. Detect comments and revisions before conversion and report the losses. The Markdown contains the text before supported pending edits. |
 | P3-06 · PDF text, order, and OCR | IO-01, REF-01, NFR-03 | P3-04 | Workspace | Text-layer pages and scanned pages are covered. Uncertain reading order is flagged. OCR is offline. The source PDF is unchanged. |
-| P3-07 · Reviewed PDF correction | IO-01, CHG-01, AI-01 | P3-06, P3-13–P3-15 | Desktop and agent | A correction is a proposal against the derivative. Rejecting it leaves both the PDF and the derivative unchanged. |
-| P3-08 · DOCX and PDF export | IO-02, NFR-03 | P3-04, P3-05 | Workspace | Export writes a separate file, asks before overwrite, leaves the Markdown unchanged, and reports style substitutions. |
+| P3-07 · Reviewed PDF correction | IO-01, CHG-01, AI-01 | P3-06, P3-13–P3-15 | Desktop and agent | A correction is a proposal against the derivative and shows source page references. Rejecting it leaves both the PDF and the derivative unchanged. |
+| P3-08 · DOCX and PDF export | IO-02, NFR-03 | P3-04, P3-05 | Workspace | Export writes a separate file, asks before overwrite, leaves the Markdown unchanged, and reports style substitutions. Pin the PDF engine and record its expected style substitutions before enabling export. |
 | P3-09 · Explicit Git network actions | GIT-01, NFR-04 | P3-02 | Workspace | Push, pull, and clone are separate confirmed actions. They are the only Git operations that open the network. Failure leaves the local commit in place. |
 | P3-10 · Synced-folder check | SYNC-01, WS-02 | Phase 2 save path | Workspace | One OS-synced folder survives an offline edit and a conflicting remote change without losing the unsaved draft. The sync, history, and backup note is published in this plan. |
-| P3-11 · Omarchy acceptance | NFR-01, NFR-05, NFR-06 | P3-01–P3-10, P3-12–P3-16 | Maintainer | The maintainer runs P3-T01–T14 on Omarchy and records the results. |
+| P3-11 · Omarchy acceptance | NFR-01, NFR-05, NFR-06 | P3-01–P3-10, P3-12–P3-16 | Maintainer | The maintainer runs P3-T01–T14 on Omarchy and records the results. Unpack the release tarball, check the converter exclusion from the payload and binary linkage, and record the artifact hash. |
 | [P3-12 · File footer and chat status](CHAT_FOLLOW_UP.md#p3-12--file-footer-and-chat-status) | AI-01, NFR-05 | Phase 2 editor | Desktop | File controls follow the editor. Chat shows actionable status. |
 | [P3-13 · Workspace Ask and Edit](CHAT_FOLLOW_UP.md#p3-13--workspace-ask-and-edit) | AI-01, AI-02, NFR-04 | Phase 2 approval and search | Desktop and agent | Start Ask or Edit without a file open, attach context explicitly, and let the agent research within an approved scope. |
 | [P3-14 · Inline file and selection attachments](CHAT_FOLLOW_UP.md#p3-14--inline-file-and-selection-attachments) | AI-01, NFR-05 | P3-13 | Desktop | Insert, edit, navigate and remove inline attachments by keyboard and pointer. |
@@ -163,13 +166,18 @@ checkpoint directory. An acceptance test creates a proposal, accepts it,
 and checks `git status` for an uncommitted change.
 
 DOCX fixtures cover headings, a list, a link, a pipe-table-sized table, and
-one image. One fixture includes a comment and a tracked change that must
-appear only in the loss report. PDF fixtures cover a single-column text
-page, the two-column page that Phase 0 ordered incorrectly, and one scanned
-page. Export tests compare the Markdown hash before and after export.
+one image. One fixture contains a comment, a pending insertion, and a
+pending deletion. The report names both loss categories. The derivative
+excludes the comment and insertion and retains the text marked for deletion.
+PDF fixtures cover single-column text, the Phase 0 two-column case, and a
+scanned page. Test unavailable containment, missing tools or OCR data,
+timeout and process cleanup, resource limit failures, and interrupted
+publication. Compare source and existing destination bytes after failure or
+cancellation. Export tests also compare the working Markdown hash before and
+after export.
 
-Run converters without network access. A converter that tries to read
-outside the workspace fails the run. Keyboard operation is required for
+Test that converters run offline and cannot read host files outside their
+explicit read-only mounts. Keyboard operation is required for
 status, commit, import, export, and review. Screen-reader speech is not a
 Phase 3 gate.
 
@@ -179,10 +187,10 @@ Phase 3 gate.
 | --- | --- | --- |
 | P3-T01 · Git status | GIT-01, WS-01 | Explorer marks match `git status` for the fixture repository. A non-repository workspace has no Git marks. Ignored files stay hidden. |
 | P3-T02 · Commit boundary | GIT-01, CHG-01 | A confirmed commit records only the selected workspace paths. Accepting a proposal leaves the commit history unchanged. Private Offish directories are absent from the commit. |
-| P3-T03 · DOCX import | IO-01, DOC-01, NFR-03 | The original DOCX is byte-identical. The new Markdown opens in the editor and preserves headings, lists, links, tables, and image links on the fixture. The loss report names dropped comments and tracked changes. |
-| P3-T04 · PDF extraction | IO-01, REF-01 | The text-layer fixture keeps its words. The scanned fixture is read by offline OCR. The two-column fixture is either ordered correctly or visibly marked uncertain. The source PDF is unchanged. |
-| P3-T05 · PDF correction review | IO-01, CHG-01 | A proposed correction can be rejected with no write. Accepting it changes only the derivative and creates a checkpoint. |
-| P3-T06 · Export | IO-02, NFR-03 | DOCX and PDF exports appear only at the chosen destination. The working Markdown bytes are unchanged. A second export to the same path asks before replacing it. The report lists substitutions. |
+| P3-T03 · DOCX import | IO-01, DOC-01, NFR-03 | The original DOCX is byte-identical. The new Markdown opens in the editor and preserves headings, lists, links, tables, and image links on the fixture. The loss report names dropped comments and tracked changes. Pending insertions are excluded and pending deletions retain their text. The derivative, assets, and report appear together. |
+| P3-T04 · PDF extraction | IO-01, REF-01 | The text-layer fixture keeps its words. The scanned fixture is read by offline OCR. The two-column fixture is visibly marked uncertain under the ADR-0023 geometry rule. The single-column control passes unflagged. If geometry unavailable for usable text, page is flagged uncertain; retained text and page number with reason appear in both derivative and loss report. The source PDF is unchanged. |
+| P3-T05 · PDF correction review | IO-01, CHG-01 | A proposed correction can be rejected with no write. Accepting it changes only the derivative and creates a checkpoint. The correction review shows visible source page references. |
+| P3-T06 · Export | IO-02, NFR-03 | DOCX and PDF exports appear only at the chosen destination. The working Markdown bytes are unchanged. A second export to the same path asks before replacing it. The report lists substitutions. Record the selected PDF engine version and expected substitutions, and verify that declining replacement preserves the existing export. |
 | P3-T07 · Network Git | GIT-01, NFR-04 | Push, pull, and clone do not run unless the user confirms that action. A failed push keeps the local commit. No other Git command opens a network socket. |
 | P3-T08 · Synced folder | SYNC-01, WS-02 | An offline edit and a conflicting external copy leave the unsaved draft recoverable. The published note distinguishes sync, Offish history, and backup. |
 | P3-T09 · Read-only file Git view | GIT-01, NFR-04, NFR-05 | From a file's workspace action, inspect its saved Markdown diff against HEAD and up to ten recent commits for that path. Handle clean, new, and unavailable file states. Opening, refreshing, or dismissing the view leaves the working file, draft, index, and refs unchanged. The view works by keyboard on Omarchy. |
@@ -194,8 +202,11 @@ The [AI Chat acceptance cases](CHAT_FOLLOW_UP.md) define P3-T10–T14.
 | Risk or decision | Owner | Evidence or decision needed |
 | --- | --- | --- |
 | Git library or the system `git` binary | Workspace | P3-01 uses the system `git` binary with `--no-optional-locks`. Status does not refresh the index. |
-| DOCX converter command | Maintainer | Decide in P3-04. Pandoc is the Phase 0 candidate and must stay outside the Offish binary if its license is GPL-family. |
-| PDF reading-order threshold | Workspace | Publish the rule in P3-06 before P3-07. The Phase 0 two-column result is a failure until this rule flags or fixes it. |
+| DOCX converter command | Maintainer | Decided in P3-04: Pandoc 3.11 (GPL-2.0-or-later) as isolated subprocess. See [ADR-0023](../../decisions/ADR-0023-converter-toolchain.md). |
+| PDF reading-order threshold | Workspace | ADR-0023 records the geometry rule and fixture replay. P3-T04 verifies the user-visible warning, including when geometry is unavailable. |
+| PDF engine and version pinning | Workspace | P3-08 selects and qualifies the PDF export engine and template. WeasyPrint is the starting candidate. |
+| Subprocess containment (Omarchy) | Workspace | P3-04 qualifies Bubblewrap and systemd user services on the reference host. P3-05 and P3-06 verify the implemented bounds and failure paths before enabling conversion. |
+| Release artifact inspection | Maintainer | Must unpack release tarball, verify GPL tools absent from payload and linkage, record artifact hash. Block release until complete. |
 | Which synced client to use on Omarchy | Maintainer | Name the client before P3-T08. If none is installed, record that gap instead of skipping the written strategy. |
 | Commit identity and signing | Maintainer | P3-02 may use the existing `user.name` and `user.email`. Signing and AI commit messages stay out until a separate decision. |
 
@@ -215,7 +226,7 @@ claim that a power cut was tested.
 | P3-01 | Complete on Omarchy | System `git status --porcelain=v2 --no-optional-locks` reports branch, changed, added, and untracked files. A normal folder has no marks. Ignored paths are hidden. A missing `git` program is reported as unavailable. A symlinked directory does not inherit an outside repository. |
 | P3-02 | Complete on Omarchy | P3-T02 passed. Explicit confirmation committed one reviewed saved file, preserved unrelated staging and the editor draft, and refreshed Git history and badges. Proposal acceptance left Git refs and the index unchanged. |
 | P3-03 | Complete on Omarchy | P3-T09 passed with a real Git repository, native keyboard navigation, and unchanged file, index, HEAD, and editor draft. |
-| P3-04 | Planned | Record converter commands, versions, and the license boundary. |
+| P3-04 | Decision complete on Omarchy | [ADR-0023](../../decisions/ADR-0023-converter-toolchain.md#validation-and-reconsideration) records converter and containment feasibility evidence. Product checks belong to P3-05, P3-06, and P3-08. Release artifact inspection belongs to P3-11. |
 | P3-05 | Planned | DOCX import fixture and loss report. |
 | P3-06 | Planned | Text-layer, scanned, and two-column PDF fixtures. |
 | P3-07 | Planned | Reject and accept one reviewed PDF correction. |
