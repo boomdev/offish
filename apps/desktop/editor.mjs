@@ -11,7 +11,7 @@ import { ancestorFolders, paneDestination, tabCycleIndex } from "./pane-focus.mj
 import { sourceEditBatch } from "./source-edits.mjs";
 
 import { sourceExcerpt } from "./composer.mjs";
-import {displayPath, editTargetSelection, gitRowLabel, isMarkdown, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
+import {defaultBundleName, displayPath, editTargetSelection, gitRowLabel, importBundleName, isDocx, isMarkdown, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
 import {createGitDetails, renderGitDetails, withGitDetailsAction} from "./git-details.mjs";
 
 const { invoke } = window.__TAURI__.core;
@@ -716,6 +716,10 @@ function display(item, focusEditor = true) {
 }
 
 async function open(path, kind) {
+    if (isDocx(path)) {
+        showImport({source: path, parent: path.slice(0, Math.max(0, path.lastIndexOf("/")))});
+        return;
+    }
     let item = documents.get(path);
     if (!item) {
         const epoch = viewEpoch;
@@ -832,6 +836,10 @@ function renderTree() {
                 if (choosing || mutating) return;
                 if (!isFolder) {
                     folder = path;
+                    if (entry.kind === "docx") {
+                        showImport({source: child, parent: path});
+                        return;
+                    }
                     await open(child, entry.kind);
                     return;
                 }
@@ -872,6 +880,9 @@ function renderTree() {
                 const actions = withGitDetailsAction(actionsForEntry.map(([kind, label]) => ({
                     label, run: () => showEntryDialog({kind, path: child, parent: path}),
                 })), entry.kind);
+                if (entry.kind === "docx") {
+                    actions.unshift({label: "Import DOCX…", run: () => showImport({source: child, parent: path})});
+                }
                 if (actions.at(-1)?.git) actions.at(-1).run = () => showGitDetails(child, more);
                 const more = button("⋯", () => menus.open(more, actions));
                 more.className = "tree-more";
@@ -1383,6 +1394,122 @@ $("search-form").onsubmit = async event => {
     }
 };
 
+let importRequest = null;
+let importing = false;
+
+function showImport(request) {
+    if (choosing || importing || !workspace || !request?.source || !request.parent) return;
+    importRequest = request;
+    $("import-source").textContent = shownPath(request.source);
+    $("import-name").value = defaultBundleName(request.source);
+    $("import-progress").textContent = "";
+    $("import-error").hidden = true;
+    $("import-report").hidden = true;
+    $("import-losses").replaceChildren();
+    $("import-meta").textContent = "";
+    $("import-open").hidden = true;
+    $("import-submit").hidden = false;
+    $("import-name").disabled = false;
+    $("import-dialog").showModal();
+    $("import-name").select();
+}
+
+async function chooseDocx() {
+    if (choosing || mutating || importing || !workspace || [...documents.values()].some(item => item.saving)) return;
+    choosing = true;
+    let source;
+    try {
+        source = await invoke("choose_docx");
+    } finally { choosing = false; }
+    if (!source) return;
+    showImport({source, parent: source.slice(0, Math.max(0, source.lastIndexOf("/")))});
+}
+
+async function openImported(path) {
+    const existing = documents.get(path);
+    if (existing && hasChanges(existing)) {
+        display(existing);
+        status("Unsaved edits were kept. The imported Markdown is also on disk.");
+        return;
+    }
+    if (existing) documents.delete(path);
+    const parents = ancestorFolders(path);
+    folder = parents.at(-1) ?? "";
+    for (const parent of parents) expanded.add(parent);
+    await reloadTree();
+    await open(path, "markdown");
+}
+
+$("import-cancel").onclick = async () => {
+    if (importing) {
+        try { await invoke("cancel_docx_import"); }
+        catch (error) { $("import-error").hidden = false; $("import-error").textContent = String(error); }
+        return;
+    }
+    $("import-dialog").close();
+};
+$("import-dialog").oncancel = event => {
+    if (!importing) return;
+    event.preventDefault();
+    invoke("cancel_docx_import").catch(report);
+};
+$("import-open").onclick = () => {
+    const path = $("import-open").dataset.path;
+    if (!path) return;
+    $("import-dialog").close();
+    openImported(path).catch(report);
+};
+$("import-form").onsubmit = async event => {
+    event.preventDefault();
+    if (importing || !importRequest) return;
+    const error = $("import-error");
+    let name;
+    try { name = importBundleName($("import-name").value); }
+    catch (problem) {
+        error.textContent = String(problem.message ?? problem);
+        error.hidden = false;
+        return;
+    }
+    importing = true;
+    mutating = true;
+    error.hidden = true;
+    $("import-progress").textContent = "Importing DOCX. This can take up to a minute.";
+    $("import-submit").disabled = $("import-name").disabled = true;
+    try {
+        const imported = await invoke("import_docx", {
+            source: importRequest.source,
+            parent: importRequest.parent,
+            name,
+        });
+        $("import-progress").textContent = imported.warning ?? "Import finished.";
+        $("import-losses").replaceChildren(...(imported.losses ?? []).map(loss => {
+            const item = document.createElement("li");
+            item.textContent = loss.detail;
+            return item;
+        }));
+        if (!$("import-losses").childElementCount) {
+            const item = document.createElement("li");
+            item.textContent = "No comments, tracked changes, or blocked media were reported.";
+            $("import-losses").append(item);
+        }
+        $("import-meta").textContent = `${imported.converter}. Source SHA-256 ${imported.source_sha256}.`;
+        $("import-report").hidden = false;
+        $("import-submit").hidden = true;
+        $("import-open").hidden = false;
+        $("import-open").dataset.path = imported.markdown_path;
+        $("import-open").focus();
+        status(imported.warning ?? "");
+    } catch (problem) {
+        error.textContent = String(problem);
+        error.hidden = false;
+        $("import-progress").textContent = "";
+    } finally {
+        importing = false;
+        mutating = false;
+        $("import-submit").disabled = $("import-name").disabled = false;
+    }
+};
+
 $("workspace-rename").onclick = () => showEntryDialog({kind: "workspace"});
 $("entry-cancel").onclick = () => $("entry-dialog").close();
 $("entry-dialog").oncancel = event => { if (mutating) event.preventDefault(); };
@@ -1524,6 +1651,10 @@ async function chooseFile() {
         for (const parent of parents) expanded.add(parent);
         await reloadTree();
     } finally { choosing = false; }
+    if (isDocx(selected.path)) {
+        showImport({source: selected.path, parent: selected.path.slice(0, Math.max(0, selected.path.lastIndexOf("/")))});
+        return;
+    }
     await open(selected.path, isMarkdown(selected.path) ? "markdown" : "reference");
 }
 
@@ -1680,6 +1811,7 @@ $("file-menu").onclick = () => menus.open($("file-menu"), [
     {label: "New folder…", run: () => showEntryDialog({kind: "folder"}), disabled: !folder},
     null,
     {label: "Open file…", run: chooseFile},
+    {label: "Import DOCX…", run: chooseDocx, disabled: !workspace},
     {label: "Open folder…", run: () => selectWorkspace("choose_folder")},
     {label: "Add Folder to Workspace…", run: () => selectWorkspace("add_workspace_folders")},
     {label: "Create Workspace…", run: () => selectWorkspace("create_workspace")},

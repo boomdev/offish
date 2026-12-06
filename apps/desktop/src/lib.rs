@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod agent;
+#[cfg(target_os = "linux")]
+pub mod docx;
 pub mod markdown;
 #[cfg(target_os = "linux")]
 pub mod workspace;

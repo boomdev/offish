@@ -242,6 +242,29 @@
       </div>
     </form>
   </dialog>
+  <dialog id="import-dialog" aria-labelledby="import-heading">
+    <form id="import-form">
+      <h2 id="import-heading">Import DOCX</h2>
+      <p id="import-description">Creates a new folder next to the DOCX. The original file stays where it is.</p>
+      <p id="import-source"></p>
+      <div id="import-field">
+        <label id="import-label" for="import-name">New folder name</label>
+        <input id="import-name" required autocomplete="off" aria-describedby="import-description">
+      </div>
+      <p id="import-progress" role="status"></p>
+      <p id="import-error" role="alert" hidden></p>
+      <div id="import-report" hidden>
+        <h3>Loss report</h3>
+        <ul id="import-losses"></ul>
+        <p id="import-meta"></p>
+      </div>
+      <div class="entry-buttons">
+        <button id="import-cancel" type="button">Cancel</button>
+        <button id="import-submit" type="submit">Import</button>
+        <button id="import-open" type="button" hidden>Open Markdown</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="entry-dialog" aria-labelledby="entry-heading">
     <form id="entry-form">
       <h2 id="entry-heading"></h2>

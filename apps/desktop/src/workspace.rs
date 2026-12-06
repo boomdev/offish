@@ -108,6 +108,14 @@ impl Workspace {
         })
     }
 
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            root: self.root.try_clone()?,
+            recovery: self.recovery.clone(),
+            name: self.name.clone(),
+        })
+    }
+
     pub fn selected_file(&self, path: &Path) -> io::Result<Option<String>> {
         let root = fs::read_link(descriptor(&self.root))?;
         let Ok(relative) = path.strip_prefix(root) else {
@@ -234,6 +242,8 @@ impl Workspace {
             let file_type = item.file_type()?;
             let kind = if file_type.is_dir() {
                 "folder"
+            } else if file_type.is_file() && is_docx(Path::new(&name)) {
+                "docx"
             } else if file_type.is_file() && is_markdown(Path::new(&name)) {
                 "markdown"
             } else if file_type.is_file() {
@@ -300,6 +310,130 @@ impl Workspace {
             }
         }
         Ok(entry_sync_warning(&directory))
+    }
+
+    pub fn contained_regular(&self, path: &Path) -> io::Result<Option<String>> {
+        let root = fs::read_link(descriptor(&self.root))?;
+        let Ok(relative) = path.strip_prefix(&root) else {
+            return Ok(None);
+        };
+        if relative.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        let relative = relative
+            .to_str()
+            .ok_or_else(|| invalid("The file path is not valid UTF-8."))?;
+        let (directory, name) = match self.parent(relative) {
+            Ok(found) => found,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let file = match open(&descriptor(&directory).join(name), false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(invalid("Choose an ordinary file."));
+        }
+        Ok(Some(relative.to_string()))
+    }
+
+    pub(crate) fn read_bounded(&self, relative: &str, limit: u64) -> io::Result<Vec<u8>> {
+        let (directory, name) = self.parent(relative)?;
+        let mut file = open(&descriptor(&directory).join(name), false)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(invalid("Choose an ordinary file."));
+        }
+        if metadata.len() > limit {
+            return Err(invalid(&format!(
+                "The file exceeds the {} MiB import limit.",
+                limit / (1024 * 1024)
+            )));
+        }
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file)
+            .take(limit + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(invalid(&format!(
+                "The file exceeds the {} MiB import limit.",
+                limit / (1024 * 1024)
+            )));
+        }
+        let after = file.metadata()?;
+        if metadata.len() != after.len()
+            || metadata.mtime() != after.mtime()
+            || metadata.mtime_nsec() != after.mtime_nsec()
+            || metadata.ctime() != after.ctime()
+            || metadata.ctime_nsec() != after.ctime_nsec()
+        {
+            return Err(io::Error::other(
+                "The file changed while it was being read. Try again.",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn prepare_import_destination(&self, parent: &str, name: &str) -> io::Result<File> {
+        let directory = self.directory(Path::new(parent))?;
+        self.vacant_markdown(&directory, name)?;
+        Ok(directory)
+    }
+
+    pub(crate) fn publish_new_directory(
+        &self,
+        parent: &str,
+        expected: &File,
+        name: &str,
+        populate: impl FnOnce(&Path) -> io::Result<()>,
+        begin_publication: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Option<String>> {
+        let name_path = entry_name(name)?;
+        let directory = open(&descriptor(expected).join("."), true)?;
+        directory.lock()?;
+        self.verify_import_destination(parent, &directory)?;
+        self.vacant_markdown(&directory, name)?;
+        let stage = stage_directory(&directory)?;
+        let staged = open(&stage.0, true)?;
+        populate(&descriptor(&staged))?;
+        reject_untrusted_tree(&staged)?;
+        sync_tree(&staged)?;
+        staged.sync_all()?;
+        let staged_name = stage
+            .0
+            .file_name()
+            .ok_or_else(|| invalid("The import staging directory disappeared."))?;
+        let staged_entry = fs::symlink_metadata(&stage.0)?;
+        if identity(&staged_entry) != identity(&staged.metadata()?) {
+            return Err(invalid(
+                "The import staging directory changed before publication.",
+            ));
+        }
+        self.verify_import_destination(parent, &directory)?;
+        begin_publication()?;
+        rename_exclusive(&directory, Path::new(staged_name), &directory, name_path)?;
+        stage.retain();
+        Ok(entry_sync_warning(&directory))
+    }
+
+    fn verify_import_destination(&self, parent: &str, expected: &File) -> io::Result<()> {
+        let unchanged = fs::read_link(descriptor(&self.root))? == Path::new(&self.name)
+            && self
+                .directory(Path::new(parent))
+                .and_then(|current| current.metadata())
+                .is_ok_and(|current| {
+                    expected
+                        .metadata()
+                        .is_ok_and(|expected| identity(&current) == identity(&expected))
+                });
+        if !unchanged {
+            return Err(invalid(
+                "The import destination moved or was replaced. Choose it again.",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn vacant_markdown(&self, directory: &File, name: &str) -> io::Result<()> {
@@ -940,6 +1074,74 @@ fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+fn is_docx(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+}
+
+fn reject_untrusted_tree(root: &File) -> io::Result<()> {
+    let mut pending = vec![root.try_clone()?];
+    let mut files = 0usize;
+    let mut total = 0u64;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(descriptor(&directory))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                return Err(invalid(
+                    "Import staging contained a link and was not published.",
+                ));
+            }
+            let child = descriptor(&directory).join(entry.file_name());
+            if kind.is_dir() {
+                pending.push(open(&child, true)?);
+            } else if kind.is_file() {
+                let metadata = entry.metadata()?;
+                files += 1;
+                total = total.saturating_add(metadata.len());
+                if files > 10_000 || total > 256 * 1024 * 1024 {
+                    return Err(invalid(
+                        "Import staging exceeded the result entry or size limit and was not published.",
+                    ));
+                }
+            } else {
+                return Err(invalid(
+                    "Import staging contained a special file and was not published.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sync_tree(root: &File) -> io::Result<()> {
+    let mut pending = vec![root.try_clone()?];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(descriptor(&directory))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                return Err(invalid(
+                    "Import staging contained a link and was not published.",
+                ));
+            }
+            let child = descriptor(&directory).join(entry.file_name());
+            if kind.is_dir() {
+                pending.push(open(&child, true)?);
+            } else if kind.is_file() {
+                open(&child, false)?.sync_all()?;
+            } else {
+                return Err(invalid(
+                    "Import staging contained a special file and was not published.",
+                ));
+            }
+        }
+        directory.sync_all()?;
+    }
+    Ok(())
 }
 
 fn snapshot(path: &Path) -> io::Result<(Metadata, Vec<u8>)> {

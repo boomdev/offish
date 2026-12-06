@@ -441,7 +441,9 @@ textarea { display: block; width: 100%; margin: .4rem 0; font: inherit; }
 .floating-menu hr { margin: .2rem .3rem; border: 0; border-top: 1px solid var(--line); }
 dialog { background: var(--surface); color: inherit; border: 1px solid var(--line); }
 dialog::backdrop { background: #0006; }
-#entry-dialog input { display: block; margin: .3rem 0 .8rem; font: inherit; }
+#entry-dialog input, #import-dialog input { display: block; margin: .3rem 0 .8rem; font: inherit; }
+#import-dialog { width: min(36rem, calc(100% - 2rem)); }
+#import-losses { margin: .2rem 0 .6rem; padding-left: 1.2rem; }
 #git-dialog { width: min(42rem, calc(100% - 2rem)); max-height: 80vh; }
 #git-dialog[open] { display: flex; flex-direction: column; gap: .4rem; }
 #git-dialog h2 { margin: 0; }

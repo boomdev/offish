@@ -3,6 +3,7 @@ mod linux {
     use gtk::{gdk, glib::Propagation, prelude::*};
     use offish::agent::codex::auth::AccountStore;
     use offish::agent::{Conversation, CreationReceipt, Prepared, Request, Update};
+    use offish::docx::{self, ImportControl};
     use offish::markdown::SourceEdits;
     use offish::markdown::table_cell::{self, TableCell, TableCellAddress};
     use offish::workspace::context::history::{ChatAction, ChatList, HistoryStore, Message};
@@ -34,6 +35,7 @@ mod linux {
         warning: Option<String>,
         search: Arc<Mutex<SearchIndex>>,
         private_paths: Vec<PathBuf>,
+        docx: Option<ImportControl>,
     }
 
     impl Runtime {
@@ -45,6 +47,9 @@ mod linux {
         }
 
         fn replace_workspace(&mut self, workspace: Option<ActiveWorkspace>) {
+            if let Some(import) = &self.docx {
+                let _ = import.cancel();
+            }
             self.conversations.clear();
             self.chat_scope += 1;
             self.creation_receipt = None;
@@ -601,6 +606,98 @@ mod linux {
     }
 
     #[tauri::command]
+    async fn choose_docx(app: AppHandle, state: State<'_, Current>) -> Response<Option<String>> {
+        let Some(path) = pick_paths(&app, "Import DOCX", false, false)
+            .await?
+            .and_then(|mut paths| paths.pop())
+        else {
+            return Ok(None);
+        };
+        let current = state.lock().map_err(|error| error.to_string())?;
+        let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+        for (index, root) in workspace.available_roots() {
+            if let Some(relative) = root
+                .contained_regular(&path)
+                .map_err(|error| error.to_string())?
+            {
+                if !std::path::Path::new(&relative)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+                {
+                    return Err("Choose a DOCX file.".into());
+                }
+                return Ok(Some(format!("root-{index}/{relative}")));
+            }
+        }
+        Err("Choose a DOCX inside the current workspace.".into())
+    }
+
+    #[tauri::command]
+    async fn import_docx(
+        state: State<'_, Current>,
+        source: String,
+        parent: String,
+        name: String,
+    ) -> Response<offish::docx::Imported> {
+        let control = ImportControl::new();
+        let worker_control = control.clone();
+        let (workspace, source_relative, destination, index) = {
+            let mut current = state.lock().map_err(|error| error.to_string())?;
+            if current.docx.is_some() {
+                return Err("A DOCX import is already running.".into());
+            }
+            let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+            let (source_index, _, source_relative) = workspace
+                .route(&source)
+                .map_err(|error| error.to_string())?;
+            let (destination_index, root, destination) = workspace
+                .route(&parent)
+                .map_err(|error| error.to_string())?;
+            if source_index != destination_index {
+                return Err(
+                    "Create the imported folder in the same workspace folder as the DOCX.".into(),
+                );
+            }
+            let request = (
+                root.try_clone().map_err(|error| error.to_string())?,
+                source_relative.to_string(),
+                destination.to_string(),
+                source_index,
+            );
+            current.docx = Some(control);
+            request
+        };
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
+            let mut imported = docx::import_docx(
+                &workspace,
+                &source_relative,
+                &destination,
+                &name,
+                &worker_control,
+            )
+            .map_err(|error| error.to_string())?;
+            imported.markdown_path = format!("root-{index}/{}", imported.markdown_path);
+            imported.report_path = format!("root-{index}/{}", imported.report_path);
+            Ok(imported)
+        })
+        .await;
+        if let Ok(mut current) = state.lock() {
+            current.docx = None;
+        }
+        outcome.map_err(|error| error.to_string())?
+    }
+
+    #[tauri::command]
+    fn cancel_docx_import(state: State<'_, Current>) -> Response<()> {
+        let control = {
+            let current = state.lock().map_err(|error| error.to_string())?;
+            current.docx.clone().ok_or("No DOCX import is running.")?
+        };
+        control.cancel().map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
     async fn copy_text(app: AppHandle, text: String) -> Response<()> {
         let (send, mut receive) = tauri::async_runtime::channel(1);
         app.run_on_main_thread(move || {
@@ -1071,6 +1168,7 @@ mod linux {
                     warning: None,
                     search: Arc::default(),
                     private_paths: vec![config, data],
+                    docx: None,
                 };
                 if let Some(path) = std::env::args_os().nth(1) {
                     match current.remember(vec![PathBuf::from(path)]) {
@@ -1101,6 +1199,9 @@ mod linux {
             .invoke_handler(tauri::generate_handler![
                 choose_folder,
                 choose_file,
+                choose_docx,
+                import_docx,
+                cancel_docx_import,
                 copy_text,
                 clipboard_text,
                 workspace_state,

@@ -57,6 +57,25 @@ export function isMarkdown(path) {
     return /.+\.(?:md|markdown)$/i.test(name);
 }
 
+export function isDocx(path) {
+    const name = path.split("/").at(-1) ?? "";
+    return /.+\.docx$/i.test(name);
+}
+
+export function defaultBundleName(path) {
+    const file = path.split("/").at(-1) ?? "";
+    const stem = file.replace(/\.docx$/i, "");
+    return stem && stem !== file ? stem : "imported-document";
+}
+
+export function importBundleName(value) {
+    const name = value.trim();
+    if (!name || /[\\/\0]/.test(name) || name === "." || name === ".." || name.startsWith(".offish-save-")) {
+        throw new Error("Enter a single new folder name.");
+    }
+    return name;
+}
+
 export function searchSelection(doc, {line: number, column, matched}) {
     const line = doc.line(Math.min(number, doc.lines));
     const anchor = line.from + column;
