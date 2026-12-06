@@ -25,8 +25,13 @@ impl Folder {
                     .find(|entry| entry.kind == "root")
                     .map(|entry| entry.name.as_str())
             })?;
-        let (index, _, relative) = workspace.route(key).ok()?;
-        let label = roots[index].label.as_ref()?;
+        let (_, _, relative) = workspace.route(key).ok()?;
+        let root_key = key.split('/').next()?;
+        let label = roots
+            .iter()
+            .find(|entry| entry.name == root_key)?
+            .label
+            .as_ref()?;
         Some(Self {
             key: key.into(),
             label: if relative.is_empty() {

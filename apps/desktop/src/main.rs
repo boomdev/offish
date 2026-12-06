@@ -36,6 +36,14 @@ mod linux {
         search: Arc<Mutex<SearchIndex>>,
         private_paths: Vec<PathBuf>,
         docx: Option<ImportControl>,
+        docx_selection: Option<DocxSelection>,
+        next_docx_selection: u64,
+    }
+
+    struct DocxSelection {
+        key: String,
+        root: Workspace,
+        relative: String,
     }
 
     impl Runtime {
@@ -53,6 +61,7 @@ mod linux {
             self.conversations.clear();
             self.chat_scope += 1;
             self.creation_receipt = None;
+            self.docx_selection = None;
             self.active = workspace;
             self.search = Arc::default();
         }
@@ -407,12 +416,15 @@ mod linux {
         title: &'static str,
         folder: bool,
         multiple: bool,
+        initial_folder: Option<PathBuf>,
     ) -> Response<Option<Vec<PathBuf>>> {
         let (send, receive) = tauri::async_runtime::channel(1);
+        let owner = app.get_webview_window("main");
         app.run_on_main_thread(move || {
+            let parent = owner.and_then(|window| window.gtk_window().ok());
             let picker = gtk::FileChooserNative::new(
                 Some(title),
-                None::<&gtk::Window>,
+                parent.as_ref(),
                 if folder {
                     gtk::FileChooserAction::SelectFolder
                 } else {
@@ -423,6 +435,19 @@ mod linux {
             );
             picker.set_modal(true);
             picker.set_select_multiple(multiple);
+            if let Some(folder) = initial_folder {
+                picker.set_current_folder(folder);
+            }
+            if title == "Choose a Word document" {
+                let filter = gtk::FileFilter::new();
+                filter.set_name(Some("Word documents"));
+                filter.add_mime_type(
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                );
+                filter.add_pattern("*.docx");
+                filter.add_pattern("*.DOCX");
+                picker.add_filter(filter);
+            }
             let retained = std::rc::Rc::new(std::cell::RefCell::new(Some(picker.clone())));
             picker.connect_response(move |picker, response| {
                 let result = if response == gtk::ResponseType::Accept {
@@ -464,7 +489,7 @@ mod linux {
         title: &'static str,
         multiple: bool,
     ) -> Response<Option<String>> {
-        let Some(paths) = pick_paths(app, title, true, multiple).await? else {
+        let Some(paths) = pick_paths(app, title, true, multiple, None).await? else {
             return Ok(None);
         };
         let state = app.state::<Current>();
@@ -475,7 +500,8 @@ mod linux {
 
     #[tauri::command]
     async fn add_workspace_folders(app: AppHandle) -> Response<Option<String>> {
-        let Some(paths) = pick_paths(&app, "Add folders to workspace", true, true).await? else {
+        let Some(paths) = pick_paths(&app, "Add folders to workspace", true, true, None).await?
+        else {
             return Ok(None);
         };
         let state = app.state::<Current>();
@@ -500,6 +526,32 @@ mod linux {
             active.extend(record, recovery);
         }
         Ok(Some(name))
+    }
+
+    #[tauri::command]
+    fn remove_workspace_root(state: State<'_, Current>, path: String) -> Response<String> {
+        let mut current = state.lock().map_err(|error| error.to_string())?;
+        if current.docx.is_some() {
+            return Err("Wait for the DOCX import to finish.".into());
+        }
+        let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+        let (id, position) = workspace
+            .root_position(&path)
+            .map_err(|error| error.to_string())?;
+        let record = current
+            .catalog
+            .update(|catalog| catalog.remove_root(&workspace.record, id))
+            .map_err(|error| error.to_string())?;
+        let name = record.name();
+        if let Some(workspace) = current.active.as_mut() {
+            workspace.remove_root(record, position);
+        }
+        current.conversations.clear();
+        current.chat_scope += 1;
+        current.creation_receipt = None;
+        current.search = Arc::default();
+        current.docx_selection = None;
+        Ok(name)
     }
 
     #[tauri::command]
@@ -549,7 +601,7 @@ mod linux {
 
     #[tauri::command]
     async fn choose_file(app: AppHandle, preserve_workspace: bool) -> Response<Option<PickedFile>> {
-        let Some(path) = pick_paths(&app, "Open file", false, false)
+        let Some(path) = pick_paths(&app, "Open file", false, false, None)
             .await?
             .and_then(|mut paths| paths.pop())
         else {
@@ -584,6 +636,7 @@ mod linux {
                 id: 0,
                 roots,
                 custom_name: None,
+                retired_root_ids: Default::default(),
             },
             &current.recovery,
         );
@@ -605,32 +658,78 @@ mod linux {
         }))
     }
 
+    #[derive(serde::Serialize)]
+    struct PickedDocx {
+        source: String,
+        label: String,
+    }
+
     #[tauri::command]
-    async fn choose_docx(app: AppHandle, state: State<'_, Current>) -> Response<Option<String>> {
-        let Some(path) = pick_paths(&app, "Import DOCX", false, false)
+    async fn choose_docx(
+        app: AppHandle,
+        state: State<'_, Current>,
+    ) -> Response<Option<PickedDocx>> {
+        let (scope, initial_folder) = {
+            let current = state.lock().map_err(|error| error.to_string())?;
+            let active = current.active.as_ref().ok_or("Open a workspace first.")?;
+            (
+                current.chat_scope,
+                active
+                    .available_roots()
+                    .next()
+                    .map(|(_, root)| PathBuf::from(&root.name)),
+            )
+        };
+        let Some(path) = pick_paths(&app, "Choose a Word document", false, false, initial_folder)
             .await?
             .and_then(|mut paths| paths.pop())
         else {
             return Ok(None);
         };
-        let current = state.lock().map_err(|error| error.to_string())?;
-        let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
-        for (index, root) in workspace.available_roots() {
-            if let Some(relative) = root
-                .contained_regular(&path)
-                .map_err(|error| error.to_string())?
-            {
-                if !std::path::Path::new(&relative)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
-                {
-                    return Err("Choose a DOCX file.".into());
-                }
-                return Ok(Some(format!("root-{index}/{relative}")));
-            }
+        let parent = path.parent().ok_or("The DOCX has no containing folder.")?;
+        let root = Workspace::open(parent).map_err(|error| error.to_string())?;
+        let relative = root
+            .contained_regular(&path)
+            .map_err(|error| error.to_string())?
+            .ok_or("Choose a local DOCX file.")?;
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+        {
+            return Err("Choose a DOCX file.".into());
         }
-        Err("Choose a DOCX inside the current workspace.".into())
+        let mut current = state.lock().map_err(|error| error.to_string())?;
+        if current.chat_scope != scope || current.active.is_none() {
+            return Err("The workspace changed. Choose the DOCX again.".into());
+        }
+        current.next_docx_selection = current
+            .next_docx_selection
+            .checked_add(1)
+            .ok_or("DOCX selection limit reached.")?;
+        let key = format!("selected-docx-{}", current.next_docx_selection);
+        current.docx_selection = Some(DocxSelection {
+            key: key.clone(),
+            root,
+            relative: relative.clone(),
+        });
+        Ok(Some(PickedDocx {
+            source: key,
+            label: relative,
+        }))
+    }
+
+    #[tauri::command]
+    fn discard_docx_selection(state: State<'_, Current>, source: String) -> Response<()> {
+        let mut current = state.lock().map_err(|error| error.to_string())?;
+        if current
+            .docx_selection
+            .as_ref()
+            .is_some_and(|selection| selection.key == source)
+        {
+            current.docx_selection = None;
+        }
+        Ok(())
     }
 
     #[tauri::command]
@@ -642,36 +741,45 @@ mod linux {
     ) -> Response<offish::docx::Imported> {
         let control = ImportControl::new();
         let worker_control = control.clone();
-        let (workspace, source_relative, destination, index) = {
+        let (source_root, source_relative, destination_root, destination, index) = {
             let mut current = state.lock().map_err(|error| error.to_string())?;
             if current.docx.is_some() {
                 return Err("A DOCX import is already running.".into());
             }
             let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
-            let (source_index, _, source_relative) = workspace
-                .route(&source)
-                .map_err(|error| error.to_string())?;
-            let (destination_index, root, destination) = workspace
+            let (index, destination_root, destination) = workspace
                 .route(&parent)
                 .map_err(|error| error.to_string())?;
-            if source_index != destination_index {
-                return Err(
-                    "Create the imported folder in the same workspace folder as the DOCX.".into(),
-                );
-            }
+            let (source_root, source_relative) = if source.starts_with("selected-docx-") {
+                let selection = current
+                    .docx_selection
+                    .as_ref()
+                    .filter(|selection| selection.key == source)
+                    .ok_or("Choose the DOCX again.")?;
+                (&selection.root, selection.relative.as_str())
+            } else {
+                let (_, root, relative) = workspace
+                    .route(&source)
+                    .map_err(|error| error.to_string())?;
+                (root, relative)
+            };
             let request = (
-                root.try_clone().map_err(|error| error.to_string())?,
+                source_root.try_clone().map_err(|error| error.to_string())?,
                 source_relative.to_string(),
+                destination_root
+                    .try_clone()
+                    .map_err(|error| error.to_string())?,
                 destination.to_string(),
-                source_index,
+                index,
             );
             current.docx = Some(control);
             request
         };
         let outcome = tauri::async_runtime::spawn_blocking(move || {
-            let mut imported = docx::import_docx(
-                &workspace,
+            let mut imported = docx::import_docx_between(
+                &source_root,
                 &source_relative,
+                &destination_root,
                 &destination,
                 &name,
                 &worker_control,
@@ -1103,6 +1211,17 @@ mod linux {
     }
 
     #[tauri::command]
+    async fn read_standalone_image(app: AppHandle, path: String) -> Response<PreviewImage> {
+        tauri::async_runtime::spawn_blocking(move || {
+            with_root(app.state(), &path, |root, relative| {
+                root.read_standalone_image(relative)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    #[tauri::command]
     fn recovery_draft(state: State<'_, Current>, path: String) -> Response<Option<String>> {
         with_root(state, &path, |root, relative| root.recovery_draft(relative))
     }
@@ -1169,6 +1288,8 @@ mod linux {
                     search: Arc::default(),
                     private_paths: vec![config, data],
                     docx: None,
+                    docx_selection: None,
+                    next_docx_selection: 0,
                 };
                 if let Some(path) = std::env::args_os().nth(1) {
                     match current.remember(vec![PathBuf::from(path)]) {
@@ -1200,6 +1321,7 @@ mod linux {
                 choose_folder,
                 choose_file,
                 choose_docx,
+                discard_docx_selection,
                 import_docx,
                 cancel_docx_import,
                 copy_text,
@@ -1208,6 +1330,7 @@ mod linux {
                 create_workspace,
                 add_workspace_folders,
                 open_saved_workspace,
+                remove_workspace_root,
                 rename_workspace,
                 close_workspace,
                 list_chats,
@@ -1251,6 +1374,7 @@ mod linux {
                 inspect_table_cell,
                 edit_table_cell,
                 read_preview_image,
+                read_standalone_image,
                 recovery_draft,
                 discard_recovery,
                 close_offish

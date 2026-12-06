@@ -112,6 +112,18 @@ the source. The Markdown derivative is a new file. The loss report names
 the converter and version, the source hash, extracted assets, and each
 unsupported feature that was dropped. Publish the new derivative, assets,
 and report together as an import directory using a no-replace rename.
+The DOCX import dialog lets the user choose a local source and an existing
+destination folder in an open workspace root. File and folder action menus
+open the same dialog. A folder action preselects that destination.
+Name the Markdown after the selected DOCX, changing only its extension.
+Keep the byte copy and loss report in the import folder's `source/`
+subfolder. Keep image paths relative to the Markdown file.
+
+**Workspace references.** Open a standalone PNG in a read-only viewer
+using the same confined image reader as Markdown preview. Open SVGs with
+Preview and read-only Source modes. Every folder
+has an actions menu. Removing a root changes workspace registration and
+preserves the other roots' routing keys and open drafts.
 
 **PDF.** Prefer the embedded text layer when it is present. OCR runs only
 for pages without a usable text layer, and only through a local engine.
@@ -188,6 +200,7 @@ Phase 3 gate.
 | P3-T01 · Git status | GIT-01, WS-01 | Explorer marks match `git status` for the fixture repository. A non-repository workspace has no Git marks. Ignored files stay hidden. |
 | P3-T02 · Commit boundary | GIT-01, CHG-01 | A confirmed commit records only the selected workspace paths. Accepting a proposal leaves the commit history unchanged. Private Offish directories are absent from the commit. |
 | P3-T03 · DOCX import | IO-01, DOC-01, NFR-03 | The original DOCX is byte-identical. The new Markdown opens in the editor and preserves headings, lists, links, tables, and image links on the fixture. The loss report names dropped comments and tracked changes. Pending insertions are excluded and pending deletions retain their text. The derivative, assets, and report appear together. |
+| P3-T03a · Import destination and reference files | IO-01, WS-01, WS-02, NFR-05 | Import from File and a folder actions menu. Pick a workspace destination in the dialog and verify the bundle appears there. Open a PNG directly and from Markdown. Remove a root and reopen the workspace to verify it stays removed while the remaining routes and drafts still refer to the same files. |
 | P3-T04 · PDF extraction | IO-01, REF-01 | The text-layer fixture keeps its words. The scanned fixture is read by offline OCR. The two-column fixture is visibly marked uncertain under the ADR-0023 geometry rule. The single-column control passes unflagged. If geometry unavailable for usable text, page is flagged uncertain; retained text and page number with reason appear in both derivative and loss report. The source PDF is unchanged. |
 | P3-T05 · PDF correction review | IO-01, CHG-01 | A proposed correction can be rejected with no write. Accepting it changes only the derivative and creates a checkpoint. The correction review shows visible source page references. |
 | P3-T06 · Export | IO-02, NFR-03 | DOCX and PDF exports appear only at the chosen destination. The working Markdown bytes are unchanged. A second export to the same path asks before replacing it. The report lists substitutions. Record the selected PDF engine version and expected substitutions, and verify that declining replacement preserves the existing export. |
@@ -227,7 +240,7 @@ claim that a power cut was tested.
 | P3-02 | Complete on Omarchy | P3-T02 passed. Explicit confirmation committed one reviewed saved file, preserved unrelated staging and the editor draft, and refreshed Git history and badges. Proposal acceptance left Git refs and the index unchanged. |
 | P3-03 | Complete on Omarchy | P3-T09 passed with a real Git repository, native keyboard navigation, and unchanged file, index, HEAD, and editor draft. |
 | P3-04 | Decision complete on Omarchy | [ADR-0023](../../decisions/ADR-0023-converter-toolchain.md#validation-and-reconsideration) records converter and containment feasibility evidence. Product checks belong to P3-05, P3-06, and P3-08. Release artifact inspection belongs to P3-11. |
-| P3-05 | Planned | DOCX import fixture and loss report. |
+| P3-05 | Implemented and checked on Omarchy | A native Offish test imported a selected DOCX into a subfolder under a different workspace root, verified the original bytes and bundle, and opened the Markdown. The same check opened a standalone PNG, verified folder menu destination selection, and removed roots while preserving the other root's draft and files. |
 | P3-06 | Planned | Text-layer, scanned, and two-column PDF fixtures. |
 | P3-07 | Planned | Reject and accept one reviewed PDF correction. |
 | P3-08 | Planned | Separate DOCX and PDF export without changing the Markdown. |

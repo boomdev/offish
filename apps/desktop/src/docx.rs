@@ -110,7 +110,7 @@ impl LossKind {
         let (category, detail) = match self {
             Self::Comments => (
                 "comments",
-                "Comments were omitted from the Markdown. They remain in the original DOCX and in source.docx in this folder.",
+                "Comments were omitted from the Markdown. They remain in the original DOCX and its preserved copy.",
             ),
             Self::Insertions => (
                 "revisions",
@@ -197,10 +197,22 @@ pub fn import_docx(
     name: &str,
     control: &ImportControl,
 ) -> io::Result<Imported> {
+    import_docx_between(workspace, source, workspace, parent, name, control)
+}
+
+pub fn import_docx_between(
+    source_workspace: &Workspace,
+    source: &str,
+    destination_workspace: &Workspace,
+    parent: &str,
+    name: &str,
+    control: &ImportControl,
+) -> io::Result<Imported> {
     prerequisites()?;
-    import_with(
-        workspace,
+    import_between_with(
+        source_workspace,
         source,
+        destination_workspace,
         parent,
         name,
         control,
@@ -218,6 +230,7 @@ pub(crate) fn prerequisites() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn import_with(
     workspace: &Workspace,
     source: &str,
@@ -226,20 +239,45 @@ fn import_with(
     control: &ImportControl,
     convert: impl FnOnce(&[u8], &ImportControl) -> io::Result<Conversion>,
 ) -> io::Result<Imported> {
-    if !source.to_ascii_lowercase().ends_with(".docx") || source.ends_with('/') {
+    import_between_with(workspace, source, workspace, parent, name, control, convert)
+}
+
+fn import_between_with(
+    source_workspace: &Workspace,
+    source: &str,
+    destination_workspace: &Workspace,
+    parent: &str,
+    name: &str,
+    control: &ImportControl,
+    convert: impl FnOnce(&[u8], &ImportControl) -> io::Result<Conversion>,
+) -> io::Result<Imported> {
+    let source_path = Path::new(source);
+    if source.ends_with('/')
+        || !source_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("docx"))
+    {
         return Err(invalid(
             "Choose a DOCX file. Other formats are not imported here.",
         ));
     }
+    let stem = source_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| invalid("Choose a DOCX with a valid file name."))?;
+    let markdown_name = format!("{stem}.md");
+    let source_copy = "source/source.docx";
+    let report_path = "source/import-report.md";
     control.check()?;
-    let destination = workspace.prepare_import_destination(parent, name)?;
-    let original = workspace.read_bounded(source, SOURCE_LIMIT)?;
+    let destination = destination_workspace.prepare_import_destination(parent, name)?;
+    let original = source_workspace.read_bounded(source, SOURCE_LIMIT)?;
     let hash = sha256(&original);
     let inspection = inspect_docx(&original, &Limits::default())?;
     control.check()?;
     let conversion = convert(&original, control)?;
     control.check()?;
-    let again = workspace.read_bounded(source, SOURCE_LIMIT)?;
+    let again = source_workspace.read_bounded(source, SOURCE_LIMIT)?;
     if again != original {
         return Err(invalid(
             "The DOCX changed during import. Nothing was published, and the original file was left in place.",
@@ -266,9 +304,9 @@ fn import_with(
         .collect();
     let report = render_report(&hash, &conversion.version, &assets, &losses);
     let mut bundle = BTreeMap::new();
-    bundle.insert("document.md".to_string(), markdown_text.as_bytes().to_vec());
-    bundle.insert("source.docx".to_string(), original);
-    bundle.insert("import-report.md".to_string(), report.into_bytes());
+    bundle.insert(markdown_name.clone(), markdown_text.as_bytes().to_vec());
+    bundle.insert(source_copy.to_string(), original);
+    bundle.insert(report_path.to_string(), report.into_bytes());
     for asset in &assets {
         let bytes = conversion
             .files
@@ -277,7 +315,7 @@ fn import_with(
             .clone();
         bundle.insert(asset.clone(), bytes);
     }
-    let warning = workspace.publish_new_directory(
+    let warning = destination_workspace.publish_new_directory(
         parent,
         &destination,
         name,
@@ -285,8 +323,8 @@ fn import_with(
         || control.begin_publication(),
     )?;
     Ok(Imported {
-        markdown_path: child_path(parent, name, "document.md"),
-        report_path: child_path(parent, name, "import-report.md"),
+        markdown_path: child_path(parent, name, &markdown_name),
+        report_path: child_path(parent, name, report_path),
         source_sha256: hash,
         converter: conversion.version,
         command: PANDOC_COMMAND,
@@ -1083,6 +1121,9 @@ fn render_report(hash: &str, version: &str, assets: &[String], losses: &[Loss]) 
     report.push_str(&format!("Command: `{PANDOC_COMMAND}`\n\n"));
     report.push_str("The original DOCX was left in place. This folder contains a byte copy at `source.docx`.\n\n");
     report.push_str("## Assets\n\n");
+    if !assets.is_empty() {
+        report.push_str("Paths are relative to the import folder.\n\n");
+    }
     if assets.is_empty() {
         report.push_str("No images were extracted.\n\n");
     } else {
@@ -1858,12 +1899,12 @@ mod tests {
     fn publication_preserves_source_bytes_and_refuses_collisions() {
         let root = TempDir::new();
         let source = minimal_docx(&word_document("<w:p><w:r><w:t>Hi</w:t></w:r></w:p>"));
-        fs::write(root.0.join("brief.docx"), &source).unwrap();
+        fs::write(root.0.join("Annual report.v2.DOCX"), &source).unwrap();
         let workspace = Workspace::open(&root.0).unwrap();
         let control = ImportControl::new();
         let imported = import_with(
             &workspace,
-            "brief.docx",
+            "Annual report.v2.DOCX",
             "",
             "brief",
             &control,
@@ -1878,24 +1919,41 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(fs::read(root.0.join("brief.docx")).unwrap(), source);
-        assert_eq!(fs::read(root.0.join("brief/source.docx")).unwrap(), source);
+        assert_eq!(imported.markdown_path, "brief/Annual report.v2.md");
+        assert_eq!(imported.report_path, "brief/source/import-report.md");
+        assert!(!root.0.join("brief/source.docx").exists());
+        assert!(!root.0.join("brief/import-report.md").exists());
         assert_eq!(
-            fs::read(root.0.join("brief/document.md")).unwrap(),
+            fs::read(root.0.join("Annual report.v2.DOCX")).unwrap(),
+            source
+        );
+        assert_eq!(
+            fs::read(root.0.join("brief/source/source.docx")).unwrap(),
+            source
+        );
+        assert_eq!(
+            fs::read(root.0.join("brief/Annual report.v2.md")).unwrap(),
             b"# Pilot brief\n"
         );
         assert!(
-            fs::read_to_string(root.0.join("brief/import-report.md"))
+            fs::read_to_string(root.0.join("brief/source/import-report.md"))
                 .unwrap()
                 .contains(&imported.source_sha256)
         );
-        let again = import_with(&workspace, "brief.docx", "", "brief", &control, |_, _| {
-            panic!("collision must be detected before conversion");
-        })
+        let again = import_with(
+            &workspace,
+            "Annual report.v2.DOCX",
+            "",
+            "brief",
+            &control,
+            |_, _| {
+                panic!("collision must be detected before conversion");
+            },
+        )
         .unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(
-            fs::read(root.0.join("brief/document.md")).unwrap(),
+            fs::read(root.0.join("brief/Annual report.v2.md")).unwrap(),
             b"# Pilot brief\n"
         );
     }
@@ -2223,7 +2281,7 @@ mod tests {
                 );
                 assert_eq!(imported.command, PANDOC_COMMAND);
                 assert_eq!(imported.source_sha256, hash);
-                let markdown = fs::read_to_string(root.0.join("pilot/document.md")).unwrap();
+                let markdown = fs::read_to_string(root.0.join("pilot/pilot.md")).unwrap();
                 assert!(markdown.contains("# Pilot brief"), "{markdown}");
                 assert!(markdown.contains("- Confirm seats"), "{markdown}");
                 assert!(markdown.contains("- Review budget"), "{markdown}");
@@ -2241,7 +2299,8 @@ mod tests {
                 );
                 assert!(!markdown.contains("PENDING INSERT"), "{markdown}");
                 assert!(!markdown.contains("SECRET"), "{markdown}");
-                let report = fs::read_to_string(root.0.join("pilot/import-report.md")).unwrap();
+                let report =
+                    fs::read_to_string(root.0.join("pilot/source/import-report.md")).unwrap();
                 assert!(report.contains(&hash));
                 assert!(report.contains("pandoc 3.11"));
                 assert!(report.contains("Comments were omitted"));
@@ -2251,7 +2310,10 @@ mod tests {
                 assert!(!report.contains("SECRET COMMENT BODY"));
                 assert!(!report.contains("SECRET AUTHOR"));
                 assert_eq!(fs::read(root.0.join("pilot.docx")).unwrap(), bytes);
-                assert_eq!(fs::read(root.0.join("pilot/source.docx")).unwrap(), bytes);
+                assert_eq!(
+                    fs::read(root.0.join("pilot/source/source.docx")).unwrap(),
+                    bytes
+                );
                 assert!(!imported.assets.is_empty());
                 for asset in &imported.assets {
                     assert!(root.0.join("pilot").join(asset).is_file(), "{asset}");

@@ -2,6 +2,7 @@
 use crate::workspace::{Entry, Workspace};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -14,9 +15,21 @@ pub struct SavedWorkspace {
     pub roots: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_name: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired_root_ids: BTreeSet<usize>,
 }
 
 impl SavedWorkspace {
+    fn root_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..)
+            .filter(|id| !self.retired_root_ids.contains(id))
+            .take(self.roots.len())
+    }
+
+    fn root_position(&self, id: usize) -> Option<usize> {
+        self.root_ids().position(|key| key == id)
+    }
+
     pub fn name(&self) -> String {
         if let Some(name) = &self.custom_name {
             return name.clone();
@@ -88,7 +101,9 @@ impl Catalog {
             .iter_mut()
             .find(|entry| entry.id == current.id)
             .ok_or_else(|| io::Error::other("This saved workspace is unavailable."))?;
-        if !entry.roots.starts_with(&current.roots) {
+        if entry.retired_root_ids != current.retired_root_ids
+            || !entry.roots.starts_with(&current.roots)
+        {
             return Err(io::Error::other(
                 "This workspace changed on disk. Reopen it before adding folders.",
             ));
@@ -99,6 +114,29 @@ impl Catalog {
             }
         }
         self.last = Some(entry.id);
+        Ok(entry.clone())
+    }
+
+    pub fn remove_root(
+        &mut self,
+        current: &SavedWorkspace,
+        id: usize,
+    ) -> io::Result<SavedWorkspace> {
+        let entry = self
+            .saved
+            .iter_mut()
+            .find(|entry| entry.id == current.id)
+            .ok_or_else(|| io::Error::other("This saved workspace is unavailable."))?;
+        if entry.roots != current.roots || entry.retired_root_ids != current.retired_root_ids {
+            return Err(io::Error::other(
+                "This workspace changed on disk. Reopen it before removing a folder.",
+            ));
+        }
+        let position = entry
+            .root_position(id)
+            .ok_or_else(|| io::Error::other("This folder is no longer in the workspace."))?;
+        entry.roots.remove(position);
+        entry.retired_root_ids.insert(id);
         Ok(entry.clone())
     }
 
@@ -118,6 +156,7 @@ impl Catalog {
                 id,
                 roots,
                 custom_name: None,
+                retired_root_ids: Default::default(),
             };
             self.saved.push(entry.clone());
             entry
@@ -209,20 +248,30 @@ impl ActiveWorkspace {
         self.record = record;
     }
 
+    pub fn remove_root(&mut self, record: SavedWorkspace, position: usize) {
+        self.roots.remove(position);
+        self.record = record;
+    }
+
+    pub fn root_position(&self, path: &str) -> io::Result<(usize, usize)> {
+        let id =
+            root_id(path).ok_or_else(|| io::Error::other("Choose a workspace root folder."))?;
+        let position = self
+            .record
+            .root_position(id)
+            .ok_or_else(|| io::Error::other("This workspace root is unavailable."))?;
+        Ok((id, position))
+    }
+
     pub fn root_entries(&self) -> Vec<Entry> {
         self.record
-            .roots
-            .iter()
-            .enumerate()
-            .map(|(index, path)| {
-                let summary = self
-                    .roots
-                    .get(index)
-                    .and_then(|root| root.as_ref())
-                    .map(|root| root.git_summary());
+            .root_ids()
+            .zip(self.record.roots.iter().zip(&self.roots))
+            .map(|(id, (path, root))| {
+                let summary = root.as_ref().map(Workspace::git_summary);
                 Entry {
-                    name: format!("root-{index}"),
-                    kind: if self.roots[index].is_some() {
+                    name: format!("root-{id}"),
+                    kind: if root.is_some() {
                         "root"
                     } else {
                         "unavailable"
@@ -241,29 +290,23 @@ impl ActiveWorkspace {
 
     pub fn route<'a>(&self, path: &'a str) -> io::Result<(usize, &Workspace, &'a str)> {
         let (key, relative) = path.split_once('/').unwrap_or((path, ""));
-        let index = key
-            .strip_prefix("root-")
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|index| key == format!("root-{index}"))
-            .ok_or_else(|| io::Error::other("Choose an entry inside an open root folder."))?;
-        let root = self
-            .roots
-            .get(index)
-            .and_then(Option::as_ref)
+        let (id, position) = self.root_position(key)?;
+        let root = self.roots[position]
+            .as_ref()
             .ok_or_else(|| io::Error::other("This workspace root is unavailable."))?;
-        Ok((index, root, relative))
+        Ok((id, root, relative))
     }
 
     pub fn available_roots(&self) -> impl Iterator<Item = (usize, &Workspace)> {
-        self.roots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, root)| Some((index, root.as_ref()?)))
+        self.record
+            .root_ids()
+            .zip(&self.roots)
+            .filter_map(|(id, root)| Some((id, root.as_ref()?)))
     }
 
     pub(crate) fn reference_label(&self, path: &str) -> io::Result<String> {
-        let (index, _, relative) = self.route(path)?;
-        let root = root_label(&self.record.roots[index]);
+        let (index, workspace, relative) = self.route(path)?;
+        let root = root_label(Path::new(&workspace.name));
         let root = if root.starts_with('/') {
             format!("root-{index}")
         } else if self
@@ -319,6 +362,11 @@ impl ActiveWorkspace {
         }
         Ok(None)
     }
+}
+
+fn root_id(key: &str) -> Option<usize> {
+    let id = key.strip_prefix("root-")?.parse().ok()?;
+    (key == format!("root-{id}")).then_some(id)
 }
 
 fn open_root(path: &Path, recovery: &Path) -> Option<Workspace> {

@@ -372,6 +372,76 @@ fn workspace_catalog_restores_order_and_keeps_saved_entries_when_closed() {
 }
 
 #[test]
+fn removing_a_workspace_root_preserves_remaining_routes_and_never_reuses_ids() {
+    let fixture = Fixture::new();
+    let first = fixture.0.join("first");
+    let second = fixture.0.join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(first.join("note.md"), "first").unwrap();
+    fs::write(second.join("note.md"), "second").unwrap();
+    let store = CatalogStore::new(fixture.0.join("config"));
+    let original = store
+        .update(|catalog| catalog.remember(canonical_roots(vec![first.clone(), second.clone()])?))
+        .unwrap();
+    let mut active = ActiveWorkspace::open(original.clone(), &fixture.0.join("private"));
+    let (id, position) = active.root_position("root-0").unwrap();
+    let remaining = store
+        .update(|catalog| catalog.remove_root(&original, id))
+        .unwrap();
+    active.remove_root(remaining.clone(), position);
+    assert!(active.route("root-0/note.md").is_err());
+    let (_, root, path) = active.route("root-1/note.md").unwrap();
+    assert_eq!(root.read(path).unwrap().text.as_deref(), Some("second"));
+    assert_eq!(fs::read_to_string(first.join("note.md")).unwrap(), "first");
+
+    let added = store
+        .update(|catalog| catalog.add_roots(&remaining, vec![first.clone()]))
+        .unwrap();
+    let reopened = ActiveWorkspace::open(
+        store.load().unwrap().recent().unwrap().clone(),
+        &fixture.0.join("private"),
+    );
+    assert_eq!(reopened.record, added);
+    assert_eq!(
+        reopened
+            .root_entries()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["root-1", "root-2"]
+    );
+    assert!(reopened.route("root-0").is_err());
+    let (_, root, path) = reopened.route("root-2/note.md").unwrap();
+    assert_eq!(root.read(path).unwrap().text.as_deref(), Some("first"));
+}
+
+#[test]
+fn standalone_images_use_the_confined_image_reader() {
+    let root = Fixture::new();
+    let outside = Fixture::new();
+    let png = b"\x89PNG\r\n\x1a\n";
+    fs::write(root.0.join("image.PNG"), png).unwrap();
+    fs::write(outside.0.join("outside.png"), png).unwrap();
+    fs::write(root.0.join("wrong.png"), "text").unwrap();
+    symlink(outside.0.join("outside.png"), root.0.join("link.png")).unwrap();
+    let workspace = Workspace::open(&root.0).unwrap();
+    let image = workspace.read_standalone_image("image.PNG").unwrap();
+    assert_eq!(image.mime, "image/png");
+    assert_eq!(image.bytes, png);
+    assert!(workspace.read_standalone_image("wrong.png").is_err());
+    assert!(workspace.read_standalone_image("link.png").is_err());
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    fs::write(root.0.join("vector.SVG"), svg).unwrap();
+    fs::write(outside.0.join("outside.svg"), svg).unwrap();
+    symlink(outside.0.join("outside.svg"), root.0.join("link.svg")).unwrap();
+    let image = workspace.read_standalone_image("vector.SVG").unwrap();
+    assert_eq!(image.mime, "image/svg+xml");
+    assert_eq!(image.bytes, svg);
+    assert!(workspace.read_standalone_image("link.svg").is_err());
+}
+
+#[test]
 fn workspace_rename_persists_without_changing_identity_or_roots() {
     let fixture = Fixture::new();
     let first = fixture.0.join("first");
@@ -789,6 +859,7 @@ fn empty_trash_purges_available_workspace_roots_without_touching_other_data() {
         id: 1,
         roots: vec![first.0.clone(), second.0.clone()],
         custom_name: None,
+        retired_root_ids: Default::default(),
     };
     let active = ActiveWorkspace::open(record.clone(), &private.0);
     let unrelated = Workspace::open(&outside.0)

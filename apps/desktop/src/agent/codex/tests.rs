@@ -346,6 +346,7 @@ fn pinned_research_turn_uses_the_production_transport_offline() {
             id: 1,
             roots: vec![notes],
             custom_name: None,
+            retired_root_ids: Default::default(),
         },
         &scratch.join("recovery"),
     );

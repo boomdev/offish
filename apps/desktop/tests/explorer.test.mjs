@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {Text} from "@codemirror/state";
-import {defaultBundleName, displayPath, editTargetSelection, gitRowLabel, importBundleName, isDocx, isMarkdown, matchingFileViews, remapOpenDocuments, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "../explorer.mjs";
+import {defaultBundleName, displayPath, editTargetSelection, gitRowLabel, importBundleName, isDocx, isMarkdown, isPng, isSvg, matchingFileViews, remapOpenDocuments, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "../explorer.mjs";
 
 test("search jumps use UTF-16 editor offsets and validate the actual open text", () => {
     const hit = {line: 2, column: 3, matched: "NÉEDLE"};
@@ -68,7 +68,9 @@ test("workspace roots can expand and collapse but cannot be renamed or deleted",
     assert.deepEqual(treeCommand(rows, 0, "ArrowRight"), {kind: "activate"});
     assert.deepEqual(treeCommand(rows, 0, "ArrowDown"), {kind: "focus", path: "root-1"});
     assert.deepEqual(treeCommand(rows, 1, "ArrowLeft"), {kind: "activate"});
-    for (const key of ["Delete", "F2", "ContextMenu"]) {
+    assert.deepEqual(treeCommand(rows, 0, "ContextMenu"), {kind: "menu"});
+    assert.deepEqual(treeCommand(rows, 0, "F10", true), {kind: "menu"});
+    for (const key of ["Delete", "F2"]) {
         assert.equal(treeCommand(rows, 0, key), null);
     }
 });
@@ -103,6 +105,10 @@ test("moves keep the same draft object across parent folders", () => {
 });
 
 test("DOCX files stay distinct from editable Markdown and need a single folder name", () => {
+    assert.equal(isPng("root-0/Notes/Image.PNG"), true);
+    assert.equal(isPng("root-0/Notes/Image.png.md"), false);
+    assert.equal(isSvg("root-0/Notes/Diagram.SVG"), true);
+    assert.equal(isSvg("root-0/Notes/Diagram.svg.md"), false);
     assert.equal(isDocx("root-0/Notes/Pilot.DOCX"), true);
     assert.equal(isDocx("root-0/notes.md"), false);
     assert.equal(isMarkdown("root-0/Notes/Pilot.DOCX"), false);

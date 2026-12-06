@@ -675,6 +675,29 @@ impl Workspace {
         let path = relative
             .to_str()
             .ok_or_else(|| invalid("Invalid image path."))?;
+        let bytes = self.read_bounded_image(path)?;
+        Ok(PreviewImage { mime, bytes })
+    }
+
+    pub fn read_standalone_image(&self, path: &str) -> io::Result<PreviewImage> {
+        let mime = match Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("png") => "image/png",
+            Some("svg") => "image/svg+xml",
+            _ => return Err(invalid("Choose a PNG or SVG file inside the workspace.")),
+        };
+        let bytes = self.read_bounded_image(path)?;
+        if mime == "image/png" && !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(invalid("The file is not a PNG image."));
+        }
+        Ok(PreviewImage { mime, bytes })
+    }
+
+    fn read_bounded_image(&self, path: &str) -> io::Result<Vec<u8>> {
         let (directory, name) = self.parent(path)?;
         let file = open(&descriptor(&directory).join(name), false)?;
         let metadata = file.metadata()?;
@@ -686,7 +709,7 @@ impl Workspace {
         if bytes.len() as u64 > PREVIEW_IMAGE_LIMIT {
             return Err(invalid("Preview image exceeds 4 MiB."));
         }
-        Ok(PreviewImage { mime, bytes })
+        Ok(bytes)
     }
 
     pub fn save(&self, path: &str, base: &str, text: &str) -> io::Result<Save> {

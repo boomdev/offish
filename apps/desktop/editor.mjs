@@ -11,7 +11,7 @@ import { ancestorFolders, paneDestination, tabCycleIndex } from "./pane-focus.mj
 import { sourceEditBatch } from "./source-edits.mjs";
 
 import { sourceExcerpt } from "./composer.mjs";
-import {defaultBundleName, displayPath, editTargetSelection, gitRowLabel, importBundleName, isDocx, isMarkdown, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
+import {defaultBundleName, displayPath, editTargetSelection, gitRowLabel, importBundleName, isDocx, isMarkdown, isPng, isSvg, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
 import {createGitDetails, renderGitDetails, withGitDetailsAction} from "./git-details.mjs";
 
 const { invoke } = window.__TAURI__.core;
@@ -141,6 +141,8 @@ function renderTabs() {
     $("markdown-mode").hidden = !canPreview(active);
     $("markdown-mode").disabled = Boolean(active?.review || active?.reviewBusy);
     $("markdown-mode").value = active?.markdownMode ?? "live";
+    $("svg-mode").hidden = !active || !isSvg(active.path);
+    $("svg-mode").value = active?.svgMode ?? "preview";
     $("tabs").replaceChildren(...[...documents.values()].map(item => {
         const tab = document.createElement("div");
         tab.className = "tab";
@@ -175,6 +177,7 @@ function closeTab(item) {
     if (item === active) {
         editor?.destroy();
         editor = active = null;
+        releaseEditorImage();
         $("editor").textContent = "Select a file.";
         ($("files").querySelector("button") ?? $("file-menu")).focus();
     }
@@ -252,7 +255,7 @@ function setBase(item, base) {
     const unsupported = /\r(?!\n)/.test(text) ||
         (/\r\n/.test(text) && /(?<!\r)\n/.test(text));
     item.readOnly = item.kind !== "markdown" || base.text === null || unsupported;
-    item.problem = item.kind === "markdown" && unsupported ?
+    item.problem = isPng(item.path) ? null : item.kind === "markdown" && unsupported ?
         "Mixed or standalone CR line endings. This file is read only." : base.reason;
 }
 
@@ -649,9 +652,53 @@ $("markdown-mode").onchange = async event => {
     finally { $("markdown-mode").value = active?.markdownMode ?? "live"; }
 };
 
+$("svg-mode").onchange = event => {
+    const item = active;
+    if (!item || !isSvg(item.path)) return;
+    item.svgMode = event.target.value;
+    display(item, false);
+};
+
 function focusEditorView() {
     if (editor) editor.focus();
     else $("editor-pane").focus();
+}
+
+let editorImageUrl = null;
+let editorImageRequest = 0;
+
+function releaseEditorImage() {
+    editorImageRequest++;
+    if (editorImageUrl) URL.revokeObjectURL(editorImageUrl);
+    editorImageUrl = null;
+}
+
+function displayImage(item) {
+    const request = editorImageRequest;
+    const viewer = document.createElement("div");
+    viewer.className = "standalone-image";
+    const feedback = document.createElement("p");
+    feedback.setAttribute("role", "status");
+    feedback.textContent = "Loading image…";
+    viewer.append(feedback);
+    $("editor").append(viewer);
+    const current = () => editorImageRequest === request && active === item;
+    const failed = message => {
+        if (!current()) return;
+        releaseEditorImage();
+        feedback.textContent = message;
+        viewer.replaceChildren(feedback);
+    };
+    invoke("read_standalone_image", {path: item.path}).then(({mime, bytes}) => {
+        if (!current()) return;
+        const image = document.createElement("img");
+        image.alt = filename(item.path);
+        image.draggable = false;
+        image.onerror = () => failed("This image could not be displayed.");
+        editorImageUrl = URL.createObjectURL(new Blob([Uint8Array.from(bytes)], {type: mime}));
+        image.src = editorImageUrl;
+        viewer.replaceChildren(image);
+    }).catch(error => failed(String(error)));
 }
 
 function display(item, focusEditor = true) {
@@ -659,8 +706,12 @@ function display(item, focusEditor = true) {
     $("add-to-chat").hidden = true;
     editor?.destroy();
     $("editor").replaceChildren();
+    releaseEditorImage();
     active = item;
-    if (item.text === null) {
+    if (isPng(item.path) || (isSvg(item.path) && item.svgMode !== "source")) {
+        editor = null;
+        displayImage(item);
+    } else if (item.text === null) {
         const message = document.createElement("p");
         message.textContent = item.base.reason;
         $("editor").append(message);
@@ -756,13 +807,14 @@ function treeRows() {
 
 function setTreeFocus(path, focus = false) {
     const rows = treeRows();
-    const target = rows.find(row => row.dataset.path === path && !row.firstElementChild.disabled) ??
-        rows.find(row => !row.firstElementChild.disabled);
+    const primary = row => row.firstElementChild.disabled ? row.querySelector(".tree-more") : row.firstElementChild;
+    const target = rows.find(row => row.dataset.path === path && primary(row)) ??
+        rows.find(row => primary(row));
     treeFocusPath = target?.dataset.path ?? null;
     for (const row of rows) {
         for (const button of row.children) button.tabIndex = row === target ? 0 : -1;
     }
-    if (focus) target?.firstElementChild.focus();
+    if (focus && target) primary(target).focus();
     return Boolean(target);
 }
 
@@ -778,7 +830,7 @@ $("files").addEventListener("keydown", event => {
     const dom = treeRows();
     const rows = dom.map(element => ({
         path: element.dataset.path,
-        disabled: element.firstElementChild.disabled,
+        disabled: element.firstElementChild.disabled && !element.querySelector(".tree-more"),
         root: element.dataset.root === "true",
         expanded: element.firstElementChild.hasAttribute("aria-expanded") ?
             element.firstElementChild.getAttribute("aria-expanded") === "true" : undefined,
@@ -876,12 +928,17 @@ function renderTree() {
             openRow.disabled = !enabled;
             row.append(openRow);
             if (isFolder) row.append(folderCreateButton("file", child), folderCreateButton("folder", child));
-            if (enabled && !isRoot) {
-                const actions = withGitDetailsAction(actionsForEntry.map(([kind, label]) => ({
+            if (enabled || isRoot) {
+                const actions = isRoot ? [] : withGitDetailsAction(actionsForEntry.map(([kind, label]) => ({
                     label, run: () => showEntryDialog({kind, path: child, parent: path}),
                 })), entry.kind);
-                if (entry.kind === "docx") {
+                if (isFolder || isRoot) {
+                    actions.unshift({label: "Import DOCX…", run: () => showImport({parent: child}), disabled: !enabled});
+                } else if (entry.kind === "docx") {
                     actions.unshift({label: "Import DOCX…", run: () => showImport({source: child, parent: path})});
+                }
+                if (isRoot) {
+                    actions.push({label: "Remove from Workspace", run: () => removeWorkspaceRoot(child)});
                 }
                 if (actions.at(-1)?.git) actions.at(-1).run = () => showGitDetails(child, more);
                 const more = button("⋯", () => menus.open(more, actions));
@@ -1394,14 +1451,55 @@ $("search-form").onsubmit = async event => {
     }
 };
 
+async function removeWorkspaceRoot(path) {
+    if (choosing || mutating || !workspace) return;
+    const removed = [...documents.values()].filter(item => item.path.startsWith(path + "/"));
+    if (removed.some(item => item.saving || hasChanges(item) || item.reviewBusy)) {
+        return status("Save or close this folder’s open changes before removing it.");
+    }
+    mutating = true;
+    try {
+        workspace = await invoke("remove_workspace_root", {path});
+        viewEpoch++;
+        for (const item of removed) documents.delete(item.path);
+        for (const branch of expanded) {
+            if (branch === path || branch.startsWith(path + "/")) expanded.delete(branch);
+        }
+        if (removed.includes(active)) {
+            const remaining = documents.values().next().value;
+            if (remaining) display(remaining, false);
+            else {
+                editor?.destroy();
+                editor = active = null;
+                releaseEditorImage();
+                $("editor").textContent = "Select a file.";
+            }
+        }
+        setCreationUndo(null);
+        resetConversation(true, workspaceId).catch(report);
+        renderTabs();
+        renderDetails();
+        await reloadTree();
+        setTreeFocus(treeFocusPath, true);
+        status("");
+    } finally { mutating = false; }
+}
+
 let importRequest = null;
 let importing = false;
+let destinationPath = "";
+let destinationRequest = 0;
 
-function showImport(request) {
-    if (choosing || importing || !workspace || !request?.source || !request.parent) return;
-    importRequest = request;
-    $("import-source").textContent = shownPath(request.source);
-    $("import-name").value = defaultBundleName(request.source);
+function updateImportFields() {
+    $("import-source").textContent = importRequest.label || "No DOCX selected";
+    $("import-destination").textContent = importRequest.parent ? shownPath(importRequest.parent) : "No folder selected";
+    $("import-submit").disabled = importing || !importRequest.source || !importRequest.parent;
+}
+
+function showImport({source = "", parent = folder} = {}) {
+    if (choosing || mutating || importing || !workspace || $("import-dialog").open) return;
+    importRequest = {source, parent, label: source ? shownPath(source) : ""};
+    $("import-name").value = source ? defaultBundleName(source) : "";
     $("import-progress").textContent = "";
     $("import-error").hidden = true;
     $("import-report").hidden = true;
@@ -1410,20 +1508,78 @@ function showImport(request) {
     $("import-open").hidden = true;
     $("import-submit").hidden = false;
     $("import-name").disabled = false;
+    $("import-select-source").disabled = false;
+    $("import-select-destination").disabled = false;
+    $("import-cancel").textContent = "Cancel";
+    updateImportFields();
     $("import-dialog").showModal();
-    $("import-name").select();
+    if (source) $("import-name").select();
+    else $("import-select-source").focus();
 }
 
-async function chooseDocx() {
-    if (choosing || mutating || importing || !workspace || [...documents.values()].some(item => item.saving)) return;
+$("import-select-source").onclick = async () => {
+    if (choosing || importing || !importRequest) return;
+    const request = importRequest;
     choosing = true;
-    let source;
+    $("import-error").hidden = true;
     try {
-        source = await invoke("choose_docx");
+        const picked = await invoke("choose_docx");
+        if (!picked) return;
+        if (request !== importRequest || !$("import-dialog").open) {
+            await invoke("discard_docx_selection", {source: picked.source});
+            return;
+        }
+        request.source = picked.source;
+        request.label = picked.label;
+        $("import-name").value = defaultBundleName(picked.label);
+        updateImportFields();
+        $("import-name").select();
+    } catch (error) {
+        $("import-error").textContent = String(error);
+        $("import-error").hidden = false;
     } finally { choosing = false; }
-    if (!source) return;
-    showImport({source, parent: source.slice(0, Math.max(0, source.lastIndexOf("/")))});
+};
+
+async function browseImportDestination(path) {
+    const request = ++destinationRequest;
+    const list = $("import-folder-list");
+    const error = $("import-folder-error");
+    const confirm = $("import-folder-confirm");
+    $("import-folder-location").textContent = path ? shownPath(path) : "Workspace folders";
+    $("import-folder-up").disabled = !path;
+    confirm.disabled = true;
+    list.replaceChildren();
+    error.textContent = "";
+    destinationPath = path;
+    try {
+        const entries = await invoke("list_directory", {path});
+        if (request !== destinationRequest || !$("import-folder-dialog").open) return;
+        for (const entry of entries.filter(entry => entry.kind === (path ? "folder" : "root"))) {
+            const child = pathInFolder(path, entry.name);
+            const item = document.createElement("li");
+            item.append(button(entry.label ?? entry.name, () => browseImportDestination(child)));
+            list.append(item);
+        }
+        confirm.disabled = !path;
+    } catch (problem) {
+        if (request === destinationRequest) error.textContent = String(problem);
+    }
 }
+
+$("import-select-destination").onclick = () => {
+    if (!importRequest || importing || choosing) return;
+    $("import-folder-dialog").showModal();
+    browseImportDestination(importRequest.parent).catch(report);
+};
+$("import-folder-up").onclick = () =>
+    browseImportDestination(destinationPath.split("/").slice(0, -1).join("/")).catch(report);
+$("import-folder-cancel").onclick = () => $("import-folder-dialog").close();
+$("import-folder-confirm").onclick = () => {
+    if (!importRequest || !destinationPath) return;
+    importRequest.parent = destinationPath;
+    updateImportFields();
+    $("import-folder-dialog").close();
+};
 
 async function openImported(path) {
     const existing = documents.get(path);
@@ -1448,6 +1604,11 @@ $("import-cancel").onclick = async () => {
     }
     $("import-dialog").close();
 };
+$("import-dialog").onclose = () => {
+    const source = importRequest?.source;
+    importRequest = null;
+    if (source?.startsWith("selected-docx-")) invoke("discard_docx_selection", {source}).catch(report);
+};
 $("import-dialog").oncancel = event => {
     if (!importing) return;
     event.preventDefault();
@@ -1461,7 +1622,7 @@ $("import-open").onclick = () => {
 };
 $("import-form").onsubmit = async event => {
     event.preventDefault();
-    if (importing || !importRequest) return;
+    if (importing || choosing || !importRequest?.source || !importRequest.parent) return;
     const error = $("import-error");
     let name;
     try { name = importBundleName($("import-name").value); }
@@ -1475,12 +1636,15 @@ $("import-form").onsubmit = async event => {
     error.hidden = true;
     $("import-progress").textContent = "Importing DOCX. This can take up to a minute.";
     $("import-submit").disabled = $("import-name").disabled = true;
+    $("import-select-source").disabled = $("import-select-destination").disabled = true;
+    let completed = false;
     try {
         const imported = await invoke("import_docx", {
             source: importRequest.source,
             parent: importRequest.parent,
             name,
         });
+        completed = true;
         $("import-progress").textContent = imported.warning ?? "Import finished.";
         $("import-losses").replaceChildren(...(imported.losses ?? []).map(loss => {
             const item = document.createElement("li");
@@ -1497,7 +1661,9 @@ $("import-form").onsubmit = async event => {
         $("import-submit").hidden = true;
         $("import-open").hidden = false;
         $("import-open").dataset.path = imported.markdown_path;
+        $("import-cancel").textContent = "Close";
         $("import-open").focus();
+        await reloadTree().catch(report);
         status(imported.warning ?? "");
     } catch (problem) {
         error.textContent = String(problem);
@@ -1506,7 +1672,11 @@ $("import-form").onsubmit = async event => {
     } finally {
         importing = false;
         mutating = false;
-        $("import-submit").disabled = $("import-name").disabled = false;
+        if (!completed) {
+            $("import-name").disabled = false;
+            $("import-select-source").disabled = $("import-select-destination").disabled = false;
+            updateImportFields();
+        }
     }
 };
 
@@ -1573,6 +1743,7 @@ function setWorkspace(name, id = "") {
     $("search-results").replaceChildren();
     editor?.destroy();
     editor = null;
+    releaseEditorImage();
     positionAddToChat();
     $("editor").textContent = "Select a file.";
     renderTabs();
@@ -1811,7 +1982,7 @@ $("file-menu").onclick = () => menus.open($("file-menu"), [
     {label: "New folder…", run: () => showEntryDialog({kind: "folder"}), disabled: !folder},
     null,
     {label: "Open file…", run: chooseFile},
-    {label: "Import DOCX…", run: chooseDocx, disabled: !workspace},
+    {label: "Import DOCX…", run: () => showImport(), disabled: !workspace || !(branches.get("") ?? []).some(entry => entry.kind === "root")},
     {label: "Open folder…", run: () => selectWorkspace("choose_folder")},
     {label: "Add Folder to Workspace…", run: () => selectWorkspace("add_workspace_folders")},
     {label: "Create Workspace…", run: () => selectWorkspace("create_workspace")},

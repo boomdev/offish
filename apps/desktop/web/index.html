@@ -48,6 +48,10 @@
           <option value="simple">Simple</option>
           <option value="source">Source</option>
         </select>
+        <select id="svg-mode" aria-label="SVG view mode" hidden>
+          <option value="preview">Preview</option>
+          <option value="source">Source</option>
+        </select>
       </div>
       <div id="editor">Select a file.</div>
       <button id="add-to-chat" type="button" aria-keyshortcuts="Control+L" hidden>
@@ -245,8 +249,15 @@
   <dialog id="import-dialog" aria-labelledby="import-heading">
     <form id="import-form">
       <h2 id="import-heading">Import DOCX</h2>
-      <p id="import-description">Creates a new folder next to the DOCX. The original file stays where it is.</p>
-      <p id="import-source"></p>
+      <p id="import-description">Creates a new folder in the selected destination.</p>
+      <div class="import-picker">
+        <span id="import-source"></span>
+        <button id="import-select-source" type="button">Choose DOCX…</button>
+      </div>
+      <div class="import-picker">
+        <span id="import-destination"></span>
+        <button id="import-select-destination" type="button">Choose folder…</button>
+      </div>
       <div id="import-field">
         <label id="import-label" for="import-name">New folder name</label>
         <input id="import-name" required autocomplete="off" aria-describedby="import-description">
@@ -264,6 +275,17 @@
         <button id="import-open" type="button" hidden>Open Markdown</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="import-folder-dialog" aria-labelledby="import-folder-title">
+    <h2 id="import-folder-title">Choose destination folder</h2>
+    <p id="import-folder-location" role="status"></p>
+    <button id="import-folder-up" type="button">Up one level</button>
+    <ul id="import-folder-list" aria-label="Folders"></ul>
+    <p id="import-folder-error" role="alert"></p>
+    <div class="entry-buttons">
+      <button id="import-folder-cancel" type="button">Cancel</button>
+      <button id="import-folder-confirm" type="button">Choose this folder</button>
+    </div>
   </dialog>
   <dialog id="entry-dialog" aria-labelledby="entry-heading">
     <form id="entry-form">

@@ -57,6 +57,14 @@ export function isMarkdown(path) {
     return /.+\.(?:md|markdown)$/i.test(name);
 }
 
+export function isPng(path) {
+    return /.+\.png$/i.test(path.split("/").at(-1) ?? "");
+}
+
+export function isSvg(path) {
+    return /.+\.svg$/i.test(path.split("/").at(-1) ?? "");
+}
+
 export function isDocx(path) {
     const name = path.split("/").at(-1) ?? "";
     return /.+\.docx$/i.test(name);
@@ -108,10 +116,10 @@ export function treeCommand(rows, index, key, shift = false, actionFocused = fal
         return row.expanded && child ? {kind: "focus", path: child.path} : {kind: "stay"};
     }
     if (key === "Enter") return actionFocused ? null : {kind: "activate"};
+    if (key === "ContextMenu" || key === "F10" && shift) return {kind: "menu"};
     if (row.root) return null;
     if (key === "Delete") return {kind: shift ? "delete" : "trash"};
     if (key === "F2") return {kind: "rename"};
-    if (key === "ContextMenu" || key === "F10" && shift) return {kind: "menu"};
     return null;
 }
 

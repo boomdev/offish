@@ -151,6 +151,7 @@ impl Project {
                 id: 1,
                 roots: vec![root],
                 custom_name: None,
+                retired_root_ids: Default::default(),
             },
             &temp.join("recovery"),
         );
@@ -1537,6 +1538,7 @@ fn separate_chats_replay_only_their_approved_transcript() {
             id: 2,
             roots: vec![project.root().into()],
             custom_name: None,
+            retired_root_ids: Default::default(),
         },
         &project.temp.join("recovery"),
     );

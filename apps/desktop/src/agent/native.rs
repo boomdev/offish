@@ -224,6 +224,7 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
             id: requested.workspace_id,
             roots: vec![workspace_root],
             custom_name: None,
+            retired_root_ids: Default::default(),
         },
         &app_data.join("recovery"),
     );
@@ -982,6 +983,7 @@ impl Harness {
                 id: 41,
                 roots: vec![self.workspace.clone()],
                 custom_name: None,
+                retired_root_ids: Default::default(),
             },
             &self.app_data.join("recovery"),
         )
@@ -1090,6 +1092,7 @@ mod tests {
                 id: 41,
                 roots: vec![other_root],
                 custom_name: None,
+                retired_root_ids: Default::default(),
             },
             &harness.app_data.join("recovery"),
         );
@@ -1111,6 +1114,7 @@ mod tests {
                 id: 9,
                 roots: vec![harness.workspace.clone()],
                 custom_name: None,
+                retired_root_ids: Default::default(),
             },
             &harness.app_data.join("recovery"),
         );
