@@ -1,4 +1,4 @@
-# Offish
+# <img src="apps/desktop/web/logo.png" alt="" width="28" height="28"> Offish
 
 Offish is a planned open-source desktop office suite for working with AI across documents, spreadsheets, presentations, and reference files. Open a local folder, edit visually, and review the changes an agent proposes before they become part of your work. Files use open formats and remain accessible to external tools.
 

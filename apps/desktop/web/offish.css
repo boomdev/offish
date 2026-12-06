@@ -22,6 +22,16 @@ header {
   border-bottom: 1px solid var(--line);
   background: light-dark(#e4ebe8, #142029);
 }
+.brand {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+}
+.brand img {
+  width: 22px;
+  height: 22px;
+  flex: none;
+}
 header strong {
   color: var(--accent);
   font-size: .92rem;
@@ -157,6 +167,8 @@ h2 { font-size: .9rem; }
   vertical-align: .15em;
 }
 .tab .tab-close { padding-inline: .55rem; flex-shrink: 0; }
+.tab-close .icon,
+.composer-pill-remove .icon { width: 14px; height: 14px; }
 .menu-bar button, .tab button, .tree-row button, .floating-menu button {
   border: 0;
   border-radius: 4px;
@@ -247,6 +259,10 @@ h2 { font-size: .9rem; }
 #conversation-account[hidden] { display: none; }
 #conversation-toolbar > :is(#conversation-mention, #conversation-send, #conversation-cancel) { flex: none; min-width: 1.65rem; }
 #conversation-send:not(:disabled) { border-color: var(--accent); color: var(--accent); font-weight: 650; }
+.icon { display: block; flex: none; }
+.icon-button .icon,
+#conversation-send .icon,
+#conversation-cancel .icon { width: 16px; height: 16px; }
 #conversation-history, #conversation-mentions, #mention-entries { list-style: none; padding: 0; }
 #conversation-history { flex: 1; min-height: 0; margin: 0; overflow: auto; padding-inline-end: 1.25rem; font-size: .88rem; }
 #conversation-history li { margin-block: .65rem; }
@@ -355,18 +371,33 @@ textarea { display: block; width: 100%; margin: .4rem 0; font: inherit; }
 .tree-row:is(.selected, :focus-within) { background: var(--hover); }
 .tree-row button { min-width: 0; margin: 0; width: auto; }
 .tree-row .tree-name {
+  display: flex;
+  align-items: center;
+  gap: .25rem;
   flex: 1;
+  min-width: 0;
   text-align: start;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   padding: .18rem .3rem;
   font-size: .84rem;
 }
-.tree-name::before { display: inline-block; width: 1.25em; color: var(--muted); content: "·"; }
-.tree-name.markdown::before { content: "◇"; color: var(--accent); }
-.tree-name.folder::before { content: "▸"; }
-.tree-name.folder[aria-expanded="true"]::before { content: "▾"; }
+.tree-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tree-disclosure,
+.tree-type {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 1.1em;
+  color: var(--muted);
+}
+.tree-disclosure .icon,
+.tree-type .icon { width: 1em; height: 1em; }
+.tree-name.markdown .tree-type { color: var(--accent); }
 .tree-row .tree-more { flex: 0 0 auto; color: var(--muted); padding: .1rem .42rem; }
 .icon-button {
   flex: none;
@@ -384,27 +415,6 @@ textarea { display: block; width: 100%; margin: .4rem 0; font: inherit; }
 .icon-button:hover { background: var(--hover); }
 .tree-row .tree-create { display: none; width: 22px; }
 .tree-row:is(:hover, :focus-within, .selected) .tree-create { display: inline-grid; }
-.add-icon { position: relative; width: 11px; height: 13px; border: 1px solid currentColor; border-radius: 2px; }
-.add-icon::after {
-  content: "+";
-  position: absolute;
-  inset-inline-end: -4px;
-  inset-block-end: -2px;
-  background: var(--rail);
-  font: 12px/8px system-ui, sans-serif;
-}
-.add-icon.folder { width: 13px; height: 9px; margin-top: 3px; }
-.add-icon.folder::before {
-  content: "";
-  position: absolute;
-  inset-inline-start: -1px;
-  top: -4px;
-  width: 6px;
-  height: 4px;
-  border: 1px solid currentColor;
-  border-bottom: 0;
-  border-radius: 2px 2px 0 0;
-}
 .trash-footer {
   flex: none;
   display: flex;

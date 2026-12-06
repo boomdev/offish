@@ -3,6 +3,7 @@
 import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
 import { Compartment, EditorSelection, EditorState, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, keymap, placeholder } from "@codemirror/view";
+import { icon } from "./icons.mjs";
 
 const MARK = "\uFFFC";
 const MAX_MENTIONS = 6;
@@ -318,7 +319,7 @@ class PillWidget extends WidgetType {
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "composer-pill-remove";
-        remove.textContent = "×";
+        remove.append(icon("x"));
         remove.setAttribute("aria-label", `Remove ${pill.name}`);
         remove.onmousedown = event => event.preventDefault();
         remove.onclick = event => { event.preventDefault(); event.stopPropagation(); this.remove(); };

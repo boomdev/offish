@@ -1,6 +1,7 @@
 // Local conversation UI. Approval grants refer to host-owned snapshots.
 
 import { createComposer } from "./composer.mjs";
+import { icon } from "./icons.mjs";
 
 const $ = id => document.getElementById(id);
 const HISTORY_LIMIT = 20;
@@ -894,9 +895,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                     (index + (event.key === "ArrowRight" ? 1 : -1) + open.length) % open.length;
                 changeChat("open", open[destination].id);
             };
-            const close = chatButton(`Close chat ${entry.title}`, "×", () => changeChat("close", entry.id));
+            const close = chatButton(`Close chat ${entry.title}`, "", () => changeChat("close", entry.id));
             close.className = "tab-close";
             close.title = `Close chat ${entry.title}`;
+            close.append(icon("x"));
             close.tabIndex = -1;
             item.append(tab, close);
             return item;

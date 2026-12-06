@@ -13,9 +13,11 @@ import { sourceEditBatch } from "./source-edits.mjs";
 import { sourceExcerpt } from "./composer.mjs";
 import {defaultBundleName, displayPath, editTargetSelection, gitRowLabel, importBundleName, isDocx, isMarkdown, isPng, isSvg, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
 import {createGitDetails, renderGitDetails, withGitDetailsAction} from "./git-details.mjs";
+import { fileIconName, icon, hydrateIcons } from "./icons.mjs";
 
 const { invoke } = window.__TAURI__.core;
 const $ = id => document.getElementById(id);
+hydrateIcons();
 const documents = new Map();
 const branches = new Map();
 const expanded = new Set();
@@ -153,9 +155,10 @@ function renderTabs() {
         tab.classList.toggle("dirty", Boolean(hasChanges(item)));
         title.title = shownPath(item.path);
         if (item === active) title.setAttribute("aria-current", "true");
-        const close = button("×", () => closeTab(item));
+        const close = button("", () => closeTab(item));
         close.className = "tab-close";
         close.title = close.ariaLabel = `Close ${shownPath(item.path)}`;
+        close.append(icon("x"));
         tab.append(title, close);
         return tab;
     }));
@@ -857,10 +860,7 @@ function folderCreateButton(kind, parent) {
     control.className = "icon-button tree-create";
     control.title = entryTitles[kind];
     control.setAttribute("aria-label", `${entryTitles[kind]} in ${shownPath(parent)}`);
-    const icon = document.createElement("span");
-    icon.className = `add-icon ${kind}`;
-    icon.setAttribute("aria-hidden", "true");
-    control.append(icon);
+    control.append(icon(kind === "folder" ? "folder-plus" : "file-plus"));
     return control;
 }
 
@@ -884,7 +884,7 @@ function renderTree() {
             row.dataset.root = String(isRoot);
             const isFolder = entry.kind === "folder" || entry.kind === "root";
             const enabled = entry.kind !== "unsupported" && entry.kind !== "unavailable";
-            const openRow = button(entry.label ?? entry.name, async () => {
+            const openRow = button("", async () => {
                 if (choosing || mutating) return;
                 if (!isFolder) {
                     folder = path;
@@ -912,6 +912,16 @@ function renderTree() {
             openRow.title = entry.kind === "unavailable" ? `Unavailable: ${entry.hint}` : entry.hint ?? shownPath(child);
             openRow.className = `tree-name ${isFolder ? "folder" : entry.kind}`;
             openRow.setAttribute("aria-label", gitRowLabel(entry.label ?? entry.name, entry));
+            const disclosure = document.createElement("span");
+            disclosure.className = "tree-disclosure";
+            if (isFolder) disclosure.append(icon(expanded.has(child) ? "caret-down" : "caret-right"));
+            const typeIcon = document.createElement("span");
+            typeIcon.className = "tree-type";
+            typeIcon.append(icon(fileIconName(child, entry.kind, isFolder && expanded.has(child))));
+            const label = document.createElement("span");
+            label.className = "tree-label";
+            label.textContent = entry.label ?? entry.name;
+            openRow.append(disclosure, typeIcon, label);
             if (entry.branch) {
                 const branch = document.createElement("span");
                 branch.className = "git-branch";
@@ -941,7 +951,8 @@ function renderTree() {
                     actions.push({label: "Remove from Workspace", run: () => removeWorkspaceRoot(child)});
                 }
                 if (actions.at(-1)?.git) actions.at(-1).run = () => showGitDetails(child, more);
-                const more = button("⋯", () => menus.open(more, actions));
+                const more = button("", () => menus.open(more, actions));
+                more.append(icon("dots-three"));
                 more.className = "tree-more";
                 more.setAttribute("aria-label", `Actions for ${shownPath(child)}`);
                 more.setAttribute("aria-haspopup", "menu");

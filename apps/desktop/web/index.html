@@ -8,7 +8,10 @@
 </head>
 <body>
   <header>
-    <strong>Offish</strong>
+    <div class="brand">
+      <img src="logo.png" alt="" width="22" height="22">
+      <strong>Offish</strong>
+    </div>
     <div class="menu-bar" data-focus-zone="menu" aria-label="Application menus">
       <button id="file-menu" aria-haspopup="menu" aria-expanded="false" aria-controls="floating-menu">File</button>
       <button id="edit-menu" aria-haspopup="menu" aria-expanded="false" aria-controls="floating-menu">Edit</button>
@@ -27,7 +30,7 @@
       <div class="workspace-name">
         <p id="folder">No folder open</p>
         <button id="workspace-rename" type="button" class="icon-button" title="Rename workspace" aria-label="Rename workspace">
-          <span aria-hidden="true">✎</span>
+          <span data-icon="pencil-simple"></span>
         </button>
       </div>
       <p id="git-note" hidden></p>
@@ -35,7 +38,7 @@
       <div class="trash-footer">
         <button id="trash-open" type="button">Trash</button>
         <button id="trash-empty-open" type="button" class="icon-button" title="Empty Trash" aria-label="Empty Trash">
-          <span aria-hidden="true">🗑</span>
+          <span data-icon="trash-simple"></span>
         </button>
       </div>
     </nav>
@@ -60,13 +63,13 @@
       <div id="document-path-bar" hidden>
         <button id="checkpoint-open" type="button" popovertarget="review-history"
           aria-haspopup="dialog" aria-label="Manage checkpoints" title="Manage checkpoints" disabled>
-          <span aria-hidden="true">◷</span>
+          <span data-icon="clock-counter-clockwise"></span>
         </button>
         <div class="document-path-actions">
           <button id="copy-document-path" type="button"></button>
           <span id="path-copy-status" role="status"></span>
           <button id="copy-document-full-path" type="button" aria-label="Copy full path" title="Copy full path">
-            <span aria-hidden="true">⧉</span>
+            <span data-icon="copy"></span>
           </button>
         </div>
       </div>
@@ -86,12 +89,12 @@
           <div class="chat-tab-strip">
             <div id="conversation-tabs" role="tablist" aria-label="Open chats"></div>
             <div class="tab chat-add-tab">
-              <button id="chat-new" type="button" aria-label="New chat" title="New chat">+</button>
+              <button id="chat-new" type="button" aria-label="New chat" title="New chat"><span data-icon="plus"></span></button>
             </div>
           </div>
           <button id="chat-library-open" class="icon-button" type="button"
             popovertarget="chat-library" aria-haspopup="dialog" aria-label="Chat history" title="Chat history">
-            <span aria-hidden="true">◷</span>
+            <span data-icon="chats-circle"></span>
           </button>
         </div>
         <div id="chat-library" popover role="dialog" aria-label="Saved chats">
@@ -141,7 +144,7 @@
         <div id="creation-undo" hidden>
           <button id="undo-created-file" type="button">Undo file creation</button>
           <button id="dismiss-creation-undo" type="button" aria-label="Dismiss file creation undo" title="Dismiss">
-            <span aria-hidden="true">×</span>
+            <span data-icon="x"></span>
           </button>
         </div>
         <div id="conversation-target" hidden>
@@ -187,10 +190,10 @@
           </div>
           <button id="conversation-target-open" type="button" hidden>Edit file…</button>
           <button id="conversation-send" type="submit" aria-label="Send message" title="Send message">
-            <span aria-hidden="true">↑</span>
+            <span data-icon="paper-plane-right"></span>
           </button>
           <button id="conversation-cancel" type="button" aria-label="Cancel turn" title="Cancel turn" hidden>
-            <span aria-hidden="true">■</span>
+            <span data-icon="stop"></span>
           </button>
         </div>
       </form>
