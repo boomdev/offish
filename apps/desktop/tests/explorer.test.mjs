@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {Text} from "@codemirror/state";
-import {displayPath, editTargetSelection, gitRowLabel, matchingFileViews, remapOpenDocuments, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "../explorer.mjs";
+import {defaultBundleName, displayPath, editTargetSelection, gitRowLabel, importBundleName, isDocx, isMarkdown, matchingFileViews, remapOpenDocuments, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "../explorer.mjs";
 
 test("search jumps use UTF-16 editor offsets and validate the actual open text", () => {
     const hit = {line: 2, column: 3, matched: "NÉEDLE"};
@@ -100,6 +100,17 @@ test("moves keep the same draft object across parent folders", () => {
     const destination = new Map(remapOpenDocuments(docs, "Notes/brief.md", "Archive/brief.md"));
     assert.equal(destination.get("Archive/brief.md"), draft);
     assert.ok(!destination.has("Notes/brief.md"));
+});
+
+test("DOCX files stay distinct from editable Markdown and need a single folder name", () => {
+    assert.equal(isDocx("root-0/Notes/Pilot.DOCX"), true);
+    assert.equal(isDocx("root-0/notes.md"), false);
+    assert.equal(isMarkdown("root-0/Notes/Pilot.DOCX"), false);
+    assert.equal(defaultBundleName("root-0/Notes/Pilot.DOCX"), "Pilot");
+    assert.equal(defaultBundleName("file.txt"), "imported-document");
+    assert.equal(importBundleName("  brief  "), "brief");
+    assert.throws(() => importBundleName("../outside"), /single new folder name/);
+    assert.throws(() => importBundleName(".offish-save-draft"), /single new folder name/);
 });
 
 test("tree arrows skip unsupported rows and follow visible hierarchy", () => {
