@@ -7,20 +7,25 @@ mod trash;
 pub use trash::TrashEntry;
 
 use crate::markdown::SourceEdits;
+#[cfg(windows)]
+use crate::platform::preserve_metadata;
+use crate::platform::{
+    self, DirBuilderExt, MetadataExt, OpenOptionsExt, Stat, descriptor, rename_noreplace,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    ffi::{CStr, CString},
-    fs::{self, DirBuilder, File, Metadata, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::{CStr, CString},
+    os::fd::AsRawFd,
 };
 
 const LIMIT: u64 = 16 * 1024 * 1024;
@@ -47,16 +52,8 @@ fn path_stays_lexical(root: &Path, relative: &str) -> bool {
     true
 }
 
-fn descriptor(file: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
-}
-
 fn open(path: &Path, directory: bool) -> io::Result<File> {
-    let mut flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    if directory {
-        flags |= libc::O_DIRECTORY;
-    }
-    OpenOptions::new().read(true).custom_flags(flags).open(path)
+    platform::open_nofollow(path, directory)
 }
 
 #[derive(Debug, Serialize)]
@@ -99,7 +96,7 @@ pub struct PreviewImage {
 
 impl Workspace {
     pub fn open(root: &Path) -> io::Result<Self> {
-        let path = root.canonicalize()?;
+        let path = platform::canonicalize(root)?;
         let directory = open(&path, true)?;
         Ok(Self {
             root: directory,
@@ -117,17 +114,15 @@ impl Workspace {
     }
 
     pub fn selected_file(&self, path: &Path) -> io::Result<Option<String>> {
-        let root = fs::read_link(descriptor(&self.root))?;
+        let root = platform::real_path(&self.root)?;
         let Ok(relative) = path.strip_prefix(root) else {
             return Ok(None);
         };
-        let relative = relative
-            .to_str()
-            .ok_or_else(|| invalid("The file path is not valid UTF-8."))?;
+        let relative = portable_relative(relative)?;
         // Use the same confined reader as the explorer. In particular, links
         // inside the workspace cannot authorize reads elsewhere.
-        self.read(relative)?;
-        Ok(Some(relative.into()))
+        self.read(&relative)?;
+        Ok(Some(relative))
     }
 
     pub fn with_recovery(mut self, path: PathBuf) -> Self {
@@ -140,28 +135,23 @@ impl Workspace {
             return Ok(None);
         };
         // Check the intended location before creating anything in the opened folder.
-        let root = fs::read_link(descriptor(&self.root))?;
+        let root = platform::real_path(&self.root)?;
         let mut ancestor = path.as_path();
         while !ancestor.exists() {
             ancestor = ancestor
                 .parent()
                 .ok_or_else(|| invalid("Invalid recovery directory."))?;
         }
-        let location = ancestor
-            .canonicalize()?
+        let location = platform::canonicalize(ancestor)?
             .join(path.strip_prefix(ancestor).map_err(io::Error::other)?);
         if location.starts_with(&root) {
             return Err(invalid(
                 "Private recovery storage is inside this workspace. Open a narrower folder.",
             ));
         }
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&location)?;
+        platform::create_private_dir(&location, true)?;
         let directory = open(&location, true)?;
-        let metadata = directory.metadata()?;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        if !platform::private(&directory)? {
             return Err(invalid(
                 "Recovery directory must be private to the current user.",
             ));
@@ -172,7 +162,7 @@ impl Workspace {
     fn journal_name(&self, directory: &File, name: &Path) -> io::Result<String> {
         // An overlapping workspace can reach the same document. Key the journal
         // by its containing directory identity and filename.
-        let metadata = directory.metadata()?;
+        let metadata = platform::stat(directory)?;
         let key = format!("{}:{}:{}", metadata.dev(), metadata.ino(), name.display());
         Ok(format!("{}.json", checksum(key.as_bytes())))
     }
@@ -198,12 +188,12 @@ impl Workspace {
     pub fn discard_recovery(&self, path: &str, draft: &str) -> io::Result<()> {
         let (parent, name) = self.parent(path)?;
         let parent = open(&descriptor(&parent).join("."), true)?;
-        parent.lock()?;
+        let _lock = platform::lock(&parent)?;
         if let Some(directory) = self.recovery_directory()? {
             let journal = descriptor(&directory).join(self.journal_name(&parent, &name)?);
             if read_pending(&journal)?.is_some_and(|pending| pending.text == draft) {
                 fs::remove_file(journal)?;
-                directory.sync_all()?;
+                platform::sync_dir(&directory)?;
             }
         }
         Ok(())
@@ -265,7 +255,7 @@ impl Workspace {
     }
 
     fn git_info(&self, relative: &str) -> git::GitInfo {
-        let Ok(root) = fs::read_link(descriptor(&self.root)) else {
+        let Ok(root) = platform::real_path(&self.root) else {
             return git::GitInfo::plain();
         };
         if !relative.is_empty() && !path_stays_lexical(&root, relative) {
@@ -294,7 +284,7 @@ impl Workspace {
             &descriptor(&self.directory(Path::new(parent))?).join("."),
             true,
         )?;
-        directory.lock()?;
+        let _lock = platform::lock(&directory)?;
         let target = descriptor(&directory).join(name);
         if folder {
             fs::create_dir(&target)?;
@@ -313,16 +303,15 @@ impl Workspace {
     }
 
     pub fn contained_regular(&self, path: &Path) -> io::Result<Option<String>> {
-        let root = fs::read_link(descriptor(&self.root))?;
+        let root = platform::real_path(&self.root)?;
         let Ok(relative) = path.strip_prefix(&root) else {
             return Ok(None);
         };
         if relative.as_os_str().is_empty() {
             return Ok(None);
         }
-        let relative = relative
-            .to_str()
-            .ok_or_else(|| invalid("The file path is not valid UTF-8."))?;
+        let relative = portable_relative(relative)?;
+        let relative = relative.as_str();
         let (directory, name) = match self.parent(relative) {
             Ok(found) => found,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -342,7 +331,7 @@ impl Workspace {
     pub(crate) fn read_bounded(&self, relative: &str, limit: u64) -> io::Result<Vec<u8>> {
         let (directory, name) = self.parent(relative)?;
         let mut file = open(&descriptor(&directory).join(name), false)?;
-        let metadata = file.metadata()?;
+        let metadata = platform::stat(&file)?;
         if !metadata.is_file() {
             return Err(invalid("Choose an ordinary file."));
         }
@@ -362,7 +351,7 @@ impl Workspace {
                 limit / (1024 * 1024)
             )));
         }
-        let after = file.metadata()?;
+        let after = platform::stat(&file)?;
         if metadata.len() != after.len()
             || metadata.mtime() != after.mtime()
             || metadata.mtime_nsec() != after.mtime_nsec()
@@ -392,7 +381,7 @@ impl Workspace {
     ) -> io::Result<Option<String>> {
         let name_path = entry_name(name)?;
         let directory = open(&descriptor(expected).join("."), true)?;
-        directory.lock()?;
+        let _lock = platform::lock(&directory)?;
         self.verify_import_destination(parent, &directory)?;
         self.vacant_markdown(&directory, name)?;
         let stage = stage_directory(&directory)?;
@@ -400,32 +389,31 @@ impl Workspace {
         populate(&descriptor(&staged))?;
         reject_untrusted_tree(&staged)?;
         sync_tree(&staged)?;
-        staged.sync_all()?;
+        platform::sync_dir(&staged)?;
         let staged_name = stage
             .0
             .file_name()
             .ok_or_else(|| invalid("The import staging directory disappeared."))?;
-        let staged_entry = fs::symlink_metadata(&stage.0)?;
-        if identity(&staged_entry) != identity(&staged.metadata()?) {
+        let staged_entry = platform::lstat_path(&stage.0)?;
+        if identity(&staged_entry) != identity(&platform::stat(&staged)?) {
             return Err(invalid(
                 "The import staging directory changed before publication.",
             ));
         }
         self.verify_import_destination(parent, &directory)?;
         begin_publication()?;
-        rename_exclusive(&directory, Path::new(staged_name), &directory, name_path)?;
+        rename_noreplace(&directory, Path::new(staged_name), &directory, name_path)?;
         stage.retain();
         Ok(entry_sync_warning(&directory))
     }
 
     fn verify_import_destination(&self, parent: &str, expected: &File) -> io::Result<()> {
-        let unchanged = fs::read_link(descriptor(&self.root))? == Path::new(&self.name)
+        let unchanged = platform::real_path(&self.root)? == Path::new(&self.name)
             && self
                 .directory(Path::new(parent))
-                .and_then(|current| current.metadata())
+                .and_then(|current| platform::stat(&current))
                 .is_ok_and(|current| {
-                    expected
-                        .metadata()
+                    platform::stat(expected)
                         .is_ok_and(|expected| identity(&current) == identity(&expected))
                 });
         if !unchanged {
@@ -465,12 +453,12 @@ impl Workspace {
         revalidate: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<(String, Option<String>)> {
         let directory = independent_directory(directory)?;
-        directory.lock()?;
+        let _lock = platform::lock(&directory)?;
         self.vacant_markdown(&directory, name)?;
         let (mut file, stage) = stage_file(&directory)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        let revision = revision(&file.metadata()?, text.as_bytes());
+        let revision = revision(&platform::stat(&file)?, text.as_bytes());
         revalidate()?;
         stage.publish(&directory, Path::new(name))?;
         Ok((revision, entry_sync_warning(&directory)))
@@ -501,20 +489,20 @@ impl Workspace {
         let new_name = checked_leaf(new_name)?;
         let source = independent_directory(&source)?;
         let destination = independent_directory(&destination)?;
-        let first = identity(&source.metadata()?);
-        let second = identity(&destination.metadata()?);
+        let first = identity(&platform::stat(&source)?);
+        let second = identity(&platform::stat(&destination)?);
         // All multi-directory operations take the same lock order.
-        match first.cmp(&second) {
+        let (source_lock, destination_lock) = match first.cmp(&second) {
             std::cmp::Ordering::Less => {
-                source.lock()?;
-                destination.lock()?;
+                let source = platform::lock(&source)?;
+                (Some(source), Some(platform::lock(&destination)?))
             }
             std::cmp::Ordering::Greater => {
-                destination.lock()?;
-                source.lock()?;
+                let destination = platform::lock(&destination)?;
+                (Some(platform::lock(&source)?), Some(destination))
             }
-            std::cmp::Ordering::Equal => source.lock()?,
-        }
+            std::cmp::Ordering::Equal => (Some(platform::lock(&source)?), None),
+        };
         let target = descriptor(&source).join(old_name);
         let metadata = ordinary_entry(&target)?;
         if first == second && old_name == new_name {
@@ -523,10 +511,12 @@ impl Workspace {
         let source = LockedTarget {
             directory: source,
             name: old_name.into(),
+            _lock: source_lock,
         };
         let destination = LockedTarget {
             directory: destination,
             name: new_name.into(),
+            _lock: destination_lock,
         };
         let review_move = if metadata.is_file()
             && let Some(recovery) = self.recovery_directory()?
@@ -544,7 +534,7 @@ impl Workspace {
             None
         };
         hook(MoveStep::Prepared)?;
-        if let Err(error) = rename_exclusive(
+        if let Err(error) = rename_noreplace(
             &source.directory,
             old_name,
             &destination.directory,
@@ -589,7 +579,7 @@ impl Workspace {
                 ));
             }
             fs::remove_file(journal)?;
-            recovery.sync_all()?;
+            platform::sync_dir(recovery)?;
         }
         Ok(())
     }
@@ -598,7 +588,7 @@ impl Workspace {
         let new_name = entry_name(new_name)?;
         let (directory, old_name) = self.parent(path)?;
         let directory = independent_directory(&directory)?;
-        directory.lock()?;
+        let _lock = platform::lock(&directory)?;
         let original = descriptor(&directory).join(checked_leaf(&old_name)?);
         ordinary_entry(&original)?;
         let destination = descriptor(&directory).join(new_name);
@@ -623,7 +613,7 @@ impl Workspace {
         let stage = stage_directory(&directory)?;
         let container = open(&stage.0, true)?;
         copy_entry(&original, &descriptor(&container).join("copy"))?;
-        rename_exclusive(&container, Path::new("copy"), &directory, new_name)?;
+        rename_noreplace(&container, Path::new("copy"), &directory, new_name)?;
         Ok(entry_sync_warning(&directory))
     }
 
@@ -797,7 +787,7 @@ impl Workspace {
                 serde_json::to_writer(&mut file, &Pending { text: text.into() })?;
                 file.sync_all()?;
                 pending.replace(journal)?;
-                recovery.sync_all()?;
+                platform::sync_dir(recovery)?;
             }
             hook(step)
         })?;
@@ -806,7 +796,7 @@ impl Workspace {
         {
             // A remaining journal can still recognize the committed bytes.
             if fs::remove_file(journal).is_ok() {
-                let _ = recovery.sync_all();
+                let _ = platform::sync_dir(recovery);
             }
         }
         Ok(result)
@@ -819,14 +809,19 @@ impl Workspace {
         let (directory, name) = self.parent(path)?;
         // Open an independent descriptor for the lock, including for root files.
         let directory = open(&descriptor(&directory).join("."), true)?;
-        directory.lock()?;
-        Ok(LockedTarget { directory, name })
+        let lock = platform::lock(&directory)?;
+        Ok(LockedTarget {
+            directory,
+            name,
+            _lock: Some(lock),
+        })
     }
 }
 
 struct LockedTarget {
     directory: File,
     name: PathBuf,
+    _lock: Option<platform::Lock>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -844,7 +839,7 @@ impl LockedTarget {
     fn replace(
         &self,
         base: &str,
-        metadata: &Metadata,
+        metadata: &Stat,
         text: &str,
         mut hook: impl FnMut(SaveStep, &str, &Path) -> io::Result<()>,
     ) -> io::Result<Save> {
@@ -853,6 +848,7 @@ impl LockedTarget {
                 "Saving files with multiple hard links is unsupported.",
             ));
         }
+        platform::check_replaceable(metadata)?;
         let target = self.target();
         let (mut staged, stage) = stage_file(&self.directory)?;
         let staged_name = PathBuf::from(
@@ -865,7 +861,7 @@ impl LockedTarget {
         hook(SaveStep::StageWrite, base, &staged_name)?;
         staged.write_all(text.as_bytes())?;
         let source = open(&target, false)?;
-        if identity(&source.metadata()?) != identity(metadata) {
+        if identity(&platform::stat(&source)?) != identity(metadata) {
             let (current, bytes) = snapshot(&target)?;
             return Ok(Save::Conflict {
                 disk: document(&current, bytes),
@@ -873,7 +869,7 @@ impl LockedTarget {
         }
         preserve_metadata(&source, &staged, metadata)?;
         staged.sync_all()?;
-        let postimage = revision(&staged.metadata()?, text.as_bytes());
+        let postimage = revision(&platform::stat(&staged)?, text.as_bytes());
         hook(SaveStep::JournalSynced, &postimage, &staged_name)?;
         let (current, bytes) = snapshot(&target)?;
         if revision(&current, &bytes) != base {
@@ -889,7 +885,7 @@ impl LockedTarget {
         // A non-cooperating external writer can still race this final check.
         stage.replace(&target)?;
         hook(SaveStep::Replaced, &postimage, &staged_name)?;
-        self.directory.sync_all()?;
+        platform::sync_dir(&self.directory)?;
         Ok(Save::Saved {
             revision: postimage,
         })
@@ -945,7 +941,7 @@ impl Staged {
             .as_ref()
             .and_then(|path| path.file_name())
             .expect("active stage");
-        rename_exclusive(directory, Path::new(name), directory, target)?;
+        rename_noreplace(directory, Path::new(name), directory, target)?;
         self.0 = None;
         Ok(())
     }
@@ -968,7 +964,7 @@ fn checked_leaf(path: &Path) -> io::Result<&Path> {
     entry_name(path.to_str().ok_or_else(|| invalid("Invalid filename."))?)
 }
 
-pub(crate) fn identity(metadata: &Metadata) -> (u64, u64) {
+pub(crate) fn identity(metadata: &Stat) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
@@ -976,31 +972,24 @@ fn independent_directory(directory: &File) -> io::Result<File> {
     open(&descriptor(directory).join("."), true)
 }
 
-fn ordinary_entry(path: &Path) -> io::Result<Metadata> {
-    let metadata = fs::symlink_metadata(path)?;
+fn ordinary_entry(path: &Path) -> io::Result<Stat> {
+    let metadata = platform::lstat_path(path)?;
     if !metadata.is_file() && !metadata.is_dir() {
         return Err(invalid("Only ordinary files and folders are supported."));
     }
     Ok(metadata)
 }
 
-fn rename_exclusive(source: &File, old: &Path, destination: &File, new: &Path) -> io::Result<()> {
-    let old = CString::new(old.as_os_str().as_encoded_bytes())?;
-    let new = CString::new(new.as_os_str().as_encoded_bytes())?;
-    // The kernel checks for an existing destination as part of the rename.
-    if unsafe {
-        libc::renameat2(
-            source.as_raw_fd(),
-            old.as_ptr(),
-            destination.as_raw_fd(),
-            new.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+/// Workspace-relative paths use `/` on every platform.
+fn portable_relative(path: &Path) -> io::Result<String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| invalid("The file path is not valid UTF-8."))?;
+    Ok(if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.to_string()
+    })
 }
 
 fn stage_directory(directory: &File) -> io::Result<StagedDirectory> {
@@ -1036,7 +1025,7 @@ impl Drop for StagedDirectory {
 fn copy_entry(source: &Path, destination: &Path) -> io::Result<()> {
     let metadata = ordinary_entry(source)?;
     let mut input = open(source, metadata.is_dir())?;
-    if identity(&input.metadata()?) != identity(&metadata) {
+    if identity(&platform::stat(&input)?) != identity(&metadata) {
         return Err(io::Error::other(
             "The source changed while opening it. Try again.",
         ));
@@ -1063,8 +1052,12 @@ fn copy_entry(source: &Path, destination: &Path) -> io::Result<()> {
         output
     };
     preserve_metadata(&input, &output, &metadata)?;
-    output.sync_all()?;
-    let after = input.metadata()?;
+    if metadata.is_dir() {
+        platform::sync_dir(&output)?;
+    } else {
+        output.sync_all()?;
+    }
+    let after = platform::stat(&input)?;
     if (after.ctime(), after.ctime_nsec(), after.len())
         != (metadata.ctime(), metadata.ctime_nsec(), metadata.len())
     {
@@ -1076,7 +1069,7 @@ fn copy_entry(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn entry_sync_warning(directory: &File) -> Option<String> {
-    directory.sync_all().err().map(|error| {
+    platform::sync_dir(directory).err().map(|error| {
         format!("The change is visible, but its directory could not be synced: {error}")
     })
 }
@@ -1085,6 +1078,7 @@ fn entry_name(name: &str) -> io::Result<&Path> {
     let path = Path::new(name);
     if name.is_empty()
         || name.contains(['/', '\0'])
+        || platform::invalid_name(name)
         || name.starts_with(".offish-save-")
         || !matches!(path.components().next(), Some(Component::Normal(_)))
     {
@@ -1155,25 +1149,25 @@ fn sync_tree(root: &File) -> io::Result<()> {
             if kind.is_dir() {
                 pending.push(open(&child, true)?);
             } else if kind.is_file() {
-                open(&child, false)?.sync_all()?;
+                platform::sync_read_only(&open(&child, false)?)?;
             } else {
                 return Err(invalid(
                     "Import staging contained a special file and was not published.",
                 ));
             }
         }
-        directory.sync_all()?;
+        platform::sync_dir(&directory)?;
     }
     Ok(())
 }
 
-fn snapshot(path: &Path) -> io::Result<(Metadata, Vec<u8>)> {
+fn snapshot(path: &Path) -> io::Result<(Stat, Vec<u8>)> {
     let file = open(path, false)?;
     snapshot_file(&file)
 }
 
-fn snapshot_file(file: &File) -> io::Result<(Metadata, Vec<u8>)> {
-    let metadata = file.metadata()?;
+fn snapshot_file(file: &File) -> io::Result<(Stat, Vec<u8>)> {
+    let metadata = platform::stat(file)?;
     if !metadata.is_file() {
         return Err(invalid("Choose an ordinary file."));
     }
@@ -1182,7 +1176,7 @@ fn snapshot_file(file: &File) -> io::Result<(Metadata, Vec<u8>)> {
     if bytes.len() as u64 > LIMIT {
         return Err(invalid("File exceeds the 16 MiB editor limit."));
     }
-    let after = file.metadata()?;
+    let after = platform::stat(file)?;
     if metadata.len() != after.len()
         || metadata.mtime() != after.mtime()
         || metadata.mtime_nsec() != after.mtime_nsec()
@@ -1205,11 +1199,11 @@ fn checksum(bytes: &[u8]) -> String {
     text
 }
 
-fn revision(metadata: &Metadata, bytes: &[u8]) -> String {
+fn revision(metadata: &Stat, bytes: &[u8]) -> String {
     format!("{}:{}:{}", metadata.dev(), metadata.ino(), checksum(bytes))
 }
 
-fn document(metadata: &Metadata, bytes: Vec<u8>) -> Document {
+fn document(metadata: &Stat, bytes: Vec<u8>) -> Document {
     let revision = revision(metadata, &bytes);
     let text = String::from_utf8(bytes)
         .ok()
@@ -1224,7 +1218,8 @@ fn document(metadata: &Metadata, bytes: Vec<u8>) -> Document {
     }
 }
 
-fn preserve_metadata(source: &File, staged: &File, metadata: &Metadata) -> io::Result<()> {
+#[cfg(target_os = "linux")]
+fn preserve_metadata(source: &File, staged: &File, metadata: &Stat) -> io::Result<()> {
     let fd = staged.as_raw_fd();
     let current = staged.metadata()?;
     if (current.uid(), current.gid()) != (metadata.uid(), metadata.gid()) {
@@ -1259,6 +1254,7 @@ fn preserve_metadata(source: &File, staged: &File, metadata: &Metadata) -> io::R
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn attributes(file: &File) -> io::Result<BTreeMap<CString, Vec<u8>>> {
     let fd = file.as_raw_fd();
     let names =
@@ -1285,6 +1281,7 @@ fn attributes(file: &File) -> io::Result<BTreeMap<CString, Vec<u8>>> {
     Ok(result)
 }
 
+#[cfg(target_os = "linux")]
 fn read_attribute_bytes(read: impl Fn(*mut libc::c_void, usize) -> isize) -> io::Result<Vec<u8>> {
     let size = read(std::ptr::null_mut(), 0);
     if size < 0 {
@@ -1302,6 +1299,7 @@ fn read_attribute_bytes(read: impl Fn(*mut libc::c_void, usize) -> isize) -> io:
     Ok(bytes)
 }
 
+#[cfg(target_os = "linux")]
 fn set_attribute(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
     let status = unsafe {
         libc::fsetxattr(
@@ -1389,7 +1387,9 @@ mod tests {
         assert_eq!(before.status.code(), Some(73), "{before:?}");
         assert_eq!(fs::read(root.join("brief.md")).unwrap(), b"original");
         let journal = fs::read_dir(&private).unwrap().next().unwrap().unwrap();
+        #[cfg(unix)]
         assert_eq!(journal.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(platform::private_path(&journal.path()).unwrap());
         fs::write(root.join("brief.md"), "external").unwrap();
         let reopened = Workspace::open(&root).unwrap().with_recovery(private);
         assert_eq!(
@@ -1442,9 +1442,13 @@ mod tests {
             .with_recovery(base.join("private"));
         let initial = workspace.read("brief.md").unwrap();
 
+        #[cfg(unix)]
+        let (no_space, denied) = (libc::ENOSPC, libc::EACCES);
+        #[cfg(windows)]
+        let (no_space, denied) = (112, 5);
         for (stage, errno, draft) in [
-            (SaveStep::StageWrite, libc::ENOSPC, None),
-            (SaveStep::JournalSynced, libc::EACCES, Some("draft")),
+            (SaveStep::StageWrite, no_space, None),
+            (SaveStep::JournalSynced, denied, Some("draft")),
         ] {
             let error = workspace
                 .save_with_hook("brief.md", &initial.revision, "draft", |step| {
@@ -1464,6 +1468,96 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_save_preserves_streams_attributes_and_security() {
+        use crate::platform::windows::metadata::{
+            descriptor_text, extended_attributes, set_extended_attributes, streams,
+        };
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+        let base = std::env::temp_dir().join(format!("offish-metadata-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let _cleanup = TestDirectory(&base);
+        let target = base.join("brief.md");
+        fs::write(&target, "original").unwrap();
+        let mut zone = target.as_os_str().to_os_string();
+        zone.push(":Zone.Identifier");
+        fs::write(&zone, "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        let attribute = (0, b"OFFISH.TEST".to_vec(), b"kept".to_vec());
+        set_extended_attributes(
+            &OpenOptions::new().write(true).open(&target).unwrap(),
+            std::slice::from_ref(&attribute),
+        )
+        .unwrap();
+        // An explicit, non-inherited DACL that differs from the folder's.
+        let user = platform::current_user().unwrap().string().unwrap();
+        let protected =
+            platform::windows::Descriptor::parse(&format!("D:P(A;;FA;;;{user})(A;;FR;;;WD)"))
+                .unwrap();
+        let file = OpenOptions::new()
+            .access_mode(windows_sys::Win32::Storage::FileSystem::WRITE_DAC)
+            .open(&target)
+            .unwrap();
+        assert!(
+            unsafe {
+                windows_sys::Win32::Security::SetKernelObjectSecurity(
+                    std::os::windows::io::AsRawHandle::as_raw_handle(&file) as _,
+                    windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
+                    protected.as_ptr(),
+                )
+            } != 0
+        );
+        drop(file);
+        let status = std::process::Command::new("attrib")
+            .args(["+h"])
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let before = open(&target, false).unwrap();
+        let expected_security = descriptor_text(&before).unwrap();
+        let expected_streams = streams(&before).unwrap();
+        assert_eq!(expected_streams.len(), 1);
+        assert_eq!(
+            extended_attributes(&before).unwrap(),
+            vec![attribute.clone()]
+        );
+        drop(before);
+
+        let workspace = Workspace::open(&base).unwrap();
+        let initial = workspace.read("brief.md").unwrap();
+        assert!(matches!(
+            workspace
+                .save("brief.md", &initial.revision, "saved")
+                .unwrap(),
+            Save::Saved { .. }
+        ));
+        let after = open(&target, false).unwrap();
+        assert_eq!(descriptor_text(&after).unwrap(), expected_security);
+        assert_eq!(streams(&after).unwrap(), expected_streams);
+        assert_eq!(extended_attributes(&after).unwrap(), vec![attribute]);
+        assert_ne!(
+            platform::stat(&after).unwrap().attributes() & FILE_ATTRIBUTE_HIDDEN,
+            0
+        );
+        drop(after);
+        assert_eq!(fs::read(&target).unwrap(), b"saved");
+
+        let plain = base.join("plain.md");
+        fs::write(&plain, "plain").unwrap();
+        let initial = workspace.read("plain.md").unwrap();
+        assert!(matches!(
+            workspace
+                .save("plain.md", &initial.revision, "new plain")
+                .unwrap(),
+            Save::Saved { .. }
+        ));
+        assert!(streams(&open(&plain, false).unwrap()).unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn ordinary_save_preserves_user_attributes_and_access_acl() {
         let base = std::env::temp_dir().join(format!("offish-metadata-{}", std::process::id()));

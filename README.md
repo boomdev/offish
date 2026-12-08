@@ -73,4 +73,41 @@ for guarantees under test and remaining tasks.
 
 Run the filesystem tests with `cargo test --locked --no-default-features`.
 
+## Run on Windows
+
+A Windows build with Omarchy parity is in progress under the proposed
+[Windows port decision](plans/decisions/ADR-0025-windows-port.md). On
+Windows 10 or 11 x64, install the MSVC Rust toolchain with the Visual Studio
+C++ build tools, Node.js with npm, and the WebView2 runtime. WebView2 is
+preinstalled on Windows 11. From the repository root in PowerShell:
+
+```powershell
+npm --prefix apps/desktop ci --ignore-scripts --no-audit --no-fund
+npm --prefix apps/desktop run build
+cargo run --locked -p offish -- C:\absolute\path\to\a\test-folder
+```
+
+DOCX import uses Pandoc. PDF import uses Poppler, and Tesseract with its
+English data for pages that need OCR:
+
+```powershell
+winget install JohnMacFarlane.Pandoc oschwartz10612.Poppler UB-Mannheim.TesseractOCR
+```
+
+Offish finds these tools on `PATH` or in their default install folders. On
+first use, it may add a read and execute entry for its converter sandbox to
+a tool folder. Codex and the converters run in per-task AppContainers.
+
+The Windows build preserves the security descriptor, file attributes,
+extended attributes and alternate data streams. It refuses saves of files
+with multiple hard links, and refuses saves when encryption or compression
+can't be matched. Settings live in `%APPDATA%\org.offish.desktop`, and
+recovery and runtime data live in `%LOCALAPPDATA%\org.offish.desktop`.
+
+Run the tests with `cargo test --locked`. Set
+`OFFISH_REQUIRE_DOCX_ISOLATION=1` and `OFFISH_REQUIRE_PDF_ISOLATION=1` to fail
+instead of skipping when the converters are missing. File symbolic link
+tests need Developer Mode. Build the release zip with
+`python distribution\package_windows.py --output offish-windows-x64.zip`.
+
 Offish is licensed under the [MIT License](LICENSE).

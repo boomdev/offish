@@ -172,10 +172,10 @@ fn toplevel_contains(program: &str, dir: &Path) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let top = Path::new(text.trim());
-    let Ok(top) = std::fs::canonicalize(top) else {
+    let Ok(top) = crate::platform::canonicalize(top) else {
         return None;
     };
-    let Ok(here) = std::fs::canonicalize(dir) else {
+    let Ok(here) = crate::platform::canonicalize(dir) else {
         return None;
     };
     let relative = here.strip_prefix(&top).ok()?;
@@ -281,7 +281,6 @@ mod tests {
     use super::*;
     use std::{
         fs,
-        os::unix::fs::PermissionsExt,
         process::Command,
         sync::atomic::{AtomicU64, Ordering},
     };
@@ -431,7 +430,7 @@ mod tests {
         run(&outside.0, &["init", "-q", "-b", "outside"]);
         fs::write(outside.0.join("secret.md"), "secret\n").unwrap();
         let dir = Dir::new();
-        std::os::unix::fs::symlink(&outside.0, dir.0.join("linked")).unwrap();
+        crate::platform::test_symlink(&outside.0, &dir.0.join("linked"));
         let info = GitInfo::describe(&dir.0.join("linked"));
         assert_eq!(info.state, GitState::Plain);
         assert_eq!(info.branch, None);
@@ -553,8 +552,8 @@ mod tests {
         let loose = repo.0.join("loose.md");
         fs::write(&loose, "# Saved\n").unwrap();
         fs::write(outside.0.join("secret.md"), "private\n").unwrap();
-        std::os::unix::fs::symlink(outside.0.join("secret.md"), repo.0.join("link.md")).unwrap();
-        std::os::unix::fs::symlink(&outside.0, repo.0.join("outside")).unwrap();
+        crate::platform::test_symlink(&outside.0.join("secret.md"), &repo.0.join("link.md"));
+        crate::platform::test_symlink(&outside.0, &repo.0.join("outside"));
         let workspace = crate::workspace::Workspace::open(&repo.0).unwrap();
         let state = |name| serde_json::to_value(workspace.git_file_details(name).unwrap()).unwrap();
         let absent = |details: &serde_json::Value| {
@@ -969,7 +968,7 @@ mod tests {
             format!("#!/bin/sh\ntouch {}\nprintf 'token\\0'\n", marker.display()),
         )
         .unwrap();
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::platform::test_executable(&helper);
         run(
             &dir.0,
             &["config", "core.fsmonitor", helper.to_str().unwrap()],
@@ -980,11 +979,7 @@ mod tests {
             format!("#!/bin/sh\ntouch {}\n", marker.display()),
         )
         .unwrap();
-        fs::set_permissions(
-            dir.0.join(".git/hooks/reference-transaction"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        crate::platform::test_executable(&dir.0.join(".git/hooks/reference-transaction"));
         fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
         let outcome = workspace
             .commit_saved_file(
@@ -1197,7 +1192,9 @@ mod tests {
     #[test]
     fn confirmed_commit_accepts_an_empty_saved_markdown_file() {
         let (dir, workspace) = prepared_commit_repo();
-        fs::write(dir.0.join(".git/offish-deadline-ms"), "1500\n").unwrap();
+        // Windows starts each Git process more slowly.
+        let budget = if cfg!(windows) { "15000\n" } else { "1500\n" };
+        fs::write(dir.0.join(".git/offish-deadline-ms"), budget).unwrap();
         fs::write(dir.0.join("note.md"), "").unwrap();
         let head = head_text(&dir.0);
         let revision = workspace.read("note.md").unwrap().revision;
@@ -1223,6 +1220,8 @@ mod tests {
         assert!(!dir.0.join(".git/index.lock").exists());
     }
 
+    // The shim is a shell script that only Unix can execute directly.
+    #[cfg(unix)]
     #[test]
     fn confirmed_commit_stops_a_retained_pipe_at_the_deadline() {
         let (dir, workspace) = prepared_commit_repo();
@@ -1242,11 +1241,7 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::set_permissions(
-            dir.0.join(".git/offish-git-shim"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        crate::platform::test_executable(&dir.0.join(".git/offish-git-shim"));
         fs::write(dir.0.join(".git/offish-deadline-ms"), "400\n").unwrap();
         fs::write(dir.0.join("note.md"), "reviewed saved\n").unwrap();
         let head = head_text(&dir.0);

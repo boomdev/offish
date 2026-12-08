@@ -128,7 +128,7 @@ impl Pending {
             id: id.into(),
             path,
             text: candidate.text,
-            parent: identity(&directory.metadata()?),
+            parent: identity(&crate::platform::stat(&directory)?),
         })
     }
 
@@ -139,7 +139,7 @@ impl Pending {
     ) -> io::Result<(Created, Receipt)> {
         let current_parent = || {
             let (root, directory, name) = destination(workspace, private, &self.path)?;
-            if identity(&directory.metadata()?) != self.parent {
+            if identity(&crate::platform::stat(&directory)?) != self.parent {
                 return Err(io::Error::other(
                     "The destination folder changed. Request the file again.",
                 ));

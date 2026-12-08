@@ -1,4 +1,7 @@
 use super::*;
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 
 struct Cleanup(PathBuf);
 
@@ -8,6 +11,7 @@ impl Drop for Cleanup {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn discovers_pinned_mise_install_and_skips_wrappers() {
     let scratch = env::temp_dir().join(format!("offish-codex-discovery-{}", std::process::id()));
@@ -44,6 +48,44 @@ fn discovers_pinned_mise_install_and_skips_wrappers() {
     assert!(resolve_binary(Some(&shim), Some(&mise_data), search).is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn discovers_pinned_mise_install_and_skips_wrappers() {
+    let scratch = env::temp_dir().join(format!("offish-codex-discovery-{}", std::process::id()));
+    fs::create_dir(&scratch).unwrap();
+    let _cleanup = Cleanup(scratch.clone());
+    let scratch = crate::platform::canonicalize(&scratch).unwrap();
+    let wrapper_dir = scratch.join("wrappers");
+    let native_dir = scratch.join("native");
+    let mise_data = scratch.join("mise-data");
+    let pinned = mise_data
+        .join("installs/codex")
+        .join(CODEX_VERSION)
+        .join("bin/codex.exe");
+    fs::create_dir(&wrapper_dir).unwrap();
+    fs::create_dir(&native_dir).unwrap();
+    fs::create_dir_all(pinned.parent().unwrap()).unwrap();
+    let direct = native_dir.join("codex.exe");
+    for file in [&pinned, &direct] {
+        fs::write(file, b"MZ").unwrap();
+    }
+    fs::write(wrapper_dir.join("codex.exe"), b"@echo off").unwrap();
+    fs::write(wrapper_dir.join("codex.cmd"), b"@echo off").unwrap();
+    let mise = scratch.join("mise.exe");
+    fs::write(&mise, b"MZ").unwrap();
+    let search = [wrapper_dir, native_dir];
+    assert_eq!(
+        resolve_binary(None, Some(&mise_data), search.clone()).unwrap(),
+        crate::platform::canonicalize(&pinned).unwrap()
+    );
+    assert_eq!(
+        resolve_binary(None, None, search.clone()).unwrap(),
+        crate::platform::canonicalize(&direct).unwrap()
+    );
+    assert!(resolve_binary(Some(&mise), Some(&mise_data), search).is_err());
+}
+
+#[cfg(target_os = "linux")]
 fn fixture(frames: &[Value]) -> Command {
     let mut command = Command::new("/bin/sh");
     command
@@ -52,6 +94,62 @@ fn fixture(frames: &[Value]) -> Command {
         .arg("codex-fixture");
     command.args(frames.iter().map(Value::to_string));
     command
+}
+
+/// Print each frame on a line, then keep reading input when `drain` is set.
+#[cfg(windows)]
+fn printer(frames: &[String], drain: bool) -> Command {
+    use std::os::windows::process::CommandExt;
+    static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let directory = env::temp_dir().join(format!("offish-codex-frames-{}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(format!(
+        "{}.jsonl",
+        SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut lines = String::new();
+    for frame in frames {
+        lines.push_str(frame);
+        lines.push('\n');
+    }
+    fs::write(&path, lines).unwrap();
+    let mut command = Command::new("cmd.exe");
+    command.raw_arg(format!(
+        "/d /c type \"{}\"{}",
+        path.display(),
+        if drain { " & sort >NUL" } else { "" }
+    ));
+    command
+}
+
+/// Frames written to a file when the fixture starts, so tests can append.
+#[cfg(windows)]
+struct Fixture {
+    frames: Vec<String>,
+    drain: bool,
+}
+
+#[cfg(windows)]
+impl Fixture {
+    fn arg(&mut self, frame: impl Into<String>) -> &mut Self {
+        self.frames.push(frame.into());
+        self
+    }
+}
+
+#[cfg(windows)]
+impl Spawn for Fixture {
+    fn start(&mut self) -> io::Result<(Process, Input, Output)> {
+        printer(&self.frames, self.drain).start()
+    }
+}
+
+#[cfg(windows)]
+fn fixture(frames: &[Value]) -> Fixture {
+    Fixture {
+        frames: frames.iter().map(Value::to_string).collect(),
+        drain: false,
+    }
 }
 
 #[test]
@@ -323,6 +421,7 @@ fn unsolicited_server_requests_and_late_frames_are_refused() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires the pinned static Codex binary and a Linux bubblewrap installation"]
 fn pinned_research_turn_uses_the_production_transport_offline() {
@@ -445,10 +544,12 @@ print(json.dumps([reply.decode() for reply in responses]))
     );
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn chunked(body: &str) -> String {
     format!("{:X}\r\n{body}\r\n", body.len())
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn sse(events: &[(&str, Value)]) -> String {
     events
         .iter()
@@ -456,6 +557,7 @@ fn sse(events: &[(&str, Value)]) -> String {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires the pinned static Codex binary and a Linux bubblewrap installation"]
 fn pinned_answer_streams_before_the_final_completion() {
@@ -584,6 +686,7 @@ fn pinned_answer_streams_before_the_final_completion() {
     assert_eq!(final_answer.requires_edit, Some(false));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires the pinned static Codex binary and a Linux bubblewrap installation"]
 fn pinned_binary_initializes_and_starts_an_ephemeral_thread_offline() {
@@ -617,6 +720,7 @@ fn pinned_binary_initializes_and_starts_an_ephemeral_thread_offline() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a static C compiler and a Linux bubblewrap installation"]
 fn sandbox_hides_the_workspace_and_refuses_direct_writes() {
@@ -858,13 +962,22 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         json!({"id":1,"result":{}}),
         json!({"id":2,"result":{"thread":{"id":"thread-two"}}}),
     ];
-    let mut command = Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg("printf '%s\\n' \"$1\" \"$2\"; cat >/dev/null")
-        .arg("codex-fixture")
-        .arg(frames[0].to_string())
-        .arg(frames[1].to_string());
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("printf '%s\\n' \"$1\" \"$2\"; cat >/dev/null")
+            .arg("codex-fixture")
+            .arg(frames[0].to_string())
+            .arg(frames[1].to_string());
+        command
+    };
+    #[cfg(windows)]
+    let mut command = Fixture {
+        frames: frames.iter().map(Value::to_string).collect(),
+        drain: true,
+    };
     let stop = AtomicBool::new(false);
     let mut server =
         Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(2)).unwrap();
@@ -883,6 +996,7 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
     assert!(accepted_thread(&resumed, Some("thread-one")).is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn native_sandbox_mounts_only_the_chat_provider_state() {
     let scratch = env::temp_dir().join(format!("offish-native-mount-{}", std::process::id()));
@@ -960,4 +1074,133 @@ int main(int argc, char **argv) {
     );
     assert!(state.join("probe-ok").is_file());
     assert!(!other.join("probe-ok").exists());
+}
+
+#[cfg(windows)]
+fn system_curl() -> PathBuf {
+    crate::platform::windows::secret::system_curl()
+}
+
+#[cfg(windows)]
+fn file_url(path: &Path) -> String {
+    format!("file:///{}", path.display().to_string().replace('\\', "/"))
+}
+
+#[cfg(windows)]
+#[test]
+fn the_container_reaches_only_the_relay() {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let recorded = bodies.clone();
+    let relay = relay::Relay::start_synthetic(
+        relay::Policy::Ordinary,
+        Instant::now() + Duration::from_secs(20),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(move |body| {
+            recorded.lock().unwrap().push(body.to_vec());
+            Ok(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrelayed\r\n"
+                    .to_vec(),
+            )
+        }),
+    )
+    .unwrap();
+    let mut command = sandbox(&system_curl(), Some(&relay)).unwrap();
+    command.args([
+        "-s",
+        "--max-time",
+        "10",
+        "--data-binary",
+        "{}",
+        "http://127.0.0.1:17931/v1/responses",
+    ]);
+    let stop = AtomicBool::new(false);
+    let mut server = Transport::spawn(
+        &mut command,
+        &stop,
+        Instant::now() + Duration::from_secs(15),
+    )
+    .unwrap();
+    assert_eq!(server.line().unwrap(), b"relayed\r\n");
+    assert_eq!(bodies.lock().unwrap().as_slice(), [b"{}".to_vec()]);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_container_cannot_read_the_profile_or_the_network() {
+    let scratch = env::temp_dir().join(format!("offish-sandbox-check-{}", std::process::id()));
+    fs::create_dir_all(&scratch).unwrap();
+    let _cleanup = Cleanup(scratch.clone());
+    let scratch = crate::platform::canonicalize(&scratch).unwrap();
+    let secret = scratch.join("secret.txt");
+    fs::write(&secret, "profile-only").unwrap();
+    let run = |args: &[String]| {
+        let mut command = sandbox(&system_curl(), None).unwrap();
+        command.args(args);
+        let mut child = command.spawn().unwrap();
+        drop(child.stdin.take());
+        child.wait().unwrap()
+    };
+    let unsandboxed = Command::new(system_curl())
+        .args(["-s", &file_url(&secret)])
+        .output()
+        .unwrap();
+    assert_eq!(unsandboxed.stdout, b"profile-only");
+    assert_ne!(run(&["-s".into(), file_url(&secret)]), 0);
+    assert_ne!(
+        run(&[
+            "-s".into(),
+            "--max-time".into(),
+            "5".into(),
+            "https://1.1.1.1".into()
+        ]),
+        0
+    );
+    assert_ne!(
+        run(&[
+            "-s".into(),
+            "-o".into(),
+            scratch.join("written.txt").display().to_string(),
+            file_url(Path::new(r"C:\Windows\win.ini")),
+        ]),
+        0
+    );
+    assert!(!scratch.join("written.txt").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn native_sandbox_grants_only_the_chat_provider_state() {
+    let scratch = env::temp_dir().join(format!("offish-native-mount-{}", std::process::id()));
+    fs::create_dir_all(&scratch).unwrap();
+    let _cleanup = Cleanup(scratch.clone());
+    let scratch = crate::platform::canonicalize(&scratch).unwrap();
+    let state = scratch.join("state-one");
+    let other = scratch.join("state-two");
+    crate::platform::create_private_dir(&state, false).unwrap();
+    crate::platform::create_private_dir(&other, false).unwrap();
+    fs::write(state.join("session.json"), "kept").unwrap();
+    let source = file_url(Path::new(r"C:\Windows\win.ini"));
+    for (target, allowed) in [
+        (state.join("probe-ok"), true),
+        (other.join("probe-ok"), false),
+    ] {
+        let mut command = sandbox_in(&system_curl(), None, Some(&state)).unwrap();
+        let codex_home = command
+            .env
+            .iter()
+            .find(|(name, _)| name == "CODEX_HOME")
+            .map(|(_, value)| PathBuf::from(value));
+        assert_eq!(codex_home.as_deref(), Some(state.as_path()));
+        command.args(["-s", "-o"]).arg(&target).arg(&source);
+        let mut child = command.spawn().unwrap();
+        assert_eq!(child.wait().unwrap() == 0, allowed, "{target:?}");
+    }
+    assert!(state.join("probe-ok").is_file());
+    assert!(!other.join("probe-ok").exists());
+    assert_eq!(
+        fs::read_to_string(state.join("session.json")).unwrap(),
+        "kept"
+    );
+    assert!(crate::platform::private_path(&state).unwrap());
+    assert!(crate::platform::private_path(&state.join("probe-ok")).unwrap());
 }

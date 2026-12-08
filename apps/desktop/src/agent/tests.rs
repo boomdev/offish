@@ -4,9 +4,13 @@ use crate::workspaces::SavedWorkspace;
 use std::{
     cell::Cell,
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
+
+fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    crate::platform::test_symlink(target.as_ref(), link.as_ref());
+    Ok(())
+}
 
 const PASSAGE: &str = "Keep the first release on the current schedule.";
 const BRIEF: &str = "\u{feff}---\r\nstatus: draft\r\n---\r\n\r\nCafé 😀\r\nKeep the first release on the current schedule.\r\n";
@@ -126,8 +130,9 @@ struct Project {
 impl Project {
     fn new() -> Self {
         let serial = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temp =
-            std::env::temp_dir().join(format!("offish-agent-{}-{serial}", std::process::id()));
+        let temp = crate::platform::canonicalize(&std::env::temp_dir())
+            .unwrap()
+            .join(format!("offish-agent-{}-{serial}", std::process::id()));
         let root = temp.join("pilot");
         let private = root.join("private");
         fs::create_dir_all(root.join("refs")).unwrap();
@@ -361,14 +366,16 @@ fn approved_snapshot_is_immutable_and_stages_an_exact_review_edit() {
     for private in [PASSAGE, REF, CANARY, "assumptions.md"] {
         assert!(!stored.contains(private));
     }
+    #[cfg(unix)]
     assert_eq!(
-        fs::metadata(project.temp.join("chat/1.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
+        std::os::unix::fs::PermissionsExt::mode(
+            &fs::metadata(project.temp.join("chat/1.json"))
+                .unwrap()
+                .permissions()
+        ) & 0o777,
         0o600
     );
+    assert!(crate::platform::private_path(&project.temp.join("chat/1.json")).unwrap());
 }
 
 struct Instrumented<'a> {
@@ -1577,7 +1584,7 @@ fn legacy_history_migrates_but_is_excluded_from_followups() {
     history.list().unwrap();
     let path = project.temp.join("chat/1.json");
     fs::write(&path, r#"[{"id":"old","prompt":"Legacy transcript text","answer":"Legacy answer","references":1,"outcome":"complete"}]"#).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    crate::platform::test_private(&path);
     let list = history.list().unwrap();
     assert_eq!(list.active, Some(1));
     assert_eq!(list.chats.len(), 1);

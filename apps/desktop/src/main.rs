@@ -1,5 +1,11 @@
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(windows)]
+mod windows_shell;
+
+#[cfg(any(target_os = "linux", windows))]
+mod desktop {
+    #[cfg(windows)]
+    use crate::windows_shell::register_tab_shortcuts;
+    #[cfg(target_os = "linux")]
     use gtk::{gdk, glib::Propagation, prelude::*};
     use offish::agent::codex::auth::AccountStore;
     use offish::agent::{Conversation, CreationReceipt, Prepared, Request, Update};
@@ -428,6 +434,40 @@ mod linux {
         })
     }
 
+    #[cfg(windows)]
+    async fn pick_paths(
+        app: &AppHandle,
+        title: &'static str,
+        folder: bool,
+        multiple: bool,
+        initial_folder: Option<PathBuf>,
+    ) -> Response<Option<Vec<PathBuf>>> {
+        let (send, mut receive) = tauri::async_runtime::channel(1);
+        let owner = app.get_webview_window("main");
+        app.run_on_main_thread(move || {
+            let owner = owner.and_then(|window| window.hwnd().ok());
+            let filter = match title {
+                "Choose a Word document" => Some(("Word documents", "*.docx")),
+                "Choose a PDF" => Some(("PDF documents", "*.pdf")),
+                _ => None,
+            };
+            let _ = send.try_send(crate::windows_shell::pick(
+                owner,
+                title,
+                folder,
+                multiple,
+                initial_folder.as_deref(),
+                filter,
+            ));
+        })
+        .map_err(|error| error.to_string())?;
+        receive
+            .recv()
+            .await
+            .ok_or_else(|| "File chooser closed.".to_string())?
+    }
+
+    #[cfg(target_os = "linux")]
     async fn pick_paths(
         app: &AppHandle,
         title: &'static str,
@@ -996,30 +1036,55 @@ mod linux {
     #[tauri::command]
     async fn copy_text(app: AppHandle, text: String) -> Response<()> {
         let (send, mut receive) = tauri::async_runtime::channel(1);
+        #[cfg(windows)]
+        let window = app
+            .get_webview_window("main")
+            .ok_or("Clipboard is unavailable.")?;
         app.run_on_main_thread(move || {
-            gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&text);
-            let _ = send.try_send(());
+            #[cfg(target_os = "linux")]
+            let result = {
+                gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&text);
+                Ok(())
+            };
+            #[cfg(windows)]
+            let result = window
+                .hwnd()
+                .map_err(|error| error.to_string())
+                .and_then(|owner| crate::windows_shell::set_clipboard(owner, &text));
+            let _ = send.try_send(result);
         })
         .map_err(|error| error.to_string())?;
         receive
             .recv()
             .await
-            .ok_or_else(|| "Clipboard is unavailable.".into())
+            .ok_or_else(|| String::from("Clipboard is unavailable."))?
     }
 
     #[tauri::command]
     async fn clipboard_text(app: AppHandle) -> Response<Option<String>> {
         let (send, mut receive) = tauri::async_runtime::channel(1);
+        #[cfg(windows)]
+        let window = app
+            .get_webview_window("main")
+            .ok_or("Clipboard is unavailable.")?;
         app.run_on_main_thread(move || {
+            #[cfg(target_os = "linux")]
             gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).request_text(move |_, text| {
-                let _ = send.try_send(text.map(str::to_owned));
+                let _ = send.try_send(Ok(text.map(str::to_owned)));
             });
+            #[cfg(windows)]
+            let _ = send.try_send(
+                window
+                    .hwnd()
+                    .map_err(|error| error.to_string())
+                    .and_then(crate::windows_shell::clipboard_text),
+            );
         })
         .map_err(|error| error.to_string())?;
         receive
             .recv()
             .await
-            .ok_or_else(|| "Clipboard is unavailable.".into())
+            .ok_or_else(|| String::from("Clipboard is unavailable."))?
     }
 
     #[derive(serde::Serialize)]
@@ -1426,6 +1491,7 @@ mod linux {
         window.destroy().map_err(|error| error.to_string())
     }
 
+    #[cfg(target_os = "linux")]
     fn tab_cycle_direction(key: gdk::keys::Key, modifiers: gdk::ModifierType) -> Option<bool> {
         use gdk::{
             ModifierType as Modifiers,
@@ -1444,6 +1510,7 @@ mod linux {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn register_tab_shortcuts(window: WebviewWindow) -> tauri::Result<()> {
         let gtk_window = window.gtk_window()?;
         gtk_window.connect_key_press_event(move |_, event| {
@@ -1579,7 +1646,9 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
+        #[cfg(target_os = "linux")]
         use super::tab_cycle_direction;
+        #[cfg(target_os = "linux")]
         use gtk::gdk::{
             ModifierType as Modifiers,
             keys::constants::{ISO_Left_Tab, Tab, w},
@@ -1596,6 +1665,7 @@ mod linux {
         }
 
         #[test]
+        #[cfg(target_os = "linux")]
         fn control_tab_recognizes_both_native_shifted_forms() {
             let control = Modifiers::CONTROL_MASK;
             let shift = Modifiers::SHIFT_MASK;
@@ -1609,6 +1679,7 @@ mod linux {
         }
 
         #[test]
+        #[cfg(target_os = "linux")]
         fn ordinary_focus_and_other_shortcuts_pass_through() {
             let control = Modifiers::CONTROL_MASK;
             let shift = Modifiers::SHIFT_MASK;
@@ -1623,12 +1694,12 @@ mod linux {
 }
 
 fn main() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(code) = offish::agent::startup_driver() {
         std::process::exit(code);
     }
-    #[cfg(target_os = "linux")]
-    linux::run();
-    #[cfg(not(target_os = "linux"))]
-    eprintln!("The Phase 1 desktop build currently supports Linux.");
+    #[cfg(any(target_os = "linux", windows))]
+    desktop::run();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    eprintln!("The Phase 1 desktop build currently supports Linux and Windows.");
 }

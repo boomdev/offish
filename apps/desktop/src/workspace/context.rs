@@ -4,11 +4,11 @@ pub mod history;
 
 use super::search::{resolved_location, rules};
 use super::{Workspace, descriptor, document, identity, is_markdown, open, snapshot_file};
+use crate::platform::{self, MetadataExt, Stat};
 use serde::Serialize;
 use std::{
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -43,7 +43,11 @@ impl ContextReader {
             .collect();
         let private_ids = private
             .iter()
-            .filter_map(|path| fs::metadata(path).ok().map(|metadata| identity(&metadata)))
+            .filter_map(|path| {
+                platform::stat_path(path)
+                    .ok()
+                    .map(|metadata| identity(&metadata))
+            })
             .collect();
         Self {
             private,
@@ -98,7 +102,7 @@ impl ContextReader {
         }
         let (directory, mut rules, root) = self.resolve(workspace, parent, true)?;
         if root != Path::new(&workspace.name)
-            || fs::read_link(descriptor(&directory))? != root.join(parent)
+            || platform::real_path(&directory)? != root.join(parent)
         {
             return Err(io::Error::other(
                 "The destination folder moved. Reopen it and try again.",
@@ -134,11 +138,11 @@ impl ContextReader {
         directory: bool,
     ) -> io::Result<(File, Vec<rules::DirectoryRules>, PathBuf)> {
         let mut handle = workspace.root.try_clone()?;
-        let root = fs::read_link(descriptor(&handle))?;
+        let root = platform::real_path(&handle)?;
         if root.components().any(|part| part.as_os_str() == ".git") {
             return Err(excluded());
         }
-        self.check_handle(&handle, &root, &handle.metadata()?, true)?;
+        self.check_handle(&handle, &root, &platform::stat(&handle)?, true)?;
         let mut rules = Vec::new();
         let mut prefix = String::new();
         if path.is_empty() && directory {
@@ -159,7 +163,7 @@ impl ContextReader {
                 return Err(excluded());
             }
             handle = open(&descriptor(&handle).join(name), is_dir).map_err(|_| excluded())?;
-            self.check_handle(&handle, &root, &handle.metadata()?, is_dir)?;
+            self.check_handle(&handle, &root, &platform::stat(&handle)?, is_dir)?;
         }
         Ok((handle, rules, root))
     }
@@ -168,10 +172,10 @@ impl ContextReader {
         &self,
         file: &File,
         root: &Path,
-        metadata: &Metadata,
+        metadata: &Stat,
         directory: bool,
     ) -> io::Result<()> {
-        let location = fs::read_link(descriptor(file))?;
+        let location = platform::real_path(file)?;
         if !location.starts_with(root)
             || self
                 .private
@@ -245,8 +249,7 @@ impl ContextReader {
                 continue;
             };
             if kind.is_dir() {
-                if handle
-                    .metadata()
+                if platform::stat(&handle)
                     .is_ok_and(|metadata| self.check_handle(&handle, root, &metadata, true).is_ok())
                 {
                     self.folder(&handle, root, root_index, &path, rules, depth + 1);
@@ -269,7 +272,7 @@ impl ContextReader {
         if self.files.iter().any(|item| item.path == path) {
             return Ok(());
         }
-        let metadata = file.metadata()?;
+        let metadata = platform::stat(file)?;
         self.check_handle(file, root, &metadata, false)?;
         if Some(identity(&metadata)) == self.selection_id {
             // The active document already has its own, possibly narrower snapshot.
@@ -282,7 +285,7 @@ impl ContextReader {
         }
         let mut bytes = Vec::new();
         file.take(FILE_BYTES + 1).read_to_end(&mut bytes)?;
-        let after = file.metadata()?;
+        let after = platform::stat(file)?;
         self.check_handle(file, root, &after, false)?;
         if bytes.len() as u64 > FILE_BYTES
             || bytes.len() as u64 != after.len()

@@ -1,6 +1,13 @@
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        let source = "src/agent/codex/relay/launcher.rs";
+    let launcher = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("linux") => Some(("src/agent/codex/relay/launcher.rs", "codex-relay-launcher")),
+        Ok("windows") => Some((
+            "src/agent/codex/relay/launcher_windows.rs",
+            "codex-relay-launcher.exe",
+        )),
+        _ => None,
+    };
+    if let Some((source, output)) = launcher {
         println!("cargo:rerun-if-changed={source}");
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         assert!(
@@ -18,9 +25,9 @@ fn main() {
                 .arg(std::env::var_os("TARGET").unwrap())
                 .arg(source)
                 .arg("-o")
-                .arg(out.join("codex-relay-launcher"))
+                .arg(out.join(output))
                 .status()
-                .expect("compile Linux relay launcher")
+                .expect("compile the relay launcher")
                 .success()
         );
     }

@@ -1,5 +1,7 @@
-//! Native Sign in with ChatGPT public client and Linux Secret Service storage.
+//! Native Sign in with ChatGPT public client with Linux Secret Service or
+//! Windows DPAPI storage.
 
+use crate::platform;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::{
     rand::{SecureRandom, SystemRandom},
@@ -8,11 +10,10 @@ use ring::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{DirBuilder, File, OpenOptions},
+    fs::File,
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -78,21 +79,21 @@ impl AccountStore {
 
     pub fn connected(&self) -> io::Result<bool> {
         let _lock = self.lock()?;
-        Ok(load::<Account>("account")?.is_some())
+        Ok(load::<Account>(&self.0, "account")?.is_some())
     }
 
     pub fn disconnect(&self) -> io::Result<()> {
         let _lock = self.lock()?;
-        if lookup("account")?.is_some() {
-            service("clear", "account", None)?;
+        if lookup(&self.0, "account")?.is_some() {
+            service(&self.0, "clear", "account", None)?;
         }
         Ok(())
     }
 
     pub fn connect(&self) -> io::Result<()> {
         let _lock = self.lock()?;
-        let previous: Option<Account> = load("account")?;
-        let host = match load::<String>("host")? {
+        let previous: Option<Account> = load(&self.0, "account")?;
+        let host = match load::<String>(&self.0, "host")? {
             Some(host) => host,
             None => {
                 let mut bytes = [0; 16];
@@ -113,7 +114,7 @@ impl AccountStore {
                     &hex[16..20],
                     &hex[20..]
                 );
-                save("host", &host)?;
+                save(&self.0, "host", &host)?;
                 host
             }
         };
@@ -156,12 +157,12 @@ impl AccountStore {
             ));
         }
         let account = account(tokens, grant.client, subject, None)?;
-        save("account", &account)
+        save(&self.0, "account", &account)
     }
 
     pub(super) fn access_token(&self) -> io::Result<String> {
         let _lock = self.lock()?;
-        let saved: Account = load("account")?
+        let saved: Account = load(&self.0, "account")?
             .ok_or_else(|| io::Error::other("Connect your ChatGPT account first."))?;
         if saved.expires_at > now().saturating_add(60) {
             return Ok(saved.token);
@@ -182,29 +183,21 @@ impl AccountStore {
             saved.subject.clone(),
             Some(saved),
         )?;
-        save("account", &refreshed)?;
+        save(&self.0, "account", &refreshed)?;
         Ok(refreshed.token)
     }
 
-    fn lock(&self) -> io::Result<File> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.0)
-            .map_err(|_| auth_error())?;
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(&self.0)
-            .map_err(|_| auth_error())?;
-        let metadata = directory.metadata().map_err(|_| auth_error())?;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+    fn lock(&self) -> io::Result<(File, platform::Lock)> {
+        platform::create_private_dir(&self.0, true).map_err(|_| auth_error())?;
+        let directory =
+            platform::open_with(std::fs::OpenOptions::new().read(true), &self.0, true, false)
+                .map_err(|_| auth_error())?;
+        if !platform::private(&directory).map_err(|_| auth_error())? {
             return Err(auth_error());
         }
-        directory
-            .try_lock()
+        let lock = platform::try_lock(&directory)
             .map_err(|_| io::Error::other("Another ChatGPT account operation is in progress."))?;
-        Ok(directory)
+        Ok((directory, lock))
     }
 }
 
@@ -336,6 +329,12 @@ fn read_callback(socket: &mut TcpStream, attempt: &Attempt) -> Option<io::Result
     None
 }
 
+#[cfg(windows)]
+fn browser(url: &str) -> io::Result<()> {
+    platform::secret::open_browser(url)
+}
+
+#[cfg(target_os = "linux")]
 fn browser(url: &str) -> io::Result<()> {
     let mut child = Command::new("/usr/bin/xdg-open")
         .arg(url)
@@ -494,9 +493,25 @@ fn decode<T: DeserializeOwned>(value: &str) -> io::Result<T> {
     serde_json::from_slice(&bytes(value)?).map_err(|_| auth_error())
 }
 
-fn request<T: DeserializeOwned>(endpoint: &str, fields: Option<&[(&str, &str)]>) -> io::Result<T> {
+#[cfg(target_os = "linux")]
+fn curl() -> Command {
     let mut curl = Command::new("/usr/bin/curl");
-    curl.env_clear().args([
+    curl.env_clear();
+    curl
+}
+
+#[cfg(windows)]
+fn curl() -> Command {
+    let mut curl = Command::new(platform::secret::system_curl());
+    curl.env_clear();
+    platform::process::system_env(&mut curl);
+    platform::process::hide_console(&mut curl);
+    curl
+}
+
+fn request<T: DeserializeOwned>(endpoint: &str, fields: Option<&[(&str, &str)]>) -> io::Result<T> {
+    let mut curl = curl();
+    curl.args([
         "-q",
         "--proto",
         "=https",
@@ -534,8 +549,8 @@ pub(super) fn model_catalog(token: &str) -> io::Result<serde_json::Value> {
         return Err(unavailable());
     }
     let header = format!("Authorization: Bearer {token}\n");
-    let mut curl = Command::new("/usr/bin/curl");
-    curl.env_clear().args([
+    let mut curl = curl();
+    curl.args([
         "-q",
         "--proto",
         "=https",
@@ -560,22 +575,46 @@ pub(super) fn model_catalog(token: &str) -> io::Result<serde_json::Value> {
     Ok(catalog)
 }
 
-fn lookup(entry: &str) -> io::Result<Option<Vec<u8>>> {
-    service("lookup", entry, None)
+fn lookup(directory: &Path, entry: &str) -> io::Result<Option<Vec<u8>>> {
+    service(directory, "lookup", entry, None)
 }
 
-fn load<T: DeserializeOwned>(entry: &str) -> io::Result<Option<T>> {
-    lookup(entry)?
+fn load<T: DeserializeOwned>(directory: &Path, entry: &str) -> io::Result<Option<T>> {
+    lookup(directory, entry)?
         .map(|value| serde_json::from_slice(&value).map_err(|_| auth_error()))
         .transpose()
 }
 
-fn save(entry: &str, value: &impl Serialize) -> io::Result<()> {
+fn save(directory: &Path, entry: &str, value: &impl Serialize) -> io::Result<()> {
     let json = serde_json::to_vec(value).map_err(|_| auth_error())?;
-    service("store", entry, Some(&json)).map(|_| ())
+    service(directory, "store", entry, Some(&json)).map(|_| ())
 }
 
-fn service(action: &str, entry: &str, input: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
+/// The locked private account directory holds the encrypted entries.
+#[cfg(windows)]
+fn service(
+    directory: &Path,
+    action: &str,
+    entry: &str,
+    input: Option<&[u8]>,
+) -> io::Result<Option<Vec<u8>>> {
+    use platform::secret;
+    let result = match action {
+        "lookup" => secret::lookup(directory, entry),
+        "store" => secret::store(directory, entry, input.unwrap_or_default()).map(|()| None),
+        _ => secret::clear(directory, entry).map(|()| None),
+    };
+    result.map_err(|_| io::Error::other("Windows could not protect the ChatGPT credentials."))
+}
+
+/// The Secret Service keeps entries outside the account directory.
+#[cfg(target_os = "linux")]
+fn service(
+    _directory: &Path,
+    action: &str,
+    entry: &str,
+    input: Option<&[u8]>,
+) -> io::Result<Option<Vec<u8>>> {
     let mut command = Command::new("/usr/bin/timeout");
     command.args(["15", "/usr/bin/secret-tool", action]);
     if action == "store" {

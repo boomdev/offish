@@ -3,15 +3,14 @@
 
 use super::{Mode, Provider};
 use crate::{
+    platform::{self, MetadataExt, OpenOptionsExt},
     workspace::context::history::HistoryStore,
     workspaces::{ActiveWorkspace, SavedWorkspace},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::fd::AsRawFd,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -211,14 +210,10 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
         .map(PathBuf::from)
         .ok_or_else(unverified_fixture)?;
     let requested = read_descriptor(&prototype_root(&profile).join("receipt.json"))?;
-    let workspace_root = requested
-        .workspace
-        .canonicalize()
-        .map_err(|_| arbitrary_workspace())?;
-    let app_data = requested
-        .app_data
-        .canonicalize()
-        .map_err(|_| unverified_fixture())?;
+    let workspace_root =
+        crate::platform::canonicalize(&requested.workspace).map_err(|_| arbitrary_workspace())?;
+    let app_data =
+        crate::platform::canonicalize(&requested.app_data).map_err(|_| unverified_fixture())?;
     let workspace = ActiveWorkspace::open(
         SavedWorkspace {
             id: requested.workspace_id,
@@ -389,10 +384,7 @@ fn acquire(
         Ok(binding)
     })?;
     if turn.handle.is_none() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&state_dir)?;
+        platform::create_private_dir(&state_dir, true)?;
     }
     let profile = root.parent().ok_or_else(unverified_fixture)?.to_path_buf();
     let owned = Turn {
@@ -434,7 +426,7 @@ pub(super) fn record_evidence(turn: &Turn, body: &str) -> io::Result<()> {
     file.write_all(&bytes)?;
     file.sync_all()?;
     stage.replace(&turn.evidence)?;
-    directory.sync_all()?;
+    platform::sync_dir(&directory)?;
     Ok(())
 }
 
@@ -548,7 +540,7 @@ fn single_root(workspace: &ActiveWorkspace) -> io::Result<PathBuf> {
     if roots.next().is_some() {
         return Err(arbitrary_workspace());
     }
-    root.canonicalize().map_err(|_| arbitrary_workspace())
+    crate::platform::canonicalize(root).map_err(|_| arbitrary_workspace())
 }
 
 pub(super) fn fixture_switch() -> bool {
@@ -581,11 +573,7 @@ pub(super) fn contained_state(turn: &Turn) -> io::Result<PathBuf> {
     {
         return Err(arbitrary_workspace());
     }
-    let metadata = fs::symlink_metadata(&actual)?;
-    if !metadata.is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o077 != 0
-    {
+    if !platform::lstat_path(&actual)?.is_dir() || !platform::private_path(&actual)? {
         return Err(missing_binding());
     }
     Ok(actual)
@@ -598,7 +586,8 @@ fn strict_path(path: &Path) -> io::Result<PathBuf> {
     let mut resolved = PathBuf::new();
     for component in path.components() {
         match component {
-            std::path::Component::RootDir => resolved.push("/"),
+            std::path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            std::path::Component::RootDir => resolved.push(component.as_os_str()),
             std::path::Component::Normal(name) => {
                 resolved.push(name);
                 let metadata = fs::symlink_metadata(&resolved).map_err(|_| unverified_fixture())?;
@@ -652,23 +641,22 @@ fn update_record<T>(
     root: &Path,
     update: impl FnOnce(&mut Record) -> io::Result<T>,
 ) -> io::Result<T> {
-    let directory = lock_root(root)?;
-    let target = descriptor(&directory).join("bindings.json");
+    let (directory, _lock) = lock_root(root)?;
+    let target = platform::descriptor(&directory).join("bindings.json");
     let mut record = read_record(&target)?;
     let result = update(&mut record)?;
     write_record(&directory, &target, &record)?;
     Ok(result)
 }
 
-fn lock_root(root: &Path) -> io::Result<File> {
-    DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+fn lock_root(root: &Path) -> io::Result<(File, platform::Lock)> {
+    platform::create_private_dir(root, true)?;
     let directory = open_dir(root)?;
-    let metadata = directory.metadata()?;
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+    if !platform::private(&directory)? {
         return Err(invalid_binding());
     }
-    directory.lock().map_err(|_| invalid_binding())?;
-    if let Ok(entries) = fs::read_dir(descriptor(&directory)) {
+    let lock = platform::lock(&directory).map_err(|_| invalid_binding())?;
+    if let Ok(entries) = fs::read_dir(platform::descriptor(&directory)) {
         for entry in entries.flatten() {
             if entry
                 .file_name()
@@ -679,7 +667,16 @@ fn lock_root(root: &Path) -> io::Result<File> {
             }
         }
     }
-    Ok(directory)
+    Ok((directory, lock))
+}
+
+/// A regular private file with one link and at most `limit` bytes.
+fn owned_file(file: &File, limit: u64) -> io::Result<bool> {
+    let metadata = platform::stat(file)?;
+    Ok(metadata.is_file()
+        && metadata.len() <= limit
+        && metadata.nlink() == 1
+        && platform::private(file)?)
 }
 
 fn read_record(target: &Path) -> io::Result<Record> {
@@ -693,13 +690,7 @@ fn read_record(target: &Path) -> io::Result<Record> {
         }
         Err(_) => return Err(invalid_binding()),
     };
-    let metadata = file.metadata().map_err(|_| invalid_binding())?;
-    if !metadata.is_file()
-        || metadata.len() > RECORD_BYTES
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.nlink() != 1
-    {
+    if !owned_file(&file, RECORD_BYTES).map_err(|_| invalid_binding())? {
         return Err(invalid_binding());
     }
     let record: Record =
@@ -743,7 +734,7 @@ fn write_record(directory: &File, target: &Path, record: &Record) -> io::Result<
     file.write_all(&bytes)?;
     file.sync_all()?;
     stage.replace(target)?;
-    directory.sync_all()
+    platform::sync_dir(directory)
 }
 
 fn read_evidence(path: &Path) -> io::Result<Evidence> {
@@ -754,13 +745,7 @@ fn read_evidence(path: &Path) -> io::Result<Evidence> {
 
 fn read_descriptor(path: &Path) -> io::Result<Descriptor> {
     let file = open_file(path)?;
-    let metadata = file.metadata().map_err(|_| unverified_fixture())?;
-    if !metadata.is_file()
-        || metadata.len() > 8192
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.nlink() != 1
-    {
+    if !owned_file(&file, 8192).map_err(|_| unverified_fixture())? {
         return Err(unverified_fixture());
     }
     serde_json::from_reader(file.take(8193)).map_err(|_| unverified_fixture())
@@ -768,34 +753,18 @@ fn read_descriptor(path: &Path) -> io::Result<Descriptor> {
 
 fn read_stamp(path: &Path) -> io::Result<Stamp> {
     let file = open_file(path).map_err(|_| unverified_fixture())?;
-    let metadata = file.metadata().map_err(|_| unverified_fixture())?;
-    if !metadata.is_file()
-        || metadata.len() > 512
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.nlink() != 1
-    {
+    if !owned_file(&file, 512).map_err(|_| unverified_fixture())? {
         return Err(unverified_fixture());
     }
     serde_json::from_reader(file.take(513)).map_err(|_| unverified_fixture())
 }
 
 fn open_dir(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(path)
+    platform::open_with(OpenOptions::new().read(true), path, true, false)
 }
 
 fn open_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
-
-fn descriptor(file: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    platform::open_nofollow(path, false)
 }
 
 struct Staged(Option<PathBuf>);
@@ -817,7 +786,7 @@ impl Drop for Staged {
 }
 
 fn stage_file(directory: &File) -> io::Result<(File, Staged)> {
-    let parent = descriptor(directory);
+    let parent = platform::descriptor(directory);
     loop {
         let path = parent.join(format!(
             ".offish-save-{}-{}",
@@ -907,11 +876,13 @@ pub(super) struct Harness {
 impl Harness {
     pub(super) fn provision(lock: bool) -> Self {
         let serial = STAGE.fetch_add(1, Ordering::Relaxed);
-        let scratch = std::env::temp_dir().join(format!(
-            "offish-native-session-{}-{}",
-            std::process::id(),
-            serial
-        ));
+        let scratch = platform::canonicalize(&std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "offish-native-session-{}-{}",
+                std::process::id(),
+                serial
+            ));
         let workspace = scratch.join("workspace");
         let app_data = scratch.join("app-data");
         fs::create_dir_all(&workspace).unwrap();
@@ -922,21 +893,17 @@ impl Harness {
         let identity = format!("FIXTURE-IDENTITY-{serial:016}");
         fs::write(workspace.join("sentinel.txt"), &sentinel).unwrap();
         let root = prototype_root(&app_data);
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
+        platform::create_private_dir(&root, true).unwrap();
         let identity_path = workspace.join(".offish-session-fixture");
         let stamp = serde_json::json!({"version": 1, "identity": identity, "synthetic": true});
         fs::write(&identity_path, serde_json::to_vec(&stamp).unwrap()).unwrap();
-        fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600)).unwrap();
+        platform::test_private(&identity_path);
         let descriptor = Descriptor {
             version: 1,
             identity,
             workspace_id: 41,
-            workspace: workspace.canonicalize().unwrap(),
-            app_data: app_data.canonicalize().unwrap(),
+            workspace: crate::platform::canonicalize(&workspace).unwrap(),
+            app_data: crate::platform::canonicalize(&app_data).unwrap(),
             transport: "simulated".into(),
             canary: canary.clone(),
             replay_marker: replay_marker.clone(),
@@ -964,7 +931,7 @@ impl Harness {
         }))
         .unwrap();
         fs::write(&descriptor_path, bytes).unwrap();
-        fs::set_permissions(&descriptor_path, fs::Permissions::from_mode(0o600)).unwrap();
+        platform::test_private(&descriptor_path);
         let hold = Some(override_fixture(Some(lock)));
         Self {
             descriptor: descriptor_path,
@@ -998,13 +965,9 @@ impl Drop for Harness {
 }
 
 #[cfg(test)]
-use std::os::unix::fs::PermissionsExt;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::workspace::context::history::Provider;
-    use std::os::unix::fs::PermissionsExt;
 
     fn history(harness: &Harness, chat: u32) -> HistoryStore {
         HistoryStore::new(&harness.app_data.join("chat"), &harness.open())
@@ -1158,7 +1121,7 @@ mod tests {
         alias.state_dir = sibling.clone();
         assert!(contained_state(&alias).is_err());
         fs::remove_dir(&turn.state_dir).unwrap();
-        std::os::unix::fs::symlink(&sibling, &turn.state_dir).unwrap();
+        assert!(platform::test_symlink(&sibling, &turn.state_dir));
         assert!(contained_state(&turn).is_err());
     }
 
@@ -1173,7 +1136,7 @@ mod tests {
             serde_json::to_vec(&descriptor).unwrap(),
         )
         .unwrap();
-        fs::set_permissions(&harness.descriptor, fs::Permissions::from_mode(0o600)).unwrap();
+        platform::test_private(&harness.descriptor);
         let error = begin_turn(
             &harness.open(),
             &history(&harness, 1),

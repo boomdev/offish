@@ -1,19 +1,28 @@
-//! Shared converter job: one transient systemd unit, one Bubblewrap sandbox, bounded results.
+//! Shared converter job with bounded results. Linux runs one transient
+//! systemd unit with one Bubblewrap sandbox. Windows runs each tool in one
+//! AppContainer per import, see `converter::windows`.
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
+use crate::platform::{DirBuilderExt, OpenOptionsExt};
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{self, Read, Write},
-    os::fd::AsRawFd,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    io::{self, Write},
     path::{Component, Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, atomic::AtomicU64},
+    time::Duration,
 };
+#[cfg(target_os = "linux")]
+use std::{
+    io::Read,
+    os::fd::AsRawFd,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::atomic::Ordering,
+    time::Instant,
+};
+#[cfg(target_os = "linux")]
 use tar::Archive;
 
 pub(crate) const SOURCE_LIMIT: u64 = 128 * 1024 * 1024;
@@ -24,9 +33,12 @@ const DIAGNOSTIC_LIMIT: usize = 64 * 1024;
 const SCRATCH_BYTES: u64 = 64 * 1024 * 1024;
 const RESULT_TMPFS: u64 = 256 * 1024 * 1024;
 pub(crate) const CONVERSION_BUDGET: Duration = Duration::from_secs(60);
+#[cfg(target_os = "linux")]
 const MANAGEMENT_BUDGET: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
 const CLEANUP_BUDGET: Duration = Duration::from_secs(5);
 
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) static JOBS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -85,6 +97,7 @@ impl ImportControl {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct IsolatedJob {
     pub label: &'static str,
     pub unit_prefix: &'static str,
@@ -105,7 +118,11 @@ pub(crate) fn missing_prerequisite(label: &str, tool: &str, package: &str) -> St
 }
 
 pub(crate) fn tool_on_path(name: &str, package: &str, label: &str) -> io::Result<PathBuf> {
-    resolve_tool(name, env::var_os("PATH").as_deref()).ok_or_else(|| {
+    #[cfg(windows)]
+    let found = windows::find_tool(name);
+    #[cfg(target_os = "linux")]
+    let found = resolve_tool(name, env::var_os("PATH").as_deref());
+    found.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             missing_prerequisite(label, name, package),
@@ -113,6 +130,7 @@ pub(crate) fn tool_on_path(name: &str, package: &str, label: &str) -> io::Result
     })
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn resolve_tool(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let path = path?;
     env::split_paths(path).find_map(|directory| {
@@ -124,6 +142,7 @@ pub(crate) fn resolve_tool(name: &str, path: Option<&std::ffi::OsStr>) -> Option
     })
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn systemd_user_ready(label: &str) -> io::Result<()> {
     let output = manager_command(label, &["is-system-running"], MANAGEMENT_BUDGET);
     if let Ok((_, stdout, _)) = &output {
@@ -144,6 +163,7 @@ pub(crate) fn systemd_user_ready(label: &str) -> io::Result<()> {
     ))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn run_isolated(
     bytes: &[u8],
     control: &ImportControl,
@@ -211,12 +231,14 @@ pub(crate) fn run_isolated(
     result
 }
 
+#[cfg(target_os = "linux")]
 struct PrivateInput {
     directory: PathBuf,
     file: PathBuf,
     script: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl PrivateInput {
     fn create(prefix: &str, name: &str, bytes: &[u8], script: &str) -> io::Result<Self> {
         let directory = env::temp_dir().join(format!(
@@ -250,12 +272,14 @@ impl PrivateInput {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for PrivateInput {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.directory);
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sandbox_args(job: &IsolatedJob, input: &Path, script: &Path) -> io::Result<Vec<String>> {
     let mut args = vec![
         "--unshare-all".into(),
@@ -341,8 +365,9 @@ fn sandbox_args(job: &IsolatedJob, input: &Path, script: &Path) -> io::Result<Ve
     Ok(args)
 }
 
+#[cfg(target_os = "linux")]
 fn canonical(label: &str, path: &Path) -> io::Result<PathBuf> {
-    fs::canonicalize(path).map_err(|error| {
+    crate::platform::canonicalize(path).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("{label} could not resolve {}: {error}", path.display()),
@@ -350,6 +375,7 @@ fn canonical(label: &str, path: &Path) -> io::Result<PathBuf> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn spawn_piped(command: &mut Command) -> io::Result<Child> {
     command
         .stdin(Stdio::null())
@@ -358,8 +384,10 @@ fn spawn_piped(command: &mut Command) -> io::Result<Child> {
         .spawn()
 }
 
+#[cfg(target_os = "linux")]
 type CommandOutput = (ExitStatus, Vec<u8>, Vec<u8>);
 
+#[cfg(target_os = "linux")]
 fn collect_output(
     child: &mut Child,
     deadline: Instant,
@@ -419,6 +447,7 @@ fn collect_output(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn consume_pipe(
     pipe: &mut Option<impl Read>,
     output: &mut Vec<u8>,
@@ -442,6 +471,7 @@ fn consume_pipe(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn read_result_tar(bytes: &[u8]) -> io::Result<BTreeMap<String, Vec<u8>>> {
     let mut archive = Archive::new(io::Cursor::new(bytes));
     archive.set_preserve_permissions(false);
@@ -510,6 +540,7 @@ fn normalize_result_path(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
+#[cfg(target_os = "linux")]
 fn manager_command(label: &str, args: &[&str], budget: Duration) -> io::Result<CommandOutput> {
     let mut command = Command::new(tool_on_path("systemctl", "systemd", label)?);
     command.arg("--user").args(args);
@@ -528,6 +559,7 @@ fn manager_command(label: &str, args: &[&str], budget: Duration) -> io::Result<C
     result
 }
 
+#[cfg(target_os = "linux")]
 fn stop_unit(label: &str, unit: &str, launcher: &mut Child) -> io::Result<()> {
     let deadline = Instant::now() + CLEANUP_BUDGET;
     loop {
@@ -557,6 +589,7 @@ fn stop_unit(label: &str, unit: &str, launcher: &mut Child) -> io::Result<()> {
     )))
 }
 
+#[cfg(target_os = "linux")]
 fn confirm_stopped(label: &str, unit: &str, budget: Duration) -> io::Result<()> {
     let (status, stdout, stderr) = manager_command(
         label,
@@ -623,12 +656,15 @@ pub(crate) fn write_tree(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> io::
         if let Some(parent) = path.parent() {
             ensure_dirs(root, parent)?;
         }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
+        let mut file = crate::platform::open_with(
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644),
+            &path,
+            false,
+            false,
+        )?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -672,8 +708,5 @@ fn ensure_dirs(root: &Path, directory: &Path) -> io::Result<()> {
 }
 
 fn open_dir(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+    crate::platform::open_nofollow(path, true)
 }

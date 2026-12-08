@@ -1,6 +1,8 @@
 use super::*;
 use crate::markdown::PROFILE_VERSION;
-use std::{os::unix::fs::PermissionsExt, process::Command};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
 
 const PATH: &str = "brief.md";
 const ORIGINAL: &str =
@@ -181,6 +183,7 @@ fn pilot_proposal_stages_two_exact_hunks_and_returns_restored_text() {
 #[test]
 fn partial_acceptance_rebases_unicode_spans_and_restores_exact_source() {
     let fixture = Fixture::new();
+    #[cfg(unix)]
     fs::set_permissions(fixture.document(), fs::Permissions::from_mode(0o640)).unwrap();
     let workspace = fixture.open();
     let original = proposal(&workspace);
@@ -209,6 +212,7 @@ fn partial_acceptance_rebases_unicode_spans_and_restores_exact_source() {
         Save::Saved { .. }
     ));
     assert_eq!(fs::read(fixture.document()).unwrap(), ORIGINAL.as_bytes());
+    #[cfg(unix)]
     assert_eq!(
         fixture.document().metadata().unwrap().permissions().mode() & 0o777,
         0o640
@@ -423,10 +427,12 @@ fn interrupted_review_conflict_preserves_disk_and_private_preimage() {
         .unwrap()
         .unwrap()
         .path();
+    #[cfg(unix)]
     assert_eq!(
         private.metadata().unwrap().permissions().mode() & 0o777,
         0o700
     );
+    assert!(crate::platform::private_path(&private).unwrap());
     assert_eq!(fs::read(store.join("1.md")).unwrap(), ORIGINAL.as_bytes());
     let current = workspace.read(PATH).unwrap().revision;
     assert!(workspace.save(PATH, &current, "Another write").is_err());

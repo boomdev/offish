@@ -1,16 +1,19 @@
 use super::super::{Workspace, descriptor, is_markdown, open, snapshot_file, stage_directory};
+use crate::platform::OpenOptionsExt;
 use serde::Serialize;
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{fs::OpenOptionsExt, process::CommandExt},
-    },
+    io::{self, Write},
     path::{Component, Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{
+    io::Read,
+    os::{fd::AsRawFd, unix::process::CommandExt},
+    process::Child,
 };
 
 const FILE_LIMIT: usize = 1024 * 1024;
@@ -200,9 +203,9 @@ fn commit(
     }
 
     let deadline = Instant::now() + COMMIT_TIMEOUT;
-    let scratch_parent = open(&std::env::temp_dir().canonicalize()?, true)?;
+    let scratch_parent = open(&crate::platform::canonicalize(&std::env::temp_dir())?, true)?;
     let scratch = stage_directory(&scratch_parent).map_err(Flow::from)?;
-    let scratch_path = fs::canonicalize(&scratch.0)?;
+    let scratch_path = crate::platform::canonicalize(&scratch.0)?;
     let hooks = scratch_path.join("hooks");
     fs::create_dir(&hooks)?;
     let cwd = descriptor(&parent);
@@ -547,7 +550,7 @@ fn absolute_dir(cwd: &Path, text: &str) -> Result<PathBuf, Flow> {
     } else {
         cwd.join(path)
     };
-    fs::canonicalize(path).map_err(|_| {
+    crate::platform::canonicalize(&path).map_err(|_| {
         Flow::Return(LocalCommit::Rejected(
             "This repository is not an ordinary attached worktree.".into(),
         ))
@@ -1056,6 +1059,7 @@ fn git_raw(
             "index.sparse=false",
         ]);
     }
+    #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
             if libc::setpgid(0, 0) == 0 {
@@ -1065,6 +1069,8 @@ fn git_raw(
             }
         });
     }
+    #[cfg(windows)]
+    crate::platform::process::system_env(&mut command);
     if discover {
         if let Some(home) = std::env::var_os("HOME") {
             command.env("HOME", home);
@@ -1072,9 +1078,11 @@ fn git_raw(
         if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
             command.env("XDG_CONFIG_HOME", config_home);
         }
+        #[cfg(windows)]
+        crate::platform::process::home_env(&mut command);
     } else {
         command
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
             .env("GIT_DIR", git_dir);
     }
     if let Some(index) = index {
@@ -1099,6 +1107,52 @@ fn git_raw(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    run_git(&mut command, stdin_bytes, deadline).map_err(Flow::from)
+}
+
+#[cfg(unix)]
+const NULL_DEVICE: &str = "/dev/null";
+#[cfg(windows)]
+use crate::platform::process::NULL_DEVICE;
+
+#[cfg(windows)]
+fn run_git(
+    command: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    deadline: Instant,
+) -> io::Result<GitOutput> {
+    use crate::platform::process;
+    let (mut child, job) = process::spawn_in_job(command)?;
+    let result = process::collect(&mut child, stdin_bytes, INDEX_LIMIT, 4096, deadline)
+        .map(|collected| GitOutput {
+            status: collected.status,
+            stdout: collected.stdout,
+            stderr: collected.stderr,
+            stdin_failed: collected.stdin_failed,
+        })
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Git timed out before the commit was published.",
+            ),
+            io::ErrorKind::FileTooLarge => {
+                io::Error::new(io::ErrorKind::FileTooLarge, "Git returned too much data.")
+            }
+            _ => error,
+        });
+    if result.is_err() {
+        job.terminate();
+        let _ = child.wait();
+    }
+    result
+}
+
+#[cfg(unix)]
+fn run_git(
+    command: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    deadline: Instant,
+) -> io::Result<GitOutput> {
     let mut child = command.spawn()?;
     let mut stdin_pipe = child.stdin.take();
     let mut stdout_pipe = child.stdout.take().expect("piped Git stdout");
@@ -1225,13 +1279,15 @@ fn git_raw(
         kill_group(&mut child);
         let _ = child.wait();
     }
-    result.map_err(Flow::from)
+    result
 }
 
+#[cfg(unix)]
 fn stdin_done(stdin: Option<&[u8]>, offset: usize, failed: bool) -> bool {
     failed || stdin.is_none_or(|bytes| offset >= bytes.len())
 }
 
+#[cfg(unix)]
 fn set_nonblocking(fd: Option<i32>) {
     let Some(fd) = fd else { return };
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -1242,6 +1298,7 @@ fn set_nonblocking(fd: Option<i32>) {
     }
 }
 
+#[cfg(unix)]
 fn kill_group(child: &mut Child) {
     let pid = child.id() as i32;
     if pid > 0 {
@@ -1256,7 +1313,7 @@ fn git_program(cwd: &Path) -> PathBuf {
     #[cfg(test)]
     {
         let shim = cwd.join(".git/offish-git-shim");
-        if let Ok(shim) = fs::canonicalize(&shim) {
+        if let Ok(shim) = crate::platform::canonicalize(&shim) {
             if shim.is_file() {
                 return shim;
             }
@@ -1440,9 +1497,9 @@ fn confined_markdown(path: &str) -> bool {
 }
 
 fn is_excluded(file: &Path, excluded: &[PathBuf]) -> Result<bool, Flow> {
-    let file = fs::canonicalize(file)?;
+    let file = crate::platform::canonicalize(file)?;
     Ok(excluded.iter().any(|item| {
-        let item = fs::canonicalize(item).unwrap_or_else(|_| item.clone());
+        let item = crate::platform::canonicalize(item).unwrap_or_else(|_| item.clone());
         file == item || file.starts_with(&item)
     }))
 }

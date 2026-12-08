@@ -2,6 +2,8 @@
 
 pub mod auth;
 mod relay;
+#[cfg(windows)]
+mod windows;
 
 use super::{Adapter, EDIT_MODE_GUIDANCE, Event, Mode, ProviderContext, REPLACEMENT_BYTES};
 use crate::markdown::SourceEdit;
@@ -9,12 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env,
-    fs::{self, File},
     io::{self, Read, Write},
-    os::fd::AsRawFd,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::Mutex,
     sync::{
         Arc,
@@ -29,6 +28,14 @@ const MODEL: &str = "gpt-6.1-sol";
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_REPLY: usize = 6 * REPLACEMENT_BYTES + 8192;
 const RECHECK: Duration = Duration::from_millis(25);
+#[cfg(target_os = "linux")]
+const PLATFORM: &str = "Linux";
+#[cfg(windows)]
+const PLATFORM: &str = "Windows";
+#[cfg(target_os = "linux")]
+const EXECUTABLE: &str = "codex";
+#[cfg(windows)]
+const EXECUTABLE: &str = "codex.exe";
 
 #[cfg(test)]
 mod tests;
@@ -345,6 +352,9 @@ impl Drop for Events {
 fn binary() -> io::Result<PathBuf> {
     let override_path = env::var_os("OFFISH_CODEX_BINARY").map(PathBuf::from);
     let mise_data = env::var_os("MISE_DATA_DIR").map(PathBuf::from).or_else(|| {
+        #[cfg(windows)]
+        return env::var_os("LOCALAPPDATA").map(|data| PathBuf::from(data).join("mise"));
+        #[cfg(target_os = "linux")]
         env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| env::home_dir().map(|home| home.join(".local/share")))
@@ -366,7 +376,7 @@ fn resolve_binary(
     if let Some(path) = override_path {
         return native_executable(path).ok_or_else(|| {
             io::Error::other(format!(
-                "OFFISH_CODEX_BINARY must point to the real Codex {CODEX_VERSION} Linux executable."
+                "OFFISH_CODEX_BINARY must point to the real Codex {CODEX_VERSION} {PLATFORM} executable."
             ))
         });
     }
@@ -376,23 +386,39 @@ fn resolve_binary(
     let pinned = mise_data.map(|data| {
         data.join("installs/codex")
             .join(CODEX_VERSION)
-            .join("bin/codex")
+            .join("bin")
+            .join(EXECUTABLE)
     });
     pinned.into_iter()
-        .chain(search_path.into_iter().map(|dir| dir.join("codex")))
-        .chain([PathBuf::from("/usr/bin/codex")])
+        .chain(search_path.into_iter().map(|dir| dir.join(EXECUTABLE)))
+        .chain(fallback_binaries())
         .find_map(|path| native_executable(&path))
         .ok_or_else(|| io::Error::other(format!(
-            "Install Codex {CODEX_VERSION} or set OFFISH_CODEX_BINARY to its real Linux executable."
+            "Install Codex {CODEX_VERSION} or set OFFISH_CODEX_BINARY to its real {PLATFORM} executable."
         )))
 }
 
+#[cfg(target_os = "linux")]
+fn fallback_binaries() -> Vec<PathBuf> {
+    vec![PathBuf::from("/usr/bin/codex")]
+}
+
+#[cfg(windows)]
+fn fallback_binaries() -> Vec<PathBuf> {
+    windows::npm_binaries()
+}
+
+#[cfg(windows)]
+use windows::native_executable;
+
+#[cfg(target_os = "linux")]
 fn native_executable(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
     if !path.is_absolute() {
         return None;
     }
-    let path = path.canonicalize().ok()?;
-    let metadata = fs::metadata(&path).ok()?;
+    let path = crate::platform::canonicalize(path).ok()?;
+    let metadata = std::fs::metadata(&path).ok()?;
     if !metadata.is_file()
         || metadata.permissions().mode() & 0o111 == 0
         || path.file_name().is_some_and(|name| name == "mise")
@@ -400,14 +426,32 @@ fn native_executable(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let mut magic = [0; 4];
-    File::open(&path).ok()?.read_exact(&mut magic).ok()?;
+    std::fs::File::open(&path)
+        .ok()?
+        .read_exact(&mut magic)
+        .ok()?;
     (magic == *b"\x7fELF").then_some(path)
 }
 
-fn sandbox(binary: &Path, relay: Option<&relay::Relay>) -> io::Result<Command> {
+#[cfg(target_os = "linux")]
+type Sandbox = Command;
+#[cfg(windows)]
+use windows::Sandbox;
+
+fn sandbox(binary: &Path, relay: Option<&relay::Relay>) -> io::Result<Sandbox> {
     sandbox_in(binary, relay, None)
 }
 
+#[cfg(windows)]
+fn sandbox_in(
+    binary: &Path,
+    relay: Option<&relay::Relay>,
+    state: Option<&Path>,
+) -> io::Result<Sandbox> {
+    windows::sandbox(binary, relay, state)
+}
+
+#[cfg(target_os = "linux")]
 fn sandbox_in(
     binary: &Path,
     relay: Option<&relay::Relay>,
@@ -511,6 +555,13 @@ const CONFIG: &[&str] = &[
     "stdio://",
 ];
 
+#[cfg(target_os = "linux")]
+const SANDBOX_FAILED: &str =
+    "The isolated Codex executable could not run. Check bubblewrap and the static Linux binary.";
+#[cfg(windows)]
+const SANDBOX_FAILED: &str =
+    "The isolated Codex executable could not run in its Windows AppContainer.";
+
 fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
     let mut command = sandbox(binary, None)?;
     let mut server = Transport::spawn(
@@ -518,9 +569,9 @@ fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
         stop,
         Instant::now() + Duration::from_secs(5),
     )?;
-    let version = server.line().map_err(|_| io::Error::other(
-        "The isolated Codex executable could not run. Check bubblewrap and the static Linux binary."
-    ))?;
+    let version = server
+        .line()
+        .map_err(|_| io::Error::other(SANDBOX_FAILED))?;
     if version
         .strip_prefix(b"codex-cli ")
         .and_then(|version| version.strip_suffix(b"\n"))
@@ -1476,10 +1527,76 @@ fn finish_turn(
     }
 }
 
+/// A started app-server with stdio that never blocks the turn loop.
+trait Spawn {
+    fn start(&mut self) -> io::Result<(Process, Input, Output)>;
+}
+
+#[cfg(target_os = "linux")]
+type Process = Child;
+#[cfg(target_os = "linux")]
+type Input = std::process::ChildStdin;
+#[cfg(target_os = "linux")]
+type Output = std::process::ChildStdout;
+
+#[cfg(target_os = "linux")]
+impl Spawn for Command {
+    fn start(&mut self) -> io::Result<(Process, Input, Output)> {
+        let mut child = self
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| io::Error::other("Could not start the bubblewrap Codex sandbox."))?;
+        let input = child.stdin.take().expect("piped input");
+        let output = child.stdout.take().expect("piped output");
+        nonblocking(&input)?;
+        nonblocking(&output)?;
+        Ok((child, input, output))
+    }
+}
+
+#[cfg(windows)]
+enum Process {
+    Contained(crate::platform::windows::sandbox::Contained),
+    Plain(Child, crate::platform::windows::process::Job),
+}
+#[cfg(windows)]
+type Input = crate::platform::windows::process::PolledWriter;
+#[cfg(windows)]
+type Output = crate::platform::windows::process::PolledReader;
+
+#[cfg(windows)]
+impl Spawn for Sandbox {
+    fn start(&mut self) -> io::Result<(Process, Input, Output)> {
+        let mut child = self
+            .spawn()
+            .map_err(|_| io::Error::other("Could not start the Codex AppContainer sandbox."))?;
+        let input = Input::new(child.stdin.take().expect("piped input"));
+        let output = Output::new(child.stdout.take().expect("piped output"));
+        Ok((Process::Contained(child), input, output))
+    }
+}
+
+/// Unsandboxed programs, for protocol fixtures.
+#[cfg(windows)]
+impl Spawn for Command {
+    fn start(&mut self) -> io::Result<(Process, Input, Output)> {
+        let (mut child, job) = crate::platform::windows::process::spawn_in_job(
+            self.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )?;
+        let input = Input::new(child.stdin.take().expect("piped input"));
+        let output = Output::new(child.stdout.take().expect("piped output"));
+        Ok((Process::Plain(child, job), input, output))
+    }
+}
+
 struct Transport<'a> {
-    child: Child,
-    input: ChildStdin,
-    output: ChildStdout,
+    child: Process,
+    input: Input,
+    output: Output,
     buffer: Vec<u8>,
     deadline: Instant,
     stop: &'a AtomicBool,
@@ -1489,16 +1606,13 @@ struct Transport<'a> {
 }
 
 impl<'a> Transport<'a> {
-    fn spawn(command: &mut Command, stop: &'a AtomicBool, deadline: Instant) -> io::Result<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| io::Error::other("Could not start the bubblewrap Codex sandbox."))?;
-        let input = child.stdin.take().expect("piped input");
-        let output = child.stdout.take().expect("piped output");
-        let server = Self {
+    fn spawn(
+        command: &mut impl Spawn,
+        stop: &'a AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        let (child, input, output) = command.start()?;
+        Ok(Self {
             child,
             input,
             output,
@@ -1508,10 +1622,7 @@ impl<'a> Transport<'a> {
             research: None,
             thread_id: None,
             turn_id: None,
-        };
-        nonblocking(&server.input)?;
-        nonblocking(&server.output)?;
-        Ok(server)
+        })
     }
 
     fn wait(&self) -> io::Result<()> {
@@ -1605,8 +1716,19 @@ impl<'a> Transport<'a> {
 
 impl Drop for Transport<'_> {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        #[cfg(windows)]
+        match &mut self.child {
+            Process::Contained(child) => child.kill(),
+            Process::Plain(child, job) => {
+                job.terminate();
+                let _ = child.wait();
+            }
+        }
     }
 }
 
@@ -1719,7 +1841,8 @@ pub(super) fn research_call(
     )
 }
 
-fn nonblocking(file: &impl AsRawFd) -> io::Result<()> {
+#[cfg(target_os = "linux")]
+fn nonblocking(file: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     let fd = file.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {

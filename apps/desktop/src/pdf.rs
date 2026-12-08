@@ -4,7 +4,9 @@ use crate::converter::{self, ImportControl};
 use crate::workspace::Workspace;
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use quick_xml::{events::Event as XmlEvent, reader::Reader};
-use std::{collections::BTreeMap, env, fs, io, path::Path};
+use std::{collections::BTreeMap, io, path::Path};
+#[cfg(target_os = "linux")]
+use std::{env, fs};
 
 const LABEL: &str = "PDF import";
 const PAGE_LIMIT: u32 = 10_000;
@@ -20,6 +22,7 @@ const GEOMETRY_REASON: &str =
     "Word geometry was unavailable or unusable, so reading order could not be checked.";
 const LAYOUT_LOSS: &str = "Page layout is not reconstructed. Text stays under its original page heading, and columns, positions, and images are not rebuilt.";
 
+#[cfg(target_os = "linux")]
 const EXTRACT_SCRIPT: &str = r#"set -eu
 finish() {
   tar -C /output -cf - .
@@ -276,6 +279,24 @@ pub fn import_pdf_between(
     )
 }
 
+#[cfg(windows)]
+const POPPLER_PACKAGE: &str = "oschwartz10612.Poppler";
+#[cfg(windows)]
+const TESSERACT_PACKAGE: &str = "UB-Mannheim.TesseractOCR";
+#[cfg(target_os = "linux")]
+const POPPLER_PACKAGE: &str = "poppler";
+#[cfg(target_os = "linux")]
+const TESSERACT_PACKAGE: &str = "tesseract";
+
+#[cfg(windows)]
+fn prerequisites() -> io::Result<()> {
+    for tool in ["pdftotext", "pdfinfo"] {
+        converter::tool_on_path(tool, POPPLER_PACKAGE, LABEL)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn prerequisites() -> io::Result<()> {
     for (tool, package) in [
         ("pdftotext", "poppler"),
@@ -961,6 +982,178 @@ fn reject_active_markup(markdown: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Run the Poppler and Tesseract steps of `EXTRACT_SCRIPT`, one contained
+/// process each, and collect the same result files.
+#[cfg(windows)]
+fn extract_isolated(bytes: &[u8], control: &ImportControl) -> io::Result<Extraction> {
+    use std::ffi::OsStr;
+    let pdftotext = converter::tool_on_path("pdftotext", POPPLER_PACKAGE, LABEL)?;
+    let pdfinfo = converter::tool_on_path("pdfinfo", POPPLER_PACKAGE, LABEL)?;
+    let mut job = converter::windows::Job::start(LABEL, "source.pdf", bytes, control)?;
+    let input = job.input.clone();
+    let input = input.as_os_str();
+    let mut files = BTreeMap::new();
+    let info = job.run(&pdfinfo, &[input], None)?;
+    if !info.success {
+        let stderr = String::from_utf8_lossy(&info.stderr).to_lowercase();
+        return Err(failure_error(if stderr.contains("encrypt") {
+            "encrypted"
+        } else {
+            "malformed"
+        }));
+    }
+    let (encrypted, pages) = pdf_info(&String::from_utf8_lossy(&info.stdout));
+    if !matches!(encrypted.as_str(), "" | "no") {
+        return Err(failure_error("encrypted"));
+    }
+    if pages.is_empty() || !pages.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(failure_error("malformed"));
+    }
+    let pages = pages.trim_start_matches('0');
+    let pages: u32 = match pages.parse() {
+        _ if pages.is_empty() => return Err(failure_error("malformed")),
+        Ok(count) if count <= PAGE_LIMIT => count,
+        _ => return Err(failure_error("limit")),
+    };
+    let both = |output: converter::windows::Output| [output.stdout, output.stderr].concat();
+    files.insert(
+        "version-pdftotext.txt".into(),
+        both(job.run(&pdftotext, &["-v".as_ref()], None)?),
+    );
+    let usable = |bytes: &[u8]| std::str::from_utf8(bytes).map_or(true, usable_text);
+    let mut ocr: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
+    let image = job.scratch.join("page");
+    for page in 1..=pages {
+        let id = format!("{page:04}");
+        let number = page.to_string();
+        let range = |mode: &'static str| -> [&OsStr; 9] {
+            [
+                mode.as_ref(),
+                "-eol".as_ref(),
+                "unix".as_ref(),
+                "-f".as_ref(),
+                number.as_ref(),
+                "-l".as_ref(),
+                number.as_ref(),
+                input,
+                "-".as_ref(),
+            ]
+        };
+        let layout = job.run(&pdftotext, &range("-layout"), None)?;
+        if layout.success && usable(&layout.stdout) {
+            files.insert(format!("p{id}-layout.txt"), layout.stdout);
+            files.insert(format!("p{id}-outcome.txt"), b"embedded\n".to_vec());
+            let bbox = job.run(&pdftotext, &range("-bbox-layout"), None)?;
+            if bbox.success {
+                files.insert(format!("p{id}-bbox.xml"), bbox.stdout);
+            } else {
+                files.insert(format!("p{id}-geometry.txt"), b"missing\n".to_vec());
+            }
+            continue;
+        }
+        if ocr.is_none() {
+            let pdftoppm = converter::windows::find_tool("pdftoppm")
+                .ok_or_else(|| failure_error("prerequisite:pdftoppm"))?;
+            let tesseract = converter::windows::find_tool("tesseract")
+                .ok_or_else(|| failure_error("prerequisite:tesseract"))?;
+            let data = tesseract.with_file_name("tessdata").join("eng.traineddata");
+            if !data.is_file() {
+                return Err(failure_error("prerequisite:eng"));
+            }
+            files.insert(
+                "version-pdftoppm.txt".into(),
+                both(job.run(&pdftoppm, &["-v".as_ref()], None)?),
+            );
+            files.insert(
+                "version-tesseract.txt".into(),
+                both(job.run(&tesseract, &["--version".as_ref()], None)?),
+            );
+            ocr = Some((pdftoppm, tesseract));
+        }
+        let (pdftoppm, tesseract) = ocr.as_ref().expect("OCR tools");
+        let rendered = job.run(
+            pdftoppm,
+            &[
+                "-r".as_ref(),
+                "300".as_ref(),
+                "-png".as_ref(),
+                "-f".as_ref(),
+                number.as_ref(),
+                "-l".as_ref(),
+                number.as_ref(),
+                "-singlefile".as_ref(),
+                input,
+                image.as_os_str(),
+            ],
+            None,
+        )?;
+        let (outcome, reason, text) = if !rendered.success {
+            (
+                "unreadable",
+                Some("The page could not be rendered for OCR."),
+                Vec::new(),
+            )
+        } else {
+            let png = image.with_extension("png");
+            let read = job.run(
+                tesseract,
+                &[
+                    png.as_os_str(),
+                    "stdout".as_ref(),
+                    "-l".as_ref(),
+                    "eng".as_ref(),
+                ],
+                None,
+            )?;
+            let text = String::from_utf8_lossy(&read.stdout)
+                .replace("\r\n", "\n")
+                .into_bytes();
+            if !read.success {
+                (
+                    "unreadable",
+                    Some("OCR could not read this page."),
+                    Vec::new(),
+                )
+            } else if usable(&text) {
+                ("ocr", None, text)
+            } else {
+                ("unreadable", Some("OCR returned no usable text."), text)
+            }
+        };
+        files.insert(format!("p{id}-layout.txt"), text);
+        files.insert(
+            format!("p{id}-outcome.txt"),
+            format!("{outcome}\n").into_bytes(),
+        );
+        if let Some(reason) = reason {
+            files.insert(
+                format!("p{id}-reason.txt"),
+                format!("{reason}\n").into_bytes(),
+            );
+        }
+    }
+    files.insert("page-count.txt".into(), format!("{pages}\n").into_bytes());
+    control.check()?;
+    extraction_from_files(files)
+}
+
+/// The `Encrypted:` value and the first word of the `Pages:` value, lowercased.
+#[cfg(windows)]
+fn pdf_info(info: &str) -> (String, String) {
+    let mut encrypted = String::new();
+    let mut pages = String::new();
+    for line in info.lines() {
+        let lower = line.to_lowercase();
+        if let Some(value) = lower.strip_prefix("encrypted:") {
+            encrypted = value.trim().to_string();
+        } else if let Some(value) = lower.strip_prefix("pages:") {
+            pages = value.split_whitespace().next().unwrap_or("").to_string();
+        }
+    }
+    (encrypted, pages)
+}
+
+#[cfg(target_os = "linux")]
 fn extract_isolated(bytes: &[u8], control: &ImportControl) -> io::Result<Extraction> {
     control.check()?;
     let pdftotext = converter::tool_on_path("pdftotext", "poppler", LABEL)?;
@@ -1012,11 +1205,10 @@ fn extract_isolated(bytes: &[u8], control: &ImportControl) -> io::Result<Extract
             converter::diagnostic_text(&stderr, &[])
         )));
     }
-    extraction_from_archive(&stdout)
+    extraction_from_files(converter::read_result_tar(&stdout)?)
 }
 
-fn extraction_from_archive(bytes: &[u8]) -> io::Result<Extraction> {
-    let files = converter::read_result_tar(bytes)?;
+fn extraction_from_files(files: BTreeMap<String, Vec<u8>>) -> io::Result<Extraction> {
     if let Some(failure) = files.get("failure") {
         return Err(failure_error(std::str::from_utf8(failure).unwrap_or("")));
     }
@@ -1184,6 +1376,11 @@ fn tool_version(bytes: Option<&Vec<u8>>, tool: &str) -> io::Result<String> {
     Ok(line.to_string())
 }
 
+#[cfg(target_os = "linux")]
+const ENGLISH_DATA: &str = "PDF import needs English trained data from the tesseract-data-eng package. Install it and try again. The editor stays available.";
+#[cfg(windows)]
+const ENGLISH_DATA: &str = "PDF import needs English trained data (eng.traineddata) in the Tesseract tessdata folder. Install it and try again. The editor stays available.";
+
 fn failure_error(token: &str) -> io::Error {
     match token.trim() {
         "encrypted" => converter::invalid("This PDF is encrypted. Nothing was published."),
@@ -1193,15 +1390,13 @@ fn failure_error(token: &str) -> io::Error {
         ),
         "prerequisite:pdftoppm" => io::Error::new(
             io::ErrorKind::NotFound,
-            converter::missing_prerequisite(LABEL, "pdftoppm", "poppler"),
+            converter::missing_prerequisite(LABEL, "pdftoppm", POPPLER_PACKAGE),
         ),
         "prerequisite:tesseract" => io::Error::new(
             io::ErrorKind::NotFound,
-            converter::missing_prerequisite(LABEL, "tesseract", "tesseract"),
+            converter::missing_prerequisite(LABEL, "tesseract", TESSERACT_PACKAGE),
         ),
-        "prerequisite:eng" => converter::invalid(
-            "PDF import needs English trained data from the tesseract-data-eng package. Install it and try again. The editor stays available.",
-        ),
+        "prerequisite:eng" => converter::invalid(ENGLISH_DATA),
         _ => {
             converter::invalid("The converter returned an unusable result. Nothing was published.")
         }
@@ -1215,6 +1410,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+    use std::{env, fs};
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -1225,7 +1421,7 @@ mod tests {
                 converter::JOBS.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(crate::platform::canonicalize(&path).unwrap())
         }
     }
     impl Drop for TempDir {
@@ -1280,13 +1476,17 @@ mod tests {
             "\u{0001}",
         ] {
             assert!(!usable_text(sample), "rust should reject {sample:?}");
+            #[cfg(target_os = "linux")]
             assert!(!shell_usable(sample), "shell should reject {sample:?}");
         }
+        #[cfg(target_os = "linux")]
         assert_eq!(shell_usable(" Hello "), usable_text(" Hello "));
+        #[cfg(target_os = "linux")]
         assert!(shell_usable("A\u{00A0}B"));
         assert!(usable_text("A\u{00A0}B"));
     }
 
+    #[cfg(target_os = "linux")]
     fn shell_usable(text: &str) -> bool {
         let dir = TempDir::new();
         let path = dir.0.join("layout.txt");
@@ -1611,16 +1811,25 @@ Fish & chips
         assert!(!usable_text(" \n\u{000c}"));
         assert!(usable_text("Single column"));
         let text_only = failure_error("prerequisite:eng");
+        #[cfg(target_os = "linux")]
         assert!(
             text_only.to_string().contains("tesseract-data-eng"),
+            "{text_only}"
+        );
+        #[cfg(windows)]
+        assert!(
+            text_only.to_string().contains("eng.traineddata"),
             "{text_only}"
         );
         assert!(text_only.to_string().contains("editor stays available"));
         let missing_tool = failure_error("prerequisite:tesseract");
         assert!(
-            missing_tool.to_string().contains("tesseract package"),
+            missing_tool
+                .to_string()
+                .contains(&format!("{TESSERACT_PACKAGE} package")),
             "{missing_tool}"
         );
+        #[cfg(target_os = "linux")]
         assert!(
             !EXTRACT_SCRIPT.contains("prerequisite:tesseract")
                 || EXTRACT_SCRIPT.find("usable_file").unwrap()
@@ -2257,6 +2466,12 @@ Fish & chips
             let path = Path::new(candidate);
             if path.is_file() {
                 return Ok(path.to_path_buf());
+            }
+        }
+        if let Some(root) = env::var_os("SystemRoot") {
+            let path = Path::new(&root).join(r"Fonts\arial.ttf");
+            if path.is_file() {
+                return Ok(path);
             }
         }
         if let Ok(matched) = std::process::Command::new("fc-match")

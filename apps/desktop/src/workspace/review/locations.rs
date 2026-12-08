@@ -14,7 +14,7 @@ struct Relocation {
 }
 
 impl Relocation {
-    fn matches(&self, metadata: &Metadata) -> bool {
+    fn matches(&self, metadata: &Stat) -> bool {
         metadata.is_file() && metadata.nlink() == 1 && identity(metadata) == self.identity
     }
 }
@@ -56,13 +56,16 @@ impl Registry {
         // Keep the lock inode stable while replacing the index atomically.
         // Callers already hold the relevant workspace directory locks.
         let root = descriptor(private);
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(root.join("review-locations.lock"))?;
+        let lock = platform::open_with(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600),
+            &root.join("review-locations.lock"),
+            false,
+            true,
+        )?;
         if !lock.metadata()?.is_file() {
             return Err(invalid("Invalid checkpoint location lock."));
         }
@@ -117,7 +120,7 @@ impl Registry {
     fn locate(&mut self, target: &LockedTarget, key: &str) -> io::Result<Location> {
         if let Some(index) = self.find_move(key) {
             let item = &self.index.moving[index];
-            match fs::symlink_metadata(target.target()) {
+            match platform::lstat_path(&target.target()) {
                 Ok(metadata) if item.matches(&metadata) => {}
                 Ok(_) => return Ok(Location::Unresolved),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -126,7 +129,7 @@ impl Registry {
                 Err(error) => return Err(error),
             }
             let moved = item.destination == key;
-            target.directory.sync_all()?;
+            platform::sync_dir(&target.directory)?;
             self.finish(index, moved)?;
         }
         Ok(match self.index.bindings.get(key) {
@@ -188,7 +191,7 @@ impl ReviewMove {
         destination: Option<&LockedTarget>,
     ) -> io::Result<()> {
         if let Some(destination) = destination {
-            let metadata = fs::symlink_metadata(destination.target())?;
+            let metadata = platform::lstat_path(&destination.target())?;
             if !self.registry.index.moving[self.index].matches(&metadata) {
                 return Err(invalid(
                     "The destination file changed during checkpoint relocation.",
@@ -205,7 +208,7 @@ impl Workspace {
         private: &File,
         source: &LockedTarget,
         destination: &LockedTarget,
-        metadata: &Metadata,
+        metadata: &Stat,
     ) -> io::Result<Option<ReviewMove>> {
         let source_key = self.journal_name(&source.directory, &source.name)?;
         let destination_key = self.journal_name(&destination.directory, &destination.name)?;

@@ -2,12 +2,12 @@
 
 use super::super::{descriptor, open, stage_file};
 use super::resolved_location;
+use crate::platform::{self, MetadataExt};
 use crate::workspaces::ActiveWorkspace;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, DirBuilder, File},
+    fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -188,7 +188,7 @@ impl HistoryStore {
     pub fn new(path: &Path, workspace: &ActiveWorkspace) -> io::Result<Self> {
         let location = resolved_location(path).ok_or_else(storage_error)?;
         for (_, root) in workspace.available_roots() {
-            let root = fs::read_link(descriptor(&root.root)).map_err(|_| storage_error())?;
+            let root = platform::real_path(&root.root).map_err(|_| storage_error())?;
             if location.starts_with(&root) || root.starts_with(&location) {
                 return Err(io::Error::other(
                     "Open a narrower workspace to keep conversation history outside its folders.",
@@ -216,7 +216,7 @@ impl HistoryStore {
     }
 
     pub fn list(&self) -> io::Result<ChatList> {
-        let (directory, target) = self.lock()?;
+        let (directory, target, _lock) = self.lock()?;
         let catalog = Self::read(&target)?;
         if catalog.needs_upgrade {
             Self::write(&directory, &target, &catalog)?;
@@ -256,7 +256,7 @@ impl HistoryStore {
     }
 
     pub fn load(&self) -> io::Result<Vec<Message>> {
-        let (_directory, target) = self.lock()?;
+        let (_directory, target, _lock) = self.lock()?;
         let mut catalog = Self::read(&target)?;
         Ok(std::mem::take(
             &mut catalog.chat_mut(self.chat_id)?.messages,
@@ -264,7 +264,7 @@ impl HistoryStore {
     }
 
     pub fn followup(&self) -> io::Result<(u64, Vec<FollowUp>)> {
-        let (_directory, target) = self.lock()?;
+        let (_directory, target, _lock) = self.lock()?;
         let catalog = Self::read(&target)?;
         let chat = catalog.chat(self.chat_id)?;
         let mut turns = Vec::new();
@@ -334,18 +334,13 @@ impl HistoryStore {
         })
     }
 
-    fn lock(&self) -> io::Result<(File, PathBuf)> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.path)
-            .map_err(|_| storage_error())?;
+    fn lock(&self) -> io::Result<(File, PathBuf, platform::Lock)> {
+        platform::create_private_dir(&self.path, true).map_err(|_| storage_error())?;
         let directory = open(&self.path, true).map_err(|_| storage_error())?;
-        let metadata = directory.metadata().map_err(|_| storage_error())?;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        if !platform::private(&directory).map_err(|_| storage_error())? {
             return Err(storage_error());
         }
-        directory.lock().map_err(|_| storage_error())?;
+        let lock = platform::lock(&directory).map_err(|_| storage_error())?;
         // A process killed during replacement may leave a staging file.
         // Writers serialize under this lock and the directory contains only chat.
         for entry in fs::read_dir(descriptor(&directory)).map_err(|_| storage_error())? {
@@ -359,7 +354,7 @@ impl HistoryStore {
             }
         }
         let target = descriptor(&directory).join(format!("{}.json", self.workspace_id));
-        Ok((directory, target))
+        Ok((directory, target, lock))
     }
 
     fn read(target: &Path) -> io::Result<Catalog> {
@@ -370,11 +365,10 @@ impl HistoryStore {
             }
             _ => return Err(storage_error()),
         };
-        let metadata = file.metadata().map_err(|_| storage_error())?;
+        let metadata = platform::stat(&file).map_err(|_| storage_error())?;
         if !metadata.is_file()
             || metadata.len() > HISTORY_BYTES
-            || metadata.mode() & 0o077 != 0
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || !platform::private(&file).map_err(|_| storage_error())?
             || metadata.nlink() != 1
         {
             return Err(storage_error());
@@ -412,7 +406,7 @@ impl HistoryStore {
     }
 
     fn update<T>(&self, update: impl FnOnce(&mut Catalog) -> io::Result<T>) -> io::Result<T> {
-        let (directory, target) = self.lock()?;
+        let (directory, target, _lock) = self.lock()?;
         let mut catalog = Self::read(&target)?;
         let result = update(&mut catalog)?;
         Self::write(&directory, &target, &catalog)?;
@@ -428,7 +422,7 @@ impl HistoryStore {
         file.write_all(&bytes).map_err(|_| storage_error())?;
         file.sync_all().map_err(|_| storage_error())?;
         stage.replace(target).map_err(|_| storage_error())?;
-        directory.sync_all().map_err(|_| storage_error())
+        platform::sync_dir(directory).map_err(|_| storage_error())
     }
 }
 

@@ -30,3 +30,7 @@ acceptance criteria and their evidence.
 On 29 November 2026 [ADR-0015](ADR-0015-defer-power-loss-verification.md)
 supersedes the power-loss durability gate in the acceptance sentence above.
 P2-08 closed without that run.
+
+On 8 December 2026 the maintainer asked for Windows parity ahead of this
+order. [ADR-0025](ADR-0025-windows-port.md) proposes that port. The macOS
+port remains deferred.

@@ -4,14 +4,16 @@ use super::super::{
 use serde::Serialize;
 use std::{
     ffi::{OsStr, OsString},
-    fs,
-    io::{self, Read},
-    os::fd::AsRawFd,
-    os::unix::ffi::OsStringExt,
+    fs, io,
     path::{Component, Path},
     process::{Command, ExitStatus, Stdio},
-    thread,
     time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{
+    io::Read,
+    os::{fd::AsRawFd, unix::ffi::OsStringExt},
+    thread,
 };
 
 const FILE_LIMIT: usize = 1024 * 1024;
@@ -126,9 +128,19 @@ fn details(
         HeadView::Unstable => return Ok(GitFileDetails::unavailable(State::Unsupported)),
         HeadView::Captured { id, branch_ref } => (id, branch_ref),
     };
-    let mut relative = prefix.strip_suffix(b"\n").unwrap_or(&prefix).to_vec();
-    relative.extend_from_slice(name.as_encoded_bytes());
-    let relative = OsString::from_vec(relative);
+    #[cfg(unix)]
+    let relative = {
+        let mut relative = prefix.strip_suffix(b"\n").unwrap_or(&prefix).to_vec();
+        relative.extend_from_slice(name.as_encoded_bytes());
+        OsString::from_vec(relative)
+    };
+    #[cfg(windows)]
+    let relative = {
+        let prefix = prefix.strip_suffix(b"\n").unwrap_or(&prefix).to_vec();
+        let mut relative = OsString::from(String::from_utf8(prefix).map_err(io::Error::other)?);
+        relative.push(&name);
+        relative
+    };
 
     let (status, history) = git(
         dir,
@@ -349,7 +361,7 @@ fn saved_diff(base: &[u8], saved: &[u8], deadline: Instant) -> io::Result<String
     }
     // Compare our captured bytes outside the worktree. Git's worktree diff
     // can run configured clean filters even without a diff driver.
-    let parent = open(&std::env::temp_dir().canonicalize()?, true)?;
+    let parent = open(&crate::platform::canonicalize(&std::env::temp_dir())?, true)?;
     let scratch = stage_directory(&parent)?;
     fs::write(scratch.0.join("HEAD"), base)?;
     fs::write(scratch.0.join("Saved"), saved)?;
@@ -388,7 +400,8 @@ fn git(
     if Instant::now() >= deadline {
         return Err(timeout());
     }
-    let mut child = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .current_dir(cwd)
         .args([
             "--no-optional-locks",
@@ -403,14 +416,49 @@ fn git(
         )
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    run(&mut command, limit, deadline)
+}
+
+#[cfg(windows)]
+fn run(
+    command: &mut Command,
+    limit: usize,
+    deadline: Instant,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    use crate::platform::process;
+    process::system_env(command);
+    let (mut child, job) = process::spawn_in_job(command)?;
+    let result = process::collect(&mut child, None, limit, 0, deadline)
+        .map(|collected| (collected.status, collected.stdout))
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => timeout(),
+            io::ErrorKind::FileTooLarge => io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "Git returned too much data for this view.",
+            ),
+            _ => error,
+        });
+    if result.is_err() {
+        job.terminate();
+        let _ = child.wait();
+    }
+    result
+}
+
+#[cfg(unix)]
+fn run(
+    command: &mut Command,
+    limit: usize,
+    deadline: Instant,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    let mut child = command.spawn()?;
     let result = (|| {
         let mut stream = child.stdout.take().expect("piped Git stdout");
         let mut poll = libc::pollfd {
@@ -455,6 +503,11 @@ fn git(
     }
     result
 }
+
+#[cfg(unix)]
+const NULL_DEVICE: &str = "/dev/null";
+#[cfg(windows)]
+use crate::platform::process::NULL_DEVICE;
 
 fn timeout() -> io::Error {
     io::Error::new(

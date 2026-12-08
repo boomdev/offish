@@ -2,12 +2,12 @@
 
 use super::search::rules;
 use super::{descriptor, identity, is_markdown, open, revision};
+use crate::platform::{self, MetadataExt, Stat};
 use crate::workspaces::ActiveWorkspace;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -77,7 +77,11 @@ impl Grant {
             .collect();
         let private_ids = private
             .iter()
-            .filter_map(|path| fs::metadata(path).ok().map(|metadata| identity(&metadata)))
+            .filter_map(|path| {
+                platform::stat_path(path)
+                    .ok()
+                    .map(|metadata| identity(&metadata))
+            })
             .collect();
         let roots = match scope {
             "workspace" => workspace_roots(workspace)?,
@@ -133,8 +137,10 @@ impl Grant {
             if relative != root.prefix {
                 return Err(changed());
             }
-            let live = fs::read_link(descriptor(&current.root))?;
-            if live != root.root_path || identity(&current.root.metadata()?) != root.root_identity {
+            let live = platform::real_path(&current.root)?;
+            if live != root.root_path
+                || identity(&platform::stat(&current.root)?) != root.root_identity
+            {
                 return Err(changed());
             }
             let mut handle = current.root.try_clone()?;
@@ -143,8 +149,8 @@ impl Grant {
                     handle = open(&descriptor(&handle).join(name), true)?;
                 }
             }
-            if fs::read_link(descriptor(&handle))? != root.expected
-                || identity(&handle.metadata()?) != root.scope_identity
+            if platform::real_path(&handle)? != root.expected
+                || identity(&platform::stat(&handle)?) != root.scope_identity
             {
                 return Err(changed());
             }
@@ -349,12 +355,7 @@ impl Grant {
         Ok(reply)
     }
 
-    fn capture_reply(
-        &mut self,
-        path: &str,
-        text: &str,
-        metadata: &std::fs::Metadata,
-    ) -> io::Result<String> {
+    fn capture_reply(&mut self, path: &str, text: &str, metadata: &Stat) -> io::Result<String> {
         if !is_markdown(Path::new(path)) {
             return self.bounded_reply("No eligible saved file.".into());
         }
@@ -398,10 +399,10 @@ impl Grant {
         path: &str,
         stop: &AtomicBool,
         deadline: Instant,
-    ) -> io::Result<(String, std::fs::Metadata)> {
+    ) -> io::Result<(String, Stat)> {
         let (index, relative) = self.locate(path)?;
         let (file, _) = self.open_scope(index, &relative, false, stop, deadline)?;
-        let metadata = file.metadata()?;
+        let metadata = platform::stat(&file)?;
         if !supported_text(path) {
             return Err(io::Error::other("That file is not supported text."));
         }
@@ -503,7 +504,7 @@ impl Grant {
                     Err(error) if excluded_error(&error) => continue,
                     Err(error) => return Err(error),
                 };
-                let metadata = file.metadata()?;
+                let metadata = platform::stat(&file)?;
                 if !metadata.is_file() || metadata.nlink() != 1 {
                     continue;
                 }
@@ -535,8 +536,8 @@ impl Grant {
     ) -> io::Result<(File, Vec<rules::DirectoryRules>)> {
         self.ready(stop, deadline)?;
         let scope = &self.roots[index];
-        let live = fs::read_link(descriptor(&scope.root_dir))?;
-        let metadata = scope.root_dir.metadata()?;
+        let live = platform::real_path(&scope.root_dir)?;
+        let metadata = platform::stat(&scope.root_dir)?;
         if scope
             .root_path
             .components()
@@ -566,8 +567,8 @@ impl Grant {
                 )?;
             }
         }
-        if fs::read_link(descriptor(&handle))? != scope.expected
-            || identity(&handle.metadata()?) != scope.scope_identity
+        if platform::real_path(&handle)? != scope.expected
+            || identity(&platform::stat(&handle)?) != scope.scope_identity
         {
             return Err(changed());
         }
@@ -612,8 +613,8 @@ fn descend(
     }
     *handle = open(&descriptor(&*handle).join(name), is_dir)
         .map_err(|_| io::Error::other("That path is outside the research scope."))?;
-    let location = fs::read_link(descriptor(handle))?;
-    let metadata = handle.metadata()?;
+    let location = platform::real_path(handle)?;
+    let metadata = platform::stat(handle)?;
     let inside = location == scope.expected || location.starts_with(&scope.expected);
     let inside_root = location.starts_with(&scope.root_path);
     if !inside_root
@@ -683,8 +684,8 @@ fn folder_root(workspace: &ActiveWorkspace, folder: &str) -> io::Result<Vec<Scop
 
 fn bind_root(index: usize, current: &super::Workspace, prefix: &str) -> io::Result<ScopeRoot> {
     let root_dir = current.root.try_clone()?;
-    let root_path = fs::read_link(descriptor(&root_dir))?;
-    let root_identity = identity(&root_dir.metadata()?);
+    let root_path = platform::real_path(&root_dir)?;
+    let root_identity = identity(&platform::stat(&root_dir)?);
     let mut handle = root_dir.try_clone()?;
     if !prefix.is_empty() {
         for name in prefix.split('/') {
@@ -697,8 +698,8 @@ fn bind_root(index: usize, current: &super::Workspace, prefix: &str) -> io::Resu
         root_dir,
         root_path,
         root_identity,
-        expected: fs::read_link(descriptor(&handle))?,
-        scope_identity: identity(&handle.metadata()?),
+        expected: platform::real_path(&handle)?,
+        scope_identity: identity(&platform::stat(&handle)?),
     })
 }
 
@@ -725,8 +726,8 @@ fn editable_span(source: &str) -> Option<(usize, usize)> {
     (metadata_end <= source.len()).then_some((metadata_end, source.len()))
 }
 
-fn stable_text(file: &File, metadata: &std::fs::Metadata, bytes: Vec<u8>) -> io::Result<String> {
-    let after = file.metadata()?;
+fn stable_text(file: &File, metadata: &Stat, bytes: Vec<u8>) -> io::Result<String> {
+    let after = platform::stat(file)?;
     if metadata.len() != after.len()
         || metadata.mtime() != after.mtime()
         || metadata.mtime_nsec() != after.mtime_nsec()
@@ -777,12 +778,13 @@ fn visible(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::workspaces::{ActiveWorkspace, SavedWorkspace};
-    use std::os::unix::fs::symlink;
     use std::time::Duration;
 
     #[test]
     fn a_second_search_follows_the_lead_and_skips_canaries() {
-        let temp = std::env::temp_dir().join(format!("offish-research-{}", std::process::id()));
+        let temp = crate::platform::canonicalize(&std::env::temp_dir())
+            .unwrap()
+            .join(format!("offish-research-{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp);
         let root = temp.join("pilot");
         fs::create_dir_all(root.join("notes")).unwrap();
@@ -795,7 +797,7 @@ mod tests {
         fs::write(root.join("notes/secret.md"), "PRIVATE-CANARY\n").unwrap();
         fs::write(root.join(".offishignore"), "notes/secret.md\n").unwrap();
         fs::write(root.join("outside.txt"), "OUTSIDE-CANARY\n").unwrap();
-        symlink(root.join("outside.txt"), root.join("notes/link.md")).unwrap();
+        crate::platform::test_symlink(&root.join("outside.txt"), &root.join("notes/link.md"));
         fs::write(temp.join("private.txt"), "PRIVATE-PATH\n").unwrap();
         let workspace = ActiveWorkspace::open(
             SavedWorkspace {
@@ -848,8 +850,9 @@ mod tests {
 
     #[test]
     fn folder_scope_ignores_siblings_hidden_names_and_hard_links() {
-        let temp =
-            std::env::temp_dir().join(format!("offish-research-folder-{}", std::process::id()));
+        let temp = crate::platform::canonicalize(&std::env::temp_dir())
+            .unwrap()
+            .join(format!("offish-research-folder-{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp);
         let root = temp.join("pilot");
         fs::create_dir_all(root.join("notes")).unwrap();
@@ -900,8 +903,9 @@ mod tests {
 
     #[test]
     fn one_root_ancestor_ignore_moved_scope_and_utf8_budget() {
-        let temp =
-            std::env::temp_dir().join(format!("offish-research-scope-{}", std::process::id()));
+        let temp = crate::platform::canonicalize(&std::env::temp_dir())
+            .unwrap()
+            .join(format!("offish-research-scope-{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp);
         let first = temp.join("a");
         let second = temp.join("b");
@@ -960,8 +964,9 @@ mod tests {
 
     #[test]
     fn reply_budget_git_root_and_editable_capture_stay_bounded() {
-        let temp =
-            std::env::temp_dir().join(format!("offish-research-bounds-{}", std::process::id()));
+        let temp = crate::platform::canonicalize(&std::env::temp_dir())
+            .unwrap()
+            .join(format!("offish-research-bounds-{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp);
         let root = temp.join("pilot");
         let git = root.join(".git");

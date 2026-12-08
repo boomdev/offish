@@ -16,11 +16,11 @@ impl Workspace {
         let private = self
             .recovery_directory()?
             .ok_or_else(|| invalid("Private recovery storage is required for Trash."))?;
-        let (device, inode) = identity(&self.root.metadata()?);
+        let (device, inode) = identity(&platform::stat(&self.root)?);
         let name = format!("trash-{device}-{inode}");
         let path = descriptor(&private).join(name);
-        match DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => private.sync_all()?,
+        match platform::create_private_dir(&path, false) {
+            Ok(()) => platform::sync_dir(&private)?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
@@ -53,15 +53,15 @@ impl Workspace {
         let (source, name) = self.parent(path)?;
         let name = checked_leaf(&name)?;
         let source = independent_directory(&source)?;
-        source.lock()?;
+        let _source_lock = platform::lock(&source)?;
         let target = descriptor(&source).join(name);
         let metadata = ordinary_entry(&target)?;
         if let Some((parent, _)) = created {
             let expected_parent =
                 Path::new(&self.name).join(Path::new(path).parent().unwrap_or(Path::new("")));
-            if identity(&source.metadata()?) != parent
+            if identity(&platform::stat(&source)?) != parent
                 || !metadata.is_file()
-                || fs::read_link(descriptor(&source))? != expected_parent
+                || platform::real_path(&source)? != expected_parent
             {
                 return Err(created_changed());
             }
@@ -70,7 +70,7 @@ impl Workspace {
         let stage = stage_directory(&trash)?;
         let slot_path = stage.0.clone();
         let slot = open(&slot_path, true)?;
-        slot.lock()?;
+        let _slot_lock = platform::lock(&slot)?;
         let mut origin = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -79,8 +79,8 @@ impl Workspace {
         serde_json::to_writer(&mut origin, &Origin { path: path.into() })?;
         origin.sync_all()?;
         // Publish the restore location before removing the workspace entry.
-        slot.sync_all()?;
-        trash.sync_all()?;
+        platform::sync_dir(&slot)?;
+        platform::sync_dir(&trash)?;
         if let Some(private) = self.recovery_directory()? {
             if metadata.is_file() {
                 self.clear_committed_journal(&source, name, &private)?;
@@ -97,7 +97,7 @@ impl Workspace {
                 return Err(created_changed());
             }
         }
-        rename_exclusive(&source, name, &slot, Path::new("entry")).map_err(trash_move_error)?;
+        rename_noreplace(&source, name, &slot, Path::new("entry")).map_err(trash_move_error)?;
         // The slot now owns user data. The staging guard must never remove it.
         stage.retain();
         let source_warning = entry_sync_warning(&source);
@@ -121,7 +121,7 @@ impl Workspace {
                     "Could not finish deleting. Any remaining contents are in Trash: {error}"
                 )));
             }
-            if let Err(error) = slot.sync_all() {
+            if let Err(error) = platform::sync_dir(&slot) {
                 return Ok(Some(format!(
                     "The entry was deleted, but Trash could not be synced: {error}"
                 )));
@@ -163,9 +163,7 @@ impl Workspace {
                 continue;
             }
             let slot = open(&entry.path(), true)?;
-            if !descriptor(&slot)
-                .join("entry")
-                .symlink_metadata()
+            if !platform::lstat_path(&descriptor(&slot).join("entry"))
                 .is_ok_and(|entry| entry.is_file() || entry.is_dir())
             {
                 continue;
@@ -197,9 +195,9 @@ impl Workspace {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            slot.lock()?;
+            let _slot_lock = platform::lock(&slot)?;
             let payload = descriptor(&slot).join("entry");
-            let metadata = match fs::symlink_metadata(&payload) {
+            let metadata = match platform::lstat_path(&payload) {
                 Ok(metadata) => metadata,
                 // The slot can be staging a move, or a restore may have won the lock.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -215,30 +213,30 @@ impl Workspace {
                 ));
             }
             // Until the payload is gone, its origin remains available for restore.
-            slot.sync_all()?;
+            platform::sync_dir(&slot)?;
             if let Err(error) = fs::remove_file(descriptor(&slot).join("origin.json"))
                 && error.kind() != io::ErrorKind::NotFound
             {
                 return Err(error);
             }
             fs::remove_dir(entry.path())?;
-            trash.sync_all()?;
+            platform::sync_dir(&trash)?;
         }
         Ok(())
     }
 
     pub fn restore_entry(&self, id: &str) -> io::Result<Option<String>> {
-        if !id.starts_with(".offish-save-") || id.contains('/') {
+        if !id.starts_with(".offish-save-") || id.contains(['/', std::path::MAIN_SEPARATOR]) {
             return Err(invalid("Invalid Trash entry."));
         }
         let trash = self.trash_directory()?;
         let slot = open(&descriptor(&trash).join(id), true)?;
-        slot.lock()?;
+        let _slot_lock = platform::lock(&slot)?;
         let origin = read_origin(&slot)?;
         let (destination, name) = self.parent(&origin.path)?;
         let name = checked_leaf(&name)?;
         let destination = independent_directory(&destination)?;
-        destination.lock()?;
+        let _destination_lock = platform::lock(&destination)?;
         let entry = ordinary_entry(&descriptor(&slot).join("entry"))?;
         if entry.is_file() {
             let private = self
@@ -249,7 +247,7 @@ impl Workspace {
                 return Err(invalid("The original path has a recovery draft."));
             }
         }
-        rename_exclusive(&slot, Path::new("entry"), &destination, name)
+        rename_noreplace(&slot, Path::new("entry"), &destination, name)
             .map_err(trash_move_error)?;
         let destination_warning = entry_sync_warning(&destination);
         let slot_warning = entry_sync_warning(&slot);
@@ -258,7 +256,7 @@ impl Workspace {
             // Preserve the origin record until the destination is synced.
             let _ = fs::remove_file(descriptor(&slot).join("origin.json"));
             let _ = fs::remove_dir(descriptor(&trash).join(id));
-            let _ = trash.sync_all();
+            let _ = platform::sync_dir(&trash);
         }
         Ok(warning)
     }
@@ -274,7 +272,7 @@ fn read_origin(directory: &File) -> io::Result<Origin> {
 }
 
 fn trash_move_error(error: io::Error) -> io::Error {
-    if error.raw_os_error() == Some(libc::EXDEV) {
+    if platform::crosses_devices(&error) {
         return io::Error::new(
             error.kind(),
             "Trash requires the workspace and recovery folder to share a filesystem that supports renaming between them.",

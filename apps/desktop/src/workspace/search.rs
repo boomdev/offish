@@ -1,13 +1,13 @@
 pub(super) mod rules;
 
 use super::{Workspace, descriptor, identity, is_markdown, open};
+use crate::platform::{self, MetadataExt, Stat};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -61,8 +61,8 @@ struct Stamp {
     changed: (i64, i64),
 }
 
-impl From<&Metadata> for Stamp {
-    fn from(metadata: &Metadata) -> Self {
+impl From<&Stat> for Stamp {
+    fn from(metadata: &Stat) -> Self {
         Self {
             id: identity(metadata),
             size: metadata.len(),
@@ -112,7 +112,7 @@ impl SearchIndex {
             .collect();
         let private_ids = private
             .iter()
-            .filter_map(|path| fs::metadata(path).ok())
+            .filter_map(|path| platform::stat_path(path).ok())
             .map(|metadata| identity(&metadata))
             .collect();
         let previous = std::mem::take(&mut self.cache);
@@ -128,7 +128,7 @@ impl SearchIndex {
             report: SearchReport::default(),
         };
         for root in roots {
-            let path = match fs::read_link(descriptor(&root.directory)) {
+            let path = match platform::real_path(&root.directory) {
                 Ok(path) => path,
                 Err(_) => {
                     scan.report.skipped += 1;
@@ -166,7 +166,7 @@ impl SearchIndex {
 pub(super) fn resolved_location(path: &Path) -> Option<PathBuf> {
     // Exclude app storage even if it is created after the scan starts.
     path.ancestors().find_map(|ancestor| {
-        let canonical = ancestor.canonicalize().ok()?;
+        let canonical = crate::platform::canonicalize(ancestor).ok()?;
         Some(canonical.join(path.strip_prefix(ancestor).ok()?))
     })
 }
@@ -253,7 +253,7 @@ impl Scan<'_> {
             if kind.is_dir() {
                 // Open each child from its already authorized parent without following links.
                 match open(&handle, true)
-                    .and_then(|child| Ok((identity(&child.metadata()?), child)))
+                    .and_then(|child| Ok((identity(&platform::stat(&child)?), child)))
                 {
                     Ok((id, child)) if !self.private_ids.contains(&id) => {
                         self.directory(&child, root, &path, rules, depth + 1)
@@ -270,7 +270,7 @@ impl Scan<'_> {
 
     fn file(&mut self, path: &Path, root: usize, relative: &str) -> io::Result<()> {
         let file = open(path, false)?;
-        let metadata = file.metadata()?;
+        let metadata = platform::stat(&file)?;
         if !metadata.is_file() || metadata.len() > FILE_LIMIT {
             self.report.skipped += 1;
             return Ok(());
@@ -290,7 +290,8 @@ impl Scan<'_> {
                     .take(FILE_LIMIT.min(self.bytes_left) + 1)
                     .read_to_end(&mut bytes)?;
                 self.bytes_left = self.bytes_left.saturating_sub(bytes.len() as u64);
-                if bytes.len() as u64 > FILE_LIMIT || Stamp::from(&file.metadata()?) != stamp {
+                if bytes.len() as u64 > FILE_LIMIT || Stamp::from(&platform::stat(&file)?) != stamp
+                {
                     return Err(io::Error::other("File changed during the scan."));
                 }
                 let text = String::from_utf8(bytes)
@@ -398,7 +399,11 @@ pub fn find_names(
         .collect();
     let private_ids: Vec<_> = private
         .iter()
-        .filter_map(|path| fs::metadata(path).ok().map(|metadata| identity(&metadata)))
+        .filter_map(|path| {
+            platform::stat_path(path)
+                .ok()
+                .map(|metadata| identity(&metadata))
+        })
         .collect();
     let mut hits = Vec::new();
     let mut visits = 0usize;
@@ -406,7 +411,7 @@ pub fn find_names(
         if hits.len() >= 20 || visits >= 4_000 {
             break;
         }
-        let root_path = match fs::read_link(descriptor(&root.directory)) {
+        let root_path = match platform::real_path(&root.directory) {
             Ok(path) => path,
             Err(_) => continue,
         };
@@ -518,8 +523,7 @@ fn walk_names(
         }
         if kind.is_dir() {
             if let Ok(child) = open(&descriptor(directory).join(&name), true) {
-                if child
-                    .metadata()
+                if platform::stat(&child)
                     .ok()
                     .is_some_and(|metadata| !private_ids.contains(&identity(&metadata)))
                 {

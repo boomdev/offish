@@ -1,7 +1,7 @@
 //! DOCX import: inspect the package, convert with isolated Pandoc, and publish one new folder.
 
 pub use crate::converter::ImportControl;
-use crate::converter::{self, CONVERSION_BUDGET, MARKDOWN_LIMIT, SOURCE_LIMIT, sha256};
+use crate::converter::{self, MARKDOWN_LIMIT, SOURCE_LIMIT, sha256};
 use crate::workspace::Workspace;
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use quick_xml::{events::Event as XmlEvent, name::ResolveResult, reader::NsReader};
@@ -9,9 +9,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Read},
     path::{Path, PathBuf},
-    time::Duration,
 };
 use zip::{CompressionMethod, ZipArchive};
+#[cfg(target_os = "linux")]
+use {crate::converter::CONVERSION_BUDGET, std::time::Duration};
 
 const ENTRY_LIMIT: usize = 10_000;
 const INFLATED_LIMIT: u64 = 512 * 1024 * 1024;
@@ -22,6 +23,7 @@ const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/m
 const STRICT_WORD_NS: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
 const RELATION_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const PANDOC_COMMAND: &str = "pandoc -f docx /input/source.docx -t gfm-raw_html --track-changes=reject --extract-media=assets -o document.md";
+#[cfg(target_os = "linux")]
 const PANDOC_SCRIPT: &str = "\
 set -eu
 pandoc --version > /output/converter-version.txt
@@ -154,12 +156,23 @@ pub fn import_docx_between(
         parent,
         name,
         control,
-        |bytes, control| convert_isolated(bytes, control, CONVERSION_BUDGET, PANDOC_SCRIPT),
+        convert,
     )
 }
 
+#[cfg(windows)]
 pub(crate) fn prerequisites() -> io::Result<()> {
-    tool_on_path("pandoc", "pandoc-cli")?;
+    tool_on_path("pandoc", PANDOC_PACKAGE).map(drop)
+}
+
+#[cfg(windows)]
+const PANDOC_PACKAGE: &str = "JohnMacFarlane.Pandoc";
+#[cfg(target_os = "linux")]
+const PANDOC_PACKAGE: &str = "pandoc-cli";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prerequisites() -> io::Result<()> {
+    tool_on_path("pandoc", PANDOC_PACKAGE)?;
     tool_on_path("bwrap", "bubblewrap")?;
     tool_on_path("systemd-run", "systemd")?;
     tool_on_path("systemctl", "systemd")?;
@@ -1043,6 +1056,52 @@ fn render_report(hash: &str, version: &str, assets: &[String], losses: &[Loss]) 
     report
 }
 
+#[cfg(target_os = "linux")]
+fn convert(bytes: &[u8], control: &ImportControl) -> io::Result<Conversion> {
+    convert_isolated(bytes, control, CONVERSION_BUDGET, PANDOC_SCRIPT)
+}
+
+/// Run Pandoc as two contained steps that mirror `PANDOC_SCRIPT`.
+#[cfg(windows)]
+fn convert(bytes: &[u8], control: &ImportControl) -> io::Result<Conversion> {
+    let pandoc = tool_on_path("pandoc", PANDOC_PACKAGE)?;
+    let mut job = converter::windows::Job::start("DOCX import", "source.docx", bytes, control)?;
+    let version = job.run(&pandoc, &["--version".as_ref()], None)?;
+    if !version.success {
+        return Err(invalid(&format!(
+            "Pandoc could not report its version. Nothing was published. {}",
+            converter::diagnostic_text(&version.stderr, &[])
+        )));
+    }
+    let input = job.input.clone();
+    let converted = job.run(
+        &pandoc,
+        &[
+            "-f".as_ref(),
+            "docx".as_ref(),
+            input.as_os_str(),
+            "-t".as_ref(),
+            "gfm-raw_html".as_ref(),
+            "--track-changes=reject".as_ref(),
+            "--extract-media=assets".as_ref(),
+            "-o".as_ref(),
+            "document.md".as_ref(),
+        ],
+        None,
+    )?;
+    control.check()?;
+    if !converted.success {
+        return Err(invalid(&format!(
+            "Pandoc could not convert this DOCX. Nothing was published. {}",
+            converter::diagnostic_text(&converted.stderr, &[])
+        )));
+    }
+    let mut files = job.results()?;
+    files.insert("converter-version.txt".into(), version.stdout);
+    conversion_from_files(files)
+}
+
+#[cfg(target_os = "linux")]
 fn convert_isolated(
     bytes: &[u8],
     control: &ImportControl,
@@ -1086,11 +1145,10 @@ fn convert_isolated(
             converter::diagnostic_text(&stderr, &[])
         )));
     }
-    unpack_conversion(&stdout)
+    conversion_from_files(converter::read_result_tar(&stdout)?)
 }
 
-fn unpack_conversion(bytes: &[u8]) -> io::Result<Conversion> {
-    let mut files = converter::read_result_tar(bytes)?;
+fn conversion_from_files(mut files: BTreeMap<String, Vec<u8>>) -> io::Result<Conversion> {
     for key in files.keys() {
         if key != "document.md" && key != "converter-version.txt" && !key.starts_with("assets/") {
             return Err(invalid(
@@ -1131,6 +1189,7 @@ mod tests {
     use crate::converter::JOBS;
     use std::io::Write;
     use std::sync::atomic::Ordering;
+    #[cfg(target_os = "linux")]
     use std::time::Instant;
     use std::{env, fs};
     use zip::{ZipWriter, write::SimpleFileOptions};
@@ -1144,7 +1203,7 @@ mod tests {
                 JOBS.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(crate::platform::canonicalize(&path).unwrap())
         }
     }
     impl Drop for TempDir {
@@ -1541,7 +1600,10 @@ mod tests {
             minimal_docx(&word_document("<w:p><w:r><w:t>Hi</w:t></w:r></w:p>")),
         )
         .unwrap();
-        std::os::unix::fs::symlink(&outside.0, root.0.join("linked")).unwrap();
+        assert!(crate::platform::test_symlink(
+            &outside.0,
+            &root.0.join("linked")
+        ));
         let workspace = Workspace::open(&root.0).unwrap();
         let error = import_with(
             &workspace,
@@ -1753,6 +1815,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn oversized_diagnostics_fail_the_converter_job() {
         // This is a fixed test command emitting a bounded amount of diagnostic text.
@@ -1771,6 +1834,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn isolated_runner_stops_on_timeout_and_cancellation() {
         let script = "(while true; do :; done) & wait\n";

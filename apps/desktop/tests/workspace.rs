@@ -1,13 +1,14 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use offish::markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap};
 use offish::workspace::search::{SearchIndex, SearchRoot};
 use offish::workspace::{Save, Workspace};
 use offish::workspaces::{ActiveWorkspace, CatalogStore, SavedWorkspace, canonical_roots};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Barrier,
         atomic::{AtomicU64, Ordering},
@@ -25,7 +26,8 @@ impl Fixture {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             match fs::create_dir(&dir) {
-                Ok(()) => return Self(dir),
+                // Windows temp paths can use 8.3 short names that workspaces resolve.
+                Ok(()) => return Self(canonical(&dir)),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => panic!("{err}"),
             }
@@ -36,6 +38,94 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+/// The resolved path in the form workspaces report. Windows drops the `\\?\`
+/// prefix that `canonicalize` adds to drive paths.
+fn canonical(path: &Path) -> PathBuf {
+    let path = path.canonicalize().unwrap();
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\"))
+        && !plain.starts_with(r"UNC\")
+    {
+        return PathBuf::from(plain);
+    }
+    path
+}
+
+/// Create a link like `ln -s`; a relative `target` resolves from the link's
+/// folder. Without Developer Mode, Windows links folders with a junction and
+/// cannot link files, which returns false.
+fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> bool {
+    let (target, link) = (target.as_ref(), link.as_ref());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).unwrap();
+        true
+    }
+    #[cfg(windows)]
+    {
+        const PRIVILEGE_NOT_HELD: i32 = 1314;
+        let resolved = link.parent().unwrap().join(target);
+        let created = if resolved.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        };
+        match created {
+            Ok(()) => true,
+            Err(error) if error.raw_os_error() == Some(PRIVILEGE_NOT_HELD) => {
+                if !resolved.is_dir() {
+                    return false;
+                }
+                let native = |path: &Path| path.to_string_lossy().replace('/', "\\");
+                let output = std::process::Command::new("cmd.exe")
+                    .args([
+                        "/d",
+                        "/c",
+                        "mklink",
+                        "/J",
+                        &native(link),
+                        &native(&resolved),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                true
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+/// The volume and file number that identify a file across renames.
+fn identity(path: &Path) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        let metadata = fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+        };
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        assert_ne!(
+            unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) },
+            0
+        );
+        (
+            u64::from(info.dwVolumeSerialNumber),
+            u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+        )
     }
 }
 
@@ -118,8 +208,8 @@ fn preview_images_are_document_relative_bounded_and_confined() {
         .unwrap()
         .set_len(4 * 1024 * 1024 + 1)
         .unwrap();
-    symlink(external.0.join("outside.svg"), assets.join("linked.svg")).unwrap();
-    symlink(&external.0, fixture.0.join("linked-dir")).unwrap();
+    symlink(external.0.join("outside.svg"), assets.join("linked.svg"));
+    symlink(&external.0, fixture.0.join("linked-dir"));
     let workspace = Workspace::open(&fixture.0).unwrap();
 
     let result = workspace
@@ -189,8 +279,8 @@ fn search_respects_root_boundaries_nested_rules_and_private_storage() {
     }
     fs::write(second.join("brief.md"), "A finding").unwrap();
     fs::write(outside.0.join("outside.md"), "a Finding").unwrap();
-    symlink(&outside.0, root.join("symlink-dir")).unwrap();
-    symlink(outside.0.join("outside.md"), root.join("symlink.md")).unwrap();
+    symlink(&outside.0, root.join("symlink-dir"));
+    symlink(outside.0.join("outside.md"), root.join("symlink.md"));
 
     let roots = [(&root, 0), (&second, 2), (&private, 3)]
         .map(|(path, index)| SearchRoot::new(index, &Workspace::open(path).unwrap()).unwrap());
@@ -327,13 +417,13 @@ fn workspace_catalog_restores_order_and_keeps_saved_entries_when_closed() {
     let alias = fixture.0.join("alias");
     fs::create_dir(&first).unwrap();
     fs::create_dir(&second).unwrap();
-    symlink(&first, &alias).unwrap();
+    symlink(&first, &alias);
     let config = fixture.0.join("config");
     let store = CatalogStore::new(config.clone());
     assert!(store.load().unwrap().saved.is_empty());
 
     let first_roots = canonical_roots(vec![first.clone(), alias]).unwrap();
-    assert_eq!(first_roots, [first.canonicalize().unwrap()]);
+    assert_eq!(first_roots, [canonical(&first)]);
     let original = store
         .update(|catalog| catalog.remember(first_roots))
         .unwrap();
@@ -342,15 +432,9 @@ fn workspace_catalog_restores_order_and_keeps_saved_entries_when_closed() {
         .update(|catalog| catalog.add_roots(&original, roots.clone()))
         .unwrap();
     assert_eq!(added.id, original.id);
-    assert_eq!(
-        added.roots,
-        [
-            first.canonicalize().unwrap(),
-            second.canonicalize().unwrap()
-        ]
-    );
+    assert_eq!(added.roots, [canonical(&first), canonical(&second)]);
     let other = store
-        .update(|catalog| catalog.remember(vec![second.canonicalize()?]))
+        .update(|catalog| catalog.remember(vec![canonical(&second)]))
         .unwrap();
 
     let reopened = CatalogStore::new(config);
@@ -424,7 +508,7 @@ fn standalone_images_use_the_confined_image_reader() {
     fs::write(root.0.join("image.PNG"), png).unwrap();
     fs::write(outside.0.join("outside.png"), png).unwrap();
     fs::write(root.0.join("wrong.png"), "text").unwrap();
-    symlink(outside.0.join("outside.png"), root.0.join("link.png")).unwrap();
+    symlink(outside.0.join("outside.png"), root.0.join("link.png"));
     let workspace = Workspace::open(&root.0).unwrap();
     let image = workspace.read_standalone_image("image.PNG").unwrap();
     assert_eq!(image.mime, "image/png");
@@ -434,7 +518,7 @@ fn standalone_images_use_the_confined_image_reader() {
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
     fs::write(root.0.join("vector.SVG"), svg).unwrap();
     fs::write(outside.0.join("outside.svg"), svg).unwrap();
-    symlink(outside.0.join("outside.svg"), root.0.join("link.svg")).unwrap();
+    symlink(outside.0.join("outside.svg"), root.0.join("link.svg"));
     let image = workspace.read_standalone_image("vector.SVG").unwrap();
     assert_eq!(image.mime, "image/svg+xml");
     assert_eq!(image.bytes, svg);
@@ -508,7 +592,7 @@ fn multiple_roots_route_same_named_files_and_keep_open_handles_on_append() {
         .update(|catalog| catalog.add_roots(&original, canonical_roots(vec![second.clone()])?))
         .unwrap();
     fs::rename(&first, fixture.0.join("previous-first")).unwrap();
-    symlink(&second, &first).unwrap();
+    symlink(&second, &first);
     active.extend(added.clone(), &recovery);
 
     for (index, expected) in ["first root", "second root"].into_iter().enumerate() {
@@ -518,7 +602,7 @@ fn multiple_roots_route_same_named_files_and_keep_open_handles_on_append() {
     }
     assert_eq!(
         active
-            .selected_file(&second.canonicalize().unwrap().join("brief.md"))
+            .selected_file(&canonical(&second).join("brief.md"))
             .unwrap()
             .as_deref(),
         Some("root-1/brief.md")
@@ -547,8 +631,8 @@ fn workspace_lists_fixture_and_refuses_outside_paths() {
         root.0.join("brief.md"),
     )
     .unwrap();
-    symlink(&outside.0, root.0.join("linked-folder")).unwrap();
-    symlink(outside.0.join("private.md"), root.0.join("linked.md")).unwrap();
+    symlink(&outside.0, root.0.join("linked-folder"));
+    symlink(outside.0.join("private.md"), root.0.join("linked.md"));
     let workspace = Workspace::open(&root.0).unwrap();
     assert_eq!(workspace.list("").unwrap()[0].kind, "markdown");
     assert!(
@@ -582,8 +666,9 @@ fn no_op_and_bounded_utf8_edits_preserve_unrelated_bytes_and_mode() {
         "\u{feff}# café\r\nEdit me\r\nالعربية\r\n",
     ] {
         fs::write(&path, original).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        let metadata = fs::metadata(&path).unwrap();
+        let before = identity(&path);
         let base = workspace.read("sample.md").unwrap();
         assert!(matches!(
             workspace
@@ -591,7 +676,7 @@ fn no_op_and_bounded_utf8_edits_preserve_unrelated_bytes_and_mode() {
                 .unwrap(),
             Save::Saved { .. }
         ));
-        assert_eq!(fs::metadata(&path).unwrap().ino(), metadata.ino());
+        assert_eq!(identity(&path), before);
         let changed = original.replace("Edit me", "Edited");
         let Save::Saved { revision } = workspace
             .save("sample.md", &base.revision, &changed)
@@ -600,6 +685,7 @@ fn no_op_and_bounded_utf8_edits_preserve_unrelated_bytes_and_mode() {
             panic!()
         };
         assert_eq!(fs::read(&path).unwrap(), changed.as_bytes());
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
         assert_eq!(workspace.read("sample.md").unwrap().revision, revision);
     }
@@ -690,7 +776,7 @@ fn explorer_creates_entries_without_replacing_existing_files() {
     for name in ["../escaped.md", "sub/file", ".", "..", "", ".offish-save-x"] {
         assert!(workspace.create_entry("", name, false).is_err(), "{name}");
     }
-    symlink("/tmp", root.0.join("outside")).unwrap();
+    symlink(std::env::temp_dir(), root.0.join("outside"));
     assert!(
         workspace
             .create_entry("outside", "escaped.md", false)
@@ -740,7 +826,10 @@ fn explorer_rename_keeps_identity_and_refuses_collisions_and_links() {
         fs::read(root.0.join("Archive/révisé.md")).unwrap(),
         b"draft"
     );
-    symlink("Archive/révisé.md", root.0.join("link")).unwrap();
+    assert!(
+        symlink("Archive/révisé.md", root.0.join("link"))
+            || symlink(root.0.join("Archive"), root.0.join("link"))
+    );
     assert!(workspace.rename_entry("link", "renamed").is_err());
     assert!(
         fs::symlink_metadata(root.0.join("link"))
@@ -794,14 +883,14 @@ fn explorer_duplicates_independent_trees_and_never_publishes_failed_copies() {
         fs::read(root.0.join("Notes/sub/duplicate.md")).unwrap(),
         b"original"
     );
-    assert_ne!(
-        fs::metadata(&original).unwrap().ino(),
-        fs::metadata(&copied).unwrap().ino()
-    );
+    assert_ne!(identity(&original), identity(&copied));
     fs::write(copied, "copy edit").unwrap();
     assert_eq!(fs::read(&original).unwrap(), b"original");
     assert!(workspace.duplicate_entry("Notes", "Copy").is_err());
-    symlink("brief.md", root.0.join("Notes/sub/link")).unwrap();
+    assert!(
+        symlink("brief.md", root.0.join("Notes/sub/link"))
+            || symlink(root.0.join("Notes"), root.0.join("Notes/sub/link"))
+    );
     assert!(workspace.duplicate_entry("Notes", "Broken").is_err());
     assert!(!root.0.join("Broken").exists());
     assert_eq!(fs::read_dir(&root.0).unwrap().count(), 2);
@@ -811,6 +900,7 @@ fn explorer_duplicates_independent_trees_and_never_publishes_failed_copies() {
 fn explorer_trash_survives_reopen_and_restores_without_replacing() {
     let root = Fixture::new();
     let private = Fixture::new();
+    #[cfg(unix)]
     fs::set_permissions(&private.0, fs::Permissions::from_mode(0o700)).unwrap();
     let workspace = Workspace::open(&root.0)
         .unwrap()
@@ -854,6 +944,7 @@ fn empty_trash_purges_available_workspace_roots_without_touching_other_data() {
     let second = Fixture::new();
     let outside = Fixture::new();
     let private = Fixture::new();
+    #[cfg(unix)]
     fs::set_permissions(&private.0, fs::Permissions::from_mode(0o700)).unwrap();
     let record = SavedWorkspace {
         id: 1,
@@ -871,7 +962,7 @@ fn empty_trash_purges_available_workspace_roots_without_touching_other_data() {
     fs::write(second.0.join("folder/child.md"), "child").unwrap();
     fs::write(outside.0.join("keep.md"), "keep").unwrap();
     fs::write(outside.0.join("restore.md"), "restore").unwrap();
-    symlink(&outside.0, second.0.join("folder/outside")).unwrap();
+    symlink(&outside.0, second.0.join("folder/outside"));
     active
         .route("root-0")
         .unwrap()
@@ -898,10 +989,8 @@ fn empty_trash_purges_available_workspace_roots_without_touching_other_data() {
         assert!(root.restore_entry(&id).is_err());
     }
     for path in &record.roots {
-        let metadata = fs::metadata(path).unwrap();
-        let trash = private
-            .0
-            .join(format!("trash-{}-{}", metadata.dev(), metadata.ino()));
+        let (device, inode) = identity(path);
+        let trash = private.0.join(format!("trash-{device}-{inode}"));
         assert_eq!(fs::read_dir(trash).unwrap().count(), 0);
     }
     assert_eq!(fs::read(first.0.join("note.md")).unwrap(), b"replacement");
@@ -929,14 +1018,16 @@ fn native_file_selection_keeps_paths_workspace_relative_and_rejects_symlinks() {
     fs::write(&file, "brief").unwrap();
     let outside = other.0.join("reference.md");
     fs::write(&outside, "reference").unwrap();
-    symlink(&outside, root.0.join("link.md")).unwrap();
+    let linked = symlink(&outside, root.0.join("link.md"));
     let workspace = Workspace::open(&root.0).unwrap();
     assert_eq!(
         workspace.selected_file(&file).unwrap().as_deref(),
         Some("Notes/brief.md")
     );
     assert!(workspace.selected_file(&outside).unwrap().is_none());
-    assert!(workspace.selected_file(&root.0.join("link.md")).is_err());
+    if linked {
+        assert!(workspace.selected_file(&root.0.join("link.md")).is_err());
+    }
 }
 
 #[test]
@@ -944,6 +1035,7 @@ fn explorer_permanent_delete_leaves_no_restore_point_and_does_not_follow_links()
     let root = Fixture::new();
     let private = Fixture::new();
     let outside = Fixture::new();
+    #[cfg(unix)]
     fs::set_permissions(&private.0, fs::Permissions::from_mode(0o700)).unwrap();
     let workspace = Workspace::open(&root.0)
         .unwrap()
@@ -952,7 +1044,7 @@ fn explorer_permanent_delete_leaves_no_restore_point_and_does_not_follow_links()
     fs::write(root.0.join("Notes/brief.md"), "discard").unwrap();
     let retained = outside.0.join("retained.md");
     fs::write(&retained, "keep").unwrap();
-    symlink(&outside.0, root.0.join("Notes/link")).unwrap();
+    symlink(&outside.0, root.0.join("Notes/link"));
 
     workspace.delete_entry("Notes/brief.md").unwrap();
     assert!(!root.0.join("Notes/brief.md").exists());

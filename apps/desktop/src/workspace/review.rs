@@ -164,7 +164,7 @@ impl PendingReview {
         match snapshot(&stage) {
             Ok((metadata, bytes)) if revision(&metadata, &bytes) == self.after => {
                 fs::remove_file(stage)?;
-                locked.directory.sync_all()
+                platform::sync_dir(&locked.directory)
             }
             Ok(_) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -244,16 +244,15 @@ impl Store {
         }
         let path = descriptor(private).join(format!("review-{name}"));
         if create {
-            match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => private.sync_all()?,
+            match platform::create_private_dir(&path, false) {
+                Ok(()) => platform::sync_dir(private)?,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
         }
         match open(&path, true) {
             Ok(directory) => {
-                let metadata = directory.metadata()?;
-                if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+                if !platform::private(&directory)? {
                     return Err(invalid(
                         "Review storage must be private to the current user.",
                     ));
@@ -337,7 +336,7 @@ impl Store {
             removed = true;
         }
         if removed {
-            self.0.sync_all()?;
+            platform::sync_dir(&self.0)?;
         }
         Ok(())
     }
@@ -362,7 +361,7 @@ impl Store {
         if let Some(pending) = state.pending.as_ref() {
             if disk == Some(pending.after.as_str()) {
                 // Publish history only after the replaced document entry is durable.
-                locked.directory.sync_all()?;
+                platform::sync_dir(&locked.directory)?;
                 let pending = state.pending.take().expect("pending review");
                 let chain = match pending.action {
                     ReviewAction::Accept {
@@ -428,7 +427,7 @@ fn write_private(
     write(&mut file)?;
     file.sync_all()?;
     stage.replace(&descriptor(directory).join(name))?;
-    directory.sync_all()
+    platform::sync_dir(directory)
 }
 
 impl Journal {
@@ -787,7 +786,7 @@ fn require_resolved(state: ReviewRecovery) -> io::Result<()> {
 }
 
 struct ReviewSnapshot {
-    metadata: Metadata,
+    metadata: Stat,
     bytes: Vec<u8>,
     revision: String,
 }

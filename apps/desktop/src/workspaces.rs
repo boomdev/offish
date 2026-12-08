@@ -1,11 +1,11 @@
 //! Local workspace settings and root routing for the desktop.
+use crate::platform::{self, OpenOptionsExt};
 use crate::workspace::{Entry, Workspace};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -175,11 +175,7 @@ impl CatalogStore {
 
     pub fn load(&self) -> io::Result<Catalog> {
         let path = self.0.join("workspaces.json");
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-        {
+        let file = match platform::open_with(OpenOptions::new().read(true), &path, false, false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Catalog::default()),
             Err(error) => return Err(error),
@@ -188,32 +184,32 @@ impl CatalogStore {
     }
 
     pub fn update<T>(&self, update: impl FnOnce(&mut Catalog) -> io::Result<T>) -> io::Result<T> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.0)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.0.join("workspaces.lock"))?;
+        platform::create_private_dir(&self.0, true)?;
+        let lock = platform::open_with(
+            OpenOptions::new().write(true).create(true).mode(0o600),
+            &self.0.join("workspaces.lock"),
+            false,
+            false,
+        )?;
         lock.lock()?;
         let mut catalog = self.load()?;
         let result = update(&mut catalog)?;
         let staging = self.0.join("workspaces.json.pending");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&staging)?;
+        let mut file = platform::open_with(
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600),
+            &staging,
+            false,
+            false,
+        )?;
         serde_json::to_writer_pretty(&mut file, &catalog)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         fs::rename(&staging, self.0.join("workspaces.json"))?;
-        File::open(&self.0)?.sync_all()?;
+        platform::sync_dir_path(&self.0)?;
         Ok(result)
     }
 }
@@ -381,7 +377,7 @@ fn open_root(path: &Path, recovery: &Path) -> Option<Workspace> {
 pub fn canonical_roots(paths: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
     let mut roots = Vec::new();
     for path in paths {
-        let path = path.canonicalize()?;
+        let path = crate::platform::canonicalize(&path)?;
         if !path.is_dir() || path.to_str().is_none() {
             return Err(io::Error::other("Choose a local folder with a UTF-8 path."));
         }

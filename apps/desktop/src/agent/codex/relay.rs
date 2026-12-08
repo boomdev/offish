@@ -1,12 +1,28 @@
-//! One private socket and a bounded sequence of fixed HTTPS Responses requests.
+//! One private socket or named pipe and a bounded sequence of fixed HTTPS
+//! Responses requests.
 use super::*;
+#[cfg(windows)]
+use crate::platform::windows::sandbox::{Container, PipeServer, PipeStream};
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::io::{BufRead, BufReader};
+#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::{
-    fs::DirBuilderExt,
+    fs::{DirBuilderExt, PermissionsExt},
     net::{UnixListener, UnixStream},
 };
 use std::thread::{self, JoinHandle};
+
+#[cfg(target_os = "linux")]
+type Listener = UnixListener;
+#[cfg(target_os = "linux")]
+type Stream = UnixStream;
+#[cfg(windows)]
+type Listener = PipeServer;
+#[cfg(windows)]
+type Stream = PipeStream;
 
 const URL: &str = "https://api.openai.com/v1/responses";
 const MAX_BODY: usize = 1024 * 1024;
@@ -45,6 +61,7 @@ enum Upstream {
     #[cfg(test)]
     Synthetic(Arc<dyn Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync>),
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     Staged(Arc<dyn Fn(&[u8]) -> io::Result<StagedResponse> + Send + Sync>),
 }
 
@@ -55,8 +72,10 @@ pub(super) struct StagedResponse {
     pub release: Arc<AtomicBool>,
 }
 
+#[cfg(target_os = "linux")]
 struct OwnedDir(PathBuf);
 
+#[cfg(target_os = "linux")]
 impl OwnedDir {
     fn create(dir: PathBuf) -> io::Result<Self> {
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -64,6 +83,7 @@ impl OwnedDir {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for OwnedDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -71,7 +91,13 @@ impl Drop for OwnedDir {
 }
 
 pub(super) struct Relay {
+    #[cfg(target_os = "linux")]
     pub(super) dir: PathBuf,
+    /// The pipe the launcher opens and the container it is shared with.
+    #[cfg(windows)]
+    pub(super) pipe: String,
+    #[cfg(windows)]
+    pub(super) container: Arc<Container>,
     pub(super) accepts: usize,
     #[cfg(test)]
     pub(super) done: Arc<AtomicBool>,
@@ -79,6 +105,7 @@ pub(super) struct Relay {
     stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
     owned: Option<OwnedDir>,
 }
 
@@ -124,6 +151,7 @@ impl Relay {
     }
 
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub(super) fn start_staged(
         policy: Policy,
         deadline: Instant,
@@ -146,13 +174,29 @@ impl Relay {
         upstream: Upstream,
         stop: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let dir = Path::new("/tmp").join(format!("offish-turn-{}", auth::random()?));
-        let owned = OwnedDir::create(dir)?;
-        let listener = install(&owned.0)?;
+        #[cfg(target_os = "linux")]
+        let (owned, listener) = {
+            let dir = Path::new("/tmp").join(format!("offish-turn-{}", auth::random()?));
+            let owned = OwnedDir::create(dir)?;
+            let listener = install(&owned.0)?;
+            (owned, listener)
+        };
+        #[cfg(windows)]
+        let (container, pipe, listener) = {
+            let container = Arc::new(Container::create("turn")?);
+            let pipe = format!(r"\\.\pipe\offish-turn-{}", auth::random()?);
+            let listener = PipeServer::create(&pipe, container.sid())?;
+            (container, pipe, listener)
+        };
         let done = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut relay = Self {
+            #[cfg(target_os = "linux")]
             dir: owned.0.clone(),
+            #[cfg(windows)]
+            pipe,
+            #[cfg(windows)]
+            container,
             accepts: policy.accepts(),
             #[cfg(test)]
             done: done.clone(),
@@ -160,6 +204,7 @@ impl Relay {
             stop: stop.clone(),
             shutdown: shutdown.clone(),
             worker: None,
+            #[cfg(target_os = "linux")]
             owned: Some(owned),
         };
         let token = token.to_owned();
@@ -182,6 +227,7 @@ impl Drop for Finish {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn install(dir: &Path) -> io::Result<UnixListener> {
     let launcher = dir.join("launcher");
     fs::write(
@@ -200,12 +246,23 @@ impl Drop for Relay {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        #[cfg(target_os = "linux")]
         drop(self.owned.take());
     }
 }
 
+#[cfg(target_os = "linux")]
+fn accept(listener: &mut Listener, _more: bool) -> io::Result<Stream> {
+    listener.accept().map(|(stream, _)| stream)
+}
+
+#[cfg(windows)]
+fn accept(listener: &mut Listener, more: bool) -> io::Result<Stream> {
+    listener.accept(more)
+}
+
 fn serve(
-    listener: UnixListener,
+    mut listener: Listener,
     limit: usize,
     deadline: Instant,
     token: &str,
@@ -214,7 +271,7 @@ fn serve(
     mut upstream: Upstream,
 ) {
     let mut used = 0usize;
-    for _ in 0..limit {
+    for index in 0..limit {
         if ready(deadline, stop, shutdown).is_err() {
             break;
         }
@@ -222,8 +279,8 @@ fn serve(
             if ready(deadline, stop, shutdown).is_err() {
                 return;
             }
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
+            match accept(&mut listener, index + 1 < limit) {
+                Ok(stream) => break stream,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(RECHECK),
                 Err(_) => return,
             }
@@ -374,7 +431,7 @@ fn http_failed(response: &[u8]) -> bool {
 }
 
 fn forward(
-    stream: UnixStream,
+    #[allow(unused_mut)] mut stream: Stream,
     token: &str,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
@@ -382,9 +439,14 @@ fn forward(
     remaining: usize,
     upstream: &mut Upstream,
 ) -> io::Result<usize> {
+    #[cfg(target_os = "linux")]
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    #[cfg(target_os = "linux")]
+    let reader = &stream;
+    #[cfg(windows)]
+    let reader = &mut stream;
     let body = request(
-        &mut BufReader::new(&stream),
+        &mut BufReader::new(reader),
         stop,
         shutdown,
         deadline,
@@ -434,7 +496,7 @@ fn forward(
 }
 
 fn upload_live(
-    stream: UnixStream,
+    stream: Stream,
     token: &str,
     body: &[u8],
     stop: &AtomicBool,
@@ -444,8 +506,17 @@ fn upload_live(
     let max_time = curl_budget(deadline)?;
     // curl constructs the destination, TLS identity and headers from host
     // configuration. Child-supplied headers and redirects cannot select an upstream.
+    #[cfg(target_os = "linux")]
     let mut curl = Command::new("/usr/bin/curl");
-    curl.env_clear().env("OFFISH_TURN_TOKEN", token).args([
+    #[cfg(windows)]
+    let mut curl = Command::new(crate::platform::windows::secret::system_curl());
+    curl.env_clear();
+    #[cfg(windows)]
+    {
+        crate::platform::windows::process::system_env(&mut curl);
+        crate::platform::windows::process::hide_console(&mut curl);
+    }
+    curl.env("OFFISH_TURN_TOKEN", token).args([
         "--disable",
         "--proto",
         "=https",
@@ -476,9 +547,13 @@ fn upload_live(
         "@-",
         URL,
     ]);
+    #[cfg(target_os = "linux")]
+    let output = OwnedFd::from(stream);
+    #[cfg(windows)]
+    let output = stream.into_file();
     let mut child = curl
         .stdin(Stdio::piped())
-        .stdout(OwnedFd::from(stream))
+        .stdout(output)
         .stderr(Stdio::null())
         .spawn()?;
     upload(&mut child, body, stop, shutdown, deadline)
@@ -492,8 +567,14 @@ fn upload(
     deadline: Instant,
 ) -> io::Result<()> {
     let result = (|| {
-        let mut stdin = child.stdin.take().expect("piped curl input");
-        nonblocking(&stdin)?;
+        let stdin = child.stdin.take().expect("piped curl input");
+        #[cfg(target_os = "linux")]
+        let mut stdin = {
+            nonblocking(&stdin)?;
+            stdin
+        };
+        #[cfg(windows)]
+        let mut stdin = crate::platform::windows::process::PolledWriter::new(stdin);
         let mut remaining = body;
         while !remaining.is_empty() {
             ready(deadline, stop, shutdown)?;
@@ -547,7 +628,11 @@ mod tests {
 
     #[test]
     fn the_built_launcher_rejects_an_invalid_policy_before_binding() {
-        let launcher = Path::new(env!("OUT_DIR")).join("codex-relay-launcher");
+        let launcher = Path::new(env!("OUT_DIR")).join(if cfg!(windows) {
+            "codex-relay-launcher.exe"
+        } else {
+            "codex-relay-launcher"
+        });
         for value in ["", "2", "7"] {
             let output = Command::new(&launcher)
                 .env_clear()
@@ -621,6 +706,7 @@ mod tests {
         assert!(curl_budget(Instant::now() + Duration::from_millis(200)).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn cancellation_reaps_the_active_upload() {
         let mut child = Command::new("/bin/sh")
@@ -667,10 +753,44 @@ mod tests {
         (relay, bodies, stop)
     }
 
-    fn post(path: &Path, payload: &[u8]) -> io::Result<()> {
-        let mut stream = UnixStream::connect(path)?;
+    #[cfg(target_os = "linux")]
+    fn endpoint(relay: &Relay) -> PathBuf {
+        relay.dir.join("responses.sock")
+    }
+
+    #[cfg(windows)]
+    fn endpoint(relay: &Relay) -> PathBuf {
+        PathBuf::from(&relay.pipe)
+    }
+
+    /// The directory owned by the relay: its socket folder or container storage.
+    #[cfg(target_os = "linux")]
+    fn storage(relay: &Relay) -> PathBuf {
+        relay.dir.clone()
+    }
+
+    #[cfg(windows)]
+    fn storage(relay: &Relay) -> PathBuf {
+        relay.container.folder().to_path_buf()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn connect(path: &Path) -> io::Result<Stream> {
+        let stream = UnixStream::connect(path)?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        Ok(stream)
+    }
+
+    #[cfg(windows)]
+    fn connect(path: &Path) -> io::Result<Stream> {
+        let mut stream = PipeStream::connect(path.to_str().unwrap())?;
+        stream.set_read_timeout(Duration::from_secs(2));
+        Ok(stream)
+    }
+
+    fn post(path: &Path, payload: &[u8]) -> io::Result<()> {
+        let mut stream = connect(path)?;
         let head = format!(
             "POST /v1/responses HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
             payload.len()
@@ -685,7 +805,7 @@ mod tests {
     #[test]
     fn ordinary_policy_forwards_one_request_and_stops() {
         let (relay, bodies, stop) = synthetic(Policy::Ordinary, future());
-        let socket = relay.dir.join("responses.sock");
+        let socket = endpoint(&relay);
         post(&socket, b"{\"n\":1}").unwrap();
         let second = post(&socket, b"{\"n\":2}");
         thread::sleep(Duration::from_millis(100));
@@ -694,13 +814,13 @@ mod tests {
         assert!(!stop.load(Ordering::Acquire));
         drop(relay);
         assert!(!stop.load(Ordering::Acquire));
-        assert!(!socket.exists());
+        assert!(connect(&socket).is_err());
     }
 
     #[test]
     fn research_policy_forwards_three_requests_then_stops_at_the_cap() {
         let (relay, bodies, _) = synthetic(Policy::Research, future());
-        let socket = relay.dir.join("responses.sock");
+        let socket = endpoint(&relay);
         for index in 1..=6 {
             post(&socket, format!("{{\"n\":{index}}}").as_bytes()).unwrap();
         }
@@ -716,9 +836,9 @@ mod tests {
     #[test]
     fn malformed_and_oversized_followups_end_the_relay() {
         let (relay, bodies, _) = synthetic(Policy::Research, future());
-        let socket = relay.dir.join("responses.sock");
+        let socket = endpoint(&relay);
         post(&socket, b"{\"n\":1}").unwrap();
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = connect(&socket).unwrap();
         stream
             .write_all(b"GET /v1/responses HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
             .unwrap();
@@ -728,9 +848,9 @@ mod tests {
         drop(relay);
 
         let (relay, bodies, _) = synthetic(Policy::Research, future());
-        let socket = relay.dir.join("responses.sock");
+        let socket = endpoint(&relay);
         post(&socket, b"{\"n\":1}").unwrap();
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = connect(&socket).unwrap();
         let huge = format!(
             "POST /v1/responses HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
             MAX_BODY + 1
@@ -745,13 +865,13 @@ mod tests {
     #[test]
     fn aggregate_exhaustion_does_not_reach_the_upstream() {
         let (relay, bodies, _) = synthetic(Policy::Research, future());
-        let socket = relay.dir.join("responses.sock");
+        let socket = endpoint(&relay);
         let block = vec![b'x'; MAX_BODY];
         for _ in 0..3 {
             post(&socket, &block).unwrap();
         }
         assert_eq!(bodies.lock().unwrap().len(), 3);
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = connect(&socket).unwrap();
         stream
             .write_all(b"POST /v1/responses HTTP/1.1\r\nContent-Length: 1\r\n\r\nz")
             .unwrap();
@@ -763,9 +883,9 @@ mod tests {
     #[test]
     fn a_slow_partial_body_ends_the_relay() {
         let (relay, bodies, stop) = synthetic(Policy::Research, future());
-        let socket = relay.dir.join("responses.sock");
-        let dir = relay.dir.clone();
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let socket = endpoint(&relay);
+        let dir = storage(&relay);
+        let mut stream = connect(&socket).unwrap();
         stream
             .write_all(b"POST /v1/responses HTTP/1.1\r\nContent-Length: 20\r\n\r\npart")
             .unwrap();
@@ -805,7 +925,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let socket = relay.dir.join("responses.sock");
+        let socket = endpoint(&relay);
         let sender = thread::spawn({
             let socket = socket.clone();
             move || post(&socket, b"{\"hold\":1}")
@@ -819,12 +939,12 @@ mod tests {
         let _ = sender.join();
         wait_until_done(&relay);
         assert_eq!(calls.load(Ordering::Acquire), 1);
-        assert!(relay.dir.exists());
+        assert!(storage(&relay).exists());
         drop(relay);
 
         let (relay, bodies, stop) = synthetic(Policy::Research, future());
-        let socket = relay.dir.join("responses.sock");
-        let dir = relay.dir.clone();
+        let socket = endpoint(&relay);
+        let dir = storage(&relay);
         post(&socket, b"{\"n\":1}").unwrap();
         stop.store(true, Ordering::Release);
         wait_until_done(&relay);
@@ -838,11 +958,11 @@ mod tests {
     #[test]
     fn cancelling_an_idle_relay_stops_it_before_drop() {
         let (relay, _, stop) = synthetic(Policy::Research, future());
-        let dir = relay.dir.clone();
-        let socket = dir.join("responses.sock");
+        let dir = storage(&relay);
+        let socket = endpoint(&relay);
         stop.store(true, Ordering::Release);
         wait_until_done(&relay);
-        assert!(UnixStream::connect(&socket).is_err());
+        assert!(connect(&socket).is_err());
         assert!(dir.exists());
         drop(relay);
         assert!(!dir.exists());
@@ -863,8 +983,8 @@ mod tests {
             }),
         )
         .unwrap();
-        let socket = relay.dir.join("responses.sock");
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let socket = endpoint(&relay);
+        let mut stream = connect(&socket).unwrap();
         stream
             .write_all(b"POST /v1/responses HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
             .unwrap();
@@ -878,6 +998,7 @@ mod tests {
         drop(relay);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_failed_create_does_not_remove_an_existing_directory() {
         let root = std::env::temp_dir().join(format!(
@@ -910,6 +1031,7 @@ mod tests {
         assert!(relay.done.load(Ordering::Acquire));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires a static C compiler and a Linux bubblewrap installation"]
     fn the_production_launcher_forwards_three_requests_under_the_research_policy() {
@@ -1014,7 +1136,7 @@ int main(int argc, char **argv) {
         assert_eq!(bodies.lock().unwrap()[3], b"{\"err\":1}");
         assert_eq!(peak.load(Ordering::Acquire), 1);
         wait_until_done(&relay);
-        assert!(post(&relay.dir.join("responses.sock"), b"{\"n\":5}").is_err());
+        assert!(post(&endpoint(&relay), b"{\"n\":5}").is_err());
         drop(relay);
 
         let (relay, bodies, _) = synthetic(Policy::Research, future());
@@ -1024,6 +1146,7 @@ int main(int argc, char **argv) {
         assert!(bodies.lock().unwrap().is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     fn run_launcher(client: &Path, relay: &Relay, arg: Option<&str>) -> std::process::ExitStatus {
         let mut command = super::super::sandbox(client, Some(relay)).unwrap();
         if let Some(arg) = arg {

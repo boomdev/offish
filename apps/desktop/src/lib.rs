@@ -1,13 +1,15 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod agent;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod converter;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod docx;
 pub mod markdown;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod pdf;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
+pub mod platform;
+#[cfg(any(target_os = "linux", windows))]
 pub mod workspace;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod workspaces;
