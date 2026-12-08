@@ -1,40 +1,22 @@
 //! DOCX import: inspect the package, convert with isolated Pandoc, and publish one new folder.
 
+pub use crate::converter::ImportControl;
+use crate::converter::{self, CONVERSION_BUDGET, MARKDOWN_LIMIT, SOURCE_LIMIT, sha256};
 use crate::workspace::Workspace;
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use quick_xml::{events::Event as XmlEvent, name::ResolveResult, reader::NsReader};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    env, fs,
-    io::{self, Read, Write},
-    os::fd::AsRawFd,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Component, Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, Instant},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::Duration,
 };
-use tar::Archive;
 use zip::{CompressionMethod, ZipArchive};
 
-const SOURCE_LIMIT: u64 = 128 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 10_000;
 const INFLATED_LIMIT: u64 = 512 * 1024 * 1024;
 const XML_DEPTH: usize = 128;
-const RESULT_LIMIT: usize = 256 * 1024 * 1024;
-const RESULT_ENTRIES: usize = 10_000;
-const DIAGNOSTIC_LIMIT: usize = 64 * 1024;
-const MARKDOWN_LIMIT: usize = 16 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 4 * 1024 * 1024;
-const SCRATCH_BYTES: u64 = 64 * 1024 * 1024;
-const RESULT_TMPFS: u64 = 256 * 1024 * 1024;
-const CONVERSION_BUDGET: Duration = Duration::from_secs(60);
-const MANAGEMENT_BUDGET: Duration = Duration::from_secs(2);
-const CLEANUP_BUDGET: Duration = Duration::from_secs(5);
 
 const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const STRICT_WORD_NS: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
@@ -47,50 +29,6 @@ cd /output
 pandoc -f docx /input/source.docx -t gfm-raw_html --track-changes=reject --extract-media=assets -o document.md
 exec tar -C /output -cf - .
 ";
-
-static JOBS: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Default)]
-pub struct ImportControl(Arc<Mutex<ImportState>>);
-
-#[derive(Default, PartialEq, Eq)]
-enum ImportState {
-    #[default]
-    Running,
-    Cancelled,
-    Publishing,
-}
-
-impl ImportControl {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn cancel(&self) -> io::Result<()> {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if *state == ImportState::Publishing {
-            return Err(io::Error::other("The import has started publishing."));
-        }
-        *state = ImportState::Cancelled;
-        Ok(())
-    }
-
-    fn check(&self) -> io::Result<()> {
-        if *self.0.lock().unwrap_or_else(|error| error.into_inner()) == ImportState::Cancelled {
-            return Err(cancelled());
-        }
-        Ok(())
-    }
-
-    fn begin_publication(&self) -> io::Result<()> {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if *state == ImportState::Cancelled {
-            return Err(cancelled());
-        }
-        *state = ImportState::Publishing;
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LossKind {
@@ -319,7 +257,7 @@ fn import_between_with(
         parent,
         &destination,
         name,
-        |root| write_tree(root, &bundle),
+        |root| converter::write_tree(root, &bundle),
         || control.begin_publication(),
     )?;
     Ok(Imported {
@@ -341,51 +279,13 @@ fn child_path(parent: &str, name: &str, file: &str) -> String {
     }
 }
 
-pub(crate) fn missing_prerequisite(tool: &str, package: &str) -> String {
-    format!(
-        "DOCX import needs {tool} from the {package} package. Install it and try again. The editor stays available."
-    )
-}
-
 fn tool_on_path(name: &str, package: &str) -> io::Result<PathBuf> {
-    resolve_tool(name, env::var_os("PATH").as_deref())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, missing_prerequisite(name, package)))
-}
-
-fn resolve_tool(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    let path = path?;
-    env::split_paths(path).find_map(|directory| {
-        let candidate = directory.join(name);
-        fs::metadata(&candidate)
-            .ok()
-            .filter(|metadata| metadata.is_file())
-            .map(|_| candidate)
-    })
-}
-
-fn systemd_user_ready() -> io::Result<()> {
-    let output = manager_command(&["is-system-running"], MANAGEMENT_BUDGET);
-    if let Ok((_, stdout, _)) = &output {
-        let state = String::from_utf8_lossy(stdout);
-        if matches!(state.trim(), "running" | "degraded" | "starting") {
-            return Ok(());
-        }
-    }
-    let detail = match output {
-        Ok((_, stdout, stderr)) => diagnostic_text(&stderr, &stdout),
-        Err(error) => error.to_string(),
-    };
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!(
-            "DOCX import needs a systemd user manager to enforce its time and memory limits. {detail} Start the user manager and try again. The editor stays available."
-        ),
-    ))
+    converter::tool_on_path(name, package, "DOCX import")
 }
 
 #[cfg(test)]
 fn isolation_environment_blocked(error: &io::Error) -> bool {
-    if env::var_os("OFFISH_REQUIRE_DOCX_ISOLATION").is_some() {
+    if std::env::var_os("OFFISH_REQUIRE_DOCX_ISOLATION").is_some() {
         return false;
     }
     let text = error.to_string().to_ascii_lowercase();
@@ -1143,67 +1043,6 @@ fn render_report(hash: &str, version: &str, assets: &[String], losses: &[Loss]) 
     report
 }
 
-fn write_tree(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> io::Result<()> {
-    for (relative, bytes) in files {
-        let path = checked_child(root, relative)?;
-        if let Some(parent) = path.parent() {
-            ensure_dirs(root, parent)?;
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    Ok(())
-}
-
-fn checked_child(root: &Path, relative: &str) -> io::Result<PathBuf> {
-    if relative.is_empty() || relative.starts_with('/') || relative.contains('\\') {
-        return Err(invalid("The import result used an unsafe path."));
-    }
-    let mut path = root.to_path_buf();
-    for part in relative.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(invalid("The import result used an unsafe path."));
-        }
-        path.push(part);
-    }
-    Ok(path)
-}
-
-fn ensure_dirs(root: &Path, directory: &Path) -> io::Result<()> {
-    let relative = directory
-        .strip_prefix(root)
-        .map_err(|_| invalid("The import result escaped its folder."))?;
-    let mut current = root.to_path_buf();
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            return Err(invalid("The import result escaped its folder."));
-        };
-        current.push(name);
-        match open_dir(&current) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::DirBuilder::new().mode(0o755).create(&current)?;
-                open_dir(&current)?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-fn open_dir(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
-
 fn convert_isolated(
     bytes: &[u8],
     control: &ImportControl,
@@ -1211,351 +1050,53 @@ fn convert_isolated(
     script: &str,
 ) -> io::Result<Conversion> {
     control.check()?;
-    systemd_user_ready()?;
+    converter::systemd_user_ready("DOCX import")?;
     let pandoc = tool_on_path("pandoc", "pandoc-cli")?;
     let bwrap = tool_on_path("bwrap", "bubblewrap")?;
     let bash = tool_on_path("bash", "bash")?;
-    let tar = tool_on_path("tar", "tar")?;
-    let staging = PrivateInput::create(bytes)?;
-    let args = sandbox_args(&bash, &tar, &pandoc, &staging.file, script)?;
-    let unit = format!(
-        "offish-docx-{}-{}.service",
-        std::process::id(),
-        JOBS.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut command = Command::new(tool_on_path("systemd-run", "systemd")?);
-    command
-        .args([
-            "--user",
-            "--collect",
-            "--wait",
-            "--pipe",
-            "--quiet",
-            "--service-type=exec",
-            &format!("--unit={unit}"),
-            "-p",
-            "MemoryMax=512M",
-            "-p",
-            "CPUQuota=100%",
-            "-p",
-            "TasksMax=64",
-            "-p",
-            &format!("RuntimeMaxSec={}", budget.as_secs().max(1)),
-            "-p",
-            "TimeoutStopSec=1s",
-            "-p",
-            "KillMode=control-group",
-            "--",
-        ])
-        .arg(bwrap)
-        .args(args);
-    control.check()?;
-    let deadline = Instant::now() + budget;
-    let mut child = spawn_piped(&mut command).map_err(|error| {
-        io::Error::other(format!(
-            "DOCX import could not start the isolated converter: {error}"
-        ))
-    })?;
-    let result = collect_output(&mut child, deadline, RESULT_LIMIT, Some(control));
-    let cleanup = if result.is_err() {
-        stop_unit(&unit, &mut child)
-    } else {
-        confirm_stopped(&unit, MANAGEMENT_BUDGET)
+    let tar_bin = tool_on_path("tar", "tar")?;
+    let job = converter::IsolatedJob {
+        label: "DOCX import",
+        unit_prefix: "offish-docx",
+        input_name: "source.docx",
+        guest_input: "/input/source.docx",
+        budget,
+        script: script.to_string(),
+        binaries: vec![
+            (pandoc, "/usr/bin/pandoc".into()),
+            (bash, "/usr/bin/bash".into()),
+            (tar_bin, "/usr/bin/tar".into()),
+        ],
+        symlinks: vec![("bash", "/usr/bin/sh")],
+        optional_dirs: vec![
+            (
+                "/usr/share/haskell-pandoc".into(),
+                "/usr/share/haskell-pandoc".into(),
+            ),
+            ("/etc/fonts".into(), "/etc/fonts".into()),
+            ("/usr/share/fonts".into(), "/usr/share/fonts".into()),
+        ],
+        extra_env: Vec::new(),
     };
-    if let Err(error) = cleanup {
-        let path = staging.directory.clone();
-        std::mem::forget(staging);
-        return Err(io::Error::other(format!(
-            "{error} Private input remains at {}.",
-            path.display()
-        )));
-    }
-    let (status, stdout, stderr) = result?;
+    let (status, stdout, stderr) = converter::run_isolated(bytes, control, &bwrap, &job)?;
     control.check()?;
     if !status.success() {
         return Err(invalid(&format!(
             "Pandoc could not convert this DOCX. Nothing was published. {}",
-            diagnostic_text(&stderr, &[])
+            converter::diagnostic_text(&stderr, &[])
         )));
     }
     unpack_conversion(&stdout)
 }
 
-struct PrivateInput {
-    directory: PathBuf,
-    file: PathBuf,
-}
-
-impl PrivateInput {
-    fn create(bytes: &[u8]) -> io::Result<Self> {
-        let directory = env::temp_dir().join(format!(
-            "offish-docx-{}-{}",
-            std::process::id(),
-            JOBS.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&directory)?;
-        let stage = Self {
-            file: directory.join("source.docx"),
-            directory,
-        };
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&stage.file)?;
-        output.write_all(bytes)?;
-        output.sync_all()?;
-        Ok(stage)
-    }
-}
-
-impl Drop for PrivateInput {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.directory);
-    }
-}
-
-fn sandbox_args(
-    bash: &Path,
-    tar_bin: &Path,
-    pandoc: &Path,
-    input: &Path,
-    script: &str,
-) -> io::Result<Vec<String>> {
-    let mut args = vec![
-        "--unshare-all".into(),
-        "--die-with-parent".into(),
-        "--new-session".into(),
-        "--clearenv".into(),
-        "--setenv".into(),
-        "HOME".into(),
-        "/tmp/home".into(),
-        "--setenv".into(),
-        "LANG".into(),
-        "C.UTF-8".into(),
-        "--setenv".into(),
-        "LC_ALL".into(),
-        "C.UTF-8".into(),
-        "--setenv".into(),
-        "TMPDIR".into(),
-        "/tmp/scratch".into(),
-        "--setenv".into(),
-        "PATH".into(),
-        "/usr/bin".into(),
-        "--ro-bind".into(),
-        canonical(pandoc)?.display().to_string(),
-        "/usr/bin/pandoc".into(),
-        "--ro-bind".into(),
-        canonical(bash)?.display().to_string(),
-        "/usr/bin/bash".into(),
-        "--ro-bind".into(),
-        canonical(tar_bin)?.display().to_string(),
-        "/usr/bin/tar".into(),
-        "--symlink".into(),
-        "bash".into(),
-        "/usr/bin/sh".into(),
-        "--ro-bind".into(),
-        "/usr/lib".into(),
-        "/usr/lib".into(),
-        "--symlink".into(),
-        "usr/lib".into(),
-        "/lib64".into(),
-        "--ro-bind".into(),
-        canonical(input)?.display().to_string(),
-        "/input/source.docx".into(),
-        "--dev".into(),
-        "/dev".into(),
-        "--proc".into(),
-        "/proc".into(),
-        "--size".into(),
-        SCRATCH_BYTES.to_string(),
-        "--tmpfs".into(),
-        "/tmp".into(),
-        "--size".into(),
-        RESULT_TMPFS.to_string(),
-        "--tmpfs".into(),
-        "/output".into(),
-        "--dir".into(),
-        "/tmp/home".into(),
-        "--dir".into(),
-        "/tmp/scratch".into(),
-        "--chdir".into(),
-        "/output".into(),
-    ];
-    for (host, guest) in [
-        ("/usr/share/haskell-pandoc", "/usr/share/haskell-pandoc"),
-        ("/etc/fonts", "/etc/fonts"),
-        ("/usr/share/fonts", "/usr/share/fonts"),
-    ] {
-        if fs::metadata(host)
-            .map(|metadata| metadata.is_dir())
-            .unwrap_or(false)
-        {
-            args.push("--ro-bind".into());
-            args.push(host.into());
-            args.push(guest.into());
-        }
-    }
-    args.push("--".into());
-    args.push("/usr/bin/bash".into());
-    args.push("-c".into());
-    args.push(script.into());
-    Ok(args)
-}
-
-fn canonical(path: &Path) -> io::Result<PathBuf> {
-    fs::canonicalize(path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("DOCX import could not resolve {}: {error}", path.display()),
-        )
-    })
-}
-
-fn spawn_piped(command: &mut Command) -> io::Result<Child> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-}
-
-type CommandOutput = (ExitStatus, Vec<u8>, Vec<u8>);
-
-fn collect_output(
-    child: &mut Child,
-    deadline: Instant,
-    output_limit: usize,
-    control: Option<&ImportControl>,
-) -> io::Result<CommandOutput> {
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let mut output = Vec::new();
-    let mut diagnostics = Vec::new();
-    loop {
-        if let Some(control) = control {
-            control.check()?;
-        }
-        if stdout.is_none() && stderr.is_none() {
-            if let Some(status) = child.try_wait()? {
-                return Ok((status, output, diagnostics));
-            }
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(timed_out());
-        }
-        let mut pipes = [
-            libc::pollfd {
-                fd: stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let wait = remaining.as_millis().clamp(1, 50) as i32;
-        let ready = unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as libc::nfds_t, wait) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if pipes[0].revents != 0 {
-            consume_pipe(&mut stdout, &mut output, output_limit, "result")?;
-        }
-        if pipes[1].revents != 0 {
-            consume_pipe(
-                &mut stderr,
-                &mut diagnostics,
-                DIAGNOSTIC_LIMIT,
-                "diagnostic",
-            )?;
-        }
-    }
-}
-
-fn consume_pipe(
-    pipe: &mut Option<impl Read>,
-    output: &mut Vec<u8>,
-    limit: usize,
-    stream: &str,
-) -> io::Result<()> {
-    let Some(reader) = pipe else {
-        return Ok(());
-    };
-    let mut buffer = [0; 32 * 1024];
-    let count = reader.read(&mut buffer)?;
-    if count == 0 {
-        *pipe = None;
-    } else if count > limit.saturating_sub(output.len()) {
-        return Err(invalid(&format!(
-            "The converter exceeded its {stream} limit. Nothing was published."
-        )));
-    } else {
-        output.extend_from_slice(&buffer[..count]);
-    }
-    Ok(())
-}
-
 fn unpack_conversion(bytes: &[u8]) -> io::Result<Conversion> {
-    let mut archive = Archive::new(io::Cursor::new(bytes));
-    archive.set_preserve_permissions(false);
-    archive.set_unpack_xattrs(false);
-    let mut files = BTreeMap::new();
-    let mut count = 0usize;
-    let mut total = 0usize;
-    for entry in archive
-        .entries()
-        .map_err(|_| invalid("The converter returned an unusable result."))?
-    {
-        let mut entry = entry.map_err(|_| invalid("The converter returned an unusable result."))?;
-        let kind = entry.header().entry_type();
-        if kind.is_dir() {
-            continue;
-        }
-        if !kind.is_file() {
-            return Err(invalid(
-                "The converter returned a link or special file. Nothing was published.",
-            ));
-        }
-        let path = entry
-            .path()
-            .map_err(|_| invalid("The converter returned an unsafe path."))?
-            .into_owned();
-        let relative = normalize_result_path(&path)?;
-        if files.contains_key(&relative) {
-            return Err(invalid(
-                "The converter returned a duplicate path. Nothing was published.",
-            ));
-        }
-        let mut body = Vec::new();
-        entry
-            .by_ref()
-            .take((RESULT_LIMIT + 1) as u64)
-            .read_to_end(&mut body)
-            .map_err(|_| invalid("The converter returned an unusable result."))?;
-        count += 1;
-        total = total.saturating_add(body.len());
-        if count > RESULT_ENTRIES || total > RESULT_LIMIT {
-            return Err(invalid(
-                "The converter exceeded the result entry or size limit. Nothing was published.",
-            ));
-        }
-        if relative != "document.md"
-            && relative != "converter-version.txt"
-            && !relative.starts_with("assets/")
-        {
+    let mut files = converter::read_result_tar(bytes)?;
+    for key in files.keys() {
+        if key != "document.md" && key != "converter-version.txt" && !key.starts_with("assets/") {
             return Err(invalid(
                 "The converter returned an unexpected file. Nothing was published.",
             ));
         }
-        files.insert(relative, body);
     }
     let version_bytes = files
         .remove("converter-version.txt")
@@ -1576,125 +1117,8 @@ fn unpack_conversion(bytes: &[u8]) -> io::Result<Conversion> {
     Ok(Conversion { version, files })
 }
 
-fn normalize_result_path(path: &Path) -> io::Result<String> {
-    let mut text = path
-        .to_str()
-        .ok_or_else(|| invalid("The converter returned a path that is not UTF-8."))?
-        .to_string();
-    while text.starts_with("./") {
-        text = text[2..].to_string();
-    }
-    if text.is_empty() || text.starts_with('/') || text.contains('\\') || text.contains('\0') {
-        return Err(invalid("The converter returned an unsafe path."));
-    }
-    for part in text.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(invalid("The converter returned an unsafe path."));
-        }
-    }
-    Ok(text)
-}
-
-fn manager_command(args: &[&str], budget: Duration) -> io::Result<CommandOutput> {
-    let mut command = Command::new(tool_on_path("systemctl", "systemd")?);
-    command.arg("--user").args(args);
-    let mut child = spawn_piped(&mut command)?;
-    let result = collect_output(&mut child, Instant::now() + budget, DIAGNOSTIC_LIMIT, None);
-    if result.is_err() {
-        let _ = child.kill();
-        child.wait()?;
-    }
-    result
-}
-
-fn stop_unit(unit: &str, launcher: &mut Child) -> io::Result<()> {
-    let deadline = Instant::now() + CLEANUP_BUDGET;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let stopped = manager_command(&["stop", unit], remaining.min(MANAGEMENT_BUDGET));
-        if launcher.try_wait()?.is_some() {
-            // A successful manager query also handles a naturally completed, collected unit.
-            return confirm_stopped(unit, MANAGEMENT_BUDGET);
-        }
-        // The launcher could still be submitting StartTransientUnit. If stop did
-        // not find the unit yet, keep the launcher alive and retry.
-        if stopped.is_ok_and(|(status, _, _)| status.success()) {
-            while Instant::now() < deadline {
-                if launcher.try_wait()?.is_some() {
-                    return confirm_stopped(unit, MANAGEMENT_BUDGET);
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let _ = launcher.kill();
-    launcher.wait()?;
-    Err(io::Error::other(format!(
-        "Could not confirm converter unit {unit} stopped before the cleanup deadline."
-    )))
-}
-
-fn confirm_stopped(unit: &str, budget: Duration) -> io::Result<()> {
-    let (status, stdout, stderr) = manager_command(
-        &["show", "-p", "LoadState", "-p", "ActiveState", unit],
-        budget,
-    )?;
-    let states = String::from_utf8_lossy(&stdout);
-    if status.success()
-        && states
-            .lines()
-            .any(|line| matches!(line, "ActiveState=inactive" | "ActiveState=failed"))
-    {
-        return Ok(());
-    }
-    Err(io::Error::other(format!(
-        "Could not confirm converter unit {unit} stopped. {}",
-        diagnostic_text(&stderr, &stdout)
-    )))
-}
-
-fn diagnostic_text(stderr: &[u8], stdout: &[u8]) -> String {
-    let mut text = String::from_utf8_lossy(stderr).trim().to_string();
-    if text.is_empty() {
-        text = String::from_utf8_lossy(stdout).trim().to_string();
-    }
-    let mut compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.len() > 2_000 {
-        compact.truncate(compact.floor_char_boundary(2_000));
-    }
-    compact
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        use std::fmt::Write as _;
-        write!(&mut text, "{byte:02x}").expect("hash text");
-    }
-    text
-}
-
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-fn cancelled() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Interrupted,
-        "DOCX import was cancelled. Nothing was published.",
-    )
-}
-
-fn timed_out() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "DOCX import exceeded the 60 second limit and was stopped. Nothing was published.",
-    )
 }
 
 fn depth_error() -> io::Error {
@@ -1704,6 +1128,11 @@ fn depth_error() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::converter::JOBS;
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    use std::{env, fs};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     struct TempDir(PathBuf);
@@ -1889,10 +1318,12 @@ mod tests {
 
     #[test]
     fn missing_prerequisite_names_the_package_and_keeps_the_editor_available() {
-        let message = missing_prerequisite("pandoc", "pandoc-cli");
+        let message = converter::missing_prerequisite("DOCX import", "pandoc", "pandoc-cli");
         assert!(message.contains("pandoc-cli"));
         assert!(message.contains("editor stays available"));
-        assert!(resolve_tool("pandoc", Some(std::ffi::OsStr::new("/nowhere"))).is_none());
+        assert!(
+            converter::resolve_tool("pandoc", Some(std::ffi::OsStr::new("/nowhere"))).is_none()
+        );
     }
 
     #[test]

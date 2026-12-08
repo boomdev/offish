@@ -11,7 +11,7 @@ import { ancestorFolders, paneDestination, tabCycleIndex } from "./pane-focus.mj
 import { sourceEditBatch } from "./source-edits.mjs";
 
 import { sourceExcerpt } from "./composer.mjs";
-import {defaultBundleName, displayPath, editTargetSelection, gitRowLabel, importBundleName, isDocx, isMarkdown, isPng, isSvg, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
+import {defaultBundleName, displayPath, editTargetSelection, fileImportAction, folderImportActions, gitRowLabel, importBundleName, isDocx, isMarkdown, isPng, isSvg, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
 import {createGitDetails, renderGitDetails, withGitDetailsAction} from "./git-details.mjs";
 import { fileIconName, icon, hydrateIcons } from "./icons.mjs";
 
@@ -943,9 +943,21 @@ function renderTree() {
                     label, run: () => showEntryDialog({kind, path: child, parent: path}),
                 })), entry.kind);
                 if (isFolder || isRoot) {
-                    actions.unshift({label: "Import DOCX…", run: () => showImport({parent: child}), disabled: !enabled});
-                } else if (entry.kind === "docx") {
-                    actions.unshift({label: "Import DOCX…", run: () => showImport({source: child, parent: path})});
+                    for (const action of [...folderImportActions(enabled)].reverse()) {
+                        actions.unshift({
+                            label: action.label,
+                            disabled: action.disabled,
+                            run: () => showImport({parent: child, format: action.format}),
+                        });
+                    }
+                } else {
+                    const action = fileImportAction(entry.kind, child);
+                    if (action) {
+                        actions.unshift({
+                            label: action.label,
+                            run: () => showImport({source: child, parent: path, format: action.format}),
+                        });
+                    }
                 }
                 if (isRoot) {
                     actions.push({label: "Remove from Workspace", run: () => removeWorkspaceRoot(child)});
@@ -1501,15 +1513,52 @@ let importing = false;
 let destinationPath = "";
 let destinationRequest = 0;
 
+const importCopyFor = {
+    docx: {
+        heading: "Import DOCX",
+        description: "Creates a new folder in the selected destination.",
+        choose: "Choose DOCX…",
+        empty: "No DOCX selected",
+        progress: "Importing DOCX. This can take up to a minute.",
+        none: "No comments, tracked changes, or blocked media were reported.",
+        pick: "choose_docx",
+        run: "import_docx",
+        cancel: "cancel_docx_import",
+        discard: "discard_docx_selection",
+        prefix: "selected-docx-",
+    },
+    pdf: {
+        heading: "Import PDF",
+        description: "Creates a new folder with editable Markdown, a copy of the PDF, and an import report.",
+        choose: "Choose PDF…",
+        empty: "No PDF selected",
+        progress: "Importing PDF. This can take up to a minute.",
+        none: "No page warnings were reported.",
+        pick: "choose_pdf",
+        run: "import_pdf",
+        cancel: "cancel_pdf_import",
+        discard: "discard_pdf_selection",
+        prefix: "selected-pdf-",
+    },
+};
+
+function importCopy(request = importRequest) {
+    return importCopyFor[request?.format === "pdf" ? "pdf" : "docx"];
+}
+
 function updateImportFields() {
-    $("import-source").textContent = importRequest.label || "No DOCX selected";
+    const copy = importCopy();
+    $("import-heading").textContent = copy.heading;
+    $("import-description").textContent = copy.description;
+    $("import-select-source").textContent = copy.choose;
+    $("import-source").textContent = importRequest.label || copy.empty;
     $("import-destination").textContent = importRequest.parent ? shownPath(importRequest.parent) : "No folder selected";
     $("import-submit").disabled = importing || !importRequest.source || !importRequest.parent;
 }
 
-function showImport({source = "", parent = folder} = {}) {
+function showImport({source = "", parent = folder, format = "docx"} = {}) {
     if (choosing || mutating || importing || !workspace || $("import-dialog").open) return;
-    importRequest = {source, parent, label: source ? shownPath(source) : ""};
+    importRequest = {source, parent, format, label: source ? shownPath(source) : ""};
     $("import-name").value = source ? defaultBundleName(source) : "";
     $("import-progress").textContent = "";
     $("import-error").hidden = true;
@@ -1534,10 +1583,10 @@ $("import-select-source").onclick = async () => {
     choosing = true;
     $("import-error").hidden = true;
     try {
-        const picked = await invoke("choose_docx");
+        const picked = await invoke(importCopy(request).pick);
         if (!picked) return;
         if (request !== importRequest || !$("import-dialog").open) {
-            await invoke("discard_docx_selection", {source: picked.source});
+            await invoke(importCopy(request).discard, {source: picked.source});
             return;
         }
         request.source = picked.source;
@@ -1609,21 +1658,23 @@ async function openImported(path) {
 
 $("import-cancel").onclick = async () => {
     if (importing) {
-        try { await invoke("cancel_docx_import"); }
+        try { await invoke(importCopy().cancel); }
         catch (error) { $("import-error").hidden = false; $("import-error").textContent = String(error); }
         return;
     }
     $("import-dialog").close();
 };
 $("import-dialog").onclose = () => {
-    const source = importRequest?.source;
+    const request = importRequest;
     importRequest = null;
-    if (source?.startsWith("selected-docx-")) invoke("discard_docx_selection", {source}).catch(report);
+    if (request?.source?.startsWith(importCopy(request).prefix)) {
+        invoke(importCopy(request).discard, {source: request.source}).catch(report);
+    }
 };
 $("import-dialog").oncancel = event => {
     if (!importing) return;
     event.preventDefault();
-    invoke("cancel_docx_import").catch(report);
+    invoke(importCopy().cancel).catch(report);
 };
 $("import-open").onclick = () => {
     const path = $("import-open").dataset.path;
@@ -1645,26 +1696,28 @@ $("import-form").onsubmit = async event => {
     importing = true;
     mutating = true;
     error.hidden = true;
-    $("import-progress").textContent = "Importing DOCX. This can take up to a minute.";
+    const copy = importCopy();
+    $("import-progress").textContent = copy.progress;
     $("import-submit").disabled = $("import-name").disabled = true;
     $("import-select-source").disabled = $("import-select-destination").disabled = true;
     let completed = false;
     try {
-        const imported = await invoke("import_docx", {
+        const imported = await invoke(copy.run, {
             source: importRequest.source,
             parent: importRequest.parent,
             name,
         });
         completed = true;
         $("import-progress").textContent = imported.warning ?? "Import finished.";
-        $("import-losses").replaceChildren(...(imported.losses ?? []).map(loss => {
+        const notes = imported.warnings ?? imported.losses ?? [];
+        $("import-losses").replaceChildren(...notes.map(loss => {
             const item = document.createElement("li");
             item.textContent = loss.detail;
             return item;
         }));
         if (!$("import-losses").childElementCount) {
             const item = document.createElement("li");
-            item.textContent = "No comments, tracked changes, or blocked media were reported.";
+            item.textContent = copy.none;
             $("import-losses").append(item);
         }
         $("import-meta").textContent = `${imported.converter}. Source SHA-256 ${imported.source_sha256}.`;
@@ -1993,7 +2046,11 @@ $("file-menu").onclick = () => menus.open($("file-menu"), [
     {label: "New folder…", run: () => showEntryDialog({kind: "folder"}), disabled: !folder},
     null,
     {label: "Open file…", run: chooseFile},
-    {label: "Import DOCX…", run: () => showImport(), disabled: !workspace || !(branches.get("") ?? []).some(entry => entry.kind === "root")},
+    ...folderImportActions(Boolean(workspace) && (branches.get("") ?? []).some(entry => entry.kind === "root")).map(action => ({
+        label: action.label,
+        disabled: action.disabled,
+        run: () => showImport({format: action.format}),
+    })),
     {label: "Open folder…", run: () => selectWorkspace("choose_folder")},
     {label: "Add Folder to Workspace…", run: () => selectWorkspace("add_workspace_folders")},
     {label: "Create Workspace…", run: () => selectWorkspace("create_workspace")},

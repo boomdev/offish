@@ -241,7 +241,7 @@ claim that a power cut was tested.
 | P3-03 | Complete on Omarchy | P3-T09 passed with a real Git repository, native keyboard navigation, and unchanged file, index, HEAD, and editor draft. |
 | P3-04 | Decision complete on Omarchy | [ADR-0023](../../decisions/ADR-0023-converter-toolchain.md#validation-and-reconsideration) records converter and containment feasibility evidence. Product checks belong to P3-05, P3-06, and P3-08. Release artifact inspection belongs to P3-11. |
 | P3-05 | Implemented and checked on Omarchy | A native Offish test imported a selected DOCX into a subfolder under a different workspace root, verified the original bytes and bundle, and opened the Markdown. The same check opened a standalone PNG, verified folder menu destination selection, and removed roots while preserving the other root's draft and files. |
-| P3-06 | Planned | Text-layer, scanned, and two-column PDF fixtures. |
+| P3-06 | Complete on Omarchy | P3-T04 passed with Poppler 26.11.0 and Tesseract 5.5.5 in the isolated converter. The mixed fixture covered embedded text, offline OCR, two-column uncertainty and a single-column control. The desktop import showed the warning and opened the derivative in the editor. File and folder action bundles and shared DOCX import bundles preserved the source bytes. |
 | P3-07 | Planned | Reject and accept one reviewed PDF correction. |
 | P3-08 | Planned | Separate DOCX and PDF export without changing the Markdown. |
 | P3-09 | Planned | Explicit push, pull, and clone. |

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {Text} from "@codemirror/state";
-import {defaultBundleName, displayPath, editTargetSelection, gitRowLabel, importBundleName, isDocx, isMarkdown, isPng, isSvg, matchingFileViews, remapOpenDocuments, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "../explorer.mjs";
+import {defaultBundleName, displayPath, editTargetSelection, fileImportAction, folderImportActions, gitRowLabel, importBundleName, isDocx, isMarkdown, isPdf, isPng, isSvg, matchingFileViews, remapOpenDocuments, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "../explorer.mjs";
 
 test("search jumps use UTF-16 editor offsets and validate the actual open text", () => {
     const hit = {line: 2, column: 3, matched: "NÉEDLE"};
@@ -111,9 +111,17 @@ test("DOCX files stay distinct from editable Markdown and need a single folder n
     assert.equal(isSvg("root-0/Notes/Diagram.svg.md"), false);
     assert.equal(isDocx("root-0/Notes/Pilot.DOCX"), true);
     assert.equal(isDocx("root-0/notes.md"), false);
+    assert.equal(isPdf("root-1/incoming/Scan.PDF"), true);
+    assert.equal(isPdf("root-0/notes.md"), false);
     assert.equal(isMarkdown("root-0/Notes/Pilot.DOCX"), false);
     assert.equal(defaultBundleName("root-0/Notes/Pilot.DOCX"), "Pilot");
+    assert.equal(defaultBundleName("root-1/incoming/Scan.PDF"), "Scan");
     assert.equal(defaultBundleName("file.txt"), "imported-document");
+    assert.deepEqual(folderImportActions(true).map(action => action.label), ["Import DOCX…", "Import PDF…"]);
+    assert.equal(folderImportActions(false)[1].disabled, true);
+    assert.deepEqual(fileImportAction("docx", "root-0/brief.DOCX"), {format: "docx", label: "Import DOCX…"});
+    assert.deepEqual(fileImportAction("reference", "root-1/spec.PDF"), {format: "pdf", label: "Import PDF…"});
+    assert.equal(fileImportAction("markdown", "root-0/notes.md"), null);
     assert.equal(importBundleName("  brief  "), "brief");
     assert.throws(() => importBundleName("../outside"), /single new folder name/);
     assert.throws(() => importBundleName(".offish-save-draft"), /single new folder name/);

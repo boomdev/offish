@@ -6,6 +6,7 @@ mod linux {
     use offish::docx::{self, ImportControl};
     use offish::markdown::SourceEdits;
     use offish::markdown::table_cell::{self, TableCell, TableCellAddress};
+    use offish::pdf;
     use offish::workspace::context::history::{ChatAction, ChatList, HistoryStore, Message};
     use offish::workspace::git::{GitCommitOutcome, GitFileDetails};
     use offish::workspace::review::{Acceptance, Proposal, ReviewHistory};
@@ -35,12 +36,27 @@ mod linux {
         warning: Option<String>,
         search: Arc<Mutex<SearchIndex>>,
         private_paths: Vec<PathBuf>,
-        docx: Option<ImportControl>,
-        docx_selection: Option<DocxSelection>,
+        import_job: Option<ActiveImport>,
+        docx_selection: Option<HostSelection>,
         next_docx_selection: u64,
+        pdf_selection: Option<HostSelection>,
+        next_pdf_selection: u64,
     }
 
-    struct DocxSelection {
+    enum ActiveImport {
+        Docx(ImportControl),
+        Pdf(ImportControl),
+    }
+
+    impl ActiveImport {
+        fn control(&self) -> &ImportControl {
+            match self {
+                Self::Docx(control) | Self::Pdf(control) => control,
+            }
+        }
+    }
+
+    struct HostSelection {
         key: String,
         root: Workspace,
         relative: String,
@@ -55,13 +71,14 @@ mod linux {
         }
 
         fn replace_workspace(&mut self, workspace: Option<ActiveWorkspace>) {
-            if let Some(import) = &self.docx {
-                let _ = import.cancel();
+            if let Some(import) = &self.import_job {
+                let _ = import.control().cancel();
             }
             self.conversations.clear();
             self.chat_scope += 1;
             self.creation_receipt = None;
             self.docx_selection = None;
+            self.pdf_selection = None;
             self.active = workspace;
             self.search = Arc::default();
         }
@@ -448,6 +465,14 @@ mod linux {
                 filter.add_pattern("*.DOCX");
                 picker.add_filter(filter);
             }
+            if title == "Choose a PDF" {
+                let filter = gtk::FileFilter::new();
+                filter.set_name(Some("PDF documents"));
+                filter.add_mime_type("application/pdf");
+                filter.add_pattern("*.pdf");
+                filter.add_pattern("*.PDF");
+                picker.add_filter(filter);
+            }
             let retained = std::rc::Rc::new(std::cell::RefCell::new(Some(picker.clone())));
             picker.connect_response(move |picker, response| {
                 let result = if response == gtk::ResponseType::Accept {
@@ -531,8 +556,14 @@ mod linux {
     #[tauri::command]
     fn remove_workspace_root(state: State<'_, Current>, path: String) -> Response<String> {
         let mut current = state.lock().map_err(|error| error.to_string())?;
-        if current.docx.is_some() {
-            return Err("Wait for the DOCX import to finish.".into());
+        match &current.import_job {
+            Some(ActiveImport::Docx(_)) => {
+                return Err("Wait for the DOCX import to finish.".into());
+            }
+            Some(ActiveImport::Pdf(_)) => {
+                return Err("Wait for the PDF import to finish.".into());
+            }
+            None => {}
         }
         let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
         let (id, position) = workspace
@@ -551,6 +582,7 @@ mod linux {
         current.creation_receipt = None;
         current.search = Arc::default();
         current.docx_selection = None;
+        current.pdf_selection = None;
         Ok(name)
     }
 
@@ -708,7 +740,7 @@ mod linux {
             .checked_add(1)
             .ok_or("DOCX selection limit reached.")?;
         let key = format!("selected-docx-{}", current.next_docx_selection);
-        current.docx_selection = Some(DocxSelection {
+        current.docx_selection = Some(HostSelection {
             key: key.clone(),
             root,
             relative: relative.clone(),
@@ -743,8 +775,14 @@ mod linux {
         let worker_control = control.clone();
         let (source_root, source_relative, destination_root, destination, index) = {
             let mut current = state.lock().map_err(|error| error.to_string())?;
-            if current.docx.is_some() {
-                return Err("A DOCX import is already running.".into());
+            match &current.import_job {
+                Some(ActiveImport::Docx(_)) => {
+                    return Err("A DOCX import is already running.".into());
+                }
+                Some(ActiveImport::Pdf(_)) => {
+                    return Err("A PDF import is already running.".into());
+                }
+                None => {}
             }
             let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
             let (index, destination_root, destination) = workspace
@@ -772,7 +810,7 @@ mod linux {
                 destination.to_string(),
                 index,
             );
-            current.docx = Some(control);
+            current.import_job = Some(ActiveImport::Docx(control));
             request
         };
         let outcome = tauri::async_runtime::spawn_blocking(move || {
@@ -791,7 +829,7 @@ mod linux {
         })
         .await;
         if let Ok(mut current) = state.lock() {
-            current.docx = None;
+            current.import_job = None;
         }
         outcome.map_err(|error| error.to_string())?
     }
@@ -800,7 +838,157 @@ mod linux {
     fn cancel_docx_import(state: State<'_, Current>) -> Response<()> {
         let control = {
             let current = state.lock().map_err(|error| error.to_string())?;
-            current.docx.clone().ok_or("No DOCX import is running.")?
+            match &current.import_job {
+                Some(ActiveImport::Docx(control)) => control.clone(),
+                _ => return Err("No DOCX import is running.".into()),
+            }
+        };
+        control.cancel().map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    async fn choose_pdf(app: AppHandle, state: State<'_, Current>) -> Response<Option<PickedDocx>> {
+        let (scope, initial_folder) = {
+            let current = state.lock().map_err(|error| error.to_string())?;
+            let active = current.active.as_ref().ok_or("Open a workspace first.")?;
+            (
+                current.chat_scope,
+                active
+                    .available_roots()
+                    .next()
+                    .map(|(_, root)| PathBuf::from(&root.name)),
+            )
+        };
+        let Some(path) = pick_paths(&app, "Choose a PDF", false, false, initial_folder)
+            .await?
+            .and_then(|mut paths| paths.pop())
+        else {
+            return Ok(None);
+        };
+        let parent = path.parent().ok_or("The PDF has no containing folder.")?;
+        let root = Workspace::open(parent).map_err(|error| error.to_string())?;
+        let relative = root
+            .contained_regular(&path)
+            .map_err(|error| error.to_string())?
+            .ok_or("Choose a local PDF file.")?;
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        {
+            return Err("Choose a PDF file.".into());
+        }
+        let mut current = state.lock().map_err(|error| error.to_string())?;
+        if current.chat_scope != scope || current.active.is_none() {
+            return Err("The workspace changed. Choose the PDF again.".into());
+        }
+        current.next_pdf_selection = current
+            .next_pdf_selection
+            .checked_add(1)
+            .ok_or("PDF selection limit reached.")?;
+        let key = format!("selected-pdf-{}", current.next_pdf_selection);
+        current.pdf_selection = Some(HostSelection {
+            key: key.clone(),
+            root,
+            relative: relative.clone(),
+        });
+        Ok(Some(PickedDocx {
+            source: key,
+            label: relative,
+        }))
+    }
+
+    #[tauri::command]
+    fn discard_pdf_selection(state: State<'_, Current>, source: String) -> Response<()> {
+        let mut current = state.lock().map_err(|error| error.to_string())?;
+        if current
+            .pdf_selection
+            .as_ref()
+            .is_some_and(|selection| selection.key == source)
+        {
+            current.pdf_selection = None;
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    async fn import_pdf(
+        state: State<'_, Current>,
+        source: String,
+        parent: String,
+        name: String,
+    ) -> Response<offish::pdf::Imported> {
+        let control = ImportControl::labelled("PDF import");
+        let worker_control = control.clone();
+        let (source_root, source_relative, destination_root, destination, index) = {
+            let mut current = state.lock().map_err(|error| error.to_string())?;
+            match &current.import_job {
+                Some(ActiveImport::Pdf(_)) => {
+                    return Err("A PDF import is already running.".into());
+                }
+                Some(ActiveImport::Docx(_)) => {
+                    return Err("A DOCX import is already running.".into());
+                }
+                None => {}
+            }
+            let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+            let (index, destination_root, destination) = workspace
+                .route(&parent)
+                .map_err(|error| error.to_string())?;
+            let (source_root, source_relative) = if source.starts_with("selected-pdf-") {
+                let selection = current
+                    .pdf_selection
+                    .as_ref()
+                    .filter(|selection| selection.key == source)
+                    .ok_or("Choose the PDF again.")?;
+                (&selection.root, selection.relative.as_str())
+            } else {
+                let (_, root, relative) = workspace
+                    .route(&source)
+                    .map_err(|error| error.to_string())?;
+                (root, relative)
+            };
+            let request = (
+                source_root.try_clone().map_err(|error| error.to_string())?,
+                source_relative.to_string(),
+                destination_root
+                    .try_clone()
+                    .map_err(|error| error.to_string())?,
+                destination.to_string(),
+                index,
+            );
+            current.import_job = Some(ActiveImport::Pdf(control));
+            request
+        };
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
+            let mut imported = pdf::import_pdf_between(
+                &source_root,
+                &source_relative,
+                &destination_root,
+                &destination,
+                &name,
+                &worker_control,
+            )
+            .map_err(|error| error.to_string())?;
+            imported.markdown_path = format!("root-{index}/{}", imported.markdown_path);
+            imported.report_path = format!("root-{index}/{}", imported.report_path);
+            Ok(imported)
+        })
+        .await;
+        if let Ok(mut current) = state.lock() {
+            current.import_job = None;
+        }
+        outcome.map_err(|error| error.to_string())?
+    }
+
+    #[tauri::command]
+    fn cancel_pdf_import(state: State<'_, Current>) -> Response<()> {
+        let control = {
+            let current = state.lock().map_err(|error| error.to_string())?;
+            match &current.import_job {
+                Some(ActiveImport::Pdf(control)) => control.clone(),
+                _ => return Err("No PDF import is running.".into()),
+            }
         };
         control.cancel().map_err(|error| error.to_string())
     }
@@ -1287,9 +1475,11 @@ mod linux {
                     warning: None,
                     search: Arc::default(),
                     private_paths: vec![config, data],
-                    docx: None,
+                    import_job: None,
                     docx_selection: None,
                     next_docx_selection: 0,
+                    pdf_selection: None,
+                    next_pdf_selection: 0,
                 };
                 if let Some(path) = std::env::args_os().nth(1) {
                     match current.remember(vec![PathBuf::from(path)]) {
@@ -1324,6 +1514,10 @@ mod linux {
                 discard_docx_selection,
                 import_docx,
                 cancel_docx_import,
+                choose_pdf,
+                discard_pdf_selection,
+                import_pdf,
+                cancel_pdf_import,
                 copy_text,
                 clipboard_text,
                 workspace_state,

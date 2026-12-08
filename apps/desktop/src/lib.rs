@@ -1,8 +1,12 @@
 #[cfg(target_os = "linux")]
 pub mod agent;
 #[cfg(target_os = "linux")]
+pub mod converter;
+#[cfg(target_os = "linux")]
 pub mod docx;
 pub mod markdown;
+#[cfg(target_os = "linux")]
+pub mod pdf;
 #[cfg(target_os = "linux")]
 pub mod workspace;
 #[cfg(target_os = "linux")]

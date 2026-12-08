@@ -70,9 +70,27 @@ export function isDocx(path) {
     return /.+\.docx$/i.test(name);
 }
 
+export function isPdf(path) {
+    const name = path.split("/").at(-1) ?? "";
+    return /.+\.pdf$/i.test(name);
+}
+
+export function folderImportActions(enabled) {
+    return [
+        {format: "docx", label: "Import DOCX…", disabled: !enabled},
+        {format: "pdf", label: "Import PDF…", disabled: !enabled},
+    ];
+}
+
+export function fileImportAction(kind, path) {
+    if (kind === "docx") return {format: "docx", label: "Import DOCX…"};
+    if (isPdf(path)) return {format: "pdf", label: "Import PDF…"};
+    return null;
+}
+
 export function defaultBundleName(path) {
     const file = path.split("/").at(-1) ?? "";
-    const stem = file.replace(/\.docx$/i, "");
+    const stem = file.replace(/\.(?:docx|pdf)$/i, "");
     return stem && stem !== file ? stem : "imported-document";
 }
 
