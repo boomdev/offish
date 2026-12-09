@@ -22,6 +22,38 @@ use std::{
 pub mod codex;
 mod creation;
 mod native;
+pub use native::{
+    Access as FixtureAccess, AccessStatus as FixtureAccessStatus, Scope as FixtureScope,
+};
+
+pub fn native_fixture_access(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+) -> Option<FixtureAccessStatus> {
+    native::access_status(workspace, history)
+}
+
+pub fn revoke_fixture_access(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+    scope: FixtureScope,
+) -> io::Result<()> {
+    native::revoke_access(workspace, history, scope)
+}
+
+pub fn forget_fixture_chat(workspace: &ActiveWorkspace, history: &HistoryStore) -> io::Result<()> {
+    native::forget_chat(workspace, history)
+}
+
+pub fn resolve_fixture_review(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+    path: &str,
+    proposal: &Proposal,
+    hunk_id: Option<String>,
+) -> io::Result<Option<crate::workspace::review::Acceptance>> {
+    native::review_decision(workspace, history, path, proposal, hunk_id)
+}
 
 pub fn startup_driver() -> Option<i32> {
     native::startup_driver()
@@ -144,6 +176,8 @@ pub struct Prepared {
     limited: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     research: Option<ResearchView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixture_access: Option<FixtureAccessStatus>,
 }
 
 #[derive(Clone, Serialize)]
@@ -305,6 +339,8 @@ pub enum Staged {
     Edit {
         path: String,
         proposal: Proposal,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fixture_chat: Option<u32>,
     },
     Create {
         id: String,
@@ -364,7 +400,16 @@ impl Conversation {
         request: Request,
         history: &HistoryStore,
     ) -> io::Result<Prepared> {
-        self.prepare_with_history(workspace, private, request, Some(history.followup()?))
+        let mut prepared =
+            self.prepare_with_history(workspace, private, request, Some(history.followup()?))?;
+        if prepared.provider == Provider::Codex && native::fixture_switch() {
+            if prepared.selection.is_some() {
+                prepared.fixture_access = native::access_status(workspace, history);
+            }
+            prepared.followup.clear();
+            self.phase = Phase::AwaitingApproval(prepared.clone());
+        }
+        Ok(prepared)
     }
 
     fn prepare_with_history(
@@ -494,6 +539,7 @@ impl Conversation {
             creation_folder,
             files: reader.files,
             inline_revisions,
+            fixture_access: None,
             limited: reader.limited,
             research: grant.as_ref().map(|grant| {
                 let grant = grant.lock().expect("research grant");
@@ -535,20 +581,36 @@ impl Conversation {
         history: &HistoryStore,
         accounts: Option<&codex::auth::AccountStore>,
     ) -> io::Result<Message> {
+        self.approve_with_fixture_access(id, workspace, private, history, accounts, None)
+    }
+
+    pub fn approve_with_fixture_access(
+        &mut self,
+        id: &str,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        history: &HistoryStore,
+        accounts: Option<&codex::auth::AccountStore>,
+        access: Option<FixtureAccess>,
+    ) -> io::Result<Message> {
         let Phase::AwaitingApproval(prepared) = &self.phase else {
             return Err(io::Error::other("The context approval has expired."));
         };
         match prepared.provider {
-            Provider::Offline => self.approve_with(id, workspace, private, history, &Fixture),
+            Provider::Offline if access.is_none() => {
+                self.approve_with(id, workspace, private, history, &Fixture)
+            }
+            Provider::Offline => Err(io::Error::other("Fixture access requires Codex.")),
             Provider::Codex => {
                 let store =
                     accounts.ok_or_else(|| io::Error::other("ChatGPT sign-in is unavailable."))?;
-                self.approve_with(
+                self.approve_with_access(
                     id,
                     workspace,
                     private,
                     history,
                     &codex::Codex(store.clone()),
+                    access,
                 )
             }
         }
@@ -561,6 +623,18 @@ impl Conversation {
         private: &[PathBuf],
         history: &HistoryStore,
         adapter: &dyn Adapter,
+    ) -> io::Result<Message> {
+        self.approve_with_access(id, workspace, private, history, adapter, None)
+    }
+
+    fn approve_with_access(
+        &mut self,
+        id: &str,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        history: &HistoryStore,
+        adapter: &dyn Adapter,
+        access: Option<FixtureAccess>,
     ) -> io::Result<Message> {
         if !matches!(&self.phase, Phase::AwaitingApproval(prepared) if prepared.id == id) {
             return Err(io::Error::other("The context approval has expired."));
@@ -588,7 +662,7 @@ impl Conversation {
             self.grant = None;
             return Err(error);
         }
-        let native = native::begin_turn(
+        let native = native::begin(
             workspace,
             history,
             prepared.provider,
@@ -596,6 +670,11 @@ impl Conversation {
             self.grant.is_some(),
             prepared.history_revision.is_some(),
             &prepared.id,
+            prepared.selection.as_ref(),
+            !prepared.files.is_empty()
+                || !prepared.inline_revisions.is_empty()
+                || prepared.creation_folder.is_some(),
+            access,
         )?;
         let message = Message {
             provider: prepared.provider,
@@ -603,7 +682,7 @@ impl Conversation {
             prompt: prepared.stored_prompt,
             answer: String::new(),
             references: prepared.files.len(),
-            shareable: true,
+            shareable: native.is_none(),
             outcome: Outcome::Interrupted,
             sources: Vec::new(),
         };
@@ -650,6 +729,11 @@ impl Conversation {
         };
         if turn.message.id != id {
             return Ok(Update::Revoked);
+        }
+        if let Some(native) = &turn.native {
+            if let Err(error) = native::check_access(native) {
+                return self.fail(history, error.to_string());
+            }
         }
         let mut preview = String::new();
         let mut exhausted = false;
@@ -733,7 +817,7 @@ impl Conversation {
         let answered = matches!(event, Some(Event::Complete)) && turn.mode == Mode::Ask;
         let approved_file = turn.selection.is_some();
         let approved_folder = turn.creation_folder.is_some();
-        let staged = match event {
+        let mut staged = match event {
             Some(Event::Candidate(edit)) if turn.mode == Mode::Edit => {
                 if turn.selection.is_none() {
                     if let Some(capture) = turn
@@ -801,6 +885,20 @@ impl Conversation {
             }
             _ => None,
         };
+        if let (
+            Some(native),
+            Some(Staged::Edit {
+                proposal,
+                fixture_chat,
+                ..
+            }),
+        ) = (&turn.native, &mut staged)
+        {
+            if let Err(error) = native::stage_review(native, proposal) {
+                return self.fail(history, error.to_string());
+            }
+            *fixture_chat = Some(native.chat_id);
+        }
         self.finish(history, staged, answered)
     }
 
@@ -874,6 +972,18 @@ impl Conversation {
 
     pub fn revoke(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn revoke_fixture_turn(&mut self, history: &HistoryStore) -> io::Result<()> {
+        let id = match &self.phase {
+            Phase::AwaitingApproval(prepared) if prepared.provider == Provider::Codex => {
+                prepared.id.clone()
+            }
+            Phase::Streaming(turn) if turn.native.is_some() => turn.message.id.clone(),
+            _ => return Ok(()),
+        };
+        self.cancel(&id, history)?;
+        Ok(())
     }
 
     pub fn clear_turn(&mut self) {
@@ -982,6 +1092,7 @@ impl Captured {
         let [edit] = batch.edits.try_into().expect("one selection edit");
         Ok(Staged::Edit {
             path: self.path.clone(),
+            fixture_chat: None,
             proposal: Proposal {
                 operation_id: id.into(),
                 path: relative.into(),

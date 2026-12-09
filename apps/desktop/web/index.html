@@ -140,6 +140,10 @@
       </section>
       <form id="conversation-form" aria-label="Compose a message" hidden>
         <p id="conversation-status" role="status"></p>
+        <div id="fixture-grants" hidden>
+          <button id="fixture-revoke-session" type="button">Revoke this chat’s document access</button>
+          <button id="fixture-revoke-workspace" type="button">Revoke workspace document access</button>
+        </div>
         <button id="conversation-review" type="button" hidden>Review proposed edit</button>
         <div id="creation-undo" hidden>
           <button id="undo-created-file" type="button">Undo file creation</button>
@@ -214,6 +218,18 @@
     <p id="context-intro"></p>
     <p id="context-task"></p>
     <div id="context-items" tabindex="0" aria-label="Text to share"></div>
+    <fieldset id="fixture-access" hidden>
+      <legend>Synthetic document access for Codex</legend>
+      <label for="fixture-scope">Read access</label>
+      <select id="fixture-scope">
+        <option value="reuse">Use existing access</option>
+        <option value="turn">This turn</option>
+        <option value="session">This chat, including restarts</option>
+        <option value="workspace">This workspace, across chats</option>
+      </select>
+      <label><input id="fixture-retain" type="checkbox"> Allow this document text in the native session</label>
+      <p>Offish includes the current document revision and review decisions. Turn-only retention starts without earlier native context.</p>
+    </fieldset>
     <p id="context-limit" hidden>Some folder entries were skipped. Only the text listed here is included.</p>
     <div class="entry-buttons">
       <button id="context-deny" type="button" autofocus>Cancel</button>

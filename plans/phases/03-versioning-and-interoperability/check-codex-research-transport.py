@@ -209,6 +209,7 @@ class Bridge:
         self.refused = 0
         self.oversized = 0
         self.late_refused = 0
+        self.request_paths = []
         self.quarantine = False
         self.ready = threading.Event()
         self.done = threading.Event()
@@ -264,7 +265,7 @@ class Bridge:
                         client.sendall(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                         continue
                     try:
-                        body = read_http(client)
+                        body = read_http(client, self.request_paths)
                     except ValueError:
                         self.oversized += 1
                         try:
@@ -283,7 +284,7 @@ class Bridge:
             self.ready.set()
 
 
-def read_http(client: socket.socket) -> bytes:
+def read_http(client: socket.socket, paths=None) -> bytes:
     client.settimeout(2)
     head = b""
     while b"\r\n\r\n" not in head:
@@ -294,6 +295,9 @@ def read_http(client: socket.socket) -> bytes:
             raise ValueError("eof")
         head += chunk
     header, rest = head.split(b"\r\n\r\n", 1)
+    request_line = header.split(b"\r\n", 1)[0].split()
+    if len(request_line) != 3:
+        raise ValueError("request line")
     length = None
     for line in header.split(b"\r\n")[1:]:
         name, _, value = line.partition(b":")
@@ -311,6 +315,8 @@ def read_http(client: socket.socket) -> bytes:
         if not chunk:
             raise ValueError("body")
         body += chunk
+    if paths is not None:
+        paths.append(request_line[1].decode("ascii"))
     return body[:length]
 
 

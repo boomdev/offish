@@ -1,7 +1,7 @@
 //! Fixture-only native session bindings. Offish stores the opaque handle.
 //! The Codex adapter owns the provider protocol.
 
-use super::{Mode, Provider};
+use super::{Captured, Mode, Provider};
 use crate::{
     platform::{self, MetadataExt, OpenOptionsExt},
     workspace::context::history::HistoryStore,
@@ -19,6 +19,10 @@ const RECORD_BYTES: u64 = 64 * 1024;
 const BINDING_LIMIT: usize = 32;
 const ACCOUNT: &str = "prototype";
 static STAGE: AtomicU64 = AtomicU64::new(0);
+
+mod editing;
+pub(super) use editing::Projection;
+pub use editing::{Access, AccessStatus, Scope};
 
 #[cfg(test)]
 static FIXTURE_OVERRIDE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
@@ -40,6 +44,9 @@ pub(super) struct Turn {
     pub replay_marker: String,
     pub recall_prompt: String,
     pub evidence: PathBuf,
+    pub persistent: bool,
+    pub policy_epoch: u64,
+    pub working: Option<Projection>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +54,8 @@ pub(super) struct Turn {
 struct Record {
     version: u8,
     bindings: Vec<Binding>,
+    #[serde(default, skip_serializing_if = "editing::State::is_empty")]
+    editing: editing::State,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,6 +71,8 @@ struct Binding {
     in_flight: bool,
     #[serde(default)]
     owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_watermark: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +91,8 @@ struct Descriptor {
     follow_prompt: String,
     recall_prompt: String,
     other_prompt: String,
+    #[serde(default)]
+    editing_document: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +101,8 @@ struct Evidence {
     replay_marker_reached: bool,
     history_field: bool,
     workspace_sentinel_reached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    working_state: Option<serde_json::Value>,
 }
 
 struct Fixture {
@@ -95,6 +110,26 @@ struct Fixture {
     root: PathBuf,
 }
 
+impl Fixture {
+    #[cfg(any(test, debug_assertions))]
+    fn editing_key(&self) -> io::Result<String> {
+        let metadata = platform::lstat_path(&self.descriptor.workspace)?;
+        let document = self
+            .descriptor
+            .editing_document
+            .as_deref()
+            .ok_or_else(unverified_fixture)?;
+        Ok(format!(
+            "{}:{}:{}:{}:{document}",
+            self.descriptor.identity,
+            self.descriptor.workspace_id,
+            metadata.dev(),
+            metadata.ino()
+        ))
+    }
+}
+
+#[cfg(test)]
 pub(super) fn begin_turn(
     workspace: &ActiveWorkspace,
     history: &HistoryStore,
@@ -104,19 +139,58 @@ pub(super) fn begin_turn(
     chat_bound: bool,
     turn_id: &str,
 ) -> io::Result<Option<Turn>> {
+    begin(
+        workspace,
+        history,
+        provider,
+        mode,
+        researching,
+        chat_bound,
+        turn_id,
+        None,
+        false,
+        None,
+    )
+}
+
+pub(super) fn begin(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+    provider: Provider,
+    mode: Mode,
+    researching: bool,
+    chat_bound: bool,
+    turn_id: &str,
+    selected: Option<&Captured>,
+    extra_context: bool,
+    access: Option<Access>,
+) -> io::Result<Option<Turn>> {
+    if access.is_some() && (provider != Provider::Codex || !fixture_switch()) {
+        return Err(unverified_fixture());
+    }
     if provider != Provider::Codex || !fixture_switch() {
         return Ok(None);
     }
     #[cfg(not(any(test, debug_assertions)))]
     {
-        let _ = (workspace, history, mode, researching, chat_bound, turn_id);
+        let _ = (
+            workspace,
+            history,
+            mode,
+            researching,
+            chat_bound,
+            turn_id,
+            selected,
+            extra_context,
+        );
         Err(unverified_fixture())
     }
     #[cfg(any(test, debug_assertions))]
     {
-        if mode != Mode::Ask || researching || !chat_bound {
+        if researching || !chat_bound || extra_context || (mode == Mode::Edit && selected.is_none())
+        {
             return Err(io::Error::other(
-                "The native session fixture supports only ordinary Ask in a fixture chat.",
+                "The native session fixture requires a fixture chat and an approved synthetic document for edits.",
             ));
         }
         if turn_id.is_empty() || turn_id.len() > 128 {
@@ -127,11 +201,219 @@ pub(super) fn begin_turn(
             .parent()
             .ok_or_else(unverified_fixture)?;
         let fixture = load_fixture(profile, workspace)?;
-        acquire(&fixture, workspace.record.id, history.chat_id(), turn_id)
+        if fixture.descriptor.editing_document.is_some() {
+            let key = fixture.editing_key()?;
+            update_record(&fixture.root, |record| record.editing.bind(&key))?;
+        }
+        let workspace_id = workspace.record.id;
+        let chat = history.chat_id();
+        let working = match (selected, access) {
+            (None, None) => None,
+            (Some(selected), Some(access)) => {
+                let relative = editing::document(&fixture, workspace, selected)?;
+                let (_, root, _) = workspace.route(&selected.path)?;
+                let checkpoints = root.review_history(&relative)?.checkpoints;
+                Some(update_record(&fixture.root, |record| {
+                    if !access.retain && record.editing.downgrades(chat, access.scope) {
+                        retire_access(record, workspace_id, chat, access.scope)?;
+                    }
+                    let after = find(record, workspace_id, chat)
+                        .and_then(|binding| binding.event_watermark)
+                        .unwrap_or_default();
+                    record
+                        .editing
+                        .project(chat, selected, access, &checkpoints, after)
+                })?)
+            }
+            _ => return Err(unverified_fixture()),
+        };
+        let retired = fixture.descriptor.editing_document.is_some()
+            && inspect_record(&fixture.root, |record| {
+                Ok(find(record, workspace_id, chat).is_some_and(|binding| binding.retired))
+            })?;
+        if retired
+            && working
+                .as_ref()
+                .is_some_and(|projection| projection.retained)
+        {
+            return Err(io::Error::other(
+                "This native context was retired. Choose turn-only retention to continue.",
+            ));
+        }
+        let persistent = !retired
+            && working
+                .as_ref()
+                .is_none_or(|projection| projection.retained);
+        let policy_epoch = if let Some(working) = &working {
+            working.epoch
+        } else {
+            inspect_record(&fixture.root, |record| Ok(record.editing.epoch()))?
+        };
+        acquire(
+            &fixture,
+            workspace_id,
+            chat,
+            turn_id,
+            working,
+            persistent,
+            policy_epoch,
+        )
     }
 }
 
+fn retire_access(record: &mut Record, workspace: u64, chat: u32, scope: Scope) -> io::Result<()> {
+    record.editing.revoke(chat, scope)?;
+    for binding in &mut record.bindings {
+        if binding.workspace_id == workspace
+            && (scope == Scope::Workspace || binding.chat_id == chat)
+        {
+            binding.retired = true;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, debug_assertions))]
+fn editing_fixture(workspace: &ActiveWorkspace, history: &HistoryStore) -> io::Result<Fixture> {
+    if !fixture_switch() {
+        return Err(unverified_fixture());
+    }
+    let profile = history
+        .directory()
+        .parent()
+        .ok_or_else(unverified_fixture)?;
+    let fixture = load_fixture(profile, workspace)?;
+    if fixture.descriptor.editing_document.is_none() {
+        return Err(unverified_fixture());
+    }
+    Ok(fixture)
+}
+
+pub(super) fn access_status(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+) -> Option<AccessStatus> {
+    #[cfg(any(test, debug_assertions))]
+    if let Ok(fixture) = editing_fixture(workspace, history) {
+        return inspect_record(&fixture.root, |record| {
+            record.editing.verify(&fixture.editing_key()?)?;
+            Ok(record.editing.scope(history.chat_id()))
+        })
+        .ok();
+    }
+    let _ = (workspace, history);
+    None
+}
+
+pub(super) fn revoke_access(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+    scope: Scope,
+) -> io::Result<()> {
+    #[cfg(any(test, debug_assertions))]
+    {
+        let fixture = editing_fixture(workspace, history)?;
+        update_record(&fixture.root, |record| {
+            record.editing.bind(&fixture.editing_key()?)?;
+            retire_access(record, workspace.record.id, history.chat_id(), scope)
+        })
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        let _ = (workspace, history, scope);
+        Err(unverified_fixture())
+    }
+}
+
+pub(super) fn forget_chat(workspace: &ActiveWorkspace, history: &HistoryStore) -> io::Result<()> {
+    #[cfg(any(test, debug_assertions))]
+    if let Ok(fixture) = editing_fixture(workspace, history) {
+        history.load()?;
+        let chat = history.chat_id();
+        return update_record(&fixture.root, |record| {
+            record.editing.bind(&fixture.editing_key()?)?;
+            retire_access(record, workspace.record.id, chat, Scope::Session)?;
+            record.editing.forget(chat);
+            Ok(())
+        });
+    }
+    let _ = (workspace, history);
+    Ok(())
+}
+
+pub(super) fn review_decision(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+    path: &str,
+    proposal: &crate::workspace::review::Proposal,
+    hunk_id: Option<String>,
+) -> io::Result<Option<crate::workspace::review::Acceptance>> {
+    use crate::workspace::review::Acceptance;
+    let (_, root, relative) = workspace.route(path)?;
+    if relative != proposal.path {
+        return Err(io::Error::other("The proposal targets another document."));
+    }
+    let apply = || {
+        hunk_id
+            .as_ref()
+            .map(|id| root.accept_proposal(proposal, std::slice::from_ref(id)))
+            .transpose()
+    };
+    #[cfg(any(test, debug_assertions))]
+    if fixture_switch() {
+        let profile = history
+            .directory()
+            .parent()
+            .ok_or_else(unverified_fixture)?;
+        let fixture = load_fixture(profile, workspace)?;
+        if let Some(expected) = fixture.descriptor.editing_document.as_deref() {
+            if expected != relative || path != format!("root-0/{expected}") {
+                return Err(unverified_fixture());
+            }
+            history.load()?;
+            return update_record(&fixture.root, |record| {
+                record.editing.verify(&fixture.editing_key()?)?;
+                let checkpoints = root.review_history(relative)?.checkpoints;
+                let index = record
+                    .editing
+                    .decision(history.chat_id(), proposal, &checkpoints)?;
+                let sequence = record.editing.next_event()?;
+                let result = apply()?;
+                if matches!(result, Some(Acceptance::Accepted { .. })) {
+                    record.editing.accept(index, sequence);
+                } else if hunk_id.is_none() {
+                    record.editing.reject(index, sequence);
+                }
+                Ok(result)
+            });
+        }
+    }
+    let _ = history;
+    apply()
+}
+
+pub(super) fn stage_review(
+    turn: &Turn,
+    proposal: &crate::workspace::review::Proposal,
+) -> io::Result<()> {
+    update_record(&turn.root, |record| record.editing.stage(turn, proposal))
+}
+
+pub(super) fn check_access(turn: &Turn) -> io::Result<()> {
+    inspect_record(&turn.root, |record| {
+        if record.editing.epoch() != turn.policy_epoch {
+            return Err(io::Error::other(
+                "Document access changed. Prepare the turn again.",
+            ));
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn release(turn: &Turn, bound: Option<&str>) -> io::Result<()> {
+    if !turn.persistent {
+        return Ok(());
+    }
     if let Some(handle) = bound {
         if !valid_handle(handle) {
             return Err(invalid_binding());
@@ -156,6 +438,14 @@ pub(super) fn release(turn: &Turn, bound: Option<&str>) -> io::Result<()> {
                 return Err(mismatched_session());
             }
             binding.handle = Some(handle.to_owned());
+            if let Some(delivered) = turn
+                .working
+                .as_ref()
+                .and_then(Projection::delivered_through)
+            {
+                binding.event_watermark =
+                    Some(binding.event_watermark.unwrap_or_default().max(delivered));
+            }
         }
         binding.in_flight = false;
         binding.owner = None;
@@ -236,11 +526,69 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
                 requested.other_prompt.clone(),
             )
         }
+        "edit-reject" | "edit-accept" | "edit-read" | "edit-ephemeral" | "edit-revoke"
+        | "edit-compact" => (
+            history,
+            "Inspect the current synthetic document and review decisions.".into(),
+        ),
         _ => {
             return Err(io::Error::other(
                 "The native session fixture role is invalid.",
             ));
         }
+    };
+    if role == "edit-compact" {
+        editing_fixture(&workspace, &history)?;
+        let turn = begin(
+            &workspace,
+            &history,
+            Provider::Codex,
+            Mode::Ask,
+            false,
+            true,
+            "fixture-compaction",
+            None,
+            false,
+            None,
+        )?
+        .ok_or_else(unverified_fixture)?;
+        super::codex::compact_fixture(&turn)?;
+        return Ok("Native fixture compacted within its ordinary request budget.".into());
+    }
+    let edit_role = role.starts_with("edit-");
+    let editing = matches!(role, "edit-reject" | "edit-accept");
+    let selection = if edit_role {
+        let document = requested
+            .editing_document
+            .as_deref()
+            .ok_or_else(unverified_fixture)?;
+        Some(super::Selection {
+            path: format!("root-0/{document}"),
+            base: None,
+            from: None,
+            to: None,
+        })
+    } else {
+        None
+    };
+    if role == "edit-revoke" {
+        revoke_access(&workspace, &history, Scope::Session)?;
+        return Ok("Fixture document access revoked.".into());
+    }
+    let access = match role {
+        "edit-reject" => Some(Access {
+            scope: Scope::Session,
+            retain: true,
+        }),
+        "edit-accept" | "edit-read" => Some(Access {
+            scope: Scope::Reuse,
+            retain: false,
+        }),
+        "edit-ephemeral" => Some(Access {
+            scope: Scope::Turn,
+            retain: false,
+        }),
+        _ => None,
     };
     let mut conversation = super::Conversation::default();
     let prepared = conversation.prepare_in_chat(
@@ -249,9 +597,9 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
         super::Request {
             provider: Provider::Codex,
             prompt,
-            selection: None,
+            selection,
             folder: None,
-            mode: Mode::Ask,
+            mode: if editing { Mode::Edit } else { Mode::Ask },
             settings: super::codex::Settings::default(),
             mentions: Vec::new(),
             inline: Vec::new(),
@@ -260,25 +608,51 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
         &history,
     )?;
     let accounts = super::codex::auth::AccountStore::new(app_data.join("siwc"));
-    let message = conversation.approve_with_account(
+    let message = conversation.approve_with_fixture_access(
         &prepared.id,
         &workspace,
         &[app_data.clone()],
         &history,
         Some(&accounts),
+        access,
     )?;
-    let message = loop {
+    let (message, staged) = loop {
         match conversation.poll(&message.id, &workspace, &[app_data.clone()], &history)? {
             super::Update::Waiting | super::Update::Delta { .. } => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            super::Update::Done { message, .. } => break message,
+            super::Update::Done { message, staged } => break (message, staged),
             super::Update::Failed { error, .. } => return Err(io::Error::other(error)),
             super::Update::Revoked => {
                 return Err(io::Error::other("The native session turn was revoked."));
             }
         }
     };
+    if editing {
+        let Some(super::Staged::Edit { path, proposal, .. }) = staged else {
+            return Err(io::Error::other(
+                "The editing fixture did not produce a proposal.",
+            ));
+        };
+        let accepting = role == "edit-accept";
+        let result = review_decision(
+            &workspace,
+            &history,
+            &path,
+            &proposal,
+            accepting.then(|| "document".into()),
+        )?;
+        if accepting
+            && !matches!(
+                result,
+                Some(crate::workspace::review::Acceptance::Accepted { .. })
+            )
+        {
+            return Err(io::Error::other(
+                "The editing fixture proposal was not applied.",
+            ));
+        }
+    }
     let thread = active_handle(&app_data, &workspace, history.chat_id())?;
     let evidence = read_evidence(&prototype_root(&app_data).join("evidence.json"))?;
     let report = serde_json::to_string(&serde_json::json!({
@@ -289,6 +663,7 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
         "replay_marker_reached": evidence.replay_marker_reached,
         "history_field": evidence.history_field,
         "workspace_sentinel_reached": evidence.workspace_sentinel_reached,
+        "working_state": evidence.working_state,
     }))?;
     fs::write(
         prototype_root(&app_data).join(format!("report-{role}.json")),
@@ -319,7 +694,9 @@ pub(super) fn active_handle(
     {
         let fixture = load_fixture(profile, workspace)?;
         let record = read_record(&fixture.root.join("bindings.json"))?;
-        Ok(find(&record, workspace.record.id, chat_id).and_then(|binding| binding.handle.clone()))
+        Ok(find(&record, workspace.record.id, chat_id)
+            .filter(|binding| !binding.retired)
+            .and_then(|binding| binding.handle.clone()))
     }
 }
 
@@ -329,61 +706,75 @@ fn acquire(
     workspace_id: u64,
     chat_id: u32,
     turn_id: &str,
+    working: Option<Projection>,
+    persistent: bool,
+    policy_epoch: u64,
 ) -> io::Result<Option<Turn>> {
     let root = fixture.root.clone();
     let state_dir = state_dir(&root, workspace_id, chat_id);
-    let turn = update_record(&root, |record| {
-        if record.bindings.len() > BINDING_LIMIT {
-            return Err(invalid_binding());
-        }
-        if record
-            .bindings
-            .iter()
-            .any(|binding| binding.chat_id == chat_id && binding.workspace_id != workspace_id)
-        {
-            return Err(rejected_binding());
-        }
-        let existing = find_mut(record, workspace_id, chat_id);
-        if let Some(binding) = existing {
-            if binding.retired {
-                return Err(retired_binding());
-            }
-            if binding.in_flight {
-                return Err(interrupted_turn());
-            }
-            if binding.generation == 0
-                || binding.provider != "codex"
-                || binding.account != ACCOUNT
-                || binding.workspace_id != workspace_id
-                || binding.chat_id != chat_id
-            {
-                return Err(invalid_binding());
-            }
-            if binding.handle.is_some() && !state_dir.is_dir() {
-                return Err(missing_binding());
-            }
-            binding.in_flight = true;
-            binding.owner = Some(turn_id.to_owned());
-            return Ok(binding.clone());
-        }
-        if record.bindings.len() == BINDING_LIMIT {
-            return Err(invalid_binding());
-        }
-        let binding = Binding {
-            workspace_id,
-            chat_id,
-            provider: "codex".into(),
-            account: ACCOUNT.into(),
-            generation: 1,
-            handle: None,
-            retired: false,
-            in_flight: true,
-            owner: Some(turn_id.to_owned()),
-        };
-        record.bindings.push(binding.clone());
-        Ok(binding)
-    })?;
-    if turn.handle.is_none() {
+    let (generation, handle) = if persistent {
+        let binding =
+            update_record(&root, |record| {
+                if record.editing.epoch() != policy_epoch {
+                    return Err(invalid_binding());
+                }
+                if let Some(working) = &working {
+                    record.editing.check(working)?;
+                }
+                if record.bindings.len() > BINDING_LIMIT {
+                    return Err(invalid_binding());
+                }
+                if record.bindings.iter().any(|binding| {
+                    binding.chat_id == chat_id && binding.workspace_id != workspace_id
+                }) {
+                    return Err(rejected_binding());
+                }
+                let existing = find_mut(record, workspace_id, chat_id);
+                if let Some(binding) = existing {
+                    if binding.retired {
+                        return Err(retired_binding());
+                    }
+                    if binding.in_flight {
+                        return Err(interrupted_turn());
+                    }
+                    if binding.generation == 0
+                        || binding.provider != "codex"
+                        || binding.account != ACCOUNT
+                        || binding.workspace_id != workspace_id
+                        || binding.chat_id != chat_id
+                    {
+                        return Err(invalid_binding());
+                    }
+                    if binding.handle.is_some() && !state_dir.is_dir() {
+                        return Err(missing_binding());
+                    }
+                    binding.in_flight = true;
+                    binding.owner = Some(turn_id.to_owned());
+                    return Ok(binding.clone());
+                }
+                if record.bindings.len() == BINDING_LIMIT {
+                    return Err(invalid_binding());
+                }
+                let binding = Binding {
+                    workspace_id,
+                    chat_id,
+                    provider: "codex".into(),
+                    account: ACCOUNT.into(),
+                    generation: 1,
+                    handle: None,
+                    retired: false,
+                    in_flight: true,
+                    owner: Some(turn_id.to_owned()),
+                    event_watermark: None,
+                };
+                record.bindings.push(binding.clone());
+                Ok(binding)
+            })?;
+        (binding.generation, binding.handle)
+    } else {
+        (0, None)
+    };
+    if persistent && handle.is_none() {
         platform::create_private_dir(&state_dir, true)?;
     }
     let profile = root.parent().ok_or_else(unverified_fixture)?.to_path_buf();
@@ -393,25 +784,35 @@ fn acquire(
         workspace_root: fixture.descriptor.workspace.clone(),
         workspace_id,
         chat_id,
-        generation: turn.generation,
-        handle: turn.handle,
+        generation,
+        handle,
         state_dir,
         profile,
         owner: turn_id.to_owned(),
         canary: fixture.descriptor.canary.clone(),
         replay_marker: fixture.descriptor.replay_marker.clone(),
         recall_prompt: fixture.descriptor.recall_prompt.clone(),
+        persistent,
+        policy_epoch,
+        working,
     };
-    contained_state(&owned)?;
+    if persistent {
+        contained_state(&owned)?;
+    }
     Ok(Some(owned))
 }
 
-pub(super) fn record_evidence(turn: &Turn, body: &str) -> io::Result<()> {
+pub(super) fn record_evidence(
+    turn: &Turn,
+    body: &str,
+    working_state: Option<serde_json::Value>,
+) -> io::Result<()> {
     let evidence = Evidence {
         canary_reached: body.contains(&turn.canary),
         replay_marker_reached: body.contains(&turn.replay_marker),
         history_field: body.contains("\"conversation_history\""),
         workspace_sentinel_reached: false,
+        working_state,
     };
     let reached = read_descriptor(&turn.root.join("receipt.json"))
         .ok()
@@ -440,7 +841,14 @@ fn load_fixture(profile: &Path, workspace: &ActiveWorkspace) -> io::Result<Fixtu
     let root = prototype_root(&profile);
     let descriptor = read_descriptor(&root.join("receipt.json"))?;
     let stamp = read_stamp(&workspace_root.join(".offish-session-fixture"))?;
-    if descriptor.version != 1 || descriptor.transport != "simulated" {
+    let valid_version = match (descriptor.version, descriptor.editing_document.as_deref()) {
+        (1, None) => true,
+        (2, Some(path)) => {
+            editing::valid_document(path) && workspace.record.id == descriptor.workspace_id
+        }
+        _ => false,
+    };
+    if !valid_version || descriptor.transport != "simulated" {
         return Err(if descriptor.transport == "simulated" {
             unverified_fixture()
         } else {
@@ -649,6 +1057,12 @@ fn update_record<T>(
     Ok(result)
 }
 
+fn inspect_record<T>(root: &Path, inspect: impl FnOnce(&Record) -> io::Result<T>) -> io::Result<T> {
+    let (directory, _lock) = lock_root(root)?;
+    let target = platform::descriptor(&directory).join("bindings.json");
+    inspect(&read_record(&target)?)
+}
+
 fn lock_root(root: &Path) -> io::Result<(File, platform::Lock)> {
     platform::create_private_dir(root, true)?;
     let directory = open_dir(root)?;
@@ -686,6 +1100,7 @@ fn read_record(target: &Path) -> io::Result<Record> {
             return Ok(Record {
                 version: 1,
                 bindings: Vec::new(),
+                editing: editing::State::default(),
             });
         }
         Err(_) => return Err(invalid_binding()),
@@ -698,6 +1113,7 @@ fn read_record(target: &Path) -> io::Result<Record> {
     if record.version != 1 || record.bindings.len() > BINDING_LIMIT {
         return Err(invalid_binding());
     }
+    record.editing.validate()?;
     let mut seen = std::collections::HashSet::new();
     for binding in &record.bindings {
         let key = (
@@ -912,6 +1328,7 @@ impl Harness {
             follow_prompt: "Continue the synthetic exercise.".into(),
             recall_prompt: "Recall the approved term.".into(),
             other_prompt: "Independent conversation.".into(),
+            editing_document: None,
         };
         let descriptor_path = root.join("receipt.json");
         let bytes = serde_json::to_vec(&serde_json::json!({
@@ -954,6 +1371,15 @@ impl Harness {
             },
             &self.app_data.join("recovery"),
         )
+    }
+
+    pub(super) fn enable_editing(&self) {
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&self.descriptor).unwrap()).unwrap();
+        receipt["version"] = serde_json::json!(2);
+        receipt["editing_document"] = serde_json::json!("draft.md");
+        fs::write(&self.descriptor, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        fs::write(self.workspace.join("draft.md"), "Draft before review.\n").unwrap();
     }
 }
 
@@ -1009,6 +1435,89 @@ mod tests {
     }
 
     #[test]
+    fn editing_fixture_limits_grants_to_the_named_document_and_chat_or_workspace() {
+        use crate::workspace::context::history::ChatAction;
+        let harness = Harness::provision(true);
+        harness.enable_editing();
+        let workspace = harness.open();
+        let first = history(&harness, 1);
+        let second_id = first.change(None, ChatAction::New).unwrap().active.unwrap();
+        let second = history(&harness, second_id);
+        let capture = Captured {
+            path: "root-0/draft.md".into(),
+            base: "revision".into(),
+            from: 0,
+            to: 5,
+            text: "draft".into(),
+            whole: true,
+            crlf: false,
+        };
+        let begin = |history: &HistoryStore, capture: &Captured, scope: Scope, retain| {
+            super::begin(
+                &workspace,
+                history,
+                Provider::Codex,
+                Mode::Ask,
+                false,
+                true,
+                "probe",
+                Some(capture),
+                false,
+                Some(Access { scope, retain }),
+            )
+        };
+        let mut unrelated = capture.clone();
+        unrelated.path = "root-0/sentinel.txt".into();
+        assert!(begin(&first, &unrelated, Scope::Workspace, true).is_err());
+        assert!(
+            !begin(&first, &capture, Scope::Turn, false)
+                .unwrap()
+                .unwrap()
+                .persistent
+        );
+        assert!(begin(&first, &capture, Scope::Reuse, false).is_err());
+        let turn = begin(&first, &capture, Scope::Session, true)
+            .unwrap()
+            .unwrap();
+        assert!(turn.persistent);
+        release(&turn, Some("session-one")).unwrap();
+        assert!(begin(&second, &capture, Scope::Reuse, false).is_err());
+        let turn = begin(&first, &capture, Scope::Reuse, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.handle.as_deref(), Some("session-one"));
+        release(&turn, None).unwrap();
+        let turn = begin(&first, &capture, Scope::Workspace, false)
+            .unwrap()
+            .unwrap();
+        assert!(!turn.persistent);
+        assert!(
+            !begin(&second, &capture, Scope::Reuse, false)
+                .unwrap()
+                .unwrap()
+                .persistent
+        );
+        let no_attachment = begin_turn(
+            &workspace,
+            &first,
+            Provider::Codex,
+            Mode::Ask,
+            false,
+            true,
+            "retained-context-only",
+        )
+        .unwrap()
+        .unwrap();
+        revoke_access(&workspace, &first, Scope::Session).unwrap();
+        assert!(check_access(&turn).is_err());
+        assert!(check_access(&no_attachment).is_err());
+        assert!(begin(&first, &capture, Scope::Reuse, false).is_err());
+        assert!(begin(&second, &capture, Scope::Reuse, false).is_ok());
+        revoke_access(&workspace, &second, Scope::Workspace).unwrap();
+        assert!(begin(&second, &capture, Scope::Reuse, false).is_err());
+    }
+
+    #[test]
     fn unsupported_codex_turns_cannot_reach_the_live_adapter_in_fixture_mode() {
         let harness = Harness::provision(true);
         let history = history(&harness, 1);
@@ -1028,7 +1537,10 @@ mod tests {
                 "probe",
             )
             .unwrap_err();
-            assert!(error.to_string().contains("only ordinary Ask"), "{error}");
+            assert!(
+                error.to_string().contains("requires a fixture chat"),
+                "{error}"
+            );
         }
         assert!(
             begin_turn(

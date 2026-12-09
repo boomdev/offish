@@ -178,6 +178,7 @@ impl Catalog {
     }
 }
 
+#[derive(Clone)]
 pub struct HistoryStore {
     path: PathBuf,
     workspace_id: u64,

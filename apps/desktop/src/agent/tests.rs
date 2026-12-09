@@ -321,10 +321,12 @@ fn approved_snapshot_is_immutable_and_stages_an_exact_review_edit() {
     assert!(answer.contains("Checking the edit"));
     let Update::Done {
         message,
-        staged: Some(Staged::Edit {
-            path: staged_path,
-            proposal,
-        }),
+        staged:
+            Some(Staged::Edit {
+                path: staged_path,
+                proposal,
+                ..
+            }),
     } = project.poll(&mut conversation, &prepared.id)
     else {
         panic!("expected a validated proposal");
@@ -595,6 +597,7 @@ fn unselected_edit_stages_only_changed_body_bytes() {
     let Staged::Edit {
         path: staged_path,
         proposal,
+        ..
     } = staged
     else {
         panic!("expected edit")
@@ -1217,7 +1220,7 @@ fn discovered_edit_follows_the_lead_and_writes_only_after_acceptance() {
             .any(|source| source.path.ends_with("beta.md"))
     );
     assert!(!message.answer.contains("SEE-BETA"));
-    let Staged::Edit { path, proposal } = staged.unwrap() else {
+    let Staged::Edit { path, proposal, .. } = staged.unwrap() else {
         panic!("expected an edit proposal");
     };
     fs::write(&beta, "changed underneath\n").unwrap();
@@ -1264,7 +1267,7 @@ fn discovered_edit_follows_the_lead_and_writes_only_after_acceptance() {
     let Update::Done { staged, .. } = project.poll(&mut again, &prepared.id) else {
         panic!("expected a second staged edit");
     };
-    let Staged::Edit { path, proposal } = staged.unwrap() else {
+    let Staged::Edit { path, proposal, .. } = staged.unwrap() else {
         panic!("expected an edit proposal");
     };
     let (_, root, _) = project.workspace.route(&path).unwrap();
@@ -2099,6 +2102,79 @@ fn native_session_resumes_after_offish_restarts() {
     assert!(!stored.contains("synthetic"));
     assert!(!stored.contains(&harness.canary));
     assert!(!stored.contains(&harness.sentinel));
+}
+
+#[test]
+#[ignore = "requires the pinned Codex binary, bubblewrap, and the simulated fixture transport"]
+fn native_editing_keeps_review_decisions_across_restarts() {
+    let harness = native::Harness::provision(false);
+    harness.enable_editing();
+    let document = harness.workspace.join("draft.md");
+    let initial = fs::read(&document).unwrap();
+    let report = |role: &str| -> serde_json::Value {
+        let child = native_child(&harness, role);
+        assert!(
+            child.status.success(),
+            "{role}: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let path = harness
+            .app_data
+            .join("native-session-prototype")
+            .join(format!("report-{role}.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let started = report("start");
+    let rejected = report("edit-reject");
+    assert_eq!(fs::read(&document).unwrap(), initial);
+    assert_eq!(rejected["thread"], started["thread"]);
+    let maintenance = native_child(&harness, "edit-compact");
+    assert!(
+        maintenance.status.success(),
+        "{}",
+        String::from_utf8_lossy(&maintenance.stderr)
+    );
+    let accepted = report("edit-accept");
+    assert_eq!(accepted["thread"], rejected["thread"]);
+    assert_eq!(
+        accepted["working_state"]["proposals"][0]["state"],
+        "rejected"
+    );
+    assert_eq!(accepted["working_state"]["events"][0]["state"], "rejected");
+    assert_ne!(fs::read(&document).unwrap(), initial);
+    let applied = report("edit-read");
+    assert_eq!(
+        applied["working_state"]["proposals"][0]["state"],
+        "accepted"
+    );
+    assert_eq!(applied["working_state"]["events"][0]["state"], "accepted");
+    let workspace = harness.open();
+    let (_, root, relative) = workspace.route("root-0/draft.md").unwrap();
+    let checkpoint = root.review_history(relative).unwrap().checkpoints[0].id;
+    root.delete_checkpoint(relative, checkpoint).unwrap();
+    fs::write(&document, "A synthetic external change.\n").unwrap();
+    let changed = report("edit-read");
+    assert_ne!(
+        changed["working_state"]["revision"],
+        applied["working_state"]["revision"]
+    );
+    assert_eq!(
+        changed["working_state"]["proposals"][0]["state"],
+        "accepted"
+    );
+    assert_eq!(changed["working_state"]["events"], serde_json::json!([]));
+    let revoke = native_child(&harness, "edit-revoke");
+    assert!(
+        revoke.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoke.stderr)
+    );
+    let blocked = native_child(&harness, "edit-read");
+    assert!(!blocked.status.success());
+    let ephemeral = report("edit-ephemeral");
+    assert_eq!(ephemeral["working_state"]["retained"], false);
+    assert!(ephemeral["thread"].is_null());
+    assert!(!ephemeral["canary_reached"].as_bool().unwrap());
 }
 
 fn native_child(harness: &native::Harness, role: &str) -> std::process::Output {

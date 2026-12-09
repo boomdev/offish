@@ -323,11 +323,89 @@ binding blocked. There were 137 passing headless Rust tests, five targeted
 offline native tests and 76 frontend tests. The offline desktop build,
 format check and diff check passed.
 
-The prototype accepts synthetic Ask only and is disabled by default.
-An unresolved operation leaves its binding unavailable. Interactive
-recovery and real workspace support require the later policy and recovery
-work. The live quality, latency, usage and compaction benchmarks remain
-open for Slice 2.
+Slice 1 accepted only synthetic Ask. Its fixture remains available and
+the prototype stays disabled by default. An unresolved operation leaves
+its binding unavailable. Real workspace support requires the later
+policy and recovery work.
+
+### Slice 2 · Omarchy editing qualification
+
+AI-01, AI-02, CHG-01 and NFR-04 cover the existing single-file review flow,
+bounded current-state projection, and named-resource authorization. Extend
+the synthetic fixture first. Exercise turn, session and workspace scopes
+and explicitly choose whether the selected material can persist. Use the
+existing revision checks and checkpoints for document writes. Verify model
+continuity and compaction separately from deterministic transport tests.
+Keep production rollout and lifecycle migration in Slices 3 and 4.
+
+The version 2 fixture authorizes one named synthetic Markdown document.
+It uses the ordinary Ask and single-file Edit paths, applies changes only
+through the host review action, and records the originating chat and actual
+review outcome. Each relevant turn includes the current captured revision
+and bounded review facts. Ordered decision updates carry stable proposal
+IDs and a delivery watermark. The current projection repeats relevant
+facts after acknowledged events, restart or compaction. The fixture keeps
+proposal bodies out of the binding catalog. Competing accepted or rejected
+decisions are refused, including after a checkpoint is removed.
+
+The approval dialog distinguishes turn, chat and workspace read access
+from native retention. A turn that uses turn-only retention runs without
+earlier provider state and stays out of automatic replay. Revocation
+invalidates prepared and running fixture turns and retires the affected
+bindings, including a resumed Ask without a fresh attachment. A revoked
+workspace grant does not remove a separate session grant. The prototype
+uses the synthetic relay and supports only the provisioned document for
+these controls. It does not expose real-workspace grant or retention UI.
+
+### Slice 2 evidence on Omarchy
+
+- The [desktop harness](run-omarchy-native-session.py) with `--editing`
+  exercised keyboard access scope selection, rejection without a write,
+  chat access after restart and explicit acceptance. The pinned real
+  Codex transport test covered explicit compaction between rejection and
+  acceptance, external revision changes and turn-only recovery after
+  revocation. Host tests exercised all grant scopes, cross-chat reuse and
+  narrower denial.
+- The [offline compaction probe](benchmark-codex-sessions.py) with
+  `--compaction` observed explicit and automatic compaction through
+  `POST /v1/responses`. Explicit compaction completed in a single exchange.
+  Forced automatic compaction emitted a completed compaction item, then
+  the original prompt did not reach a terminal result during the probe.
+  A local comparison allowed two simulated exchanges and the original
+  prompt completed. Both used the same endpoint, with 32,007 and 32,236
+  request bytes. The app keeps the existing one-request policy. A native
+  turn that compacts without completing explains the turn-only recovery
+  path.
+- The signed-in `signed_in_native_session_pairs` test ran Codex 0.172.0
+  with generated synthetic inputs. Six long and four short pairs completed
+  after rerunning one failed pair. Both arms started a fresh App Server
+  per request. Native resumption recalled the early ticket in six of six
+  long scenarios and bounded replay recalled it in zero of six. Both arms
+  preferred the current revision, respected the rejection in all scored
+  long scenarios, and passed all four short edit checks. Two live explicit
+  compactions completed, and both follow-ups recovered the early ticket,
+  current revision and decision. The model saw scripted review facts in
+  this live comparison. The desktop fixture independently tested the
+  host's actual review and save behaviour.
+
+These are preliminary live observations, grouped by distinct scenarios.
+The token counts sum the matched turn-level usage notifications for
+ordinary turns. The provider reported a context total for maintenance
+instead of itemized compaction tokens, so its cost is unmeasured. The two
+live maintenance runs took 7.1 and 7.3 seconds. Application restart and
+authorization were checked through the separate desktop and host fixtures.
+
+| Workload and arm | Ordinary turns | Median first delta | Median completion | Input / cached input tokens | Output / reasoning tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Short, native | 8 | 3.04 s | 3.28 s | 50,244 / 19,456 | 321 / 0 |
+| Short, replay | 8 | 3.29 s | 3.82 s | 50,536 / 13,440 | 388 / 70 |
+| Long, native | 36 | 2.74 s | 3.07 s | 229,898 / 102,144 | 1,125 / 0 |
+| Long, replay | 36 | 2.89 s | 3.14 s | 228,648 / 117,248 | 1,249 / 116 |
+
+Automatic compaction plus completion of the original live editing turn
+remains unqualified. Model continuity, cost and timing at rollout require
+a larger sample, including automatic compaction, and the production
+provenance and lifecycle checks in Slice 3.
 
 ## Live comparison and release gates
 

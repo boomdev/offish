@@ -29,7 +29,7 @@ def write_private(path, payload):
     path.chmod(0o600)
 
 
-def provision(scratch, workspace):
+def provision(scratch, workspace, *, editing=False):
     profile = scratch / "data" / PROFILE_NAME
     receipt = {
         "version": 1,
@@ -46,6 +46,9 @@ def provision(scratch, workspace):
         "recall_prompt": "Recall the approved term.",
         "other_prompt": "Independent conversation.",
     }
+    if editing:
+        receipt.update(version=2, editing_document="draft.md")
+        (workspace / "draft.md").write_text("Draft before review.\n", encoding="utf-8")
     write_private(profile / "native-session-prototype" / "receipt.json", receipt)
     write_private(workspace / ".offish-session-fixture", {
         "version": 1, "identity": IDENTITY, "synthetic": True,
@@ -69,7 +72,7 @@ def evidence(profile):
     return json.loads((profile / "native-session-prototype" / "evidence.json").read_text(encoding="utf-8"))
 
 
-def ask(binary, scratch, workspace, message, *, prior=None):
+def ask(binary, scratch, workspace, message, *, prior=None, decision=None, read_scope=None):
     os.environ["OFFISH_NATIVE_SESSION_FIXTURE"] = "1"
     with start(binary, scratch, workspace) as (_, process):
         app = wait_for("Offish accessibility tree", lambda: application(process.pid), process)
@@ -93,6 +96,13 @@ def ask(binary, scratch, workspace, message, *, prior=None):
         assert provider.get_component_iface().grab_focus()
         press(process, "-k", "Down", "-k", "Return", "-k", "Escape")
         node("Message to Codex")
+        if decision:
+            mode = node("Mode", "combo box")
+            assert mode.get_component_iface().grab_focus()
+            press(process, "-k", "Down", "-k", "Return")
+            click("Edit file…")
+            click(f"Browse {workspace.name}")
+            click("Set draft.md as the edit target")
         prompt = node("Message to", "entry")
         assert prompt.get_component_iface().grab_focus()
         press(process, "-M", "ctrl", "-k", "a", "-m", "ctrl", message)
@@ -107,7 +117,19 @@ def ask(binary, scratch, workspace, message, *, prior=None):
         wait_for("Codex send", send_ready, process)
         click("Send message")
         node("Approve conversation context", "dialog")
+        if read_scope:
+            choices = node("Read access", "combo box")
+            assert choices.get_component_iface().grab_focus()
+            steps = {"turn": 0, "session": 1, "workspace": 2}[read_scope]
+            press(process, "-k", "Home", *(key for _ in range(steps) for key in ("-k", "Down")), "-k", "Return")
+            checkbox = node("Allow this document text in the native session")
+            assert checkbox.get_component_iface().grab_focus()
+            press(process, "-k", "space")
         click("Approve and send")
+        if decision:
+            click(f"{decision} document change")
+            wait_for("review outcome", lambda: with_text(app, f"Change {decision.lower()}ed."), process)
+            return process.pid
         try:
             wait_for("answer", lambda: with_text(app, "Answer ready."), process)
         except TimeoutError:
@@ -116,20 +138,37 @@ def ask(binary, scratch, workspace, message, *, prior=None):
         return process.pid
 
 
+def desktop_editing(binary, scratch, workspace, profile):
+    draft = workspace / "draft.md"
+    original = draft.read_bytes()
+    ask(binary, scratch, workspace, "Propose a synthetic edit.", decision="Reject", read_scope="session")
+    assert draft.read_bytes() == original
+    ask(binary, scratch, workspace, "Propose another synthetic edit.", decision="Accept")
+    assert draft.read_bytes() != original
+    state = evidence(profile)["working_state"]
+    assert state["retained"] and state["proposals"][0]["state"] == "rejected"
+    print("PASS desktop keyboard scope selection, retained chat access after restart, rejection and acceptance")
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/offish")
+    parser.add_argument("--codex", type=Path, default=PINNED)
+    parser.add_argument("--editing", action="store_true", help="Exercise keyboard scopes and inline edit review")
     args = parser.parse_args()
     binary = args.binary.resolve()
-    if not PINNED.is_file():
-        raise SystemExit(f"Pinned Codex binary is unavailable: {PINNED}")
-    os.environ["OFFISH_CODEX_BINARY"] = str(PINNED)
+    if not args.codex.is_file():
+        raise SystemExit(f"Pinned Codex binary is unavailable: {args.codex}")
+    os.environ["OFFISH_CODEX_BINARY"] = str(args.codex.resolve())
     with tempfile.TemporaryDirectory(prefix="offish-native-desktop-") as directory:
         scratch = Path(directory)
         workspace = scratch / "workspace"
         workspace.mkdir()
-        profile = provision(scratch, workspace)
+        profile = provision(scratch, workspace, editing=args.editing)
+        if args.editing:
+            desktop_editing(binary, scratch, workspace, profile)
+            return
         ask(binary, scratch, workspace, f"Remember the approved term {CANARY}.")
         first = next(item["handle"] for item in bindings(profile)["bindings"] if item["chat_id"] == 1)
         stored = catalog(profile)

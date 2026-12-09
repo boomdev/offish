@@ -51,8 +51,9 @@ def rpc(session, frames, number, method, params):
     raise RuntimeError(f"No response to {method}")
 
 
-def run(binary, launcher, home, thread, payload=None, operation=None, observe=None):
-    bridge = FIXTURE["Bridge"](1, [observe] if observe else [])
+def run(binary, launcher, home, thread, payload=None, operation=None, observe=None,
+        *, auto_compact=False, compact=False, probe_limit=1):
+    bridge = FIXTURE["Bridge"](probe_limit, [observe] * probe_limit if observe else [])
     session = None
     started = time.monotonic()
     try:
@@ -60,8 +61,14 @@ def run(binary, launcher, home, thread, payload=None, operation=None, observe=No
         program = [part for part in FIXTURE["CODEX_PROGRAM"] if part not in (
             "--enable", "multi_agent_v2_dynamic_tools",
         )]
+        if auto_compact:
+            program[:0] = ["-c", "model_auto_compact_token_limit=300"]
         # Only the empty per-chat synthetic store differs from the baseline sandbox.
         command = FIXTURE["sandbox"](binary, launcher, bridge.path, None, program)
+        if probe_limit == 2:
+            # Use the launcher's existing multi-request transport in this local
+            # experiment. The mock rejects a third request. Offish stays at one.
+            command[command.index("OFFISH_RELAY_ACCEPTS") + 1] = "6"
         FIXTURE["assert_contained"](command)
         if home is not None:
             index = command.index("--remount-ro")
@@ -91,19 +98,28 @@ def run(binary, launcher, home, thread, payload=None, operation=None, observe=No
             raise RuntimeError(f"Thread {('resumption' if thread else 'start')} failed ({result['error']['code']})")
         thread = result["result"]["thread"]["id"]
         ready = time.monotonic()
-        session.send({"id": 3, "method": "turn/start", "params": {
-            "threadId": thread, "input": [{"type": "text", "text": json.dumps(payload), "text_elements": []}],
-            "outputSchema": SCHEMA,
-        }})
+        if compact:
+            session.send({"id": 3, "method": "thread/compact/start", "params": {"threadId": thread}})
+        else:
+            session.send({"id": 3, "method": "turn/start", "params": {
+                "threadId": thread, "input": [{"type": "text", "text": json.dumps(payload), "text_elements": []}],
+                "outputSchema": SCHEMA,
+            }})
         first = None
         answer = None
         turn_id = None
         usage_events = []
         completed_at = None
+        compacted = False
+        completed_status = None
         for frame in frames:
             params = frame.get("params", {})
             method = frame.get("method")
             if frame.get("id") == 3 and not method:
+                if compact:
+                    if "error" in frame:
+                        raise RuntimeError(f"Compaction was refused ({frame['error'].get('code')})")
+                    continue
                 turn_id = frame.get("result", {}).get("turn", {}).get("id")
                 if not turn_id:
                     raise RuntimeError("Turn did not start")
@@ -113,6 +129,10 @@ def run(binary, launcher, home, thread, payload=None, operation=None, observe=No
                 usage_events.append(params.get("tokenUsage", {}).get("last"))
             if params.get("threadId") != thread:
                 continue
+            if compact and method == "turn/started":
+                turn_id = params["turn"]["id"]
+            if turn_id and method == "item/completed" and params.get("turnId") == turn_id:
+                compacted |= params["item"]["type"] == "contextCompaction"
             if (method == "item/agentMessage/delta" and params.get("turnId") == turn_id
                     and params.get("delta") and first is None):
                 first = time.monotonic()
@@ -121,10 +141,19 @@ def run(binary, launcher, home, thread, payload=None, operation=None, observe=No
                 if item["type"] == "agentMessage":
                     answer = json.loads(item["text"])["summary"]
             if method == "turn/completed" and params["turn"]["id"] == turn_id:
-                if params["turn"]["status"] != "completed":
+                completed_status = params["turn"]["status"]
+                if completed_status != "completed" and not (compact or auto_compact):
                     raise RuntimeError("Turn did not complete")
                 completed_at = time.monotonic()
                 break
+        if compact or auto_compact:
+            return {
+                "thread": thread, "status": completed_status, "context_compacted": compacted,
+                "paths": bridge.request_paths, "bytes": [len(body) for body in bridge.bodies],
+                "refused_exchanges": bridge.refused, "duration_ms": round((time.monotonic() - ready) * 1000, 1),
+                "usage_notification": usage_events[-1] if usage_events else None,
+                "fixture_error": bridge.error,
+            }
         if not first or answer is None or completed_at is None or len(bridge.bodies) != 1 or bridge.error:
             raise RuntimeError("Incomplete fixture exchange")
         return {
@@ -243,15 +272,45 @@ def benchmark(binary, launcher, scratch):
     return {"series": paired, "final_probe": evidence}
 
 
+def exercise_compaction(binary, launcher, scratch):
+    results = {}
+    for kind, probe_limit in (("explicit", 1), ("automatic", 1), ("automatic_two_exchange_probe", 2)):
+        home = scratch / kind
+        home.mkdir(mode=0o700)
+        before = run(binary, launcher, home, None, {"request": f"Keep the synthetic term {FACT}."},
+                     observe=lambda _: scripted_response("Acknowledged."))
+        compacted = run(binary, launcher, home, before["thread"], {"request": "Continue after compaction."},
+                        compact=kind == "explicit", auto_compact=kind != "explicit", probe_limit=probe_limit,
+                        observe=lambda _: scripted_response(f"Synthetic compaction summary contains {FACT}."))
+        observed = {}
+
+        def verify(body):
+            wire = json.dumps(json.loads(body)["input"])
+            observed.update(term=FACT in wire, current=NEW in wire, rejected=DECISION in wire)
+            return scripted_response("Acknowledged.")
+
+        after = run(binary, launcher, home, before["thread"], {
+            "request": "Inspect the current synthetic document after restart.",
+            "offish_working_state": {"revision": NEW, "proposal_state": DECISION},
+        }, observe=verify)
+        if after["thread"] != before["thread"] or not observed.get("current") or not observed.get("rejected"):
+            raise RuntimeError("The resumed turn omitted the current working state")
+        compacted.pop("thread")
+        results[kind] = {**compacted, "after_restart": observed}
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=FIXTURE["BINARY"])
+    parser.add_argument("--compaction", action="store_true", help="Probe the ordinary budget during compaction")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="offish-session-benchmark-") as directory:
         scratch = Path(directory)
         launcher = scratch / "launcher"
         FIXTURE["compile_launcher"](FIXTURE["PRODUCTION_LAUNCHER"], launcher)
-        print(json.dumps(benchmark(args.binary.resolve(), launcher, scratch), indent=2))
+        result = (exercise_compaction if args.compaction else benchmark)(args.binary.resolve(), launcher, scratch)
+        print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

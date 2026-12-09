@@ -8,7 +8,9 @@ mod desktop {
     #[cfg(target_os = "linux")]
     use gtk::{gdk, glib::Propagation, prelude::*};
     use offish::agent::codex::auth::AccountStore;
-    use offish::agent::{Conversation, CreationReceipt, Prepared, Request, Update};
+    use offish::agent::{
+        Conversation, CreationReceipt, FixtureAccess, FixtureScope, Prepared, Request, Update,
+    };
     use offish::docx::{self, ImportControl};
     use offish::markdown::SourceEdits;
     use offish::markdown::table_cell::{self, TableCell, TableCellAddress};
@@ -183,6 +185,10 @@ mod desktop {
         let history =
             HistoryStore::new(&current.chat, workspace).map_err(|error| error.to_string())?;
         let deleting = matches!(action, ChatAction::Delete);
+        if let Some(id) = chat_id.filter(|_| deleting) {
+            offish::agent::forget_fixture_chat(workspace, &history.clone().for_chat(id))
+                .map_err(|error| error.to_string())?;
+        }
         let list = history
             .change(chat_id, action)
             .map_err(|error| error.to_string())?;
@@ -207,11 +213,17 @@ mod desktop {
         scope: u64,
         chat_id: u32,
     ) -> Response<ChatList> {
-        with_conversation(state, scope, chat_id, |conversation, _, _, history| {
-            history.clear()?;
-            conversation.clear_turn();
-            history.list()
-        })
+        with_conversation(
+            state,
+            scope,
+            chat_id,
+            |conversation, workspace, _, history| {
+                offish::agent::forget_fixture_chat(workspace, history)?;
+                history.clear()?;
+                conversation.clear_turn();
+                history.list()
+            },
+        )
     }
 
     #[tauri::command]
@@ -241,6 +253,7 @@ mod desktop {
         scope: u64,
         chat_id: u32,
         id: String,
+        fixture_access: Option<FixtureAccess>,
     ) -> Response<Message> {
         let accounts = state
             .lock()
@@ -252,7 +265,14 @@ mod desktop {
             scope,
             chat_id,
             |conversation, workspace, private, history| {
-                conversation.approve_with_account(&id, workspace, private, history, Some(&accounts))
+                conversation.approve_with_fixture_access(
+                    &id,
+                    workspace,
+                    private,
+                    history,
+                    Some(&accounts),
+                    fixture_access,
+                )
             },
         )
     }
@@ -279,21 +299,60 @@ mod desktop {
     }
 
     #[tauri::command]
-    fn native_fixture_status(state: State<'_, Current>) -> Option<bool> {
+    fn native_fixture_status(state: State<'_, Current>) -> Option<serde_json::Value> {
         if !offish::agent::native_fixture_enabled() {
             return None;
         }
         let Ok(current) = state.lock() else {
-            return Some(false);
+            return Some(serde_json::json!(false));
         };
         let Some(workspace) = current.active.as_ref() else {
-            return Some(false);
+            return Some(serde_json::json!(false));
         };
-        Some(
-            HistoryStore::new(&current.chat, workspace)
-                .map(|history| offish::agent::native_fixture_ready(workspace, &history))
-                .unwrap_or(false),
-        )
+        let history = HistoryStore::new(&current.chat, workspace).ok();
+        Some(match history {
+            Some(history)
+                if offish::agent::native_fixture_access(workspace, &history).is_some() =>
+            {
+                serde_json::json!("editing")
+            }
+            Some(history) => {
+                serde_json::json!(offish::agent::native_fixture_ready(workspace, &history))
+            }
+            None => serde_json::json!(false),
+        })
+    }
+
+    #[tauri::command]
+    fn revoke_native_fixture_access(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
+        grant: FixtureScope,
+    ) -> Response<()> {
+        let mut current = state
+            .lock()
+            .map_err(|_| "Conversation state is unavailable.")?;
+        chat_workspace(&current, scope)?;
+        let Runtime {
+            active,
+            chat,
+            conversations,
+            ..
+        } = &mut *current;
+        let workspace = active.as_ref().ok_or("Open a workspace folder first.")?;
+        let history = HistoryStore::new(chat, workspace).map_err(|error| error.to_string())?;
+        let authorized = history.clone().for_chat(chat_id);
+        authorized.load().map_err(|error| error.to_string())?;
+        offish::agent::revoke_fixture_access(workspace, &authorized, grant)
+            .map_err(|error| error.to_string())?;
+        // The prototype conservatively invalidates prepared document turns whenever policy changes.
+        for (&id, conversation) in conversations.iter_mut() {
+            conversation
+                .revoke_fixture_turn(&history.clone().for_chat(id))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     #[tauri::command]
@@ -1374,13 +1433,50 @@ mod desktop {
         path: String,
         proposal: Proposal,
         hunk_id: String,
+        fixture_chat: Option<u32>,
     ) -> Response<Acceptance> {
-        with_root(state, &path, |root, relative| {
+        let current = state
+            .lock()
+            .map_err(|_| "Workspace state is unavailable.")?;
+        let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+        let (_, root, relative) = workspace.route(&path).map_err(|error| error.to_string())?;
+        let accept = || {
             if proposal.path != relative {
                 return Err(io::Error::other("The proposal targets another document."));
             }
-            root.accept_proposal(&proposal, &[hunk_id])
-        })
+            root.accept_proposal(&proposal, std::slice::from_ref(&hunk_id))
+        };
+        if !offish::agent::native_fixture_enabled() {
+            return accept().map_err(|error| error.to_string());
+        }
+        let history = HistoryStore::new(&current.chat, workspace)
+            .map_err(|error| error.to_string())?
+            .for_chat(fixture_chat.unwrap_or(0));
+        offish::agent::resolve_fixture_review(workspace, &history, &path, &proposal, Some(hunk_id))
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "No fixture edit was applied.".into())
+    }
+
+    #[tauri::command]
+    fn reject_fixture_review(
+        state: State<'_, Current>,
+        path: String,
+        proposal: Proposal,
+        fixture_chat: u32,
+    ) -> Response<()> {
+        if !offish::agent::native_fixture_enabled() {
+            return Ok(());
+        }
+        let current = state
+            .lock()
+            .map_err(|_| "Workspace state is unavailable.")?;
+        let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+        let history = HistoryStore::new(&current.chat, workspace)
+            .map_err(|error| error.to_string())?
+            .for_chat(fixture_chat);
+        offish::agent::resolve_fixture_review(workspace, &history, &path, &proposal, None)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     #[tauri::command]
@@ -1605,6 +1701,7 @@ mod desktop {
                 resolve_agent_creation,
                 undo_agent_creation,
                 native_fixture_status,
+                revoke_native_fixture_access,
                 chatgpt_connected,
                 codex_models,
                 connect_chatgpt,
@@ -1627,6 +1724,7 @@ mod desktop {
                 save_document,
                 save_source_edits,
                 accept_review_hunk,
+                reject_fixture_review,
                 review_history,
                 restore_review_checkpoint,
                 delete_review_checkpoint,

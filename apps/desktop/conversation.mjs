@@ -22,6 +22,8 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     const context = $("context-dialog");
     const picker = $("mention-dialog");
     const confirmDelete = $("conversation-delete");
+    const fixtureScope = $("fixture-scope");
+    const fixtureRetain = $("fixture-retain");
     let generation = 0;
     const tabs = $("conversation-tabs");
     const chatBar = $("chat-bar");
@@ -93,7 +95,8 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         $("conversation-disconnect").disabled = locked || accountBusy;
         prompt.setAttribute("aria-label", codex ? "Message to Codex" : "Message to offline test provider");
         composer.setEditable(!locked);
-        $("conversation-target-open").hidden = mode.value !== "edit";
+        $("conversation-target-open").hidden = mode.value !== "edit" && fixtureStatus !== "editing";
+        $("fixture-grants").hidden = !codex || fixtureStatus !== "editing";
         const findTarget = $("conversation-find-target");
         $("conversation-find-target-label").hidden = mode.value !== "edit";
         findTarget.disabled = locked || !$("conversation-research").value;
@@ -108,9 +111,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     }
 
     function renderTarget() {
-        const editing = mode.value === "edit" && Boolean(target);
-        $("conversation-target").hidden = !editing;
-        if (editing) $("conversation-target-name").textContent = `Editing ${labelForPath(target)}`;
+        $("conversation-target").hidden = !target || (mode.value !== "edit" && fixtureStatus !== "editing");
+        if (target) {
+            $("conversation-target-name").textContent = `${mode.value === "edit" ? "Editing" : "Reading"} ${labelForPath(target)}`;
+        }
     }
 
     function clearTarget() {
@@ -410,6 +414,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                         $("conversation-find-target").checked = false;
                         picker.close();
                         renderTarget();
+                        render();
                         prompt.focus();
                         return;
                     }
@@ -434,7 +439,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         listFolder("");
     }
     $("conversation-target-open").onclick = () => openPicker("target");
-    $("conversation-target-clear").onclick = clearTarget;
+    $("conversation-target-clear").onclick = () => {
+        clearTarget();
+        render();
+    };
     $("mention-up").onclick = () => listFolder(directory.substring(0, directory.lastIndexOf("/")));
     $("mention-folder").onclick = () => {};
     $("mention-close").onclick = () => picker.close();
@@ -468,6 +476,9 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     function canSendCodex() {
         if (accountBusy) return false;
         if (fixtureStatus === null) return connected;
+        if (fixtureStatus === "editing") {
+            return !$("conversation-research").value && (mode.value === "ask" || Boolean(target));
+        }
         return fixtureStatus && mode.value === "ask" && !$("conversation-research").value;
     }
 
@@ -500,10 +511,11 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     };
     mode.onchange = () => {
         if (mode.value !== "edit") {
-            clearTarget();
+            if (fixtureStatus !== "editing") clearTarget();
             $("conversation-find-target").checked = false;
         }
         prompt.placeholder = mode.value === "edit" ? "Describe an edit or a new file." : "Ask a question.";
+        renderTarget();
         render();
     };
     $("conversation-research").onchange = () => {
@@ -573,6 +585,27 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     $("conversation-connect").onclick = () => manageAccount(true);
     $("conversation-disconnect").onclick = () => manageAccount(false);
 
+    async function revokeFixtureAccess(grant) {
+        if (fixtureStatus !== "editing" || chat.id === null) return;
+        const owner = chat;
+        const workspaceScope = scope;
+        try {
+            await invoke("revoke_native_fixture_access", {scope, chatId: owner.id, grant});
+            if (scope === workspaceScope && chat === owner) {
+                status("Document access revoked. Prepare a new turn to grant access again.");
+            }
+        } catch (error) {
+            if (scope === workspaceScope && chat === owner) status(String(error));
+        }
+    }
+
+    $("fixture-revoke-session").onclick = () => revokeFixtureAccess("session");
+    $("fixture-revoke-workspace").onclick = () => revokeFixtureAccess("workspace");
+    fixtureScope.onchange = () => {
+        fixtureRetain.disabled = fixtureScope.value === "reuse";
+        fixtureRetain.checked = fixtureRetain.disabled && Boolean(pending?.fixtureAccess?.retained);
+    };
+
     if (!composer.contentDOM()) prompt.onkeydown = event => {
         if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
             event.isComposing) return;
@@ -614,6 +647,13 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             }
         }
         let selection = null;
+        if (modeValue === "ask" && fixtureStatus === "editing" && target) {
+            selection = getEditTarget(target);
+            if (!selection) {
+                status("Save the selected document before requesting context.");
+                return;
+            }
+        }
         if (modeValue === "edit" && !findChosen) {
             if (!target && attachments.length > 1) {
                 status("Choose one file to edit when attaching several passages.");
@@ -648,7 +688,17 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 } : {},
             }});
             if (current !== generation) return;
-            pending = {id: prepared.id, editPath: prepared.mode === "edit" ? prepared.selection?.path : undefined};
+            pending = {id: prepared.id, editPath: prepared.mode === "edit" ? prepared.selection?.path : undefined,
+                fixtureAccess: prepared.fixture_access};
+            $("fixture-access").hidden = !prepared.fixture_access;
+            if (prepared.fixture_access) {
+                const {scope: existingScope} = prepared.fixture_access;
+                const reusable = existingScope !== "turn";
+                fixtureScope.options[0].disabled = !reusable;
+                fixtureScope.options[0].textContent = reusable ? `Use existing ${existingScope} access` : "Use existing access";
+                fixtureScope.value = reusable ? "reuse" : "turn";
+                fixtureScope.onchange();
+            }
             $("context-intro").textContent = prepared.provider === "codex" && fixtureStatus === null
                 ? "This turn sends your message and the exact text shown here to OpenAI using your ChatGPT plan."
                 : "The offline test provider receives the message and exact text shown here.";
@@ -770,11 +820,14 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     $("context-approve").onclick = async () => {
         if (!pending || busy) return;
         const current = generation;
-        const {id, editPath} = pending;
+        const {id, editPath, fixtureAccess} = pending;
         busy = true;
         render();
         try {
-            const message = await invoke("approve_agent_turn", {scope, chatId: chat.id, id});
+            const args = {scope, chatId: chat.id, id};
+            if (fixtureAccess) args.fixtureAccess = {scope: fixtureScope.value,
+                retain: !fixtureRetain.disabled && fixtureRetain.checked};
+            const message = await invoke("approve_agent_turn", args);
             if (current !== generation) return;
             if (editPath) onEditApproved(editPath);
             chat.running = message;

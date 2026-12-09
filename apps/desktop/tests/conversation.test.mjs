@@ -78,6 +78,7 @@ function fixtureDOM(t, frames = []) {
     globalThis.requestAnimationFrame = callback => frames.push(callback);
     globalThis.document = {
         createElement: tag => element(tag),
+        createElementNS: (_, tag) => element(tag),
         getElementById(id) {
             if (!nodes.has(id)) nodes.set(id, element());
             return nodes.get(id);

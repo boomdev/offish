@@ -941,6 +941,9 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         replay_marker: "REPLAY-WINDOW-0000000000000001".into(),
         recall_prompt: "Recall the approved term.".into(),
         evidence: PathBuf::from("/tmp/offish-native-root/evidence.json"),
+        persistent: true,
+        policy_epoch: 0,
+        working: None,
     };
     let mut resumed = ephemeral;
     resumed.native = Some(native);

@@ -83,7 +83,7 @@ WebView2 is a prerequisite and is preinstalled on Windows 11. The package isn't 
 - Less-privileged AppContainers (LPAC) aren't used, because Pandoc, Poppler and Tesseract need the standard AppContainer read access to system DLLs.
 - Container names are random per task, so a crash leaves that AppContainer profile and its storage behind. Offish doesn't yet sweep stale `offish.*` profiles.
 - File symbolic links need Developer Mode or administrator rights. The workspace tests fall back to directory junctions and skip file links when they're unavailable.
-- Accessibility with Narrator, the native file dialog and Ctrl+Tab still need a manual check in an unlocked interactive session.
+- Narrator and the specific Ctrl+Tab tab-cycling behavior still need recorded manual checks in an unlocked interactive session.
 
 ## Validation and reconsideration
 
@@ -96,6 +96,15 @@ Validated on Windows 10.0.26200 with Rust 1.100.1 (MSVC) and Node 26.13.1 on 8 D
 | Converters | DOCX import, PDF text, geometry, OCR, diagnostics overflow, timeouts and cancellation passed with the reference packages. |
 | Desktop | Through the WebView2 DevTools protocol, the debug and packaged builds opened a workspace, rendered a note in live preview and round-tripped Unicode through the clipboard. |
 | Package | Two runs from the same tree produced the same zip hash. `offish.exe` doesn't import `vcruntime140.dll`. |
+
+The maintainer ran these manual desktop checks on Windows on 8 December 2026 before commit `5af3a09`.
+
+| Check | Result |
+| --- | --- |
+| Native Windows file picker | PASS |
+| Keyboard navigation | PASS |
+| DOCX import | PASS |
+| PDF import | PASS |
 
 On Linux, the test results and Clippy warning count match the pre-port baseline.
 
