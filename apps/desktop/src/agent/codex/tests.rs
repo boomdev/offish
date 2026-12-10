@@ -920,7 +920,7 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         files: &files,
         research: None,
         native: None,
-        session_home: None,
+        cursor: None,
     };
     let replay = provider_input(&ephemeral);
     assert!(
@@ -1003,6 +1003,7 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
 #[cfg(target_os = "linux")]
 #[test]
 fn native_sandbox_mounts_only_the_chat_provider_state() {
+    crate::platform::bubblewrap_preflight().unwrap();
     let scratch = env::temp_dir().join(format!("offish-native-mount-{}", std::process::id()));
     fs::create_dir(&scratch).unwrap();
     let _cleanup = Cleanup(scratch.clone());

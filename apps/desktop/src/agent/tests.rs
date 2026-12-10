@@ -2212,3 +2212,567 @@ fn native_child(harness: &native::Harness, role: &str) -> std::process::Output {
         .output()
         .unwrap()
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cursor_sessions_stay_with_one_chat_through_restart_clear_and_delete() {
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    let root = std::env::temp_dir().join(format!("offish-cursor-chats-{}", std::process::id()));
+    let script = root.join("fake-cursor");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        &script,
+        r#"#!/usr/bin/python3
+import fcntl, json, sys, time
+if "--version" in sys.argv:
+    print("2026.12.04-3564be9")
+    raise SystemExit(0)
+lock = open("owner", "a")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    open("overlap", "w").write("yes")
+prompt = sys.stdin.read()
+if "HOLD" in prompt:
+    time.sleep(30)
+summary = "resumed" if "--resume" in sys.argv else "fresh"
+body = json.dumps({"summary": summary, "requires_edit": False})
+print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("OFFISH_CURSOR_BINARY");
+                std::env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");
+            }
+        }
+    }
+    let _restore = Restore;
+    unsafe {
+        std::env::set_var("OFFISH_CURSOR_BINARY", &script);
+        std::env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
+    }
+    let project = Project::new();
+    let history = project.history();
+    history
+        .change(None, crate::workspace::context::history::ChatAction::New)
+        .unwrap();
+    let store = cursor::auth::AccountStore::new(root.join("accounts"));
+    let ask = |prompt: &str| {
+        let mut request = project.request(&[]);
+        request.provider = Provider::Cursor;
+        request.mode = Mode::Ask;
+        request.selection = None;
+        request.prompt = prompt.into();
+        request
+    };
+    let finish = |conversation: &mut Conversation, id: &str, history: &HistoryStore| {
+        for _ in 0..400 {
+            match conversation
+                .poll(id, &project.workspace, &project.private, history)
+                .unwrap()
+            {
+                Update::Waiting | Update::Delta { .. } => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Update::Done { message, .. } => return message,
+                Update::Failed { error, .. } => panic!("{error}"),
+                Update::Revoked => panic!("revoked"),
+            }
+        }
+        panic!("cursor turn timed out");
+    };
+    let mut first = Conversation::default();
+    let chat1 = history.clone().for_chat(1);
+    let prepared = first
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("Remember APPLE."),
+            &chat1,
+        )
+        .unwrap();
+    let message = first
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat1,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(finish(&mut first, &message.id, &chat1).answer, "fresh");
+    let mut second = Conversation::default();
+    let chat2 = history.clone().for_chat(2);
+    let prepared = second
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("Remember ORANGE."),
+            &chat2,
+        )
+        .unwrap();
+    let message = second
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat2,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(finish(&mut second, &message.id, &chat2).answer, "fresh");
+    let mut restarted = Conversation::default();
+    let prepared = restarted
+        .prepare_in_chat(&project.workspace, &project.private, ask("Again."), &chat1)
+        .unwrap();
+    let message = restarted
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat1,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        finish(&mut restarted, &message.id, &chat1).answer,
+        "resumed"
+    );
+    let place = cursor::Place {
+        root: chat2.directory().to_owned(),
+        workspace: project.workspace.record.id,
+        chat: 2,
+        generation: chat2.generation().unwrap(),
+    };
+    let drain = second.begin_cursor_drain(place).unwrap();
+    drain.finish().unwrap();
+    chat2.clear().unwrap();
+    let mut cleared = Conversation::default();
+    let prepared = cleared
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("After clear."),
+            &chat2,
+        )
+        .unwrap();
+    let message = cleared
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat2,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(finish(&mut cleared, &message.id, &chat2).answer, "fresh");
+    let prepared = restarted
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("Chat one still continues."),
+            &chat1,
+        )
+        .unwrap();
+    let message = restarted
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat1,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        finish(&mut restarted, &message.id, &chat1).answer,
+        "resumed"
+    );
+    let mut held = Conversation::default();
+    let prepared = held
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("HOLD this turn."),
+            &chat1,
+        )
+        .unwrap();
+    let message = held
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat1,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    held.cancel(&message.id, &chat1).unwrap();
+    let mut other = Conversation::default();
+    let prepared = other
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("After cancel."),
+            &chat1,
+        )
+        .unwrap();
+    let message = other
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat1,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(finish(&mut other, &message.id, &chat1).answer, "resumed");
+    let mut running = Conversation::default();
+    let prepared = running
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("HOLD this turn."),
+            &chat2,
+        )
+        .unwrap();
+    let _message = running
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat2,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let place = cursor::Place {
+        root: chat2.directory().to_owned(),
+        workspace: project.workspace.record.id,
+        chat: 2,
+        generation: chat2.generation().unwrap(),
+    };
+    let drain = running.begin_cursor_drain(place.clone()).unwrap();
+    drain.finish().unwrap();
+    chat2
+        .change(
+            Some(2),
+            crate::workspace::context::history::ChatAction::Delete,
+        )
+        .unwrap();
+    assert!(cursor::is_retired(&place));
+    assert!(
+        !chat2
+            .directory()
+            .join(format!(
+                "cursor-bindings/{}/2/{}",
+                project.workspace.record.id, place.generation
+            ))
+            .exists()
+    );
+    let prepared = restarted
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("Chat one continues after chat two was cleared."),
+            &chat1,
+        )
+        .unwrap();
+    let message = restarted
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat1,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        finish(&mut restarted, &message.id, &chat1).answer,
+        "resumed"
+    );
+    fn overlap(path: &std::path::Path) -> bool {
+        let Ok(entries) = fs::read_dir(path) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name() == "overlap" {
+                return true;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) && overlap(&entry.path()) {
+                return true;
+            }
+        }
+        false
+    }
+    assert!(!overlap(&chat1.directory()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cursor_retirement_waits_for_cancel_and_an_independent_owner() {
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    let root = std::env::temp_dir().join(format!("offish-cursor-retire-{}", std::process::id()));
+    let script = root.join("fake-cursor");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        &script,
+        r#"#!/usr/bin/python3
+import json, sys, time
+if "--version" in sys.argv:
+    print("2026.12.04-3564be9")
+    raise SystemExit(0)
+prompt = sys.stdin.read()
+if "HOLD" in prompt:
+    time.sleep(30)
+summary = "resumed" if "--resume" in sys.argv else "fresh"
+body = json.dumps({"summary": summary, "requires_edit": False})
+print(json.dumps({"type":"result","session_id":"sess-retire","result": body}))
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("OFFISH_CURSOR_BINARY");
+                std::env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");
+            }
+        }
+    }
+    let _restore = Restore;
+    unsafe {
+        std::env::set_var("OFFISH_CURSOR_BINARY", &script);
+        std::env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
+    }
+    let project = Project::new();
+    let history = project.history();
+    history
+        .change(None, crate::workspace::context::history::ChatAction::New)
+        .unwrap();
+    let store = cursor::auth::AccountStore::new(root.join("accounts"));
+    let ask = |prompt: &str| {
+        let mut request = project.request(&[]);
+        request.provider = Provider::Cursor;
+        request.mode = Mode::Ask;
+        request.selection = None;
+        request.prompt = prompt.into();
+        request
+    };
+    let finish = |conversation: &mut Conversation, id: &str, history: &HistoryStore| {
+        for _ in 0..400 {
+            match conversation
+                .poll(id, &project.workspace, &project.private, history)
+                .unwrap()
+            {
+                Update::Waiting | Update::Delta { .. } => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Update::Done { message, .. } => return message,
+                Update::Failed { error, .. } => panic!("{error}"),
+                Update::Revoked => panic!("revoked"),
+            }
+        }
+        panic!("cursor turn timed out");
+    };
+    let place_for = |history: &HistoryStore| cursor::Place {
+        root: history.directory().to_owned(),
+        workspace: project.workspace.record.id,
+        chat: history.chat_id(),
+        generation: history.generation().unwrap(),
+    };
+    let generation_dir = |place: &cursor::Place| {
+        place.root.join(format!(
+            "cursor-bindings/{}/{}/{}",
+            place.workspace, place.chat, place.generation
+        ))
+    };
+    let mut first = Conversation::default();
+    let chat1 = history.clone().for_chat(1);
+    let prepared = first
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("Remember."),
+            &chat1,
+        )
+        .unwrap();
+    let message = first
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat1,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(finish(&mut first, &message.id, &chat1).answer, "fresh");
+    let mut second = Conversation::default();
+    let chat2 = history.clone().for_chat(2);
+    let prepared = second
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("Other chat."),
+            &chat2,
+        )
+        .unwrap();
+    let message = second
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat2,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(finish(&mut second, &message.id, &chat2).answer, "fresh");
+    let mut held = Conversation::default();
+    let prepared = held
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("HOLD this turn."),
+            &chat1,
+        )
+        .unwrap();
+    let message = held
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat1,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    held.cancel(&message.id, &chat1).unwrap();
+    let place = place_for(&chat1);
+    let started = std::time::Instant::now();
+    let drain = held.begin_cursor_drain(place.clone()).unwrap();
+    drain.finish().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    assert!(!generation_dir(&place).exists());
+    chat1.clear().unwrap();
+    let mut owner = Conversation::default();
+    let prepared = owner
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("HOLD this turn."),
+            &chat2,
+        )
+        .unwrap();
+    let _message = owner
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat2,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    let independent = place_for(&chat2);
+    let retiring = independent.clone();
+    let retired = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut other = Conversation::default();
+        let drain = other.begin_cursor_drain(retiring).unwrap();
+        drain.finish().unwrap();
+    });
+    let mut continued = Conversation::default();
+    let prepared = continued
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            ask("Chat one continues."),
+            &chat1,
+        )
+        .unwrap();
+    let message = continued
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat1,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    assert_eq!(finish(&mut continued, &message.id, &chat1).answer, "fresh");
+    retired.join().unwrap();
+    assert!(!generation_dir(&independent).exists());
+}
+
+#[test]
+fn stale_chat_retirement_cannot_clear_or_delete_a_successor() {
+    let project = Project::new();
+    let stale = project.history();
+    let current = project.history();
+    let generation = stale.generation().unwrap();
+
+    current.clear_at_generation(generation).unwrap();
+    current
+        .append(
+            Message {
+                id: "new-turn".into(),
+                prompt: "Keep this turn.".into(),
+                answer: "Saved.".into(),
+                provider: Provider::Offline,
+                references: 0,
+                shareable: true,
+                outcome: Outcome::Complete,
+                sources: Vec::new(),
+            },
+            Some(generation + 1),
+        )
+        .unwrap();
+
+    assert!(stale.clear_at_generation(generation).is_err());
+    assert!(stale.delete_at_generation(generation).is_err());
+    assert_eq!(current.generation().unwrap(), generation + 1);
+    let messages = current.load().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id, "new-turn");
+    assert!(
+        current
+            .delete_at_generation(generation + 1)
+            .unwrap()
+            .chats
+            .is_empty()
+    );
+}

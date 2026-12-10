@@ -292,6 +292,8 @@ demonstrates its scope. Applied edits and checkpoints remain in the
 workspace. Keep rollback available through the feature switch and verify
 catalog downgrade and fallback behavior before default rollout.
 
+Cursor's adapter uses a per-chat CLI home and session handle bound to the workspace, chat generation, and account. A placeholder or missing subject uses a temporary home under the same generation lock as persistent sends. Clear and Delete tombstone the generation, block competing requests in that chat, and drain before removing provider files on a blocking thread. The catalog checks the expected generation within the same locked update as Clear or Delete. Linux regressions cover stale retirement, an independent turn-only worker, and releasing the local reservation after a failure or unwind. The locked Linux build, 187 headless Rust tests, four desktop tests, and 80 editor tests passed for this correction. Windows AppContainer execution and the signed-in Cursor round trip still need qualification. The adapter ignores the legacy shared Cursor state. See [ADR-0026](../../decisions/ADR-0026-cursor-mediated-provider.md) for cleanup and transport details. Slice 3 remains the next milestone for the native-session prototype.
+
 ## Delivery sequence and acceptance
 
 | Slice | Work | Acceptance |

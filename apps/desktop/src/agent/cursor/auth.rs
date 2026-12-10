@@ -90,12 +90,10 @@ impl AccountStore {
         register_intent(&attempt)?;
         browser(&attempt.url())?;
         let polled = poll(&attempt)?;
-        let subject = subject_of(&polled.access_token).unwrap_or_else(|| {
-            polled
-                .auth_id
-                .filter(|id| valid_token(id))
-                .unwrap_or_else(|| "cursor".into())
-        });
+        let subject = subject_of(&polled.access_token)
+            .filter(|subject| persistent_identity(subject))
+            .or_else(|| polled.auth_id.filter(|id| persistent_identity(id)))
+            .unwrap_or_else(|| "cursor".into());
         if previous
             .as_ref()
             .is_some_and(|old| old.subject != subject && old.subject != "cursor")
@@ -174,11 +172,16 @@ fn fixture_material() -> Option<Material> {
     #[cfg(test)]
     if let Ok(token) = env::var("OFFISH_CURSOR_FIXTURE_TOKEN") {
         if valid_token(&token) {
+            let subject =
+                env::var("OFFISH_CURSOR_FIXTURE_SUBJECT").unwrap_or_else(|_| "fixture".into());
+            if !valid_token(&subject) {
+                return None;
+            }
             return Some(Material {
                 token,
                 refresh: "fixture-refresh".into(),
                 dpop_key: None,
-                subject: "fixture".into(),
+                subject,
             });
         }
     }
@@ -317,6 +320,14 @@ fn jwt_claims(token: &str) -> Option<serde_json::Value> {
 
 fn require_token(value: String) -> io::Result<String> {
     valid_token(&value).then_some(value).ok_or_else(auth_error)
+}
+
+/// A verified account subject. The shared placeholder `cursor` is not one.
+pub(super) fn persistent_identity(subject: &str) -> bool {
+    valid_token(subject)
+        && subject != "cursor"
+        && subject.len() <= 256
+        && !subject.contains(['/', '\\'])
 }
 
 pub(super) fn valid_token(value: &str) -> bool {

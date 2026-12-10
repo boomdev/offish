@@ -209,12 +209,15 @@ struct ProviderContext<'a> {
     files: &'a [Snippet],
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
     native: Option<native::Turn>,
-    /// Private Cursor CLI state for this chat. Absent for other providers.
-    session_home: Option<&'a std::path::Path>,
+    /// Cursor binding for this chat generation and account. Absent for other providers.
+    cursor: Option<cursor::Place>,
 }
 
 trait Adapter {
     fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send>;
+    fn cursor_worker(&self) -> Option<cursor::Control> {
+        None
+    }
 }
 
 enum Event {
@@ -334,6 +337,7 @@ struct Running {
     native: Option<native::Turn>,
     stream: Box<dyn Iterator<Item = Event> + Send>,
     held: Option<Event>,
+    cursor: Option<cursor::Control>,
 }
 
 #[derive(Serialize)]
@@ -384,6 +388,31 @@ enum Phase {
     Idle,
     AwaitingApproval(Prepared),
     Streaming(Box<Running>),
+}
+
+/// Clear or Delete for one Cursor chat. The tombstone is durable before the
+/// worker is cancelled. `finish` waits and then removes that generation.
+pub struct CursorDrain {
+    worker: Option<cursor::Control>,
+    place: cursor::Place,
+}
+
+impl CursorDrain {
+    pub fn start(
+        conversation: Option<&mut Conversation>,
+        place: cursor::Place,
+    ) -> io::Result<Self> {
+        cursor::tombstone(&place)?;
+        let worker = conversation.and_then(|conversation| conversation.take_cursor_worker());
+        Ok(Self { worker, place })
+    }
+
+    pub fn finish(self) -> io::Result<()> {
+        if let Some(worker) = self.worker {
+            worker.cancel_and_wait();
+        }
+        cursor::remove_binding(&self.place)
+    }
 }
 
 impl Conversation {
@@ -635,7 +664,7 @@ impl Conversation {
                     workspace,
                     private,
                     history,
-                    &cursor::Cursor(store.clone()),
+                    &cursor::Cursor::new(store.clone()),
                     access,
                 )
             }
@@ -665,6 +694,23 @@ impl Conversation {
         if !matches!(&self.phase, Phase::AwaitingApproval(prepared) if prepared.id == id) {
             return Err(io::Error::other("The context approval has expired."));
         }
+        let cursor_place = match &self.phase {
+            Phase::AwaitingApproval(prepared) if prepared.provider == Provider::Cursor => {
+                let place = cursor::Place {
+                    root: history.directory().to_owned(),
+                    workspace: workspace.record.id,
+                    chat: history.chat_id(),
+                    generation: history.generation()?,
+                };
+                if cursor::is_retired(&place) {
+                    return Err(io::Error::other(
+                        "This chat’s Cursor session was cleared. Send the message again.",
+                    ));
+                }
+                Some(place)
+            }
+            _ => None,
+        };
         let Phase::AwaitingApproval(prepared) = std::mem::take(&mut self.phase) else {
             unreachable!()
         };
@@ -719,8 +765,6 @@ impl Conversation {
             self.grant = None;
             return Err(error);
         }
-        let cursor_home = (prepared.provider == Provider::Cursor)
-            .then(|| history.directory().join("cursor-home"));
         let stream = adapter.start(ProviderContext {
             prompt: &prepared.prompt,
             followup: &prepared.followup,
@@ -731,8 +775,9 @@ impl Conversation {
             files: &prepared.files,
             research: self.grant.clone(),
             native: native.clone(),
-            session_home: cursor_home.as_deref(),
+            cursor: cursor_place,
         });
+        let cursor_worker = adapter.cursor_worker();
         self.phase = Phase::Streaming(Box::new(Running {
             selection: prepared.selection,
             creation_folder: prepared.creation_folder,
@@ -742,6 +787,7 @@ impl Conversation {
             native,
             stream,
             held: None,
+            cursor: cursor_worker,
         }));
         Ok(message)
     }
@@ -1019,6 +1065,23 @@ impl Conversation {
         self.phase = Phase::Idle;
         self.creation = None;
         self.grant = None;
+    }
+
+    /// Tombstone this chat’s Cursor binding and detach its worker. The caller
+    /// finishes the drain outside the application lock, then deletes the files.
+    pub fn begin_cursor_drain(&mut self, place: cursor::Place) -> io::Result<CursorDrain> {
+        CursorDrain::start(Some(self), place)
+    }
+
+    /// Cancel the active Cursor worker, if this chat has one, and return the
+    /// handle the caller waits on outside the application lock.
+    pub fn take_cursor_worker(&mut self) -> Option<cursor::Control> {
+        let control = match &self.phase {
+            Phase::Streaming(turn) => turn.cursor.clone(),
+            _ => None,
+        };
+        self.clear_turn();
+        control
     }
 
     pub fn resolve_creation(

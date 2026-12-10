@@ -213,6 +213,12 @@ impl HistoryStore {
         self.chat_id
     }
 
+    pub fn generation(&self) -> io::Result<u64> {
+        let (_directory, target, _lock) = self.lock()?;
+        let catalog = Self::read(&target)?;
+        Ok(catalog.chat(self.chat_id)?.revision)
+    }
+
     pub fn directory(&self) -> &Path {
         &self.path
     }
@@ -227,6 +233,19 @@ impl HistoryStore {
     }
 
     pub fn change(&self, id: Option<u32>, action: ChatAction) -> io::Result<ChatList> {
+        self.change_at_generation(id, action, None)
+    }
+
+    pub fn delete_at_generation(&self, generation: u64) -> io::Result<ChatList> {
+        self.change_at_generation(Some(self.chat_id), ChatAction::Delete, Some(generation))
+    }
+
+    fn change_at_generation(
+        &self,
+        id: Option<u32>,
+        action: ChatAction,
+        generation: Option<u64>,
+    ) -> io::Result<ChatList> {
         self.update(|catalog| {
             match action {
                 ChatAction::New => {
@@ -246,6 +265,7 @@ impl HistoryStore {
                 ChatAction::Close | ChatAction::Delete => {
                     let id = id.ok_or_else(missing_chat)?;
                     let index = catalog.chats.iter().position(|chat| chat.id == id).ok_or_else(missing_chat)?;
+                    check_generation(catalog.chats[index].revision, generation)?;
                     if matches!(action, ChatAction::Delete) { catalog.chats.remove(index); }
                     else { catalog.chats[index].open = false; }
                     if catalog.active == Some(id) {
@@ -328,8 +348,17 @@ impl HistoryStore {
     }
 
     pub fn clear(&self) -> io::Result<()> {
+        self.clear_at(None)
+    }
+
+    pub fn clear_at_generation(&self, generation: u64) -> io::Result<()> {
+        self.clear_at(Some(generation))
+    }
+
+    fn clear_at(&self, generation: Option<u64>) -> io::Result<()> {
         self.update(|catalog| {
             let chat = catalog.chat_mut(self.chat_id)?;
+            check_generation(chat.revision, generation)?;
             chat.revision = chat.revision.checked_add(1).ok_or_else(storage_error)?;
             chat.messages.clear();
             Ok(())
@@ -426,6 +455,13 @@ impl HistoryStore {
         stage.replace(target).map_err(|_| storage_error())?;
         platform::sync_dir(directory).map_err(|_| storage_error())
     }
+}
+
+fn check_generation(current: u64, expected: Option<u64>) -> io::Result<()> {
+    if expected.is_some_and(|generation| generation != current) {
+        return Err(io::Error::other("The conversation changed. Try again."));
+    }
+    Ok(())
 }
 
 fn storage_error() -> io::Error {

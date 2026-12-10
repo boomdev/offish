@@ -14,6 +14,7 @@ use crate::markdown::SourceEdit;
 use auth::Material;
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env,
     ffi::OsString,
@@ -22,8 +23,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -33,6 +34,56 @@ use std::{
 const VERSION: &str = "2026.12.04-3564be9";
 const PERMISSIONS: &str = r#"{"permissions":{"allow":[],"deny":["Shell(*)","Read(*)","Write(*)","WebFetch(*)","Mcp(*:*)"]}}"#;
 const SANDBOX_HOME: &str = "/tmp/offish";
+/// Approved JSON can expand when encoded. Four mebibytes covers eight 48 KiB
+/// references, the open document, the message, follow-up, and research notes.
+const PROMPT_LIMIT: usize = 4 * 1024 * 1024;
+
+#[cfg(test)]
+pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone)]
+pub struct Place {
+    pub root: PathBuf,
+    pub workspace: u64,
+    pub chat: u32,
+    pub generation: u64,
+}
+
+#[derive(Clone)]
+pub struct Control {
+    stop: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Control {
+    pub fn cancel_and_wait(&self) {
+        self.stop.store(true, Ordering::Release);
+        let (lock, condition) = &*self.done;
+        let mut done = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        while !*done {
+            done = condition
+                .wait(done)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+}
+
+pub fn retire(place: &Place) -> io::Result<()> {
+    tombstone(place)?;
+    remove_binding(place)
+}
+
+pub fn tombstone(place: &Place) -> io::Result<()> {
+    mark_retired(place)
+}
+
+pub fn remove_binding(place: &Place) -> io::Result<()> {
+    remove_generation(place)
+}
+
+pub fn is_retired(place: &Place) -> bool {
+    retired(place)
+}
 
 pub fn check_runtime() -> io::Result<()> {
     let binary = binary()?;
@@ -60,14 +111,15 @@ pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
     let binary = binary()?;
     let stop = AtomicBool::new(false);
     verify_version(&binary, &stop)?;
-    let home = tempfile_home()?;
+    let home = TemporaryHome(tempfile_home()?);
     let output = run(
         &binary,
-        &home,
+        &home.0,
         &material,
         &Run::Models,
         &stop,
         Instant::now() + Duration::from_secs(20),
+        None,
     )?;
     let _ = accounts.store_rotation(&material.refresh, &output.access, &output.refresh);
     if output.code != 0 {
@@ -89,7 +141,19 @@ pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
     })
 }
 
-pub(super) struct Cursor(pub auth::AccountStore);
+pub(super) struct Cursor {
+    accounts: auth::AccountStore,
+    worker: Mutex<Option<Control>>,
+}
+
+impl Cursor {
+    pub(super) fn new(accounts: auth::AccountStore) -> Self {
+        Self {
+            accounts,
+            worker: Mutex::new(None),
+        }
+    }
+}
 
 impl Adapter for Cursor {
     fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
@@ -116,13 +180,22 @@ impl Adapter for Cursor {
                 text: selection.text.clone(),
                 crlf: selection.crlf,
             }),
-            session_home: context.session_home.map(Path::to_owned),
+            place: context.cursor.clone(),
         };
-        let store = self.0.clone();
+        let store = self.accounts.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_done = Arc::clone(&done);
+        if let Ok(mut slot) = self.worker.lock() {
+            *slot = Some(Control {
+                stop: Arc::clone(&stop),
+                done: Arc::clone(&done),
+            });
+        }
         let (send, events) = mpsc::channel();
         thread::spawn(move || {
+            let _finished = Finished(worker_done);
             let result = (|| {
                 let reply = execute(&store, &input, &worker_stop, &mut |text| {
                     if !text.is_empty() {
@@ -163,6 +236,21 @@ impl Adapter for Cursor {
         });
         Box::new(Events { events, stop })
     }
+
+    fn cursor_worker(&self) -> Option<Control> {
+        self.worker.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+struct Finished(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        let (lock, condition) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        *done = true;
+        condition.notify_all();
+    }
 }
 
 struct Events {
@@ -198,7 +286,7 @@ struct TurnInput {
     settings: Settings,
     research: Option<Arc<Mutex<crate::workspace::research::Grant>>>,
     selection: Option<SelectionSnap>,
-    session_home: Option<PathBuf>,
+    place: Option<Place>,
 }
 
 struct SelectionSnap {
@@ -252,13 +340,20 @@ fn execute(
     let binary = binary()?;
     verify_version(&binary, stop)?;
     let material = store.material()?;
-    let home = input
-        .session_home
+    let place = input
+        .place
         .clone()
         .ok_or_else(|| io::Error::other("Cursor has no private session directory."))?;
-    platform_home(&home)?;
-    let resume = load_session(&home, &material.subject)?;
     let deadline = Instant::now() + Duration::from_secs(120);
+    let _writer = acquire_writer(&place, stop, deadline)?;
+    if !auth::persistent_identity(&material.subject) {
+        let home = TemporaryHome(tempfile_home()?);
+        return turn(
+            store, &binary, &home.0, &material, input, None, stop, deadline, progress,
+        );
+    }
+    let home = binding_home(&place, &material.subject)?;
+    let resume = load_session(&place, &material.subject)?;
     let first = turn(
         store,
         &binary,
@@ -271,7 +366,7 @@ fn execute(
         progress,
     );
     if first.is_err() && resume.is_some() && !stop.load(Ordering::Acquire) {
-        clear_session(&home)?;
+        clear_session(&place, &material.subject)?;
         return turn(
             store, &binary, &home, &material, input, None, stop, deadline, progress,
         );
@@ -300,6 +395,9 @@ fn turn(
     let mut notes = Vec::new();
     for step in 0..6 {
         check(stop, deadline)?;
+        if input.place.as_ref().is_some_and(retired) {
+            return Err(cleared_session());
+        }
         let prompt = prompt_for(input, include_history && step == 0, find_target, &notes);
         let model = model_argument(&input.settings)?;
         let output = run(
@@ -313,10 +411,15 @@ fn turn(
             },
             stop,
             deadline,
+            input.place.as_ref(),
         )?;
         let _ = store.store_rotation(&material.refresh, &output.access, &output.refresh);
         if let Some(session) = session_from(&output.lines) {
-            save_session(home, &material.subject, &session)?;
+            if auth::persistent_identity(&material.subject) {
+                if let Some(place) = &input.place {
+                    save_session(place, &material.subject, &session)?;
+                }
+            }
             resume = Some(session);
         }
         if output.code != 0 {
@@ -696,7 +799,7 @@ fn model_argument(settings: &Settings) -> io::Result<Option<String>> {
 }
 
 fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
-    let home = tempfile_home()?;
+    let home = TemporaryHome(tempfile_home()?);
     let material = Material {
         token: "version-check".into(),
         refresh: "version-check".into(),
@@ -705,19 +808,23 @@ fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
     };
     let output = run(
         binary,
-        &home,
+        &home.0,
         &material,
         &Run::Version,
         stop,
         Instant::now() + Duration::from_secs(8),
+        None,
     )?;
     let reported = output.lines.join("\n");
     if output.code == 0 && reported.split_whitespace().any(|word| word == VERSION) {
         return Ok(());
     }
-    Err(io::Error::other(format!(
-        "Offish expects Cursor CLI {VERSION}."
-    )))
+    let detail = output.stderr.trim();
+    Err(io::Error::other(if detail.is_empty() {
+        format!("Offish expects Cursor CLI {VERSION}.")
+    } else {
+        format!("Offish expects Cursor CLI {VERSION}. {detail}")
+    }))
 }
 
 fn run(
@@ -727,64 +834,82 @@ fn run(
     run: &Run,
     stop: &AtomicBool,
     deadline: Instant,
+    place: Option<&Place>,
 ) -> io::Result<RunOutput> {
     check(stop, deadline)?;
-    prepare_layout(home, material)?;
-    let mut process = launch(binary, home, material, run)?;
-    let stdout = process.take_stdout().ok_or_else(|| {
-        io::Error::other(
+    if let Run::Prompt { prompt, .. } = run {
+        if prompt.len() > PROMPT_LIMIT {
+            return Err(io::Error::other(
+                "The approved Cursor request is too large to send.",
+            ));
+        }
+    }
+    prepare_home(home)?;
+    // Windows stages credentials inside the AppContainer. The host copy would
+    // survive copy-back, which skips only the container file.
+    #[cfg(not(windows))]
+    let _staged = stage_auth(home, material)?;
+    let mut process = match launch(binary, home, material, run) {
+        Ok(process) => process,
+        Err(error) => return Err(error),
+    };
+    let mut writer = spawn_prompt(process.take_stdin(), run);
+    let Some(stdout) = process.take_stdout() else {
+        let _ = release(&mut process, &mut writer, &mut None);
+        return Err(io::Error::other(
             "The isolated Cursor executable could not run. Check bubblewrap and the Cursor CLI.",
-        )
-    })?;
+        ));
+    };
     let (send, recv) = mpsc::channel();
-    thread::spawn(move || {
+    let mut reader = Some(thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             if send.send(line).is_err() {
                 break;
             }
         }
-    });
+    }));
     let mut lines = Vec::new();
+    let mut output_error = None;
     loop {
-        if stop.load(Ordering::Acquire) {
-            process.kill();
-            let _ = process.wait();
-            process.scrub();
-            return Err(cancelled());
+        if let Some(error) = stop_or_deadline(stop, deadline, place) {
+            let _ = release(&mut process, &mut writer, &mut reader);
+            return Err(error);
         }
-        if Instant::now() >= deadline {
-            process.kill();
-            let _ = process.wait();
-            process.scrub();
-            return Err(io::Error::other("Cursor timed out."));
+        if let Some(error) = writer.poll_error() {
+            let _ = release(&mut process, &mut writer, &mut reader);
+            return Err(error);
         }
         match recv.recv_timeout(Duration::from_millis(50)) {
             Ok(Ok(line)) => {
                 if line.len() > 1024 * 1024 || lines.len() == 10_000 {
-                    process.kill();
-                    let _ = process.wait();
-                    process.scrub();
+                    let _ = release(&mut process, &mut writer, &mut reader);
                     return Err(io::Error::other(
                         "Cursor returned a reply Offish could not show.",
                     ));
                 }
                 lines.push(line);
             }
-            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Err(error)) => {
+                output_error = Some(error);
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if process.try_wait()?.is_some() {
-                    let drain = Instant::now() + Duration::from_secs(2);
+                    let drain_until = deadline.min(Instant::now() + Duration::from_secs(2));
                     loop {
+                        if Instant::now() >= drain_until || stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         match recv.recv_timeout(Duration::from_millis(50)) {
                             Ok(Ok(line)) if line.len() <= 1024 * 1024 && lines.len() < 10_000 => {
                                 lines.push(line);
                             }
-                            Ok(Ok(_)) | Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            Ok(Err(error)) => {
+                                output_error = Some(error);
                                 break;
                             }
-                            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= drain => {
-                                break;
-                            }
+                            Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                         }
                     }
@@ -793,12 +918,29 @@ fn run(
             }
         }
     }
-    let code = process.wait()?;
+    let code = loop {
+        if let Some(error) = stop_or_deadline(stop, deadline, place) {
+            let _ = release(&mut process, &mut writer, &mut reader);
+            return Err(error);
+        }
+        if let Some(error) = writer.poll_error() {
+            let _ = release(&mut process, &mut writer, &mut reader);
+            return Err(error);
+        }
+        if let Some(code) = process.try_wait()? {
+            break code;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     let stderr = redact(&process.stderr_text(), &material.token);
     let (access, refresh) = process
         .rotated()
         .unwrap_or_else(|| (material.token.clone(), material.refresh.clone()));
-    process.scrub();
+    let write = release(&mut process, &mut writer, &mut reader);
+    if let Some(error) = output_error {
+        return Err(error);
+    }
+    write?;
     Ok(RunOutput {
         lines,
         code,
@@ -806,6 +948,38 @@ fn run(
         access,
         refresh,
     })
+}
+
+fn stop_or_deadline(
+    stop: &AtomicBool,
+    deadline: Instant,
+    place: Option<&Place>,
+) -> Option<io::Error> {
+    if place.is_some_and(retired) {
+        return Some(cleared_session());
+    }
+    if stop.load(Ordering::Acquire) {
+        return Some(cancelled());
+    }
+    if Instant::now() >= deadline {
+        return Some(io::Error::other("Cursor timed out."));
+    }
+    None
+}
+
+fn release(
+    process: &mut Box<dyn Process>,
+    writer: &mut PromptWriter,
+    reader: &mut Option<thread::JoinHandle<()>>,
+) -> io::Result<()> {
+    process.kill();
+    let _ = process.wait();
+    let write = writer.join();
+    if let Some(reader) = reader.take() {
+        let _ = reader.join();
+    }
+    process.scrub();
+    write
 }
 
 fn launch(
@@ -828,6 +1002,7 @@ trait Process: Send {
     fn kill(&mut self);
     fn try_wait(&mut self) -> io::Result<Option<i32>>;
     fn wait(&mut self) -> io::Result<i32>;
+    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>>;
     fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>>;
     fn stderr_text(&self) -> String;
     fn rotated(&self) -> Option<(String, String)>;
@@ -841,6 +1016,11 @@ fn linux_launch(
     material: &Material,
     run: &Run,
 ) -> io::Result<Box<dyn Process>> {
+    if !binary.is_file() {
+        return Err(io::Error::other(
+            "The isolated Cursor executable could not run. Check bubblewrap and the Cursor CLI.",
+        ));
+    }
     let mut command = Command::new("/usr/bin/bwrap");
     command
         .env_clear()
@@ -914,7 +1094,11 @@ fn linux_launch(
     ]);
     command.args(arguments(Path::new(&format!("{SANDBOX_HOME}/work")), run));
     command
-        .stdin(Stdio::null())
+        .stdin(if matches!(run, Run::Prompt { .. }) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|_| {
@@ -964,6 +1148,13 @@ struct LinuxProcess {
 impl Process for LinuxProcess {
     fn kill(&mut self) {
         let _ = self.child.kill();
+    }
+
+    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+        self.child
+            .stdin
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Write + Send>)
     }
 
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
@@ -1029,7 +1220,7 @@ fn arguments(work: &Path, run: &Run) -> Vec<OsString> {
         Run::Prompt {
             model,
             resume,
-            prompt,
+            prompt: _,
         } => {
             let mut args = vec![
                 OsString::from("--print"),
@@ -1050,7 +1241,6 @@ fn arguments(work: &Path, run: &Run) -> Vec<OsString> {
                 args.push(OsString::from("--resume"));
                 args.push(OsString::from(resume));
             }
-            args.push(OsString::from(prompt));
             args
         }
     }
@@ -1068,7 +1258,7 @@ fn ro_bind(command: &mut Command, path: &str) {
     command.arg("--ro-bind").arg(real).arg(path);
 }
 
-fn prepare_layout(home: &Path, material: &Material) -> io::Result<()> {
+fn prepare_home(home: &Path) -> io::Result<()> {
     platform_home(home)?;
     for relative in [
         ".cursor",
@@ -1077,10 +1267,27 @@ fn prepare_layout(home: &Path, material: &Material) -> io::Result<()> {
         ".cache",
         ".local",
     ] {
-        fs::create_dir_all(home.join(relative))?;
+        ensure_dir(&home.join(relative))?;
     }
-    fs::write(home.join(".cursor/cli.json"), PERMISSIONS)?;
-    fs::write(home.join("work/.cursor/cli.json"), PERMISSIONS)?;
+    replace_private(&home.join(".cursor/cli.json"), PERMISSIONS.as_bytes())?;
+    replace_private(&home.join("work/.cursor/cli.json"), PERMISSIONS.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(home, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+struct StagedAuth(PathBuf);
+
+impl Drop for StagedAuth {
+    fn drop(&mut self) {
+        let _ = remove_private_file(&self.0);
+    }
+}
+
+fn stage_auth(home: &Path, material: &Material) -> io::Result<StagedAuth> {
     let mut body = json!({
         "accessToken": material.token,
         "refreshToken": material.refresh,
@@ -1089,20 +1296,13 @@ fn prepare_layout(home: &Path, material: &Material) -> io::Result<()> {
         body["dpopKey"] = json!(key);
     }
     let path = auth_file(home);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = fs::File::create(&path)?;
     let bytes = serde_json::to_vec(&body)
         .map_err(|_| io::Error::other("Could not prepare the Cursor session."))?;
-    file.write_all(&bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        let _ = fs::set_permissions(home, fs::Permissions::from_mode(0o700));
+    if let Err(error) = replace_private(&path, &bytes) {
+        let _ = remove_private_file(&path);
+        return Err(error);
     }
-    Ok(())
+    Ok(StagedAuth(path))
 }
 
 fn auth_file(home: &Path) -> PathBuf {
@@ -1121,22 +1321,209 @@ fn platform_home(home: &Path) -> io::Result<()> {
         .map_err(|_| io::Error::other("Could not prepare the private Cursor session."))
 }
 
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn tempfile_home() -> io::Result<PathBuf> {
-    let mut name = format!("offish-cursor-{}", std::process::id());
-    name.push('-');
-    name.push_str(&Instant::now().elapsed().as_nanos().to_string());
-    let path = env::temp_dir().join(name);
-    platform_home(&path)?;
-    Ok(path)
+    for _ in 0..64 {
+        let path = env::temp_dir().join(format!(
+            "offish-cursor-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match create_exclusive_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "Could not prepare the private Cursor session.",
+    ))
 }
 
-fn session_record(home: &Path) -> PathBuf {
-    home.parent().unwrap_or(home).join("cursor-session.json")
+fn create_exclusive_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        return std::fs::DirBuilder::new().mode(0o700).create(path);
+    }
+    #[cfg(not(unix))]
+    {
+        crate::platform::create_private_dir(path, false)
+    }
 }
 
-fn load_session(home: &Path, subject: &str) -> io::Result<Option<String>> {
-    let path = session_record(home);
-    if !path.is_file() {
+fn account_key(subject: &str) -> String {
+    let digest = Sha256::digest(subject.as_bytes());
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push(char::from(b"0123456789abcdef"[(byte >> 4) as usize]));
+        encoded.push(char::from(b"0123456789abcdef"[(byte & 0xf) as usize]));
+    }
+    encoded
+}
+
+fn chat_binding(place: &Place) -> PathBuf {
+    place
+        .root
+        .join("cursor-bindings")
+        .join(place.workspace.to_string())
+        .join(place.chat.to_string())
+}
+
+fn generation_dir(place: &Place) -> PathBuf {
+    chat_binding(place).join(place.generation.to_string())
+}
+
+fn tombstone_path(place: &Place) -> PathBuf {
+    chat_binding(place).join(format!("retired-{}", place.generation))
+}
+
+fn binding_dir(place: &Place, subject: &str) -> PathBuf {
+    generation_dir(place).join(account_key(subject))
+}
+
+fn session_path(place: &Place, subject: &str) -> PathBuf {
+    binding_dir(place, subject).join("session.json")
+}
+
+fn retired(place: &Place) -> bool {
+    fs::symlink_metadata(tombstone_path(place)).is_ok_and(|meta| meta.is_file())
+}
+
+fn mark_retired(place: &Place) -> io::Result<()> {
+    let path = tombstone_path(place);
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    if retired(place) {
+        return Ok(());
+    }
+    write_private(&path, b"retired\n")
+}
+
+fn lease_path(place: &Place) -> PathBuf {
+    chat_binding(place).join(format!("lease-{}", place.generation))
+}
+
+fn remove_generation(place: &Place) -> io::Result<()> {
+    let _lease = retire_lease(place)?;
+    remove_tree(&generation_dir(place))
+}
+
+fn cleared_session() -> io::Error {
+    io::Error::other("This chat’s Cursor session was cleared. Send the message again.")
+}
+
+struct WriterGuard {
+    _file: fs::File,
+    _lock: crate::platform::Lock,
+}
+
+fn open_lease(place: &Place) -> io::Result<fs::File> {
+    let path = lease_path(place);
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_dir() => remove_tree(&path)?,
+        Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(&path)?,
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(&path)
+}
+
+fn acquire_writer(place: &Place, stop: &AtomicBool, deadline: Instant) -> io::Result<WriterGuard> {
+    if retired(place) {
+        return Err(cleared_session());
+    }
+    let file = open_lease(place)?;
+    loop {
+        if retired(place) {
+            return Err(cleared_session());
+        }
+        check(stop, deadline)?;
+        match crate::platform::try_lock(&file) {
+            Ok(lock) => {
+                if retired(place) {
+                    return Err(cleared_session());
+                }
+                return Ok(WriterGuard {
+                    _file: file,
+                    _lock: lock,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn retire_lease(place: &Place) -> io::Result<WriterGuard> {
+    if !retired(place) {
+        return Err(io::Error::other(
+            "Could not remove the private Cursor session.",
+        ));
+    }
+    let file = open_lease(place)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match crate::platform::try_lock(&file) {
+            Ok(lock) => {
+                return Ok(WriterGuard {
+                    _file: file,
+                    _lock: lock,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other(
+                        "Could not remove the private Cursor session.",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn binding_home(place: &Place, subject: &str) -> io::Result<PathBuf> {
+    if retired(place) {
+        return Err(cleared_session());
+    }
+    let home = binding_dir(place, subject).join("home");
+    if let Some(parent) = home.parent() {
+        ensure_dir(parent)?;
+    }
+    platform_home(&home)?;
+    if retired(place) {
+        let _ = remove_tree(&binding_dir(place, subject));
+        return Err(cleared_session());
+    }
+    Ok(home)
+}
+
+fn load_session(place: &Place, subject: &str) -> io::Result<Option<String>> {
+    if retired(place) {
+        return Ok(None);
+    }
+    let path = session_path(place, subject);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() || meta.len() > 4096 {
         return Ok(None);
     }
     let value: Value =
@@ -1150,21 +1537,203 @@ fn load_session(home: &Path, subject: &str) -> io::Result<Option<String>> {
     }
 }
 
-fn save_session(home: &Path, subject: &str, session: &str) -> io::Result<()> {
-    if !valid_session(session) {
+fn save_session(place: &Place, subject: &str, session: &str) -> io::Result<()> {
+    if retired(place) || !valid_session(session) {
         return Ok(());
     }
-    let path = session_record(home);
+    let path = session_path(place, subject);
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    if retired(place) {
+        return Ok(());
+    }
     let body = json!({"version": 1, "account": subject, "session": session});
-    fs::write(path, serde_json::to_vec(&body).unwrap_or_default())?;
+    let bytes = serde_json::to_vec(&body).unwrap_or_default();
+    write_private(&path, &bytes)
+}
+
+fn clear_session(place: &Place, subject: &str) -> io::Result<()> {
+    remove_private_file(&session_path(place, subject))
+}
+
+struct TemporaryHome(PathBuf);
+
+impl Drop for TemporaryHome {
+    fn drop(&mut self) {
+        let _ = remove_tree(&self.0);
+    }
+}
+
+struct PromptWriter {
+    handle: Option<thread::JoinHandle<io::Result<()>>>,
+    errors: mpsc::Receiver<io::Result<()>>,
+}
+
+impl PromptWriter {
+    fn poll_error(&self) -> Option<io::Error> {
+        match self.errors.try_recv() {
+            Ok(Err(error)) => Some(error),
+            _ => None,
+        }
+    }
+
+    fn join(&mut self) -> io::Result<()> {
+        match self.handle.take() {
+            Some(handle) => handle.join().unwrap_or_else(|_| {
+                Err(io::Error::other(
+                    "Cursor stopped while sending the approved text.",
+                ))
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+fn spawn_prompt(stdin: Option<Box<dyn Write + Send>>, run: &Run) -> PromptWriter {
+    let prompt = match run {
+        Run::Prompt { prompt, .. } => Some(prompt.clone()),
+        _ => None,
+    };
+    let (send, errors) = mpsc::channel();
+    let Some(mut stdin) = stdin else {
+        let _ = send.send(Ok(()));
+        return PromptWriter {
+            handle: None,
+            errors,
+        };
+    };
+    PromptWriter {
+        errors,
+        handle: Some(thread::spawn(move || {
+            let result = (|| -> io::Result<()> {
+                let Some(prompt) = prompt else {
+                    return Ok(());
+                };
+                stdin.write_all(prompt.as_bytes())?;
+                stdin.flush()?;
+                drop(stdin);
+                Ok(())
+            })();
+            let reported = match &result {
+                Ok(()) => Ok(()),
+                Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+            };
+            let _ = send.send(reported);
+            result
+        })),
+    }
+}
+
+fn ensure_dir(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut prefix = PathBuf::new();
+    if path.is_absolute() {
+        prefix.push(path.components().next().unwrap());
+    }
+    for component in path.components().skip(usize::from(path.is_absolute())) {
+        prefix.push(component);
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::other(
+                    "Could not prepare the private Cursor session.",
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "Could not prepare the private Cursor session.",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&prefix)?,
+            Err(error) => return Err(error),
+        }
+    }
     Ok(())
 }
 
-fn clear_session(home: &Path) -> io::Result<()> {
-    match fs::remove_file(session_record(home)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
     }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => remove_tree(path)?,
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => fs::remove_file(path)?,
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    write_private(path, bytes)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let result = write_private_new(path, bytes);
+    if result.is_err() {
+        let _ = remove_private_file(path);
+    }
+    result
+}
+
+fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        options
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut file = match options.open(path) {
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                fs::remove_file(path)?;
+                options.open(path)?
+            }
+            other => other?,
+        };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            fs::remove_file(path)?;
+        }
+        let mut file = fs::File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+}
+
+fn remove_private_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => fs::remove_file(path),
+        Ok(_) => Err(io::Error::other(
+            "Could not remove the private Cursor session.",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_tree(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return fs::remove_file(path);
+    }
+    for entry in fs::read_dir(path)? {
+        remove_tree(&entry?.path())?;
+    }
+    fs::remove_dir(path)
 }
 
 fn session_from(lines: &[String]) -> Option<String> {
@@ -1408,14 +1977,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sandboxed_turn_cannot_read_the_host_and_can_resume() {
-        let _guard = FIXTURE.lock().unwrap();
+        crate::platform::bubblewrap_preflight().unwrap();
+        let _guard = super::ENV_LOCK.lock().unwrap();
         let root = env::temp_dir().join(format!("offish-cursor-case-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let canary_dir = env::home_dir()
-            .unwrap()
-            .join(format!(".offish-cursor-canary-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&canary_dir);
+        let canary_dir = root.join("canary");
         fs::create_dir_all(&canary_dir).unwrap();
         let canary = canary_dir.join("secret");
         fs::write(&canary, "do-not-leak").unwrap();
@@ -1427,11 +1994,19 @@ import json, os, sys
 if "--version" in sys.argv:
     print("2026.12.04-3564be9")
     raise SystemExit(0)
-prompt = sys.argv[-1]
+prompt = sys.stdin.read()
+open("argv.txt", "w").write("\n".join(sys.argv))
 marker = "CANARY="
 path = prompt.split(marker, 1)[1].split('"', 1)[0] if marker in prompt else ""
 visible = bool(path) and os.path.exists(path)
-summary = "visible" if visible else ("resumed" if "--resume" in sys.argv else "isolated")
+if marker in "\n".join(sys.argv) or (path and path in "\n".join(sys.argv)):
+    summary = "argv-leak"
+elif visible:
+    summary = "visible"
+elif "--resume" in sys.argv:
+    summary = "resumed"
+else:
+    summary = "isolated"
 print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps({"summary": summary, "requires_edit": False})}))
 "#,
         )
@@ -1443,7 +2018,19 @@ print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps
             env::set_var("OFFISH_CURSOR_BINARY", &script);
             env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
         }
-        let home = root.join("cursor-home");
+        let place = Place {
+            root: root.clone(),
+            workspace: 7,
+            chat: 1,
+            generation: 0,
+        };
+        let home = binding_home(&place, "fixture").unwrap();
+        fs::create_dir_all(root.join("cursor-home")).unwrap();
+        fs::write(
+            root.join("cursor-session.json"),
+            r#"{"version":1,"account":"fixture","session":"legacy"}"#,
+        )
+        .unwrap();
         let input = |prompt: &str| TurnInput {
             prompt: prompt.to_owned(),
             followup: vec![crate::workspace::context::history::FollowUp {
@@ -1458,16 +2045,22 @@ print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps
             settings: Settings::default(),
             research: None,
             selection: None,
-            session_home: Some(home.clone()),
+            place: Some(place.clone()),
         };
         let store = auth::AccountStore::new(home.join("unused-account"));
         let stop = AtomicBool::new(false);
         let prompt = format!("PING CANARY={}", canary.display());
         let first = execute(&store, &input(&prompt), &stop, &mut |_| {}).unwrap();
         assert_eq!(first.summary, "isolated");
+        let first_argv = fs::read_to_string(home.join("work/argv.txt")).unwrap();
+        assert!(!first_argv.contains("CANARY="), "{first_argv}");
+        assert!(!first_argv.contains("legacy"), "{first_argv}");
         let second = execute(&store, &input("PING again"), &stop, &mut |_| {}).unwrap();
         assert_eq!(second.summary, "resumed");
         assert!(!auth_file(&home).exists());
+        let argv = fs::read_to_string(home.join("work/argv.txt")).unwrap();
+        assert!(!argv.contains("CANARY="));
+        assert!(!argv.contains("legacy"));
         unsafe {
             env::remove_var("OFFISH_CURSOR_BINARY");
             env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");
@@ -1478,5 +2071,452 @@ print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps
     }
 
     #[cfg(target_os = "linux")]
-    static FIXTURE: Mutex<()> = Mutex::new(());
+    #[test]
+    fn approved_payload_arrives_on_stdin_and_not_argv() {
+        let _guard = super::ENV_LOCK.lock().unwrap();
+        let root = env::temp_dir().join(format!("offish-cursor-payload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let script =
+            env::temp_dir().join(format!("offish-cursor-payload-bin-{}", std::process::id()));
+        fs::write(
+            &script,
+            r#"#!/usr/bin/python3
+import sys
+if "--version" in sys.argv:
+    print("2026.12.04-3564be9")
+    raise SystemExit(0)
+data = sys.stdin.read()
+argv = "\n".join(sys.argv)
+open("argv.txt", "w").write(argv)
+marker = "REF-MARKER"
+print('{"type":"result","session_id":"sess-payload","result":' + __import__("json").dumps(__import__("json").dumps({"summary": "payload" if marker in data and data.count(marker) >= 8 and marker not in argv else "missed", "requires_edit": False})) + "}")
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe {
+            env::set_var("OFFISH_CURSOR_BINARY", &script);
+            env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
+        }
+        let place = Place {
+            root: root.clone(),
+            workspace: 9,
+            chat: 3,
+            generation: 1,
+        };
+        let body = format!("REF-MARKER{}", "x".repeat(48 * 1024 - "REF-MARKER".len()));
+        assert_eq!(body.len(), 48 * 1024);
+        let files = (0..8)
+            .map(|index| json!({"path": format!("root-0/ref-{index}.md"), "text": body}))
+            .collect();
+        let input = TurnInput {
+            prompt: "Review the references.".into(),
+            followup: Vec::new(),
+            document: Some(body.clone()),
+            document_scope: Some("whole document".into()),
+            folder: None,
+            files,
+            mode: Mode::Ask,
+            settings: Settings::default(),
+            research: None,
+            selection: None,
+            place: Some(place.clone()),
+        };
+        let store = auth::AccountStore::new(root.join("accounts"));
+        let reply = execute(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(reply.summary, "payload");
+        unsafe {
+            env::remove_var("OFFISH_CURSOR_BINARY");
+            env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");
+        }
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&script);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launch_failure_and_cancellation_remove_credentials() {
+        let _guard = super::ENV_LOCK.lock().unwrap();
+        let root = env::temp_dir().join(format!("offish-cursor-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let prefix = format!("offish-cursor-{}", std::process::id());
+        let temps = || {
+            fs::read_dir(env::temp_dir())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(&prefix))
+                })
+                .count()
+        };
+        let before = temps();
+        unsafe {
+            env::set_var("OFFISH_CURSOR_BINARY", "/no/such/offish-cursor");
+        }
+        let place = Place {
+            root: root.clone(),
+            workspace: 1,
+            chat: 1,
+            generation: 0,
+        };
+        let input = TurnInput {
+            prompt: "Hello".into(),
+            followup: Vec::new(),
+            document: None,
+            document_scope: None,
+            folder: None,
+            files: json!([]),
+            mode: Mode::Ask,
+            settings: Settings::default(),
+            research: None,
+            selection: None,
+            place: Some(place),
+        };
+        let store = auth::AccountStore::new(root.join("accounts"));
+        let error = match execute(&store, &input, &AtomicBool::new(false), &mut |_| {}) {
+            Err(error) => error,
+            Ok(_) => panic!("a missing Cursor binary must fail"),
+        };
+        assert!(!error.to_string().contains("fixture"));
+        assert_eq!(temps(), before);
+        let script = env::temp_dir().join(format!("offish-cursor-sleep-{}", std::process::id()));
+        fs::write(
+            &script,
+            "#!/usr/bin/python3\nimport sys, time\nif '--version' in sys.argv:\n print('2026.12.04-3564be9')\n raise SystemExit\nsys.stdin.read()\ntime.sleep(30)\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe {
+            env::set_var("OFFISH_CURSOR_BINARY", &script);
+        }
+        unsafe {
+            env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
+        }
+        let place = Place {
+            root: root.clone(),
+            workspace: 1,
+            chat: 4,
+            generation: 2,
+        };
+        let home = binding_home(&place, "fixture").unwrap();
+        let input = TurnInput {
+            prompt: "Wait".into(),
+            followup: Vec::new(),
+            document: None,
+            document_scope: None,
+            folder: None,
+            files: json!([]),
+            mode: Mode::Ask,
+            settings: Settings::default(),
+            research: None,
+            selection: None,
+            place: Some(place.clone()),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let ran = thread::spawn(move || execute(&store, &input, &worker_stop, &mut |_| {}));
+        thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Release);
+        let cancelled = match ran.join().unwrap() {
+            Err(error) => error,
+            Ok(_) => panic!("a cancelled Cursor turn must fail"),
+        };
+        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+        assert!(!auth_file(&home).exists());
+        retire(&place).unwrap();
+        save_session(&place, "fixture", "sess-late").unwrap();
+        assert!(load_session(&place, "fixture").unwrap().is_none());
+        assert!(!session_path(&place, "fixture").exists());
+        let shared = Place {
+            generation: 3,
+            ..place
+        };
+        let fixture_home = binding_home(&shared, "fixture").unwrap();
+        let other = binding_home(&shared, "other-account").unwrap();
+        assert_ne!(fixture_home, other);
+        save_session(&shared, "fixture", "sess-account").unwrap();
+        assert_eq!(
+            load_session(&shared, "fixture").unwrap().as_deref(),
+            Some("sess-account")
+        );
+        assert!(load_session(&shared, "other-account").unwrap().is_none());
+        unsafe {
+            env::remove_var("OFFISH_CURSOR_BINARY");
+            env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");
+        }
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&script);
+    }
+
+    fn sample_material(subject: &str) -> Material {
+        Material {
+            token: "fixture-token".into(),
+            refresh: "fixture-refresh".into(),
+            dpop_key: None,
+            subject: subject.into(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staged_credentials_do_not_follow_links_and_launch_failure_removes_them() {
+        let root = env::temp_dir().join(format!("offish-cursor-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let place = Place {
+            root: root.clone(),
+            workspace: 3,
+            chat: 1,
+            generation: 0,
+        };
+        let home = binding_home(&place, "fixture").unwrap();
+        let canary = root.join("canary");
+        fs::write(&canary, "safe").unwrap();
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::create_dir_all(home.join(".config/cursor")).unwrap();
+        std::os::unix::fs::symlink(&canary, home.join(".cursor/cli.json")).unwrap();
+        std::os::unix::fs::symlink(&canary, home.join(".config/cursor/auth.json")).unwrap();
+        let binary = root.join("missing-cli");
+        fs::create_dir(&binary).unwrap();
+        let started = Instant::now();
+        let error = run(
+            &binary,
+            &home,
+            &sample_material("fixture"),
+            &Run::Prompt {
+                model: None,
+                resume: None,
+                prompt: "Hello".into(),
+            },
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(8),
+            None,
+        );
+        assert!(error.is_err());
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert_eq!(fs::read_to_string(&canary).unwrap(), "safe");
+        assert!(!auth_file(&home).exists());
+        let permissions = fs::symlink_metadata(home.join(".cursor/cli.json")).unwrap();
+        assert!(permissions.is_file());
+        assert!(!permissions.file_type().is_symlink());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_output_unread_input_and_closed_stdin_finish_without_credentials() {
+        let root = env::temp_dir().join(format!("offish-cursor-io-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let large = "y".repeat(256 * 1024);
+        let cases = [
+            (
+                "stdout",
+                "#!/usr/bin/python3\nimport sys, time\nsys.stdout.close()\ntime.sleep(60)\n",
+                "hello",
+            ),
+            (
+                "pipe",
+                "#!/usr/bin/python3\nimport time\ntime.sleep(60)\n",
+                large.as_str(),
+            ),
+            (
+                "stdin",
+                "#!/usr/bin/python3\nimport os, time\nos.close(0)\ntime.sleep(60)\n",
+                large.as_str(),
+            ),
+        ];
+        for (name, script_body, prompt) in cases {
+            let script = root.join(format!("bin-{name}"));
+            fs::write(&script, script_body).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let place = Place {
+                root: root.clone(),
+                workspace: 4,
+                chat: 1,
+                generation: 0,
+            };
+            let home = binding_home(&place, "fixture").unwrap();
+            let started = Instant::now();
+            let error = run(
+                &script,
+                &home,
+                &sample_material("fixture"),
+                &Run::Prompt {
+                    model: None,
+                    resume: None,
+                    prompt: prompt.into(),
+                },
+                &AtomicBool::new(false),
+                Instant::now() + Duration::from_secs(3),
+                None,
+            );
+            let error = match error {
+                Err(error) => error,
+                Ok(_) => panic!("{name} should fail"),
+            };
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "{name} took too long: {error}"
+            );
+            assert!(!auth_file(&home).exists(), "{name}");
+            if name == "stdin" {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{error}");
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unknown_identity_does_not_resume_and_accounts_stay_separate() {
+        let _guard = super::ENV_LOCK.lock().unwrap();
+        let root = env::temp_dir().join(format!("offish-cursor-id-{}", std::process::id()));
+        let script = root.join("fake-cursor");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            &script,
+            r#"#!/usr/bin/python3
+import json, sys, time
+if "--version" in sys.argv:
+    print("2026.12.04-3564be9")
+    raise SystemExit(0)
+prompt = json.load(sys.stdin)["request"]
+if prompt.startswith("turn-only-ready-"):
+    with open(prompt, "w") as marker:
+        marker.write("ready")
+    time.sleep(10)
+summary = "resumed" if "--resume" in sys.argv else "fresh"
+body = json.dumps({"summary": summary, "requires_edit": False})
+print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let place = Place {
+            root: root.clone(),
+            workspace: 5,
+            chat: 1,
+            generation: 0,
+        };
+        let alpha = binding_home(&place, "alpha").unwrap();
+        let beta = binding_home(&place, "beta").unwrap();
+        assert_ne!(alpha, beta);
+        save_session(&place, "alpha", "sess-alpha").unwrap();
+        assert_eq!(
+            load_session(&place, "alpha").unwrap().as_deref(),
+            Some("sess-alpha")
+        );
+        assert!(load_session(&place, "beta").unwrap().is_none());
+        assert!(!auth::persistent_identity("cursor"));
+        unsafe {
+            env::set_var("OFFISH_CURSOR_BINARY", &script);
+            env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
+            env::set_var("OFFISH_CURSOR_FIXTURE_SUBJECT", "cursor");
+        }
+        save_session(&place, "cursor", "sess-legacy").unwrap();
+        let input = TurnInput {
+            prompt: "Hello".into(),
+            followup: Vec::new(),
+            document: None,
+            document_scope: None,
+            folder: None,
+            files: json!([]),
+            mode: Mode::Ask,
+            settings: Settings::default(),
+            research: None,
+            selection: None,
+            place: Some(place.clone()),
+        };
+        let store = auth::AccountStore::new(root.join("accounts"));
+        let reply = execute(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(reply.summary, "fresh");
+        assert_eq!(
+            load_session(&place, "cursor").unwrap().as_deref(),
+            Some("sess-legacy")
+        );
+        unsafe {
+            env::set_var("OFFISH_CURSOR_FIXTURE_SUBJECT", "beta");
+        }
+        let reply = execute(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(reply.summary, "fresh");
+        unsafe {
+            env::set_var("OFFISH_CURSOR_FIXTURE_SUBJECT", "cursor");
+        }
+        let marker = format!("turn-only-ready-{}", std::process::id());
+        let input = TurnInput {
+            prompt: marker.clone(),
+            ..input
+        };
+        thread::scope(|threads| {
+            let worker =
+                threads.spawn(|| execute(&store, &input, &AtomicBool::new(false), &mut |_| {}));
+            let prefix = format!("offish-cursor-{}-", std::process::id());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let home = loop {
+                if let Some(home) = fs::read_dir(env::temp_dir())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+                    .map(|entry| entry.path())
+                    .find(|home| home.join("work").join(&marker).is_file())
+                {
+                    break home;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the turn-only process did not start"
+                );
+                thread::sleep(Duration::from_millis(20));
+            };
+            retire(&place).unwrap();
+            assert!(
+                !home.exists(),
+                "retirement returned before temporary-home cleanup"
+            );
+            let error = worker
+                .join()
+                .unwrap()
+                .err()
+                .expect("the active turn must stop");
+            assert_eq!(error.to_string(), cleared_session().to_string());
+        });
+        unsafe {
+            env::remove_var("OFFISH_CURSOR_BINARY");
+            env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");
+            env::remove_var("OFFISH_CURSOR_FIXTURE_SUBJECT");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn temporary_homes_stay_distinct_until_the_owner_drops_them() {
+        let handles = (0..32)
+            .map(|_| thread::spawn(|| TemporaryHome(tempfile_home().unwrap())))
+            .collect::<Vec<_>>();
+        let mut homes = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        let mut paths = homes.iter().map(|home| home.0.clone()).collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), homes.len());
+        for home in &homes {
+            fs::write(home.0.join("marker"), b"live").unwrap();
+        }
+        let gone = homes[0].0.clone();
+        drop(homes.remove(0));
+        assert!(!gone.exists());
+        for home in &homes {
+            assert_eq!(fs::read(home.0.join("marker")).unwrap(), b"live");
+        }
+    }
 }

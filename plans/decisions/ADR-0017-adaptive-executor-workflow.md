@@ -5,6 +5,10 @@ Date: 2026-11-29\
 Supersedes: [ADR-0016](ADR-0016-development-agent-workflow.md).\
 Requirements: [DEV-06 through DEV-09](../phases/development-workflow/PLAN.md).
 
+## User-mediated handoff
+
+On 2026-12-10, the maintainer replaced automatic Cursor launches and retries with manual handoffs. Codex writes the specification and returns a path relative to the project root. The maintainer passes it to Cursor and tells the reviewing agent when work is ready to check. The reviewer runs the applicable checks and returns a separate correction document with its project-root-relative path for any required fixes. The maintainer may still run the wrapper and share its evidence.
+
 ## Context
 
 Cursor sometimes explored for minutes before making an edit. Both CLIs load root guidance, and the old file mixed Cursor's duties with Codex's planning, delegation, editing restrictions and routing. A fresh Cursor probe returned the shared and executor markers without tools and reported the separate Codex workflow marker unavailable.

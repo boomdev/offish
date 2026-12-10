@@ -13,7 +13,7 @@ use crate::platform::windows::{
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -25,17 +25,23 @@ pub(super) fn launch(
     material: &Material,
     run: &Run,
 ) -> io::Result<Box<dyn Process>> {
+    if !binary.is_file() {
+        return Err(io::Error::other(
+            "The isolated Cursor executable could not run in its Windows AppContainer.",
+        ));
+    }
     let capability = sandbox::capability(CURSOR_CAPABILITY)?;
     if let Some(parent) = binary.parent() {
         if !sandbox::readable_by_packages(parent, capability)? {
             sandbox::grant(parent, capability, READ_EXECUTE)?;
         }
     }
+    let _ = super::remove_private_file(&super::auth_file(home));
     let container = Container::create("cursor")?;
     if home.is_dir() {
         copy_tree(home, container.folder(), true)?;
     }
-    super::prepare_layout(container.folder(), material)?;
+    let staged = super::stage_auth(container.folder(), material)?;
     let work = container.folder().join("work");
     let (program, args) = command(binary, &work, run);
     let folder = container.folder().to_owned();
@@ -59,7 +65,11 @@ pub(super) fn launch(
             env: &env,
             directory: &work,
             capabilities: &[capability, internet],
-            stdin: Stream::Null,
+            stdin: if matches!(run, Run::Prompt { .. }) {
+                Stream::Piped
+            } else {
+                Stream::Null
+            },
             stdout: Stream::Piped,
             stderr: Stream::Piped,
             limits: Limits {
@@ -87,6 +97,7 @@ pub(super) fn launch(
         persistent: home.to_owned(),
         copied: false,
         folder,
+        staged: Some(staged),
     }))
 }
 
@@ -99,6 +110,7 @@ struct WindowsProcess {
     persistent: PathBuf,
     copied: bool,
     folder: PathBuf,
+    staged: Option<super::StagedAuth>,
 }
 
 impl WindowsProcess {
@@ -113,7 +125,8 @@ impl WindowsProcess {
             return;
         }
         self.copied = true;
-        let _ = fs::remove_file(super::auth_file(&self.folder));
+        self.staged.take();
+        let _ = super::remove_private_file(&super::auth_file(&self.folder));
         let _ = copy_tree(&self.folder, &self.persistent, true);
     }
 }
@@ -121,6 +134,13 @@ impl WindowsProcess {
 impl Process for WindowsProcess {
     fn kill(&mut self) {
         self.child.kill();
+    }
+
+    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+        self.child
+            .stdin
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Write + Send>)
     }
 
     fn try_wait(&mut self) -> io::Result<Option<i32>> {

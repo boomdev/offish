@@ -289,10 +289,14 @@ impl Contained {
         Ok(Some(code as i32))
     }
 
-    #[cfg(test)]
+    /// Waits for the process, then the job. A stuck process is terminated
+    /// instead of blocking the caller indefinitely.
     pub fn wait(&mut self) -> io::Result<i32> {
         let handle = self.process.as_raw_handle() as HANDLE;
-        unsafe { WaitForSingleObject(handle, u32::MAX) };
+        if unsafe { WaitForSingleObject(handle, 5_000) } != WAIT_OBJECT_0 {
+            self.job.terminate();
+            unsafe { WaitForSingleObject(handle, 1_000) };
+        }
         self.try_wait()?
             .ok_or_else(|| io::Error::other("The sandboxed process did not exit."))
     }

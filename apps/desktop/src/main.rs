@@ -23,7 +23,7 @@ mod desktop {
     use offish::workspace::{Document, Entry, PreviewImage, Save, TrashEntry, Workspace};
     use offish::workspaces::{ActiveWorkspace, CatalogStore, SavedWorkspace, canonical_roots};
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         io,
         path::PathBuf,
         sync::{Arc, Mutex},
@@ -51,6 +51,7 @@ mod desktop {
         next_docx_selection: u64,
         pdf_selection: Option<HostSelection>,
         next_pdf_selection: u64,
+        closing: HashSet<(u64, u32)>,
     }
 
     enum ActiveImport {
@@ -73,6 +74,29 @@ mod desktop {
     }
 
     impl Runtime {
+        fn new(config: PathBuf, data: PathBuf) -> Self {
+            Self {
+                catalog: CatalogStore::new(config.clone()),
+                recovery: data.join("recovery"),
+                chat: data.join("chat"),
+                conversations: HashMap::new(),
+                chat_scope: 1,
+                creation_receipt: None,
+                accounts: AccountStore::new(data.join("siwc")),
+                cursor_accounts: CursorAccountStore::new(data.join("cursor")),
+                active: None,
+                warning: None,
+                search: Arc::default(),
+                private_paths: vec![config, data],
+                import_job: None,
+                docx_selection: None,
+                next_docx_selection: 0,
+                pdf_selection: None,
+                next_pdf_selection: 0,
+                closing: HashSet::new(),
+            }
+        }
+
         fn activate(&mut self, record: SavedWorkspace) -> String {
             let name = record.name();
             self.replace_workspace(Some(ActiveWorkspace::open(record, &self.recovery)));
@@ -110,7 +134,7 @@ mod desktop {
     }
 
     fn with_conversation<T>(
-        state: State<'_, Current>,
+        state: &Current,
         scope: u64,
         chat_id: u32,
         call: impl FnOnce(
@@ -124,6 +148,7 @@ mod desktop {
             .lock()
             .map_err(|_| "Conversation state is unavailable.")?;
         chat_workspace(&current, scope)?;
+        ensure_chat_available(&current, scope, chat_id)?;
         let Runtime {
             active,
             chat,
@@ -174,30 +199,29 @@ mod desktop {
     }
 
     #[tauri::command]
-    fn change_chat(
-        state: State<'_, Current>,
+    async fn change_chat(
+        app: AppHandle,
         scope: u64,
         chat_id: Option<u32>,
         action: ChatAction,
     ) -> Response<ChatList> {
-        let mut current = state
+        if matches!(action, ChatAction::Delete) {
+            let id = chat_id.ok_or("Choose a chat.")?;
+            return close_chat(app, scope, id, CloseAction::Delete).await;
+        }
+        let state = app.state::<Current>();
+        let current = state
             .lock()
             .map_err(|_| "Conversation state is unavailable.")?;
         let workspace = chat_workspace(&current, scope)?;
+        if let Some(id) = chat_id {
+            ensure_chat_available(&current, scope, id)?;
+        }
         let history =
             HistoryStore::new(&current.chat, workspace).map_err(|error| error.to_string())?;
-        let deleting = matches!(action, ChatAction::Delete);
-        if let Some(id) = chat_id.filter(|_| deleting) {
-            offish::agent::forget_fixture_chat(workspace, &history.clone().for_chat(id))
-                .map_err(|error| error.to_string())?;
-        }
-        let list = history
+        history
             .change(chat_id, action)
-            .map_err(|error| error.to_string())?;
-        if let Some(id) = chat_id.filter(|_| deleting) {
-            current.conversations.remove(&id);
-        }
-        Ok(list)
+            .map_err(|error| error.to_string())
     }
 
     #[tauri::command]
@@ -206,26 +230,122 @@ mod desktop {
         scope: u64,
         chat_id: u32,
     ) -> Response<Vec<Message>> {
-        with_conversation(state, scope, chat_id, |_, _, _, history| history.load())
+        with_conversation(&state, scope, chat_id, |_, _, _, history| history.load())
     }
 
     #[tauri::command]
-    fn clear_conversation(
-        state: State<'_, Current>,
+    async fn clear_conversation(app: AppHandle, scope: u64, chat_id: u32) -> Response<ChatList> {
+        close_chat(app, scope, chat_id, CloseAction::Clear).await
+    }
+
+    enum CloseAction {
+        Clear,
+        Delete,
+    }
+
+    async fn close_chat(
+        app: AppHandle,
         scope: u64,
         chat_id: u32,
+        action: CloseAction,
     ) -> Response<ChatList> {
-        with_conversation(
+        tauri::async_runtime::spawn_blocking(move || {
+            run_cursor_close(
+                &app.state::<Current>(),
+                scope,
+                chat_id,
+                action,
+                offish::agent::CursorDrain::finish,
+            )
+        })
+        .await
+        .map_err(|_| "Could not finish closing the chat.")?
+    }
+
+    fn ensure_chat_available(current: &Runtime, scope: u64, chat_id: u32) -> Response<()> {
+        if current.closing.contains(&(scope, chat_id)) {
+            return Err("This chat is already closing.".into());
+        }
+        Ok(())
+    }
+
+    struct ClosingChat<'a> {
+        state: &'a Current,
+        key: (u64, u32),
+    }
+
+    impl Drop for ClosingChat<'_> {
+        fn drop(&mut self) {
+            let mut current = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            current.closing.remove(&self.key);
+        }
+    }
+
+    fn run_cursor_close(
+        state: &Current,
+        scope: u64,
+        chat_id: u32,
+        action: CloseAction,
+        finish: impl FnOnce(offish::agent::CursorDrain) -> io::Result<()>,
+    ) -> Response<ChatList> {
+        let (drain, generation) = {
+            let mut current = state
+                .lock()
+                .map_err(|_| "Conversation state is unavailable.")?;
+            let workspace = chat_workspace(&current, scope)?;
+            ensure_chat_available(&current, scope, chat_id)?;
+            let history = HistoryStore::new(&current.chat, workspace)
+                .map_err(|error| error.to_string())?
+                .for_chat(chat_id);
+            offish::agent::forget_fixture_chat(workspace, &history)
+                .map_err(|error| error.to_string())?;
+            let place = cursor_place(&history, workspace).map_err(|error| error.to_string())?;
+            let generation = place.generation;
+            let drain =
+                offish::agent::CursorDrain::start(current.conversations.get_mut(&chat_id), place)
+                    .map_err(|error| error.to_string())?;
+            current.closing.insert((scope, chat_id));
+            (drain, generation)
+        };
+        let _closing = ClosingChat {
             state,
-            scope,
-            chat_id,
-            |conversation, workspace, _, history| {
-                offish::agent::forget_fixture_chat(workspace, history)?;
-                history.clear()?;
-                conversation.clear_turn();
-                history.list()
-            },
-        )
+            key: (scope, chat_id),
+        };
+        finish(drain).map_err(|error| error.to_string())?;
+        let mut current = state
+            .lock()
+            .map_err(|_| "Conversation state is unavailable.")?;
+        let workspace = chat_workspace(&current, scope)?;
+        let history = HistoryStore::new(&current.chat, workspace)
+            .map_err(|error| error.to_string())?
+            .for_chat(chat_id);
+        match action {
+            CloseAction::Clear => {
+                history
+                    .clear_at_generation(generation)
+                    .map_err(|error| error.to_string())?;
+                history.list().map_err(|error| error.to_string())
+            }
+            CloseAction::Delete => {
+                let list = history
+                    .delete_at_generation(generation)
+                    .map_err(|error| error.to_string())?;
+                current.conversations.remove(&chat_id);
+                Ok(list)
+            }
+        }
+    }
+
+    fn cursor_place(
+        history: &offish::workspace::context::history::HistoryStore,
+        workspace: &offish::workspaces::ActiveWorkspace,
+    ) -> std::io::Result<offish::agent::cursor::Place> {
+        Ok(offish::agent::cursor::Place {
+            root: history.directory().to_owned(),
+            workspace: workspace.record.id,
+            chat: history.chat_id(),
+            generation: history.generation()?,
+        })
     }
 
     #[tauri::command]
@@ -237,7 +357,7 @@ mod desktop {
     ) -> Response<Prepared> {
         tauri::async_runtime::spawn_blocking(move || {
             with_conversation(
-                app.state(),
+                &app.state::<Current>(),
                 scope,
                 chat_id,
                 |conversation, workspace, private, history| {
@@ -264,7 +384,7 @@ mod desktop {
             (current.accounts.clone(), current.cursor_accounts.clone())
         };
         with_conversation(
-            state,
+            &state,
             scope,
             chat_id,
             |conversation, workspace, private, history| {
@@ -440,7 +560,7 @@ mod desktop {
         id: String,
     ) -> Response<Update> {
         with_conversation(
-            state,
+            &state,
             scope,
             chat_id,
             |conversation, workspace, private, history| {
@@ -456,7 +576,7 @@ mod desktop {
         chat_id: u32,
         id: String,
     ) -> Response<Option<Message>> {
-        with_conversation(state, scope, chat_id, |conversation, _, _, history| {
+        with_conversation(&state, scope, chat_id, |conversation, _, _, history| {
             conversation.cancel(&id, history)
         })
     }
@@ -1677,25 +1797,7 @@ mod desktop {
             .setup(|app| {
                 let config = app.path().app_config_dir()?;
                 let data = app.path().app_local_data_dir()?;
-                let mut current = Runtime {
-                    catalog: CatalogStore::new(config.clone()),
-                    recovery: data.join("recovery"),
-                    chat: data.join("chat"),
-                    conversations: HashMap::new(),
-                    chat_scope: 1,
-                    creation_receipt: None,
-                    accounts: AccountStore::new(data.join("siwc")),
-                    cursor_accounts: CursorAccountStore::new(data.join("cursor")),
-                    active: None,
-                    warning: None,
-                    search: Arc::default(),
-                    private_paths: vec![config, data],
-                    import_job: None,
-                    docx_selection: None,
-                    next_docx_selection: 0,
-                    pdf_selection: None,
-                    next_pdf_selection: 0,
-                };
+                let mut current = Runtime::new(config, data);
                 if let Some(path) = std::env::args_os().nth(1) {
                     match current.remember(vec![PathBuf::from(path)]) {
                         Ok(record) => {
@@ -1802,11 +1904,91 @@ mod desktop {
     mod tests {
         #[cfg(target_os = "linux")]
         use super::tab_cycle_direction;
+        use super::{CloseAction, Runtime, run_cursor_close, with_conversation};
         #[cfg(target_os = "linux")]
         use gtk::gdk::{
             ModifierType as Modifiers,
             keys::constants::{ISO_Left_Tab, Tab, w},
         };
+
+        #[test]
+        fn chat_close_blocks_same_chat_requests_and_releases_the_reservation_on_failure() {
+            use offish::workspace::context::history::ChatAction;
+            use std::{
+                fs, io,
+                sync::{Mutex, mpsc},
+                thread,
+                time::Duration,
+            };
+
+            let scratch = std::env::temp_dir().join(format!(
+                "offish-chat-close-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let workspace = scratch.join("workspace");
+            fs::create_dir_all(&workspace).unwrap();
+            let mut runtime = Runtime::new(scratch.join("config"), scratch.join("data"));
+            let record = runtime.remember(vec![workspace]).unwrap();
+            runtime.activate(record);
+            let scope = runtime.chat_scope;
+            let state = Mutex::new(runtime);
+            with_conversation(&state, scope, 1, |_, _, _, history| {
+                history.change(None, ChatAction::New)
+            })
+            .unwrap();
+
+            thread::scope(|threads| {
+                let (started_tx, started_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let state = &state;
+                let closing = threads.spawn(move || {
+                    run_cursor_close(state, scope, 1, CloseAction::Clear, |_| {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Err(io::Error::other("test cleanup failure"))
+                    })
+                });
+                started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let same: super::Response<()> = with_conversation(state, scope, 1, |_, _, _, _| {
+                    panic!("the same-chat operation must never run");
+                });
+                let other = with_conversation(state, scope, 2, |_, _, _, history| history.load());
+                release_tx.send(()).unwrap();
+                assert_eq!(
+                    closing.join().unwrap().err().as_deref(),
+                    Some("test cleanup failure")
+                );
+                assert_eq!(same, Err("This chat is already closing.".into()));
+                assert!(other.is_ok());
+            });
+
+            let joined = thread::scope(|threads| {
+                threads
+                    .spawn(|| {
+                        run_cursor_close(&state, scope, 1, CloseAction::Clear, |_| {
+                            panic!("test drain panic")
+                        })
+                    })
+                    .join()
+            });
+            assert!(joined.is_err());
+            run_cursor_close(
+                &state,
+                scope,
+                1,
+                CloseAction::Clear,
+                offish::agent::CursorDrain::finish,
+            )
+            .unwrap();
+            let generation =
+                with_conversation(&state, scope, 1, |_, _, _, history| history.generation());
+            assert_eq!(generation, Ok(1));
+            fs::remove_dir_all(scratch).unwrap();
+        }
 
         #[test]
         fn embedded_editor_matches_the_frontend_bundle() {

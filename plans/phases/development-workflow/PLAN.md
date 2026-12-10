@@ -2,6 +2,8 @@
 
 This internal rollout applies across delivery phases. Offish's product agent boundary remains governed by [ADR-0005](../../decisions/ADR-0005-mediated-agent-integration.md).
 
+Since 2026-12-10, the maintainer relays all agent handoffs. Codex returns the project-root-relative path to the initial specification. When the maintainer returns completed work for review, the reviewing agent runs the checks and provides a separate correction handoff by project-root-relative path if needed. The wrapper trials below record the earlier workflow. The wrapper remains available for the maintainer to run. [ADR-0017](../../decisions/ADR-0017-adaptive-executor-workflow.md#user-mediated-handoff).
+
 | ID | Deliverable | Acceptance evidence |
 | --- | --- | --- |
 | DEV-01 | Preserve repository rules and encode planning, review, retry and completion gates | Review the instruction diff and compare validation commands with CI |
