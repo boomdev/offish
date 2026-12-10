@@ -6,7 +6,45 @@ import { icon } from "./icons.mjs";
 const $ = id => document.getElementById(id);
 const HISTORY_LIMIT = 20;
 const POLL_DELAY = 400;
-const providerName = value => value === "codex" ? "Codex" : "Offline test provider";
+const PROVIDERS = {
+    codex: {
+        name: "Codex",
+        label: "Message to Codex",
+        idle: "Codex",
+        fallback: "Pilot default",
+        intro: "This turn sends your message and the exact text shown here to OpenAI using your ChatGPT plan.",
+        connectedCommand: "chatgpt_connected",
+        modelsCommand: "codex_models",
+        connectCommand: "connect_chatgpt",
+        disconnectCommand: "disconnect_chatgpt",
+        connectLabel: "Continue with ChatGPT",
+        reconnectLabel: "Reconnect ChatGPT",
+        signingIn: "Finish signing in to ChatGPT in your browser.",
+        connectedStatus: "ChatGPT connected.",
+        disconnectedStatus: "ChatGPT disconnected.",
+        preferredModel: "gpt-6.1-sol",
+        catalogNotice: "Using the Codex model catalog. ChatGPT checks access when you send.",
+    },
+    cursor: {
+        name: "Cursor",
+        label: "Message to Cursor",
+        idle: "Cursor",
+        fallback: "Account default",
+        intro: "This turn sends your message and the exact text shown here to Cursor using your Cursor account.",
+        connectedCommand: "cursor_connected",
+        modelsCommand: "cursor_models",
+        connectCommand: "connect_cursor",
+        disconnectCommand: "disconnect_cursor",
+        connectLabel: "Continue with Cursor",
+        reconnectLabel: "Reconnect Cursor",
+        signingIn: "Finish signing in to Cursor in your browser.",
+        connectedStatus: "Cursor connected.",
+        disconnectedStatus: "Cursor disconnected.",
+        preferredModel: "",
+        catalogNotice: "Using the Cursor model catalog for this account.",
+    },
+};
+const providerName = value => PROVIDERS[value]?.name ?? "Offline test provider";
 
 export function setupConversation({invoke, getEditTarget, getFolder, labelForPath, fullPathFor, reviewProposal, onEditApproved, listOpenFiles, revealAttachment, confirmSelection}) {
     const prompt = $("conversation-prompt");
@@ -55,7 +93,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     const attachmentHooks = {
         items: [], index: 0, navigated: false, onStatus: status,
         onReveal: pill => revealAttachment?.(pill),
-        label: () => provider.value === "codex" ? "Message to Codex" : "Message to offline test provider",
+        label: () => PROVIDERS[provider.value]?.label ?? "Message to offline test provider",
     };
     const composer = createComposer(attachmentHooks, prompt.getBoundingClientRect ? prompt : null);
     Object.defineProperty(prompt, "value", {
@@ -67,7 +105,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     function render() {
         const empty = chat.id === null;
         const locked = empty || busy || Boolean(pending || chat.running);
-        const codex = provider.value === "codex";
+        const cloud = PROVIDERS[provider.value];
         form.hidden = empty;
         chatBar.hidden = empty;
         emptyChat.hidden = !empty;
@@ -80,23 +118,24 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         mode.disabled = locked;
         modelButton.disabled = locked;
         const modelName = models.find(entry => entry.model === model.value)?.name;
-        const modelLabel = codex ? modelName ?? (connected ? "Pilot default" : "Codex") : "Offline";
+        const modelLabel = cloud ? modelName ?? (connected ? cloud.fallback : cloud.idle) : "Offline";
         $("conversation-model-current").textContent = modelLabel;
         modelButton.title = `Model settings · ${modelLabel}`;
         modelButton.setAttribute("aria-description", modelLabel);
         model.disabled = effort.disabled = fast.disabled = locked || accountBusy;
-        send.disabled = locked || (codex && !canSendCodex());
+        send.disabled = locked || (cloud && !canSendCloud());
         send.hidden = Boolean(chat.running);
-        $("conversation-model-options").hidden = !codex || !connected;
-        $("conversation-account").hidden = !codex || fixtureStatus !== null;
+        $("conversation-model-options").hidden = !cloud || !connected;
+        $("conversation-account").hidden = !cloud || fixtureStatus !== null;
         $("conversation-connect").disabled = locked || accountBusy;
-        $("conversation-connect").textContent = connected ? "Reconnect ChatGPT" : "Continue with ChatGPT";
+        if (cloud) $("conversation-connect").textContent = connected ? cloud.reconnectLabel : cloud.connectLabel;
+        $("conversation-disconnect").textContent = cloud?.name === "Cursor" ? "Disconnect Cursor" : "Disconnect ChatGPT";
         $("conversation-disconnect").hidden = !connected;
         $("conversation-disconnect").disabled = locked || accountBusy;
-        prompt.setAttribute("aria-label", codex ? "Message to Codex" : "Message to offline test provider");
+        prompt.setAttribute("aria-label", cloud?.label ?? "Message to offline test provider");
         composer.setEditable(!locked);
         $("conversation-target-open").hidden = mode.value !== "edit" && fixtureStatus !== "editing";
-        $("fixture-grants").hidden = !codex || fixtureStatus !== "editing";
+        $("fixture-grants").hidden = provider.value !== "codex" || fixtureStatus !== "editing";
         const findTarget = $("conversation-find-target");
         $("conversation-find-target-label").hidden = mode.value !== "edit";
         findTarget.disabled = locked || !$("conversation-research").value;
@@ -473,8 +512,9 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         $("conversation-fast-label").hidden = !choice?.fast;
     }
 
-    function canSendCodex() {
+    function canSendCloud() {
         if (accountBusy) return false;
+        if (provider.value === "cursor") return fixtureStatus === null && connected;
         if (fixtureStatus === null) return connected;
         if (fixtureStatus === "editing") {
             return !$("conversation-research").value && (mode.value === "ask" || Boolean(target));
@@ -485,21 +525,20 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     async function loadModels() {
         const current = generation;
         models = [];
-        model.replaceChildren(option("", "Pilot default"));
+        const cloud = PROVIDERS[provider.value];
+        model.replaceChildren(option("", cloud?.fallback ?? "Offline"));
         model.value = "";
         updateEffort();
-        if (fixtureStatus !== null || !connected) return;
+        if (!cloud || fixtureStatus !== null || !connected) return;
         try {
-            const catalog = await invoke("codex_models");
+            const catalog = await invoke(cloud.modelsCommand);
             if (current !== generation) return;
             models = catalog.models;
-            model.replaceChildren(option("", "Pilot default"),
+            model.replaceChildren(option("", cloud.fallback),
                 ...models.map(entry => option(entry.model, entry.name)));
-            model.value = models.find(entry => entry.model === "gpt-6.1-sol")?.model ?? models[0]?.model ?? "";
+            model.value = models.find(entry => entry.model === cloud.preferredModel)?.model ?? models[0]?.model ?? "";
             updateEffort();
-            if (!catalog.account_specific) {
-                status("Using the Codex model catalog. ChatGPT checks access when you send.");
-            }
+            if (!catalog.account_specific) status(cloud.catalogNotice);
         } catch (error) {
             if (current === generation) status(String(error));
         }
@@ -530,8 +569,14 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     provider.onchange = async () => {
         const current = generation;
         status("");
+        const cloud = PROVIDERS[provider.value];
+        if (!cloud) {
+            connected = false;
+            models = [];
+            render();
+            return;
+        }
         render();
-        if (provider.value !== "codex") return;
         accountBusy = true;
         render();
         try {
@@ -540,7 +585,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             fixtureStatus = fixture;
             connected = false;
             if (fixtureStatus === null) {
-                const available = await invoke("chatgpt_connected");
+                const available = await invoke(cloud.connectedCommand);
                 if (current !== generation) return;
                 connected = available;
             } else if (!fixtureStatus) {
@@ -561,16 +606,17 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     };
 
     async function manageAccount(connect) {
-        if (fixtureStatus !== null || chat.id === null || busy || pending || chat.running || accountBusy) return;
+        const cloud = PROVIDERS[provider.value];
+        if (!cloud || fixtureStatus !== null || chat.id === null || busy || pending || chat.running || accountBusy) return;
         const current = generation;
         accountBusy = true;
-        if (connect) status("Finish signing in to ChatGPT in your browser.");
+        if (connect) status(cloud.signingIn);
         render();
         try {
-            await invoke(connect ? "connect_chatgpt" : "disconnect_chatgpt");
+            await invoke(connect ? cloud.connectCommand : cloud.disconnectCommand);
             if (current !== generation) return;
             connected = connect;
-            status(connect ? "ChatGPT connected." : "ChatGPT disconnected.");
+            status(connect ? cloud.connectedStatus : cloud.disconnectedStatus);
             await loadModels();
         } catch (error) {
             if (current === generation) status(String(error));
@@ -633,7 +679,8 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     form.onsubmit = async event => {
         event.preventDefault();
         if (chat.id === null || busy || pending || chat.running || composer.isChoosing()) return;
-        if (provider.value === "codex" && !canSendCodex()) return;
+        const cloud = PROVIDERS[provider.value];
+        if (cloud && !canSendCloud()) return;
         const modeValue = mode.value;
         const researchScope = $("conversation-research").value;
         const findChosen = modeValue === "edit" && Boolean(researchScope) && $("conversation-find-target").checked;
@@ -683,7 +730,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                     folder: researchScope === "folder" ? getFolder() : null,
                     find_target: findChosen,
                 } : null,
-                settings: provider.value === "codex" ? {
+                settings: cloud ? {
                     model: model.value || null, effort: effort.value || null, fast: fast.checked,
                 } : {},
             }});
@@ -699,14 +746,15 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 fixtureScope.value = reusable ? "reuse" : "turn";
                 fixtureScope.onchange();
             }
-            $("context-intro").textContent = prepared.provider === "codex" && fixtureStatus === null
-                ? "This turn sends your message and the exact text shown here to OpenAI using your ChatGPT plan."
+            const preparedCloud = PROVIDERS[prepared.provider];
+            $("context-intro").textContent = preparedCloud?.intro && fixtureStatus === null
+                ? preparedCloud.intro
                 : "The offline test provider receives the message and exact text shown here.";
             const task = [prepared.mode === "edit" ? "Edit" : "Ask"];
-            if (prepared.provider === "codex") {
+            if (preparedCloud) {
                 const settings = prepared.settings;
                 task.push(models.find(entry => entry.model === settings?.model)?.name ??
-                    settings?.model ?? "Pilot default");
+                    settings?.model ?? preparedCloud.fallback);
                 if (settings?.effort) task.push(`Effort ${settings.effort}`);
                 if (settings?.fast) task.push("Fast mode");
             }

@@ -614,6 +614,7 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
         &[app_data.clone()],
         &history,
         Some(&accounts),
+        None,
         access,
     )?;
     let (message, staged) = loop {

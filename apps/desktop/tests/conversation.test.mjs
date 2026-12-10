@@ -573,6 +573,46 @@ test("Codex approval discloses the external destination and approves the prepare
     assert.equal(invoke.mock.calls.at(-1).arguments[0], "approve_agent_turn");
 });
 
+test("Cursor approval discloses the Cursor account and sends the selected model", async t => {
+    const $ = fixtureDOM(t);
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const invoke = t.mock.fn(async (command, args) => {
+        switch (command) {
+            case "conversation_history": return [];
+            case "cursor_connected": return true;
+            case "native_fixture_status": return null;
+            case "cursor_models": return {account_specific: true, models: [
+                {model: "grok-4.7", name: "Grok 4.7", efforts: [], default_effort: null, fast: false},
+            ]};
+            case "prepare_agent_turn":
+                assert.equal(args.request.provider, "cursor");
+                assert.deepEqual(args.request.settings, {model: "grok-4.7", effort: null, fast: false});
+                return {
+                    id: "cursor-turn", provider: "cursor", prompt: "Explain.",
+                    selection: null, files: [], settings: args.request.settings,
+                };
+            case "approve_agent_turn":
+                assert.deepEqual(args, {scope: 1, chatId: 1, id: "cursor-turn"});
+                return {id: "cursor-turn", provider: "cursor", prompt: "Explain.", answer: "",
+                    references: 0, outcome: "interrupted"};
+            default: assert.fail(command);
+        }
+    });
+    await setupConversation({...setting, invoke})(true);
+    $("conversation-provider").value = "cursor";
+    await $("conversation-provider").onchange();
+    assert.equal($("conversation-model-current").textContent, "Grok 4.7");
+    assert.equal($("conversation-connect").textContent, "Reconnect Cursor");
+    assert.equal($("conversation-effort-label").hidden, true);
+    assert.equal($("conversation-fast-label").hidden, true);
+    $("conversation-prompt").value = "Explain.";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    assert.match($("context-intro").textContent, /to Cursor using your Cursor account/);
+    assert.match($("context-task").textContent, /Grok 4.7/);
+    await $("context-approve").onclick();
+    assert.equal(invoke.mock.calls.at(-1).arguments[0], "approve_agent_turn");
+});
+
 test("native fixture mode skips account access and ignores stale workspace readiness", async t => {
     const $ = fixtureDOM(t);
     const delayed = Promise.withResolvers();

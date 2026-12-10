@@ -49,9 +49,9 @@ pub fn check_runtime() -> io::Result<()> {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Settings {
-    model: Option<String>,
-    effort: Option<String>,
-    fast: bool,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
+    pub(super) fast: bool,
 }
 
 #[derive(Serialize)]
@@ -601,7 +601,7 @@ struct Reply {
     capture_id: Option<String>,
 }
 
-fn reply_text(mode: Mode, requires_edit: Option<bool>, summary: String) -> String {
+pub(super) fn reply_text(mode: Mode, requires_edit: Option<bool>, summary: String) -> String {
     if mode == Mode::Ask && requires_edit == Some(true) {
         EDIT_MODE_GUIDANCE.into()
     } else {

@@ -21,6 +21,7 @@ use std::{
 
 pub mod codex;
 mod creation;
+pub mod cursor;
 mod native;
 pub use native::{
     Access as FixtureAccess, AccessStatus as FixtureAccessStatus, Scope as FixtureScope,
@@ -208,6 +209,8 @@ struct ProviderContext<'a> {
     files: &'a [Snippet],
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
     native: Option<native::Turn>,
+    /// Private Cursor CLI state for this chat. Absent for other providers.
+    session_home: Option<&'a std::path::Path>,
 }
 
 trait Adapter {
@@ -543,13 +546,23 @@ impl Conversation {
             limited: reader.limited,
             research: grant.as_ref().map(|grant| {
                 let grant = grant.lock().expect("research grant");
-                let summary = if request.provider == Provider::Codex {
-                    grant.summary("OpenAI using your ChatGPT plan")
-                } else {
-                    format!(
+                let summary = match request.provider {
+                    Provider::Codex => grant.summary("OpenAI using your ChatGPT plan"),
+                    Provider::Cursor => {
+                        let choice = if grant.find_target {
+                            " Cursor may choose one saved Markdown file inside this scope."
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "Cursor may receive excerpts it chooses from {} for this turn.{choice} Destination: Cursor using your Cursor account.",
+                            grant.label
+                        )
+                    }
+                    Provider::Offline => format!(
                         "The offline test provider does not search the workspace or receive excerpts. Scope: {}.",
                         grant.label
-                    )
+                    ),
                 };
                 ResearchView {
                     summary,
@@ -581,7 +594,7 @@ impl Conversation {
         history: &HistoryStore,
         accounts: Option<&codex::auth::AccountStore>,
     ) -> io::Result<Message> {
-        self.approve_with_fixture_access(id, workspace, private, history, accounts, None)
+        self.approve_with_fixture_access(id, workspace, private, history, accounts, None, None)
     }
 
     pub fn approve_with_fixture_access(
@@ -591,6 +604,7 @@ impl Conversation {
         private: &[PathBuf],
         history: &HistoryStore,
         accounts: Option<&codex::auth::AccountStore>,
+        cursor_accounts: Option<&cursor::auth::AccountStore>,
         access: Option<FixtureAccess>,
     ) -> io::Result<Message> {
         let Phase::AwaitingApproval(prepared) = &self.phase else {
@@ -610,6 +624,18 @@ impl Conversation {
                     private,
                     history,
                     &codex::Codex(store.clone()),
+                    access,
+                )
+            }
+            Provider::Cursor => {
+                let store = cursor_accounts
+                    .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
+                self.approve_with_access(
+                    id,
+                    workspace,
+                    private,
+                    history,
+                    &cursor::Cursor(store.clone()),
                     access,
                 )
             }
@@ -693,6 +719,8 @@ impl Conversation {
             self.grant = None;
             return Err(error);
         }
+        let cursor_home = (prepared.provider == Provider::Cursor)
+            .then(|| history.directory().join("cursor-home"));
         let stream = adapter.start(ProviderContext {
             prompt: &prepared.prompt,
             followup: &prepared.followup,
@@ -703,6 +731,7 @@ impl Conversation {
             files: &prepared.files,
             research: self.grant.clone(),
             native: native.clone(),
+            session_home: cursor_home.as_deref(),
         });
         self.phase = Phase::Streaming(Box::new(Running {
             selection: prepared.selection,

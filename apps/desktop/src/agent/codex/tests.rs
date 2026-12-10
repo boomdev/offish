@@ -920,6 +920,7 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         files: &files,
         research: None,
         native: None,
+        session_home: None,
     };
     let replay = provider_input(&ephemeral);
     assert!(

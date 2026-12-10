@@ -86,9 +86,11 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 pub fn capability(name: &str) -> io::Result<&'static Sid> {
     static RUNTIME: OnceLock<Result<Sid, i32>> = OnceLock::new();
     static TOOLS: OnceLock<Result<Sid, i32>> = OnceLock::new();
+    static CURSOR: OnceLock<Result<Sid, i32>> = OnceLock::new();
     let slot = match name {
         RUNTIME_CAPABILITY => &RUNTIME,
         TOOLS_CAPABILITY => &TOOLS,
+        CURSOR_CAPABILITY => &CURSOR,
         _ => return Err(io::Error::other("Unknown sandbox capability.")),
     };
     slot.get_or_init(|| derive_capability(name).map_err(|error| error.raw_os_error().unwrap_or(-1)))
@@ -100,6 +102,8 @@ pub fn capability(name: &str) -> io::Result<&'static Sid> {
 pub const RUNTIME_CAPABILITY: &str = "offishRuntime";
 /// Converter programs installed in the user's profile.
 pub const TOOLS_CAPABILITY: &str = "offishConverterTools";
+/// The Cursor CLI install Offish is allowed to execute inside its container.
+pub const CURSOR_CAPABILITY: &str = "offishCursorCli";
 
 fn derive_capability(name: &str) -> io::Result<Sid> {
     let text = wide(OsStr::new(name));

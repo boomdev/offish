@@ -8,6 +8,7 @@ mod desktop {
     #[cfg(target_os = "linux")]
     use gtk::{gdk, glib::Propagation, prelude::*};
     use offish::agent::codex::auth::AccountStore;
+    use offish::agent::cursor::auth::AccountStore as CursorAccountStore;
     use offish::agent::{
         Conversation, CreationReceipt, FixtureAccess, FixtureScope, Prepared, Request, Update,
     };
@@ -40,6 +41,7 @@ mod desktop {
         chat_scope: u64,
         creation_receipt: Option<CreationReceipt>,
         accounts: AccountStore,
+        cursor_accounts: CursorAccountStore,
         active: Option<ActiveWorkspace>,
         warning: Option<String>,
         search: Arc<Mutex<SearchIndex>>,
@@ -255,11 +257,12 @@ mod desktop {
         id: String,
         fixture_access: Option<FixtureAccess>,
     ) -> Response<Message> {
-        let accounts = state
-            .lock()
-            .map_err(|_| "Conversation state is unavailable.")?
-            .accounts
-            .clone();
+        let (accounts, cursor_accounts) = {
+            let current = state
+                .lock()
+                .map_err(|_| "Conversation state is unavailable.")?;
+            (current.accounts.clone(), current.cursor_accounts.clone())
+        };
         with_conversation(
             state,
             scope,
@@ -271,6 +274,7 @@ mod desktop {
                     private,
                     history,
                     Some(&accounts),
+                    Some(&cursor_accounts),
                     fixture_access,
                 )
             },
@@ -379,6 +383,53 @@ mod desktop {
     #[tauri::command]
     async fn disconnect_chatgpt(state: State<'_, Current>) -> Response<()> {
         account_operation(state, AccountStore::disconnect).await
+    }
+
+    async fn cursor_account_operation<T: Send + 'static>(
+        state: State<'_, Current>,
+        run: impl FnOnce(&CursorAccountStore) -> io::Result<T> + Send + 'static,
+    ) -> Response<T> {
+        if offish::agent::native_fixture_enabled() {
+            return Err(
+                "Cursor account operations are unavailable in native session fixture mode.".into(),
+            );
+        }
+        let accounts = state
+            .lock()
+            .map_err(|_| "Cursor account state is unavailable.")?
+            .cursor_accounts
+            .clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            run(&accounts).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|_| "The Cursor account operation failed.")?
+    }
+
+    #[tauri::command]
+    async fn cursor_connected(state: State<'_, Current>) -> Response<bool> {
+        cursor_account_operation(state, CursorAccountStore::connected).await
+    }
+
+    #[tauri::command]
+    async fn cursor_models(
+        state: State<'_, Current>,
+    ) -> Response<offish::agent::cursor::ModelCatalog> {
+        cursor_account_operation(state, offish::agent::cursor::models).await
+    }
+
+    #[tauri::command]
+    async fn connect_cursor(state: State<'_, Current>) -> Response<()> {
+        cursor_account_operation(state, |accounts| {
+            offish::agent::cursor::check_runtime()?;
+            accounts.connect()
+        })
+        .await
+    }
+
+    #[tauri::command]
+    async fn disconnect_cursor(state: State<'_, Current>) -> Response<()> {
+        cursor_account_operation(state, CursorAccountStore::disconnect).await
     }
 
     #[tauri::command]
@@ -1634,6 +1685,7 @@ mod desktop {
                     chat_scope: 1,
                     creation_receipt: None,
                     accounts: AccountStore::new(data.join("siwc")),
+                    cursor_accounts: CursorAccountStore::new(data.join("cursor")),
                     active: None,
                     warning: None,
                     search: Arc::default(),
@@ -1706,6 +1758,10 @@ mod desktop {
                 codex_models,
                 connect_chatgpt,
                 disconnect_chatgpt,
+                cursor_connected,
+                cursor_models,
+                connect_cursor,
+                disconnect_cursor,
                 list_directory,
                 search_workspace,
                 find_workspace_names,

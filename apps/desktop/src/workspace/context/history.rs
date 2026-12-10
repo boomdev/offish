@@ -23,6 +23,7 @@ pub enum Provider {
     #[default]
     Offline,
     Codex,
+    Cursor,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
