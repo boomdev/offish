@@ -13,6 +13,8 @@ use std::{
 };
 
 const FILE_BYTES: u64 = 4096;
+/// An explicitly named file uses the same budget as an approved document.
+const MENTION_BYTES: u64 = 48 * 1024;
 const FILES: usize = 8;
 const ENTRIES: usize = 256;
 const DEPTH: usize = 8;
@@ -78,9 +80,12 @@ impl ContextReader {
         if self.files.iter().any(|file| file.path == path) {
             return Ok(());
         }
-        if self.files.len() >= FILES || text.len() as u64 > FILE_BYTES || text.contains('\0') {
+        if self.files.len() >= FILES {
+            return Err(too_many());
+        }
+        if text.len() as u64 > MENTION_BYTES || text.contains('\0') {
             return Err(io::Error::other(
-                "The full source of a selection must fit the reference limits: eight UTF-8 text files of 4 KiB each.",
+                "The source of an attached passage must be UTF-8 text of at most 48 KiB.",
             ));
         }
         self.files.push(Snippet {
@@ -127,7 +132,7 @@ impl ContextReader {
             self.folder(&handle, &root, root_index, path, &mut rules, 0);
             Ok(())
         } else {
-            self.snippet(&handle, &root, root_index, path)
+            self.snippet(&handle, &root, root_index, path, MENTION_BYTES)
         }
     }
 
@@ -254,7 +259,10 @@ impl ContextReader {
                 {
                     self.folder(&handle, root, root_index, &path, rules, depth + 1);
                 }
-            } else if self.snippet(&handle, root, root_index, &path).is_err() {
+            } else if self
+                .snippet(&handle, root, root_index, &path, FILE_BYTES)
+                .is_err()
+            {
                 self.limited = true;
             }
         }
@@ -267,6 +275,7 @@ impl ContextReader {
         root: &Path,
         root_index: usize,
         relative: &str,
+        limit: u64,
     ) -> io::Result<()> {
         let path = format!("root-{root_index}/{relative}");
         if self.files.iter().any(|item| item.path == path) {
@@ -278,16 +287,17 @@ impl ContextReader {
             // The active document already has its own, possibly narrower snapshot.
             return Ok(());
         }
-        if self.files.len() == FILES || metadata.len() > FILE_BYTES {
-            return Err(io::Error::other(
-                "References are limited to eight text files of 4 KiB each.",
-            ));
+        if self.files.len() == FILES {
+            return Err(too_many());
+        }
+        if metadata.len() > limit {
+            return Err(too_large(limit));
         }
         let mut bytes = Vec::new();
-        file.take(FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        file.take(limit + 1).read_to_end(&mut bytes)?;
         let after = platform::stat(file)?;
         self.check_handle(file, root, &after, false)?;
-        if bytes.len() as u64 > FILE_BYTES
+        if bytes.len() as u64 > limit
             || bytes.len() as u64 != after.len()
             || metadata.ctime() != after.ctime()
             || metadata.ctime_nsec() != after.ctime_nsec()
@@ -313,6 +323,17 @@ impl ContextReader {
 
 fn excluded() -> io::Error {
     io::Error::other("This entry is unavailable for conversation context.")
+}
+
+fn too_many() -> io::Error {
+    io::Error::other("References are limited to eight text files.")
+}
+
+fn too_large(limit: u64) -> io::Error {
+    io::Error::other(format!(
+        "A referenced file must be UTF-8 text of at most {} KiB.",
+        limit / 1024
+    ))
 }
 
 fn visible_name(name: &str) -> bool {

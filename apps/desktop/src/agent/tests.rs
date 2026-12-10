@@ -140,7 +140,7 @@ impl Project {
         fs::create_dir(root.join(".git")).unwrap();
         fs::write(root.join("brief.md"), BRIEF).unwrap();
         fs::write(root.join("refs/assumptions.md"), REF).unwrap();
-        fs::write(root.join("refs/large.txt"), "x".repeat(4097)).unwrap();
+        fs::write(root.join("refs/large.txt"), "x".repeat(48 * 1024 + 1)).unwrap();
         fs::write(root.join("refs/blocked.txt"), CANARY).unwrap();
         fs::write(root.join("refs/local.ignore"), CANARY).unwrap();
         fs::write(root.join(".offishignore"), "refs/blocked.txt\n").unwrap();
@@ -246,7 +246,11 @@ fn scoped_disclosure_refuses_canaries_even_as_explicit_mentions() {
             project.request(&[(path, false)]),
         );
         assert!(result.is_err(), "unexpected disclosure from {path}");
-        assert!(!result.err().unwrap().to_string().contains(CANARY));
+        let error = result.err().unwrap();
+        assert!(!error.to_string().contains(CANARY));
+        if path == "refs/large.txt" {
+            assert!(error.to_string().contains("48 KiB"), "{error}");
+        }
     }
     let prepared = project.prepare(
         &mut conversation,
@@ -262,6 +266,23 @@ fn scoped_disclosure_refuses_canaries_even_as_explicit_mentions() {
         Update::Revoked
     ));
     assert!(project.history().load().unwrap().is_empty());
+}
+
+#[test]
+fn an_explicit_markdown_mention_includes_a_document_over_4_kib() {
+    let project = Project::new();
+    let mut conversation = Conversation::default();
+    let body = format!("# Note\n\n{}", "sentence ".repeat(2_000));
+    assert!(body.len() > 4096 && body.len() < 48 * 1024);
+    fs::write(project.root().join("refs/note.md"), &body).unwrap();
+    let prepared = project.prepare(&mut conversation, &[("refs/note.md", false)]);
+    let note = prepared
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("note.md"))
+        .unwrap();
+    assert_eq!(note.text, body);
+    assert!(!prepared.limited);
 }
 
 #[test]

@@ -42,8 +42,10 @@ it. Cancellation or a workspace switch drops any active grant. Starting
 again requires fresh context approval.
 
 [ADR-0009](ADR-0009-conversation-modes-and-settings.md) updates the document
-scope and selection limits for Ask and Edit. The retention and reference
-rules continue to apply.
+scope and selection limits for Ask and Edit. The retention rules continue
+to apply. [ADR-0027](ADR-0027-explicit-file-mention-budget.md) raises an
+explicitly named file to the 48 KiB document budget. A folder mention still
+collects at most eight files of 4 KiB.
 
 ## Consequences and validation
 
