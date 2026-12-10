@@ -1,10 +1,11 @@
+#[cfg(test)]
+use std::process::{Command, Stdio};
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File, Metadata, OpenOptions},
     io,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 pub(crate) use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -140,6 +141,7 @@ pub(crate) fn sync_read_only(file: &File) -> io::Result<()> {
 
 /// Run the namespace operations the Codex, Cursor, and converter sandboxes use.
 /// A missing executable and a denied namespace stay distinct, and stderr is kept.
+#[cfg(test)]
 pub(crate) fn bubblewrap_preflight() -> io::Result<()> {
     let bwrap = Path::new("/usr/bin/bwrap");
     if !bwrap.is_file() {
@@ -165,6 +167,7 @@ pub(crate) fn bubblewrap_preflight() -> io::Result<()> {
     result
 }
 
+#[cfg(test)]
 fn namespace_probe(bwrap: &Path, scratch: &Path, share_net: bool) -> io::Result<()> {
     let true_bin = ["/usr/bin/true", "/bin/true"]
         .into_iter()
