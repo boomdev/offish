@@ -15,10 +15,110 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Install desktop build libraries
+      - name: Install desktop build libraries and converter prerequisites
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            bubblewrap \
+            build-essential \
+            dbus-user-session \
+            python3
+          archive="$(mktemp)"
+          trap 'rm -f "$archive"' EXIT
+          curl -fsSL -o "$archive" \
+            https://github.com/jgm/pandoc/releases/download/3.11/pandoc-3.11-linux-amd64.tar.gz
+          echo "37edb3bbcf722f921a009941bf5874e2e0c09263226c9b4a2d980788cb062ab6  $archive" \
+            | sha256sum -c -
+          extract="$(mktemp -d)"
+          tar -xzf "$archive" -C "$extract" pandoc-3.11/bin/pandoc
+          sudo install -m 0755 "$extract/pandoc-3.11/bin/pandoc" /usr/local/bin/pandoc
+          rm -rf "$extract"
+          version="$(pandoc --version | head -n 1)"
+          test "$version" = "pandoc 3.11"
+          runtime="/run/user/$(id -u)"
+          if [[ ! -d "$runtime" ]]; then
+            sudo mkdir -p "$runtime"
+            sudo chown "$(id -u):$(id -g)" "$runtime"
+            sudo chmod 700 "$runtime"
+          fi
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=${runtime}/bus" >> "$GITHUB_ENV"
+          export XDG_RUNTIME_DIR="$runtime"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime}/bus"
+          if ! systemctl --user is-system-running >/dev/null 2>&1; then
+            sudo loginctl enable-linger "$(id -un)"
+            sudo systemctl start "user@$(id -u).service"
+          fi
+          state="$(systemctl --user is-system-running || true)"
+          case "$state" in
+            running|degraded|starting) echo "systemd user manager: $state" ;;
+            *)
+              echo "systemd user manager is not usable: ${state:-unavailable}" >&2
+              systemctl --user status --no-pager >&2 || true
+              exit 1
+              ;;
+          esac
+          probe() {
+            /usr/bin/bwrap \
+              --unshare-all ${1:+--share-net} \
+              --die-with-parent --new-session \
+              --proc /proc --dev /dev --tmpfs /tmp \
+              --ro-bind /usr /usr --ro-bind /bin /bin \
+              --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
+              --remount-ro / -- /usr/bin/true
+          }
+          report_probe() {
+            local label="$1"
+            shift
+            local err
+            err="$(mktemp)"
+            if "$@" 2>"$err"; then
+              echo "bubblewrap preflight ${label}: ok"
+              rm -f "$err"
+              return 0
+            fi
+            echo "bubblewrap preflight ${label} failed" >&2
+            if [[ ! -x /usr/bin/bwrap ]]; then
+              echo "bubblewrap is not executable at /usr/bin/bwrap" >&2
+            fi
+            cat "$err" >&2
+            rm -f "$err"
+            return 1
+          }
+          if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+          fi
+          if [[ -r /proc/sys/kernel/unprivileged_userns_clone ]]; then
+            echo "unprivileged_userns_clone=$(cat /proc/sys/kernel/unprivileged_userns_clone)"
+          fi
+          if [[ -r /proc/sys/user/max_user_namespaces ]]; then
+            echo "max_user_namespaces=$(cat /proc/sys/user/max_user_namespaces)"
+          fi
+          ready=0
+          if report_probe "private-net" probe && report_probe "shared-net" probe share; then
+            ready=1
+          fi
+          if [[ "$ready" -eq 0 ]]; then
+            if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            fi
+            if [[ -e /proc/sys/kernel/unprivileged_userns_clone ]]; then
+              sudo sysctl -w kernel.unprivileged_userns_clone=1
+            fi
+            if report_probe "private-net" probe && report_probe "shared-net" probe share; then
+              ready=1
+            fi
+          fi
+          if [[ "$ready" -eq 0 ]]; then
+            echo "retrying bubblewrap with the setuid helper" >&2
+            sudo chmod 4755 /usr/bin/bwrap
+            report_probe "private-net" probe
+            report_probe "shared-net" probe share
+          fi
       - name: Bundle source editor
         working-directory: apps/desktop
         run: |
@@ -26,6 +126,8 @@ jobs:
           npm run build
           node --test tests/*.test.mjs
       - name: Check Rust formatting and workspace behavior
+        env:
+          OFFISH_REQUIRE_DOCX_ISOLATION: "1"
         run: |
           cargo fmt --all --check
           cargo test --locked --no-default-features

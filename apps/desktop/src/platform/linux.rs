@@ -4,6 +4,7 @@ use std::{
     io,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 pub(crate) use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -135,4 +136,98 @@ pub(crate) fn sync_dir_path(path: &Path) -> io::Result<()> {
 /// Flush a file that was opened for reading.
 pub(crate) fn sync_read_only(file: &File) -> io::Result<()> {
     file.sync_all()
+}
+
+/// Run the namespace operations the Codex, Cursor, and converter sandboxes use.
+/// A missing executable and a denied namespace stay distinct, and stderr is kept.
+pub(crate) fn bubblewrap_preflight() -> io::Result<()> {
+    let bwrap = Path::new("/usr/bin/bwrap");
+    if !bwrap.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "bubblewrap is not installed at /usr/bin/bwrap.",
+        ));
+    }
+    let scratch = std::env::temp_dir().join(format!(
+        "offish-bwrap-preflight-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir(&scratch)?;
+    let result = (|| {
+        namespace_probe(bwrap, &scratch, false)?;
+        namespace_probe(bwrap, &scratch, true)
+    })();
+    let _ = fs::remove_dir_all(&scratch);
+    result
+}
+
+fn namespace_probe(bwrap: &Path, scratch: &Path, share_net: bool) -> io::Result<()> {
+    let true_bin = ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .ok_or_else(|| io::Error::other("The bubblewrap preflight could not find true."))?;
+    let mut command = Command::new(bwrap);
+    command.arg("--unshare-all");
+    if share_net {
+        command.arg("--share-net");
+    }
+    command.args([
+        "--die-with-parent",
+        "--new-session",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--bind",
+    ]);
+    command.arg(scratch).arg("/tmp/offish");
+    for path in ["/usr", "/bin", "/lib", "/lib64"] {
+        if Path::new(path).is_dir() {
+            command.args(["--ro-bind", path, path]);
+        }
+    }
+    command.args(["--remount-ro", "/", "--", true_bin]);
+    let output = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    let lower = stderr.to_ascii_lowercase();
+    let reason = if lower.contains("permission")
+        || lower.contains("namespace")
+        || lower.contains("not permitted")
+    {
+        "denied a namespace operation"
+    } else {
+        "could not run"
+    };
+    let network = if share_net {
+        "with a shared network namespace"
+    } else {
+        "without a network namespace"
+    };
+    Err(io::Error::other(format!(
+        "bubblewrap {reason} {network}: {stderr}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bubblewrap_preflight_reports_namespace_failures() {
+        bubblewrap_preflight().unwrap();
+    }
 }

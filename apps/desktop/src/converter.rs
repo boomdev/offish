@@ -317,13 +317,31 @@ fn sandbox_args(job: &IsolatedJob, input: &Path, script: &Path) -> io::Result<Ve
         args.push((*target).into());
         args.push((*link).into());
     }
+    // Bind the host loader and library directories. Arch keeps the loader
+    // at /usr/lib through /lib64; Debian and Ubuntu keep it on /lib64 and
+    // the multiarch directory under /lib. A missing /lib64 still gets the
+    // Arch symlink so the sandbox has one loader path.
+    let mut bound_loader = false;
+    for path in ["/usr/lib", "/usr/lib64", "/lib", "/lib64"] {
+        if Path::new(path).is_dir() {
+            args.extend([
+                String::from("--ro-bind"),
+                String::from(path),
+                String::from(path),
+            ]);
+            if path.ends_with("lib64") {
+                bound_loader = true;
+            }
+        }
+    }
+    if !bound_loader {
+        args.extend([
+            String::from("--symlink"),
+            String::from("usr/lib"),
+            String::from("/lib64"),
+        ]);
+    }
     args.extend([
-        "--ro-bind".into(),
-        "/usr/lib".into(),
-        "/usr/lib".into(),
-        "--symlink".into(),
-        "usr/lib".into(),
-        "/lib64".into(),
         "--ro-bind".into(),
         canonical(job.label, input)?.display().to_string(),
         job.guest_input.into(),
