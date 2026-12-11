@@ -7,7 +7,7 @@ import { fitPanes, paneWidth } from "./layout.mjs";
 import { inlineReview, reviewHunks } from "./inline-review.mjs";
 import { markdownPreview } from "./markdown-preview.mjs";
 import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
-import { ancestorFolders, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
+import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
 
 import { sourceExcerpt } from "./composer.mjs";
@@ -818,6 +818,16 @@ function treeRows() {
     return [...$("files").querySelectorAll(".tree-row")];
 }
 
+const filesScroll = $("files-scroll");
+const updateFilesOverflow = () => {
+    const overlayScrollbar = filesScroll.scrollHeight > filesScroll.clientHeight &&
+        filesScroll.offsetWidth === filesScroll.clientWidth;
+    filesScroll.classList.toggle("has-overlay-scrollbar", overlayScrollbar);
+};
+const filesObserver = new ResizeObserver(updateFilesOverflow);
+filesObserver.observe(filesScroll);
+filesObserver.observe($("files"));
+
 function setTreeFocus(path, focus = false) {
     const rows = treeRows();
     const primary = row => row.firstElementChild.disabled ? row.querySelector(".tree-more") : row.firstElementChild;
@@ -997,6 +1007,7 @@ function renderTree() {
     note.hidden = !gitUnavailable;
     note.textContent = gitUnavailable ? "Git is unavailable" : "";
     $("files").replaceChildren(...children(""));
+    updateFilesOverflow();
     updateTreeSelection();
     setTreeFocus(focused ?? treeFocusPath);
     $("files-scroll").scrollTop = scroll;
@@ -2028,6 +2039,11 @@ function firstDetailsButton() {
         .find(button => !button.closest("[hidden], [popover]:not(:popover-open)"));
 }
 
+function chatPromptReady() {
+    const form = $("conversation-form");
+    return Boolean(form && !form.hidden && $("conversation-prompt")?.querySelector(".cm-content"));
+}
+
 async function focusFiles() {
     const path = active?.path;
     if (!path) {
@@ -2085,11 +2101,13 @@ document.addEventListener("keydown", event => {
     }
     event.preventDefault();
     event.stopPropagation();
-    if (event.repeat || destination === "details" && !firstDetailsButton()) return;
+    const promptReady = destination === "details" && chatPromptReady();
+    if (event.repeat || destination === "details" && !promptReady && !firstDetailsButton()) return;
     const previous = current === "menu" && event.key === "ArrowDown" ? lastWorkspaceControl : null;
     keyboardPaneFocus = true;
     menus.close();
-    focusWorkspaceZone(destination, previous).catch(report);
+    if (detailsEntry(event.key, promptReady) === "prompt") $("conversation-prompt").focus();
+    else focusWorkspaceZone(destination, previous).catch(report);
     updatePaneHighlight();
 }, true);
 

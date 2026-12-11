@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {ancestorFolders, paneDestination, tabCycleIndex} from "../pane-focus.mjs";
+import {ancestorFolders, detailsEntry, paneDestination, tabCycleIndex} from "../pane-focus.mjs";
 
 test("horizontal navigation treats both resize dividers as separate stops", () => {
     const order = ["files", "files-divider", "editor", "details-divider", "details"];
@@ -8,6 +8,12 @@ test("horizontal navigation treats both resize dividers as separate stops", () =
         assert.equal(paneDestination(order[index], "editor", "ArrowLeft"), order[index - 1] ?? null);
         assert.equal(paneDestination(order[index], "editor", "ArrowRight"), order[index + 1] ?? null);
     }
+});
+
+test("alt right into the conversation pane lands in the chat box", () => {
+    assert.equal(detailsEntry("ArrowRight", true), "prompt");
+    assert.equal(detailsEntry("ArrowRight", false), null);
+    assert.equal(detailsEntry("ArrowDown", true), null);
 });
 
 test("menu navigation returns to the previous workspace stop", () => {
