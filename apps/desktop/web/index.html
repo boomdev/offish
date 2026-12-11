@@ -125,7 +125,10 @@
           </button>
         </div>
         <div id="chat-library" popover role="dialog" aria-label="Saved chats">
-          <button id="conversation-reset-open" type="button" disabled>Clear current chat…</button>
+          <div class="chat-library-actions">
+            <button id="conversation-reset-open" type="button" disabled>Clear current chat…</button>
+            <button id="provider-sessions-reset-open" type="button" disabled>Reset workspace provider sessions…</button>
+          </div>
           <p id="chat-library-empty" hidden>No saved chats.</p>
           <ul id="chat-library-list"></ul>
         </div>
@@ -276,6 +279,16 @@
       <div class="entry-buttons">
         <button value="cancel" autofocus>Cancel</button>
         <button value="clear">Clear chat</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="provider-sessions-reset" aria-labelledby="provider-sessions-reset-title" aria-describedby="provider-sessions-reset-description">
+    <form method="dialog">
+      <h2 id="provider-sessions-reset-title">Reset provider sessions for this workspace?</h2>
+      <p id="provider-sessions-reset-description">Saved chats and documents stay on this device. The next turn in each chat starts fresh. Providers can still retain information they already received.</p>
+      <div class="entry-buttons">
+        <button value="cancel" autofocus>Cancel</button>
+        <button value="reset">Reset provider sessions</button>
       </div>
     </form>
   </dialog>

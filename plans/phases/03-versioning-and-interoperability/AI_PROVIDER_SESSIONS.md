@@ -424,9 +424,10 @@ after its child closes it, so that sandbox case must time out cleanly; a
 separate pipe test verifies that a genuinely closed reader reports BrokenPipe.
 Accept, reject, and conflict decisions still project after restart.
 Automatic compaction that finishes the original turn is not qualified.
-Production Codex native sessions stay behind the feature switch. Slice 4
-has not started. The signed-in Linux desktop restart and edit review
-checks passed. Signed-in Windows chat and edit review also passed. Windows restart and filesystem isolation remain open.
+Cursor's Slice 4 rollout controls and the production Codex session route
+are described below. The signed-in Linux desktop restart and edit review
+checks passed. Signed-in Windows chat and edit review also passed. Windows
+restart and filesystem isolation remain open.
 Grouped proposals of two to four files already go through changeset review.
 Accept journals the files and can undo them. Reject and conflict leave the
 files unchanged. That path is implemented and covered by the existing
@@ -532,6 +533,71 @@ and may include eligible earlier turns. Research can launch several
 processes under one attempt, so use the first launch to check the original
 route. The `cancelled` event reflects a worker stopped before delivering
 its reply.
+
+### Slice 4 rollout controls and native Codex
+
+Cursor continues to use native sessions for verified accounts. The host
+checks that the CLI session file matches the ledger before sending a resume.
+An existing eligible Cursor binding can adopt the new account-scoped catalog
+entry without changing its generation. Switching accounts, providers, or
+workspace roots retires the previous generation. An account without verified
+identity receives a temporary home.
+
+The chat history menu now includes **Reset workspace provider sessions**.
+Reset drops the local session state and retains the visible chats and
+workspace files. It does not erase provider-side records. Set
+`OFFISH_DISABLE_CURSOR_NATIVE_SESSIONS=1` before launch to run Cursor with a
+temporary home on every turn. After entering that mode, only eligible
+completed turns from the same verified account and workspace scope can be
+included in bounded history. A failed native resume does not automatically
+resend. The user's next send is a new attempt. The signed-in Linux Cursor
+restart, chat isolation, rejection and acceptance checks passed again
+after the account migration and handle validation changes.
+
+Native sessions are the default for ordinary signed-in Codex chats on Linux
+and Windows. The route uses the normal ChatGPT account, model settings,
+host relay, mediated research, and file review. Each generation has a
+private state directory. Linux mounts that directory for the App Server,
+and Windows grants its AppContainer access to the directory during the turn.
+Offish stores a handle after the provider returns a validated reply.
+A failed, cancelled, or interrupted
+turn cannot resume its uncertain thread or be replayed automatically.
+Clear, Delete and workspace reset remove local state. For troubleshooting,
+set `OFFISH_DISABLE_CODEX_NATIVE_SESSIONS=1` before launch to use the existing
+bounded transcript route for eligible turns.
+
+The pinned App Server passed an offline fresh, resume, and independent
+session check through the production transport. It advertised the mediated
+search tool on restart and recalled the synthetic marker only in the same
+thread. The signed-in Linux check also passed resume and both edit review
+decisions using the ordinary workspace send path. The file stayed untouched
+before review and on rejection, and acceptance saved the expected heading.
+This signed-in check passed again after default enablement with no session
+environment setting.
+After replacing the exact CLI pin with a minimum of 0.172.0, the installed
+Arch Codex CLI 0.174.0 passed model discovery, native resume, and edit review
+without an executable override.
+The signed-in resume check also finds a synthetic todo list in a separate
+approved `ToDo` root. Offish can supply a bounded folder listing directly
+when an Ask request identifies one approved root. It applies the existing
+research exclusions and includes a short excerpt for a single readable text
+file. Codex can also request a directory listing using a routed folder
+query ending in a slash.
+On a native Codex resume, a short retry such as “Check now” can resolve the
+folder from a recent completed question in the same chat generation. Offish
+uses the earlier question locally and sends the current folder evidence with
+the new prompt. The signed-in Linux test renamed the synthetic list between
+turns and verified that the resumed reply cited the new file.
+Host tests cover generation retirement, rollback, and legacy Cursor migration.
+Linux validation passed the desktop build, 218 headless Rust tests,
+5 desktop binary tests and 82 frontend tests. The automated test run
+left 13 opt-in or platform-dependent Rust tests ignored. The signed-in
+and pinned App Server checks described above ran separately.
+
+The maintainer chose default enablement with desktop restart, automatic
+compaction and Windows Codex runtime validation still open. The existing
+Windows Cursor job still has the user's filesystem permissions. Cursor
+native restart on Windows needs log evidence.
 
 ### Slice 1 acceptance
 

@@ -66,6 +66,7 @@ pub(super) struct Approval {
     place: Place,
     account: auth::Binding,
     session: Option<String>,
+    persistent: bool,
 }
 
 impl Approval {
@@ -81,7 +82,8 @@ impl Approval {
         if retired(&place) {
             return Err(cleared_session());
         }
-        let session = if auth::persistent_identity(&account.subject) {
+        let persistent = auth::persistent_identity(&account.subject);
+        let session = if persistent {
             load_session(&place, &account.subject)?
         } else {
             None
@@ -90,6 +92,7 @@ impl Approval {
             place,
             account,
             session,
+            persistent,
         })
     }
 
@@ -101,8 +104,26 @@ impl Approval {
         }
     }
 
+    pub(super) fn matches_handle(&self, saved: Option<&str>) -> bool {
+        !self.persistent || self.session.as_deref() == saved
+    }
+
+    pub(super) fn verified_subject(&self) -> Option<&str> {
+        auth::persistent_identity(&self.account.subject).then_some(self.account.subject.as_str())
+    }
+
+    pub(super) fn persisting(&self) -> bool {
+        self.persistent
+    }
+
     pub(super) fn suppress_resume(&mut self) {
         self.session = None;
+    }
+
+    pub(super) fn without_persistence(mut self) -> Self {
+        self.persistent = false;
+        self.suppress_resume();
+        self
     }
 
     pub(super) fn account(&self) -> &str {
@@ -123,6 +144,9 @@ impl Approval {
     }
 
     fn require_same(&self, mut current: Self) -> io::Result<()> {
+        if !self.persistent {
+            current = current.without_persistence();
+        }
         // A fresh approval refused the file on purpose. Reloading it is not a change.
         if self.session.is_none() {
             current.suppress_resume();
@@ -197,6 +221,11 @@ pub fn check_runtime() -> io::Result<()> {
     let binary = binary()?;
     let stop = AtomicBool::new(false);
     verify_version(&binary, &stop)
+}
+
+pub(super) fn verified_account(store: &auth::AccountStore) -> io::Result<Option<String>> {
+    let subject = store.binding()?.subject;
+    Ok(auth::persistent_identity(&subject).then_some(subject))
 }
 
 #[derive(Serialize)]
@@ -510,10 +539,10 @@ fn execute(
     let deadline = Instant::now() + Duration::from_secs(120);
     let _writer = acquire_writer(&place, stop, deadline)?;
     approved.require_same(Approval::snapshot(place.clone(), material.binding())?)?;
-    if !auth::persistent_identity(&material.subject) {
+    if !approved.persistent {
         let home = TemporaryHome(tempfile_home()?);
         return turn(
-            store, &binary, &home.0, &material, input, None, stop, deadline, trace, progress,
+            store, &binary, &home.0, &material, input, None, false, stop, deadline, trace, progress,
         );
     }
     let home = binding_home(&place, &material.subject)?;
@@ -524,6 +553,7 @@ fn execute(
         &material,
         input,
         approved.session.clone(),
+        true,
         stop,
         deadline,
         trace,
@@ -546,6 +576,7 @@ fn turn(
     material: &Material,
     input: &TurnInput,
     resume: Option<String>,
+    persistent: bool,
     stop: &AtomicBool,
     deadline: Instant,
     trace: Option<&Trace>,
@@ -617,8 +648,7 @@ fn turn(
             notes.push(note);
             continue;
         }
-        let saved = if let (Some(place), Some(session)) = (&input.place, &resume)
-            && auth::persistent_identity(&material.subject)
+        let saved = if let (true, Some(place), Some(session)) = (persistent, &input.place, &resume)
         {
             save_session(place, &material.subject, session)?;
             Some(session.clone())
@@ -2522,7 +2552,8 @@ elif "--resume" in sys.argv:
     summary = "resumed"
 else:
     summary = "isolated"
-print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps({"summary": summary, "requires_edit": False})}))
+session = "transient" if "TRANSCRIPT_FALLBACK" in prompt else "sess-1"
+print(json.dumps({"type": "result", "session_id": session, "result": json.dumps({"summary": summary, "requires_edit": False})}))
 "#,
         )
         .unwrap();
@@ -2573,6 +2604,9 @@ print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps
         assert!(!first_argv.contains("CANARY="), "{first_argv}");
         assert!(!first_argv.contains("legacy"), "{first_argv}");
         let approved = Approval::prepare(place.clone(), &store).unwrap();
+        assert!(approved.matches_handle(Some("sess-1")));
+        assert!(!approved.matches_handle(Some("another-chat")));
+        assert!(!approved.matches_handle(None));
         save_session(&place, "fixture", "changed-session").unwrap();
         let error = execute(
             &store,
@@ -2596,6 +2630,29 @@ print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps
         let argv = fs::read_to_string(home.join("work/argv.txt")).unwrap();
         assert!(!argv.contains("CANARY="));
         assert!(!argv.contains("legacy"));
+        let fallback = Approval::prepare(place.clone(), &store)
+            .unwrap()
+            .without_persistence();
+        assert!(fallback.route() == Route::Fresh);
+        let reply = execute(
+            &store,
+            &input("TRANSCRIPT_FALLBACK"),
+            &fallback,
+            &stop,
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(reply.summary, "isolated");
+        assert_eq!(reply.session, None);
+        assert_eq!(
+            fs::read_to_string(home.join("work/argv.txt")).unwrap(),
+            argv
+        );
+        assert_eq!(
+            load_session(&place, "fixture").unwrap().as_deref(),
+            Some("sess-1")
+        );
         unsafe {
             env::remove_var("OFFISH_CURSOR_BINARY");
             env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");

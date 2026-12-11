@@ -824,6 +824,46 @@ test("Edit without a target submits workspace discovery and a default folder", a
     assert.equal($("context-dialog").open, false);
 });
 
+test("workspace session reset keeps the chat transcript and draft", async t => {
+    const $ = fixtureDOM(t);
+    const rollback = Promise.withResolvers();
+    const invoke = t.mock.fn((command, args) => {
+        switch (command) {
+            case "conversation_history":
+                return [{id: "old", prompt: "Earlier prompt", answer: "Earlier answer", outcome: "complete"}];
+            case "rollback_provider_sessions":
+                assert.deepEqual(args, {scope: 1});
+                return rollback.promise;
+            default:
+                assert.fail(command);
+        }
+    });
+    await setupConversation({...setting, invoke})(true);
+    const button = $("provider-sessions-reset-open");
+    const dialog = $("provider-sessions-reset");
+    const prompt = $("conversation-prompt");
+    prompt.value = "Keep this draft";
+
+    assert.equal(button.disabled, false);
+    button.onclick();
+    assert.equal(dialog.open, true);
+    await dialog.close();
+    assert.equal(invoke.mock.calls.length, 1);
+    button.onclick();
+    dialog.returnValue = "reset";
+    const resetting = dialog.close();
+    assert.equal(button.disabled, true);
+    assert.equal($("conversation-send").disabled, true);
+    rollback.resolve();
+    await resetting;
+
+    assert.equal(button.disabled, false);
+    assert.equal(prompt.value, "Keep this draft");
+    assert.equal($("conversation-history").children[0].children[1].textContent, "Earlier answer");
+    assert.equal($("conversation-status").textContent, "Provider sessions reset.");
+    assert.equal(document.activeElement, $("chat-library-open"));
+});
+
 test("switching and closing chats isolate drafts and late replies", async t => {
     const $ = fixtureDOM(t);
     const deferred = Promise.withResolvers();

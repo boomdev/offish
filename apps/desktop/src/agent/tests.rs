@@ -3991,6 +3991,61 @@ fn workspace_context_resumes_only_in_the_same_chat_provider_account_and_roots() 
 }
 
 #[test]
+fn codex_folder_rechecks_only_use_completed_prompts_in_the_current_generation() {
+    let project = Project::new();
+    let history = project.history();
+    let (generation, _) = history
+        .workspace_followup(Provider::Codex, Some("native:alpha"))
+        .unwrap();
+    for (id, provider, prompt, outcome) in [
+        (
+            "one",
+            Provider::Codex,
+            "Is there a todo list?",
+            Outcome::Complete,
+        ),
+        (
+            "two",
+            Provider::Cursor,
+            "Find the other list",
+            Outcome::Complete,
+        ),
+        ("three", Provider::Codex, "Check now", Outcome::Interrupted),
+    ] {
+        history
+            .append(
+                Message {
+                    id: id.into(),
+                    provider,
+                    prompt: prompt.into(),
+                    answer: String::new(),
+                    references: 0,
+                    shareable: false,
+                    outcome,
+                    sources: Vec::new(),
+                },
+                Some(generation),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        history.recent_codex_research_prompts(generation).unwrap(),
+        ["Is there a todo list?"]
+    );
+    let (changed, _) = history
+        .workspace_followup(Provider::Codex, Some("native:beta"))
+        .unwrap();
+    assert!(history.recent_codex_research_prompts(generation).is_err());
+    assert!(
+        project
+            .history()
+            .recent_codex_research_prompts(changed)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn provider_session_ledger_blocks_replay_and_rollback_keeps_chats() {
     use crate::workspace::context::history::{ChatAction, SessionResume};
     let project = Project::new();
@@ -6561,4 +6616,138 @@ fn signed_in_cursor_session_routes() {
         );
         println!("Cursor validation: {launch}");
     }
+}
+
+#[test]
+fn production_codex_binding_reopens_retires_and_resets() {
+    struct NativeAdapter {
+        expect: Option<&'static str>,
+        fail: bool,
+    }
+
+    impl Adapter for NativeAdapter {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            let session = context.codex_session.expect("production session");
+            assert_eq!(session.handle.as_deref(), self.expect);
+            let canary = session.state_dir.join("synthetic-rollout");
+            if self.expect.is_some() {
+                assert!(canary.is_file());
+            } else {
+                assert!(!canary.exists());
+            }
+            fs::write(canary, b"synthetic").unwrap();
+            let events = if self.fail {
+                vec![Event::Failed("simulated failure".into())]
+            } else {
+                vec![
+                    Event::Bound(self.expect.unwrap_or("production-thread").into()),
+                    Event::Answer("Synthetic answer".into()),
+                    Event::Complete,
+                ]
+            };
+            Box::new(events.into_iter())
+        }
+    }
+
+    let project = Project::new();
+    let send = |history: &HistoryStore, expect, fail| {
+        let mut conversation = Conversation::default();
+        let mut request = plain_request("Synthetic Codex request.");
+        request.provider = Provider::Codex;
+        let prepared = conversation
+            .prepare_in_chat_with_policy(
+                &project.workspace,
+                &project.private,
+                request,
+                history,
+                None,
+                true,
+                Some("account-a"),
+            )
+            .unwrap();
+        assert!(prepared.followup.is_empty());
+        conversation
+            .approve_with(
+                &prepared.id,
+                &project.workspace,
+                &project.private,
+                history,
+                &NativeAdapter { expect, fail },
+            )
+            .unwrap();
+        conversation
+            .poll(&prepared.id, &project.workspace, &project.private, history)
+            .unwrap()
+    };
+
+    let history = project.history();
+    assert!(matches!(send(&history, None, false), Update::Done { .. }));
+    let reopened = project.history();
+    assert!(matches!(
+        send(&reopened, Some("production-thread"), false),
+        Update::Done { .. }
+    ));
+    let generation = reopened.generation().unwrap();
+    assert!(matches!(
+        send(&reopened, Some("production-thread"), true),
+        Update::Failed { .. }
+    ));
+    assert!(reopened.generation().unwrap() > generation);
+    assert!(matches!(send(&reopened, None, false), Update::Done { .. }));
+    rollback_provider_sessions(&project.workspace, &reopened).unwrap();
+    assert_eq!(reopened.load().unwrap().len(), 4);
+    assert!(!reopened.directory().join("codex-bindings/1/1").exists());
+    assert!(matches!(send(&reopened, None, false), Update::Done { .. }));
+    reopened
+        .clear_at_generation(reopened.generation().unwrap())
+        .unwrap();
+    assert!(reopened.load().unwrap().is_empty());
+    assert!(!reopened.directory().join("codex-bindings/1/1").exists());
+}
+
+#[test]
+fn cursor_rollout_preserves_eligible_legacy_binding_then_enforces_account_switch() {
+    let project = Project::new();
+    let history = project.history();
+    let (generation, _) = history.workspace_followup(Provider::Cursor, None).unwrap();
+    let lease = history
+        .dispatch_turn(Provider::Cursor, "alpha", "legacy", Some(generation))
+        .unwrap();
+    let mut message = owned_message("legacy");
+    message.provider = Provider::Cursor;
+    history.append(message.clone(), Some(generation)).unwrap();
+    history
+        .note_provider_handle(
+            Provider::Cursor,
+            "alpha",
+            generation,
+            "legacy",
+            "original-handle",
+        )
+        .unwrap();
+    message.outcome = Outcome::Complete;
+    history.finish_turn(&message, false).unwrap();
+    drop(lease);
+
+    let (migrated, replay) = history
+        .workspace_followup(Provider::Cursor, Some("alpha"))
+        .unwrap();
+    assert_eq!(migrated, generation);
+    assert!(replay.is_empty());
+    assert!(matches!(
+        history.session_resume(Provider::Cursor, "alpha").unwrap(),
+        crate::workspace::context::history::SessionResume::Continue
+    ));
+    let (switched, _) = history
+        .workspace_followup(Provider::Cursor, Some("beta"))
+        .unwrap();
+    assert!(switched > migrated);
+    let (back, _) = history
+        .workspace_followup(Provider::Cursor, Some("alpha"))
+        .unwrap();
+    assert!(back > switched);
+    assert!(matches!(
+        history.session_resume(Provider::Cursor, "alpha").unwrap(),
+        crate::workspace::context::history::SessionResume::Fresh
+    ));
 }

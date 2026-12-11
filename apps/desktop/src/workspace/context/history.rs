@@ -108,7 +108,17 @@ struct Chat {
     revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_context: Option<[u8; 32]>,
+    #[serde(default)]
+    research_history_start: usize,
     messages: Vec<Message>,
+}
+
+impl Chat {
+    fn advance_generation(&mut self) -> io::Result<()> {
+        self.revision = self.revision.checked_add(1).ok_or_else(storage_error)?;
+        self.research_history_start = self.messages.len();
+        Ok(())
+    }
 }
 
 enum LedgerSlot {
@@ -190,6 +200,7 @@ impl Catalog {
                 open: true,
                 revision: 0,
                 workspace_context: None,
+                research_history_start: 0,
                 messages,
             }],
             ledger: LedgerSlot::Omitted,
@@ -326,6 +337,7 @@ impl HistoryStore {
     }
 
     pub fn delete_at_generation(&self, generation: u64) -> io::Result<ChatList> {
+        let _lease = self.acquire_turn_lease()?;
         let _rollback = self.hold_rollback_for_mutation()?;
         self.with_sessions(|catalog, sessions| {
             let id = self.chat_id;
@@ -335,6 +347,7 @@ impl HistoryStore {
                 .position(|chat| chat.id == id)
                 .ok_or_else(missing_chat)?;
             check_generation(catalog.chats[index].revision, Some(generation))?;
+            crate::agent::session_state::clear(&self.path, self.workspace_id, id)?;
             catalog.chats.remove(index);
             if catalog.active == Some(id) {
                 catalog.active = catalog.next_open(index);
@@ -370,7 +383,7 @@ impl HistoryStore {
                     let id = catalog.next;
                     catalog.next = id.checked_add(1).ok_or_else(storage_error)?;
                     catalog.chats.push(Chat {
-                        id, open: true, revision: 0, workspace_context: None, messages: Vec::new(),
+                        id, open: true, revision: 0, workspace_context: None, research_history_start: 0, messages: Vec::new(),
                     });
                     catalog.active = Some(id);
                 }
@@ -409,10 +422,20 @@ impl HistoryStore {
         Self::collect_followup(chat)
     }
 
+    #[cfg(test)]
     pub(crate) fn workspace_followup(
         &self,
         provider: Provider,
         account: Option<&str>,
+    ) -> io::Result<(u64, Vec<FollowUp>)> {
+        self.workspace_followup_with_cursor_fallback(provider, account, false)
+    }
+
+    pub(crate) fn workspace_followup_with_cursor_fallback(
+        &self,
+        provider: Provider,
+        account: Option<&str>,
+        cursor_fallback: bool,
     ) -> io::Result<(u64, Vec<FollowUp>)> {
         let context: [u8; 32] =
             Sha256::digest(serde_json::to_vec(&(self.roots_key, provider, account))?).into();
@@ -420,7 +443,37 @@ impl HistoryStore {
         self.with_sessions(|catalog, sessions| {
             let chat = catalog.chat_mut(self.chat_id)?;
             if chat.workspace_context != Some(context) {
-                chat.revision = chat.revision.checked_add(1).ok_or_else(storage_error)?;
+                let _turn = self.acquire_turn_lease()?;
+                let legacy_cursor: [u8; 32] = Sha256::digest(serde_json::to_vec(&(
+                    self.roots_key,
+                    Provider::Cursor,
+                    None::<&str>,
+                ))?)
+                .into();
+                if provider == Provider::Cursor
+                    && !cursor_fallback
+                    && chat.workspace_context == Some(legacy_cursor)
+                    && let Some(account) = account
+                {
+                    let account = account_key(account)?;
+                    let roots = roots_key(&self.roots_key);
+                    if sessions.bindings.iter().any(|binding| {
+                        binding_identity(
+                            binding,
+                            self.chat_id,
+                            chat.revision,
+                            provider,
+                            &account,
+                            &roots,
+                        ) && !binding.retired
+                            && binding.can_resume
+                            && binding.handle.is_some()
+                    }) {
+                        chat.workspace_context = Some(context);
+                        return Ok((chat.revision, Vec::new()));
+                    }
+                }
+                chat.advance_generation()?;
                 chat.workspace_context = Some(context);
                 for message in &mut chat.messages {
                     message.shareable = false;
@@ -431,7 +484,7 @@ impl HistoryStore {
             }
             // Cursor reconstructs from an account-bound native session when available.
             // A fresh Cursor session starts without a local transcript from another account.
-            if provider == Provider::Cursor {
+            if provider == Provider::Cursor && !cursor_fallback {
                 return Ok((chat.revision, Vec::new()));
             }
             Self::collect_followup(chat)
@@ -466,6 +519,25 @@ impl HistoryStore {
         Ok((chat.revision, turns))
     }
 
+    /// These prompts are used only on the host to resolve a workspace folder.
+    pub(crate) fn recent_codex_research_prompts(&self, generation: u64) -> io::Result<Vec<String>> {
+        let (_directory, target, _lock) = self.lock()?;
+        let catalog = Self::read(&target)?;
+        let chat = catalog.chat(self.chat_id)?;
+        check_generation(chat.revision, Some(generation))?;
+        Ok(chat
+            .messages
+            .iter()
+            .skip(chat.research_history_start)
+            .rev()
+            .filter(|message| {
+                message.provider == Provider::Codex && matches!(message.outcome, Outcome::Complete)
+            })
+            .take(FOLLOWUP_LIMIT)
+            .map(|message| message.prompt.clone())
+            .collect())
+    }
+
     pub fn append(&self, message: Message, revision: Option<u64>) -> io::Result<()> {
         self.update(|catalog| {
             let chat = catalog.chat_mut(self.chat_id)?;
@@ -477,6 +549,7 @@ impl HistoryStore {
             chat.messages.push(message);
             if chat.messages.len() > HISTORY_LIMIT {
                 chat.messages.remove(0);
+                chat.research_history_start = chat.research_history_start.saturating_sub(1);
             }
             Ok(())
         })
@@ -508,12 +581,16 @@ impl HistoryStore {
     }
 
     fn clear_at(&self, generation: Option<u64>) -> io::Result<()> {
+        let _lease = generation.map(|_| self.acquire_turn_lease()).transpose()?;
         let _rollback = self.hold_rollback_for_mutation()?;
         self.with_sessions(|catalog, sessions| {
             let chat = catalog.chat_mut(self.chat_id)?;
             check_generation(chat.revision, generation)?;
-            chat.revision = chat.revision.checked_add(1).ok_or_else(storage_error)?;
+            if generation.is_some() {
+                crate::agent::session_state::clear(&self.path, self.workspace_id, self.chat_id)?;
+            }
             chat.messages.clear();
+            chat.advance_generation()?;
             seal_chat(sessions, self.chat_id);
             Ok(())
         })
@@ -646,11 +723,7 @@ impl HistoryStore {
                 return Err(io::Error::other("This turn was already sent."));
             }
             // The lease is held, so any dispatched intent in this chat belongs to a dead worker.
-            for intent in &mut sessions.intents {
-                if intent.chat == self.chat_id && intent.phase == IntentPhase::Dispatched {
-                    intent.phase = IntentPhase::Ambiguous;
-                }
-            }
+            interrupt_open_turns(catalog, sessions, self.chat_id)?;
             retire_mismatched(sessions, self.chat_id, revision, provider, &account, &roots);
             if sessions.bindings.iter().any(|binding| {
                 binding_identity(binding, self.chat_id, revision, provider, &account, &roots)
@@ -841,6 +914,47 @@ impl HistoryStore {
         })
     }
 
+    pub(crate) fn dispatched_session_handle(
+        &self,
+        provider: Provider,
+        account: &str,
+        turn: &str,
+        generation: u64,
+    ) -> io::Result<Option<String>> {
+        let account = account_key(account)?;
+        let roots = roots_key(&self.roots_key);
+        self.read_sessions_view(|catalog, sessions| {
+            if !self.turn_is_local()
+                || catalog.chat(self.chat_id)?.revision != generation
+                || !sessions.intents.iter().any(|intent| {
+                    intent.chat == self.chat_id
+                        && intent.turn == turn
+                        && intent.phase == IntentPhase::Dispatched
+                        && intent.generation == generation
+                        && intent.provider == provider
+                        && intent.account == account
+                })
+            {
+                return Err(live_turn());
+            }
+            Ok(sessions
+                .bindings
+                .iter()
+                .find(|binding| {
+                    binding_identity(
+                        binding,
+                        self.chat_id,
+                        generation,
+                        provider,
+                        &account,
+                        &roots,
+                    ) && !binding.retired
+                        && binding.can_resume
+                })
+                .and_then(|binding| binding.handle.clone()))
+        })
+    }
+
     pub(crate) fn record_review(
         &self,
         _provider: Provider,
@@ -947,7 +1061,7 @@ impl HistoryStore {
     pub fn rollback_sessions(&self) -> io::Result<()> {
         self.with_sessions(|catalog, sessions| {
             for chat in &mut catalog.chats {
-                chat.revision = chat.revision.checked_add(1).ok_or_else(storage_error)?;
+                chat.advance_generation()?;
                 for message in &mut chat.messages {
                     message.shareable = false;
                 }
@@ -1020,7 +1134,7 @@ impl HistoryStore {
                 ) && binding.retired
             });
             if retired {
-                chat.revision = chat.revision.checked_add(1).ok_or_else(storage_error)?;
+                chat.advance_generation()?;
                 let generation = chat.revision;
                 retire_generation(sessions, self.chat_id, generation);
             }
@@ -1047,7 +1161,7 @@ impl HistoryStore {
             saved.shareable = shareable;
             if resume_failed {
                 saved.shareable = false;
-                chat.revision = chat.revision.checked_add(1).ok_or_else(storage_error)?;
+                chat.advance_generation()?;
                 let generation = chat.revision;
                 retire_generation(sessions, self.chat_id, generation);
             }

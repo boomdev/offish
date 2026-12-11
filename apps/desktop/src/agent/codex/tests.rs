@@ -11,25 +11,36 @@ impl Drop for Cleanup {
     }
 }
 
+#[test]
+fn accepts_qualified_and_newer_cli_versions() {
+    assert!(supported_version(b"codex-cli 0.172.0\n"));
+    assert!(supported_version(b"codex-cli 0.174.0\r\n"));
+    assert!(supported_version(b"codex-cli 1.0.0"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn discovers_pinned_mise_install_and_skips_wrappers() {
+fn discovers_newest_mise_install_and_skips_wrappers() {
     let scratch = env::temp_dir().join(format!("offish-codex-discovery-{}", std::process::id()));
     fs::create_dir(&scratch).unwrap();
     let _cleanup = Cleanup(scratch.clone());
     let shim_dir = scratch.join("shims");
     let native_dir = scratch.join("native");
     let mise_data = scratch.join("mise-data");
-    let pinned = mise_data
+    let minimum = mise_data
         .join("installs/codex")
-        .join(CODEX_VERSION)
+        .join(MINIMUM_CODEX_VERSION.to_string())
         .join("bin/codex");
     fs::create_dir(&shim_dir).unwrap();
     fs::create_dir(&native_dir).unwrap();
-    fs::create_dir_all(pinned.parent().unwrap()).unwrap();
+    fs::create_dir_all(minimum.parent().unwrap()).unwrap();
+    let newer = mise_data
+        .join("installs/codex/0.200.0/bin")
+        .join(EXECUTABLE);
+    fs::create_dir_all(newer.parent().unwrap()).unwrap();
     let direct = native_dir.join("codex");
     let mise = scratch.join("mise");
-    for file in [&pinned, &direct, &mise] {
+    for file in [&minimum, &newer, &direct, &mise] {
         fs::write(file, b"\x7fELF").unwrap();
         fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -38,7 +49,7 @@ fn discovers_pinned_mise_install_and_skips_wrappers() {
     let search = [shim_dir, native_dir];
     assert_eq!(
         resolve_binary(None, Some(&mise_data), search.clone()).unwrap(),
-        pinned
+        newer
     );
     assert_eq!(resolve_binary(None, None, search.clone()).unwrap(), direct);
     assert_eq!(
@@ -50,7 +61,7 @@ fn discovers_pinned_mise_install_and_skips_wrappers() {
 
 #[cfg(windows)]
 #[test]
-fn discovers_pinned_mise_install_and_skips_wrappers() {
+fn discovers_newest_mise_install_and_skips_wrappers() {
     let scratch = env::temp_dir().join(format!("offish-codex-discovery-{}", std::process::id()));
     fs::create_dir(&scratch).unwrap();
     let _cleanup = Cleanup(scratch.clone());
@@ -58,15 +69,19 @@ fn discovers_pinned_mise_install_and_skips_wrappers() {
     let wrapper_dir = scratch.join("wrappers");
     let native_dir = scratch.join("native");
     let mise_data = scratch.join("mise-data");
-    let pinned = mise_data
+    let minimum = mise_data
         .join("installs/codex")
-        .join(CODEX_VERSION)
+        .join(MINIMUM_CODEX_VERSION.to_string())
         .join("bin/codex.exe");
     fs::create_dir(&wrapper_dir).unwrap();
     fs::create_dir(&native_dir).unwrap();
-    fs::create_dir_all(pinned.parent().unwrap()).unwrap();
+    fs::create_dir_all(minimum.parent().unwrap()).unwrap();
+    let newer = mise_data
+        .join("installs/codex/0.200.0/bin")
+        .join(EXECUTABLE);
+    fs::create_dir_all(newer.parent().unwrap()).unwrap();
     let direct = native_dir.join("codex.exe");
-    for file in [&pinned, &direct] {
+    for file in [&minimum, &newer, &direct] {
         fs::write(file, b"MZ").unwrap();
     }
     fs::write(wrapper_dir.join("codex.exe"), b"@echo off").unwrap();
@@ -76,7 +91,7 @@ fn discovers_pinned_mise_install_and_skips_wrappers() {
     let search = [wrapper_dir, native_dir];
     assert_eq!(
         resolve_binary(None, Some(&mise_data), search.clone()).unwrap(),
-        crate::platform::canonicalize(&pinned).unwrap()
+        crate::platform::canonicalize(&newer).unwrap()
     );
     assert_eq!(
         resolve_binary(None, None, search.clone()).unwrap(),
@@ -327,7 +342,7 @@ fn the_terminal_reply_stays_bound_to_the_tracked_answer() {
     let missing = missing.to_string();
     assert_eq!(
         missing,
-        "The pinned Codex app-server could not complete the protocol."
+        "The Codex App Server could not complete the protocol."
     );
 
     let fallback = finish_fixture(&[
@@ -349,7 +364,7 @@ fn the_terminal_reply_stays_bound_to_the_tracked_answer() {
         let rejected = rejected.to_string();
         assert_eq!(
             rejected,
-            "The pinned Codex app-server could not complete the protocol."
+            "The Codex App Server could not complete the protocol."
         );
     }
 }
@@ -520,6 +535,7 @@ print(json.dumps([reply.decode() for reply in responses]))
         false,
         None,
         true,
+        false,
     )
     .unwrap();
     let thread = start["thread"]["id"].as_str().unwrap();
@@ -656,6 +672,7 @@ fn pinned_answer_streams_before_the_final_completion() {
         false,
         None,
         true,
+        false,
     )
     .unwrap();
     let thread = start["thread"]["id"].as_str().unwrap();
@@ -710,6 +727,7 @@ fn pinned_binary_initializes_and_starts_an_ephemeral_thread_offline() {
         false,
         None,
         true,
+        false,
     )
     .unwrap();
     assert!(
@@ -921,6 +939,8 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         folders: &[],
         research: None,
         native: None,
+        codex_session: None,
+        research_followup: Vec::new(),
         cursor: None,
         working: None,
     };
@@ -953,6 +973,15 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
     let fresh = provider_input(&resumed);
     assert!(fresh.get("conversation_history").is_none());
     assert_eq!(fresh["request"], "Recall the approved term.");
+
+    resumed.native = None;
+    resumed.codex_session = Some(ProductionSession {
+        state_dir: PathBuf::from("/tmp/offish-production-state"),
+        handle: Some("thread-one".into()),
+    });
+    let production = provider_input(&resumed);
+    assert!(production.get("conversation_history").is_none());
+    assert_eq!(production["request"], "Recall the approved term.");
 
     let matched = json!({"thread":{"id":"thread-one"}});
     assert_eq!(
@@ -997,9 +1026,301 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         false,
         Some("thread-one"),
         false,
+        false,
     )
     .unwrap();
     assert!(accepted_thread(&resumed, Some("thread-one")).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the pinned static Codex binary and Linux bubblewrap"]
+fn pinned_app_server_resumes_a_production_session_through_the_local_relay() {
+    use crate::{
+        workspace::research::Grant,
+        workspaces::{ActiveWorkspace, SavedWorkspace},
+    };
+
+    let root = env::temp_dir().join(format!(
+        "offish-native-transport-{}",
+        auth::random().unwrap()
+    ));
+    fs::create_dir(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let first = root.join("first");
+    let other = root.join("other");
+    let workspace_root = root.join("workspace");
+    crate::platform::create_private_dir(&first, false).unwrap();
+    crate::platform::create_private_dir(&other, false).unwrap();
+    fs::create_dir(&workspace_root).unwrap();
+    let workspace = ActiveWorkspace::open(
+        SavedWorkspace {
+            id: 1,
+            roots: vec![workspace_root],
+            custom_name: None,
+            retired_root_ids: Default::default(),
+        },
+        &root.join("recovery"),
+    );
+    let binary = binary().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    verify_version(&binary, &stop).unwrap();
+    let marker = "remember OFFISH-NATIVE-TRANSPORT-VALIDATION";
+    let run = |state_dir: PathBuf, handle: Option<String>, prompt: &str, remembers: bool| {
+        let session = ProductionSession { state_dir, handle };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        let relay = relay::Relay::start_synthetic(
+            relay::Policy::Research,
+            deadline,
+            stop.clone(),
+            Arc::new(move |body| {
+                let input = std::str::from_utf8(body).map_err(|_| protocol_error())?;
+                assert!(!input.contains("conversation_history"));
+                assert!(input.contains("declare const tools: { search_text("));
+                assert_eq!(input.contains(marker), remembers);
+                seen.fetch_add(1, Ordering::AcqRel);
+                Ok(scripted_http(
+                    json!({"summary":"Synthetic response", "requires_edit":false}),
+                ))
+            }),
+        )
+        .unwrap();
+        let mut progress = NativeProgress::NotStarted;
+        let result = turn_with_relay(
+            &binary,
+            "synthetic-token",
+            json!({"request":prompt, "task_mode":"ask"}),
+            Mode::Ask,
+            (MODEL.into(), None, "default".into()),
+            &stop,
+            Some(Arc::new(Mutex::new(
+                Grant::prepare(&workspace, &[], "workspace", None, false).unwrap(),
+            ))),
+            |_| {},
+            None,
+            Some(&session),
+            &mut progress,
+            &mut |_| {},
+            &relay,
+            deadline,
+        )
+        .unwrap();
+        assert_eq!(result.summary, "Synthetic response");
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        let NativeProgress::Completed(handle) = progress else {
+            panic!("missing completed session")
+        };
+        handle
+    };
+    let handle = run(first.clone(), None, marker, true);
+    assert_eq!(
+        run(first, Some(handle.clone()), "What was the marker?", true),
+        handle
+    );
+    assert_ne!(run(other, None, "What was the marker?", false), handle);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "uses the signed-in ChatGPT account and sends five synthetic prompts"]
+fn signed_in_production_codex_session_resumes() {
+    use super::super::{
+        Conversation, Request, Staged, Update, accept_chat_hunk, cursor, note_review_decision,
+    };
+    use crate::{
+        workspace::context::history::{HistoryStore, Provider, SessionResume},
+        workspaces::{ActiveWorkspace, SavedWorkspace},
+    };
+
+    assert_eq!(env::var("OFFISH_TEST_LIVE_CODEX").as_deref(), Ok("1"));
+    let root = env::temp_dir().join(format!("offish-native-live-{}", auth::random().unwrap()));
+    crate::platform::create_private_dir(&root, false).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let workspace_root = root.join("workspace");
+    fs::create_dir(&workspace_root).unwrap();
+    let accounts = auth::AccountStore::new(root.join("siwc"));
+    assert!(!models(&accounts).unwrap().models.is_empty());
+    let (_, account) = accounts.bind_turn().unwrap();
+    let account = format!("native:{account}");
+    let cursor = cursor::auth::AccountStore::new(root.join("cursor"));
+    let marker = "FERN-TRIANGLE-47";
+    let document = "root-0/validation.md";
+    let todo_root = root.join("ToDo");
+    fs::create_dir(&todo_root).unwrap();
+    let initial = "# Synthetic draft\n";
+    fs::write(workspace_root.join("validation.md"), initial).unwrap();
+    fs::write(
+        todo_root.join("errands.md"),
+        "# Todo list\n\n- [ ] Buy tea\n",
+    )
+    .unwrap();
+    let cases = [
+        (
+            format!(
+                "Remember this synthetic validation phrase for my next question: {marker}. Reply OK."
+            ),
+            None,
+        ),
+        (
+            "What exact validation phrase did I ask you to remember? Reply with the phrase.".into(),
+            None,
+        ),
+        (
+            "Is there a todo list in this workspace? Give me its filename.".into(),
+            None,
+        ),
+        ("Check now.".into(), None),
+        (
+            "Replace the selected document with the heading # Rejected draft".into(),
+            Some(("Rejected draft", false)),
+        ),
+        (
+            "Replace the selected document with the heading # Accepted draft".into(),
+            Some(("Accepted draft", true)),
+        ),
+    ];
+    for (index, (prompt, edit)) in cases.into_iter().enumerate() {
+        if index == 3 {
+            fs::rename(todo_root.join("errands.md"), todo_root.join("groceries.md")).unwrap();
+        }
+        let workspace = ActiveWorkspace::open(
+            SavedWorkspace {
+                id: 1,
+                roots: vec![workspace_root.clone(), todo_root.clone()],
+                custom_name: None,
+                retired_root_ids: Default::default(),
+            },
+            &root.join("recovery"),
+        );
+        let history = HistoryStore::new(&root.join("chat"), &workspace).unwrap();
+        if index == 2 {
+            let mut grant = crate::workspace::research::Grant::prepare(
+                &workspace,
+                &[],
+                "workspace",
+                None,
+                false,
+            )
+            .unwrap();
+            let context = grant
+                .list_mentioned_folder(
+                    &prompt,
+                    &AtomicBool::new(false),
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .expect("expected the named folder to match the question");
+            assert!(context.contains("errands.md") && context.contains("Buy tea"));
+        }
+        let (_, document_root, relative) = workspace.route(document).unwrap();
+        let mut conversation = Conversation::default();
+        let selection = edit.map(
+            |_| json!({"path": document, "base": document_root.read(relative).unwrap().revision}),
+        );
+        let request: Request = serde_json::from_value(json!({
+            "provider": "codex", "mode": if edit.is_some() { "edit" } else { "ask" },
+            "mentions": [], "prompt": prompt, "selection": selection,
+        }))
+        .unwrap();
+        let message = conversation
+            .send_workspace_turn(&workspace, &[], request, &history, &accounts, &cursor)
+            .unwrap();
+        assert_eq!(
+            history
+                .dispatched_session_handle(
+                    Provider::Codex,
+                    &account,
+                    &message.id,
+                    history.generation().unwrap()
+                )
+                .unwrap()
+                .is_some(),
+            index > 0
+        );
+        let deadline = Instant::now() + Duration::from_secs(125);
+        let (reply, staged) = loop {
+            match conversation
+                .poll(&message.id, &workspace, &[], &history)
+                .unwrap()
+            {
+                Update::Waiting | Update::Delta { .. } if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Update::Done { message, staged } => break (message, staged),
+                Update::Failed { error, .. } => panic!("synthetic Codex turn failed: {error}"),
+                _ => panic!("synthetic Codex turn did not complete"),
+            }
+        };
+        assert!(!reply.shareable);
+        assert!(matches!(
+            history.session_resume(Provider::Codex, &account).unwrap(),
+            SessionResume::Continue
+        ));
+        if index == 1 {
+            assert!(
+                reply.answer.contains(marker),
+                "the reopened chat lost the test phrase"
+            );
+        }
+        if matches!(index, 2 | 3) {
+            let filename = if index == 2 {
+                "errands.md"
+            } else {
+                "groceries.md"
+            };
+            assert!(
+                reply.answer.contains(filename)
+                    && reply
+                        .sources
+                        .iter()
+                        .any(|source| source.path.ends_with(filename)),
+                "Codex did not find the synthetic todo list: {} ({} sources)",
+                reply.answer,
+                reply.sources.len()
+            );
+        }
+        if let Some((heading, accept)) = edit {
+            let Some(Staged::Edit { proposal, .. }) = staged else {
+                panic!("Codex did not prepare a reviewable edit");
+            };
+            assert_eq!(
+                document_root.read(relative).unwrap().text.as_deref(),
+                Some(initial)
+            );
+            let hunk = &proposal.hunks[0].id;
+            if accept {
+                assert!(matches!(
+                    accept_chat_hunk(&history, document_root, &proposal, hunk, document).unwrap(),
+                    crate::workspace::review::Acceptance::Accepted { .. }
+                ));
+                assert!(
+                    document_root
+                        .read(relative)
+                        .unwrap()
+                        .text
+                        .unwrap()
+                        .contains(heading)
+                );
+            } else {
+                note_review_decision(
+                    &history,
+                    &proposal.operation_id,
+                    &proposal.base_revision,
+                    "rejected",
+                    std::slice::from_ref(hunk),
+                    document,
+                )
+                .unwrap();
+                assert_eq!(
+                    document_root.read(relative).unwrap().text.as_deref(),
+                    Some(initial)
+                );
+            }
+        } else {
+            assert!(staged.is_none());
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

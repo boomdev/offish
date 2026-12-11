@@ -59,6 +59,8 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     const fast = $("conversation-fast");
     const context = $("context-dialog");
     const resetDialog = $("conversation-reset");
+    const resetSessionsDialog = $("provider-sessions-reset");
+    const resetSessionsButton = $("provider-sessions-reset-open");
     const picker = $("mention-dialog");
     const confirmDelete = $("conversation-delete");
     const fixtureScope = $("fixture-scope");
@@ -115,6 +117,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         historyButton.hidden = empty && catalog.chats.length === 0;
         $("chat-empty-new").disabled = $("chat-new").disabled = scope === undefined || busy || Boolean(pending) || accountBusy;
         $("conversation-reset-open").disabled = chat.id === null || locked;
+        resetSessionsButton.disabled = !canResetSessions();
         prompt.readOnly = locked;
         provider.disabled = locked || accountBusy;
         mode.disabled = locked;
@@ -854,7 +857,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                         ? (owner.cursorRetry ? `${update.error} Nothing was sent again. Retry starts a new provider session.` : update.error)
                         : "The turn was interrupted.";
                 }
-                if (owner !== chat) return;
+                if (owner !== chat) {
+                    render();
+                    return;
+                }
                 const wasFocused = document.activeElement === $("conversation-cancel");
                 status(owner.status);
                 renderHistory();
@@ -868,7 +874,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 message.outcome = "interrupted";
                 invoke("cancel_agent_turn", {scope: workspaceScope, chatId: owner.id, id: message.id}).catch(() => {});
                 owner.status = String(error);
-                if (owner !== chat) return;
+                if (owner !== chat) {
+                    render();
+                    return;
+                }
                 status(owner.status);
                 renderHistory();
                 render();
@@ -1125,6 +1134,39 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
 
     $("chat-new").onclick = () => changeChat("new");
     $("chat-empty-new").onclick = () => changeChat("new");
+    function canResetSessions() {
+        return scope !== undefined && catalog.chats.length !== 0 && !busy && !pending &&
+            !accountBusy && ![...chats.values()].some(entry => entry.running);
+    }
+
+    resetSessionsButton.onclick = () => {
+        if (!canResetSessions()) return;
+        library.hidePopover();
+        resetSessionsDialog.returnValue = "cancel";
+        resetSessionsDialog.showModal();
+    };
+
+    resetSessionsDialog.addEventListener("close", async () => {
+        if (resetSessionsDialog.returnValue !== "reset" || !canResetSessions()) return;
+        const current = generation;
+        busy = true;
+        render();
+        try {
+            await invoke("rollback_provider_sessions", {scope});
+            if (current !== generation) return;
+            for (const entry of chats.values()) entry.cursorRetry = null;
+            status("Provider sessions reset.");
+        } catch (error) {
+            if (current === generation) status(String(error));
+        } finally {
+            if (current === generation) {
+                busy = false;
+                render();
+                historyButton.focus();
+            }
+        }
+    });
+
     $("conversation-reset-open").onclick = () => {
         library.hidePopover();
         resetDialog.returnValue = "";
@@ -1194,7 +1236,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         busy = Boolean(enabled);
         settings.hidePopover();
         library.hidePopover();
-        for (const dialog of [picker, context, confirmDelete, resetDialog]) {
+        for (const dialog of [picker, context, confirmDelete, resetDialog, resetSessionsDialog]) {
             if (dialog.open) dialog.close();
         }
         $("context-items").replaceChildren();

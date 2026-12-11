@@ -13,7 +13,8 @@ that can be installed, replaced, and run offline. P2-T06 requires a
 reproducible artifact, audited dependency notices, a verified install and
 update, and a documented support scope. Signing and an updater are already
 deferred to broad release. GTK 3 and WebKitGTK 4.1 come from the system.
-The pinned Codex CLI is installed separately.
+Codex CLI 0.172.0 or newer is installed separately. Offish checks the
+running CLI version and relies on a compatible App Server protocol.
 
 ## Options
 

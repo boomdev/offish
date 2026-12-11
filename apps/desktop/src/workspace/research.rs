@@ -212,6 +212,64 @@ impl Grant {
         self.locate(path).map(|_| ())
     }
 
+    pub(crate) fn list_mentioned_folder(
+        &mut self,
+        prompt: &str,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Option<String> {
+        let words = |text: &str| {
+            text.split(|character: char| !character.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        let prompt = words(prompt);
+        if !prompt.iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "file" | "files" | "list" | "folder" | "inside" | "contains"
+            )
+        }) {
+            return None;
+        }
+        let mut matches = self.routes.iter().filter(|route| {
+            let key = words(&route.path);
+            if !key.is_empty() && prompt.windows(key.len()).any(|part| part == key) {
+                return true;
+            }
+            let name = words(&route.name);
+            !name.is_empty()
+                && name != ["workspace"]
+                && prompt.windows(name.len()).any(|part| part == name)
+        });
+        let directory = matches.next()?.path.clone();
+        if matches.next().is_some() {
+            return None;
+        }
+        let listing = self.list_directory(&directory, stop, deadline).ok()?;
+        // A single saved text file can answer a question about what the folder
+        // contains without requiring a second provider tool call.
+        let mut files = listing.lines().skip(1).filter_map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+            if entry["kind"] != "file" {
+                return None;
+            }
+            entry["path"]
+                .as_str()
+                .filter(|path| supported_text(path))
+                .map(str::to_owned)
+        });
+        if !listing.ends_with("[truncated]")
+            && let Some(file) = files.next()
+            && files.next().is_none()
+            && let Ok(excerpt) = self.read("offish-folder-preview", &file, 1, 16, stop, deadline)
+        {
+            return Some(format!("{listing}\n{excerpt}"));
+        }
+        Some(listing)
+    }
+
     pub fn search(
         &mut self,
         call_id: &str,
@@ -222,6 +280,11 @@ impl Grant {
         self.begin(call_id, stop, deadline)?;
         if query.is_empty() || query.len() > QUERY || query.chars().any(|char| char.is_control()) {
             return Err(io::Error::other("The search query is invalid."));
+        }
+        if query.starts_with("root-")
+            && let Some(directory) = query.strip_suffix('/')
+        {
+            return self.list_directory(directory, stop, deadline);
         }
         let mut hits = Vec::new();
         let mut sources = Vec::new();
@@ -285,6 +348,69 @@ impl Grant {
         let reply = self.bounded_reply(reply)?;
         self.sources.extend(sources);
         Ok(reply)
+    }
+
+    fn list_directory(
+        &mut self,
+        directory: &str,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<String> {
+        let (index, relative) = match self.roots.iter().position(|root| root.route() == directory) {
+            Some(index) => (index, String::new()),
+            None => self.locate(directory)?,
+        };
+        let (handle, _) = self.open_scope(index, &relative, true, stop, deadline)?;
+        let mut reply = format!("Visible saved entries in {directory}:\n");
+        let mut listed = 0;
+        let mut truncated = false;
+        for entry in fs::read_dir(descriptor(&handle))? {
+            self.ready(stop, deadline)?;
+            if self.visited >= VISITS {
+                truncated = true;
+                break;
+            }
+            self.visited += 1;
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| visible(name)) else {
+                continue;
+            };
+            let kind = entry.file_type()?;
+            if !kind.is_dir() && !kind.is_file() {
+                continue;
+            }
+            let path = if relative.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{relative}/{name}")
+            };
+            let child = match self.open_scope(index, &path, kind.is_dir(), stop, deadline) {
+                Ok((child, _)) => child,
+                Err(error) if excluded_error(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            if kind.is_file() && platform::stat(&child)?.nlink() != 1 {
+                continue;
+            }
+            let item = serde_json::json!({
+                "path": self.roots[index].routed(&path),
+                "kind": if kind.is_dir() { "folder" } else { "file" }
+            });
+            let row = format!("{item}\n");
+            if listed == 24 || reply.len() + row.len() + 32 > RESULT {
+                truncated = true;
+                break;
+            }
+            reply.push_str(&row);
+            listed += 1;
+        }
+        if truncated {
+            reply.push_str("[truncated]");
+        } else if listed == 0 {
+            reply.push_str("No visible saved entries.");
+        }
+        self.bounded_reply(reply)
     }
 
     pub fn read(
@@ -1025,6 +1151,18 @@ mod tests {
         let found = notes.search("n2", "Visible", &stop, deadline).unwrap();
         assert!(found.contains("root-0/notes/visible.md"));
         assert!(!found.contains("ANCESTOR-IGNORE-CANARY"));
+        let listing = root_grant
+            .search("list", "root-0/notes/", &stop, deadline)
+            .unwrap();
+        assert!(listing.contains("root-0/notes/visible.md"));
+        assert!(!listing.contains("hidden.md"));
+        assert!(!listing.contains("root-1"));
+        assert_eq!(root_grant.disk, 0, "listing must not read file contents");
+        assert!(
+            root_grant
+                .search("outside", "root-1/", &stop, deadline)
+                .is_err()
+        );
         let excerpt = notes
             .read("n3", "root-0/notes/utf8.md", 1, 1, &stop, deadline)
             .unwrap();

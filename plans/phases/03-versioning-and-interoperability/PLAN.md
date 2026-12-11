@@ -24,6 +24,9 @@ The [native provider sessions plan](AI_PROVIDER_SESSIONS.md) follows
 P3-16. The architecture is approved for prototyping under
 [ADR-0022](../../decisions/ADR-0022-native-provider-sessions.md) and has
 separate implementation and rollout gates.
+Current work covers Cursor's production rollout controls and an ordinary
+workspace path for native Codex sessions. Signed-in tests, review and
+platform qualification govern which paths can become defaults.
 The [workspace AI access plan](WORKSPACE_AI_ACCESS.md) governs folder
 disclosure, default workspace research, and reviewed changes.
 

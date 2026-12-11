@@ -56,6 +56,7 @@ impl Live<'_> {
             false,
             thread,
             directory.is_none(),
+            false,
         )?;
         let handle = accepted_thread(&value, thread)?;
         let ready = Instant::now();
@@ -109,6 +110,7 @@ impl Live<'_> {
             false,
             false,
             Some(thread),
+            false,
             false,
         )?;
         accepted_thread(&value, Some(thread))?;

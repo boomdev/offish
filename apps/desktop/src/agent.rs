@@ -29,6 +29,7 @@ pub mod codex;
 mod creation;
 pub mod cursor;
 mod native;
+pub(crate) mod session_state;
 pub use native::{
     Access as FixtureAccess, AccessStatus as FixtureAccessStatus, Scope as FixtureScope,
 };
@@ -223,7 +224,8 @@ pub fn complete_provider_rollback(
             generation: *generation,
         };
         cursor::tombstone(&place)?;
-        cursor::remove_binding(&place)?;
+        cursor::remove_chat_bindings_through(&place)?;
+        session_state::clear(history.directory(), workspace.record.id, *chat)?;
         if native_fixture_enabled() {
             let scoped = HistoryStore::new(history.directory(), workspace)?.for_chat(*chat);
             forget_fixture_chat(workspace, &scoped)?;
@@ -359,6 +361,8 @@ pub struct Prepared {
     cursor_route: Option<cursor::Route>,
     #[serde(skip)]
     cursor_approval: Option<cursor::Approval>,
+    #[serde(skip)]
+    codex_session_account: Option<String>,
     selection: Option<Captured>,
     creation_folder: Option<creation::Folder>,
     mode: Mode,
@@ -429,6 +433,8 @@ struct ProviderContext<'a> {
     native: Option<native::Turn>,
     /// Cursor binding for this chat generation and account. Absent for other providers.
     cursor: Option<cursor::Approval>,
+    codex_session: Option<codex::ProductionSession>,
+    research_followup: Vec<String>,
 }
 
 trait Adapter {
@@ -636,8 +642,8 @@ struct Running {
     worker: Option<Worker>,
     session_account: String,
     session_generation: Option<u64>,
-    cursor_resume: bool,
     cursor_place: Option<cursor::Place>,
+    codex_state: Option<PathBuf>,
     session_lease: Option<crate::workspace::context::history::TurnLease>,
 }
 
@@ -710,6 +716,7 @@ struct ProviderStop {
     lease: Option<crate::workspace::context::history::TurnLease>,
     native: Option<native::Turn>,
     cursor_place: Option<cursor::Place>,
+    codex_state: Option<PathBuf>,
 }
 
 impl ProviderStop {
@@ -721,6 +728,7 @@ impl ProviderStop {
             lease: None,
             native: None,
             cursor_place: None,
+            codex_state: None,
         }
     }
 
@@ -735,6 +743,12 @@ impl ProviderStop {
         if let Some(worker) = self.worker.take() {
             worker.wait();
         }
+        if let Some(place) = self.cursor_place.take() {
+            let _ = cursor::retire_cancelled(&place);
+        }
+        if let Some(path) = self.codex_state.take() {
+            let _ = session_state::remove(&path);
+        }
         drop(self.lease.take());
     }
 }
@@ -742,9 +756,6 @@ impl ProviderStop {
 impl Drop for ProviderStop {
     fn drop(&mut self) {
         self.drain();
-        if let Some(place) = self.cursor_place.take() {
-            let _ = cursor::retire_cancelled(&place);
-        }
     }
 }
 
@@ -778,6 +789,7 @@ pub struct TurnDrain {
     lease: Option<crate::workspace::context::history::TurnLease>,
     native: Option<native::Turn>,
     cursor_place: Option<cursor::Place>,
+    codex_state: Option<PathBuf>,
 }
 
 impl TurnDrain {
@@ -809,7 +821,10 @@ impl TurnDrain {
         // A provider may already have incorporated the cancelled prompt.
         // Retire that generation instead of resuming a session that hides it
         // or replaying the prompt into a later turn.
-        let uncertain = self.native.is_some() || cursor_session;
+        let uncertain = self.native.is_some() || cursor_session || self.codex_state.is_some();
+        if let Some(path) = self.codex_state.take() {
+            session_state::remove(&path)?;
+        }
         let saved = history.finish_turn(&message, uncertain)?;
         drop(self.lease.take());
         Ok(saved.then_some(message))
@@ -829,6 +844,9 @@ impl Drop for TurnDrain {
         }
         if let Some(place) = self.cursor_place.take() {
             let _ = cursor::retire_for_cleanup(&place);
+        }
+        if let Some(path) = self.codex_state.take() {
+            let _ = session_state::remove(&path);
         }
         drop(self.lease.take());
     }
@@ -869,6 +887,11 @@ impl Conversation {
         let bound = (provider == Provider::Codex)
             .then(|| accounts.bind_turn())
             .transpose()?;
+        let cursor_account = if provider == Provider::Cursor {
+            cursor::verified_account(cursor_accounts)?
+        } else {
+            None
+        };
         if matches!(provider, Provider::Codex | Provider::Cursor) {
             request.research = Some(ResearchChoice {
                 scope: "workspace".into(),
@@ -885,7 +908,10 @@ impl Conversation {
             history,
             Some(cursor_accounts),
             true,
-            bound.as_ref().map(|(_, subject)| subject.as_str()),
+            bound
+                .as_ref()
+                .map(|(_, subject)| subject.as_str())
+                .or(cursor_account.as_deref()),
         )?;
         self.approve_with_fixture_access(
             &prepared.id,
@@ -954,8 +980,30 @@ impl Conversation {
             return Err(io::Error::other("Provider sessions are being rolled back."));
         }
         history.reconcile_interrupted()?;
+        let codex_session_account = account
+            .filter(|_| {
+                workspace_access
+                    && request.provider == Provider::Codex
+                    && std::env::var("OFFISH_DISABLE_CODEX_NATIVE_SESSIONS").as_deref() != Ok("1")
+            })
+            .map(|subject| format!("native:{subject}"));
+        let cursor_disabled = request.provider == Provider::Cursor
+            && std::env::var("OFFISH_DISABLE_CURSOR_NATIVE_SESSIONS").as_deref() == Ok("1");
+        let cursor_fallback = if cursor_disabled {
+            account.map(|subject| format!("cursor-turn-only:{subject}"))
+        } else {
+            None
+        };
+        let context_account = codex_session_account
+            .as_deref()
+            .or(cursor_fallback.as_deref())
+            .or(account);
         let (mut generation, mut followup) = if workspace_access {
-            history.workspace_followup(request.provider, account)?
+            history.workspace_followup_with_cursor_fallback(
+                request.provider,
+                context_account,
+                cursor_fallback.is_some(),
+            )?
         } else {
             history.followup()?
         };
@@ -964,28 +1012,40 @@ impl Conversation {
                 .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
             let mut approval =
                 cursor::Approval::prepare(cursor_place(workspace, history, generation), store)?;
-            if cursor::cancellation_pending(approval.place()) {
-                history.release_cancelled_session(Provider::Cursor, approval.account())?;
+            if workspace_access && approval.verified_subject() != account {
+                return Err(io::Error::other(
+                    "The Cursor account changed. Send the message again.",
+                ));
             }
-            let resume = history.session_resume(Provider::Cursor, approval.account())?;
-            if resume == SessionResume::Retired {
-                generation =
-                    history.advance_retired_generation(Provider::Cursor, approval.account())?;
-                if !workspace_access {
-                    followup = history.followup()?.1;
+
+            if cursor_disabled {
+                approval = approval.without_persistence();
+            } else {
+                if cursor::cancellation_pending(approval.place()) {
+                    history.release_cancelled_session(Provider::Cursor, approval.account())?;
                 }
-                approval =
-                    cursor::Approval::prepare(cursor_place(workspace, history, generation), store)?;
-                if history.session_resume(Provider::Cursor, approval.account())?
-                    != SessionResume::Continue
+                let resume = history.session_resume(Provider::Cursor, approval.account())?;
+                if resume == SessionResume::Retired {
+                    generation =
+                        history.advance_retired_generation(Provider::Cursor, approval.account())?;
+                    if !workspace_access {
+                        followup = history.followup()?.1;
+                    }
+                    approval = cursor::Approval::prepare(
+                        cursor_place(workspace, history, generation),
+                        store,
+                    )?;
+                    if history.session_resume(Provider::Cursor, approval.account())?
+                        != SessionResume::Continue
+                        || cursor::cancellation_pending(approval.place())
+                    {
+                        approval.suppress_resume();
+                    }
+                } else if resume != SessionResume::Continue
                     || cursor::cancellation_pending(approval.place())
                 {
                     approval.suppress_resume();
                 }
-            } else if resume != SessionResume::Continue
-                || cursor::cancellation_pending(approval.place())
-            {
-                approval.suppress_resume();
             }
             if approval.route() == cursor::Route::Resume {
                 followup.clear();
@@ -1001,6 +1061,8 @@ impl Conversation {
             Some((generation, followup)),
             workspace_access,
         )?;
+        prepared.codex_session_account = codex_session_account;
+        self.phase = Phase::AwaitingApproval(prepared.clone());
         if let Some(approval) = cursor {
             prepared.cursor_route = Some(approval.route());
             if approval.route() == cursor::Route::Fresh && !prepared.followup.is_empty() {
@@ -1160,6 +1222,7 @@ impl Conversation {
             continuity: None,
             cursor_route: None,
             cursor_approval: None,
+            codex_session_account: None,
             selection,
             creation_folder,
             files: reader.files,
@@ -1350,7 +1413,7 @@ impl Conversation {
             prompt: prepared.stored_prompt,
             answer: String::new(),
             references: prepared.files.len(),
-            shareable: native.is_none(),
+            shareable: native.is_none() && prepared.codex_session_account.is_none(),
             outcome: Outcome::Interrupted,
             sources: Vec::new(),
         };
@@ -1358,6 +1421,7 @@ impl Conversation {
             .cursor_approval
             .as_ref()
             .map(cursor::Approval::account)
+            .or(prepared.codex_session_account.as_deref())
             .unwrap_or("")
             .to_owned();
         let session_lease = match history.dispatch_turn(
@@ -1375,6 +1439,21 @@ impl Conversation {
                 return Err(error);
             }
         };
+        if let Some(approval) = &prepared.cursor_approval
+            && let Some(generation) = prepared.history_revision
+        {
+            let handle = history.dispatched_session_handle(
+                Provider::Cursor,
+                &session_account,
+                &message.id,
+                generation,
+            )?;
+            if !approval.matches_handle(handle.as_deref()) {
+                return Err(io::Error::other(
+                    "The saved Cursor session does not match this chat. Send again to start fresh.",
+                ));
+            }
+        }
         if let Err(error) = history.append(message.clone(), prepared.history_revision) {
             drop(session_lease);
             if let Some(turn) = &native {
@@ -1383,6 +1462,38 @@ impl Conversation {
             self.grant = None;
             return Err(error);
         }
+        let mut research_followup = Vec::new();
+        let codex_session = if let Some(account) = prepared.codex_session_account.as_deref() {
+            let generation = prepared
+                .history_revision
+                .ok_or_else(|| io::Error::other("Codex sessions require a saved chat."))?;
+            let handle = history.dispatched_session_handle(
+                Provider::Codex,
+                account,
+                &message.id,
+                generation,
+            )?;
+            if handle.is_some()
+                && prepared.mode == Mode::Ask
+                && codex::is_workspace_recheck(&prepared.prompt)
+            {
+                research_followup = history.recent_codex_research_prompts(generation)?;
+            }
+            let state_dir = session_state::prepare(
+                history.directory(),
+                workspace.record.id,
+                history.chat_id(),
+                generation,
+                handle.is_some(),
+            )?;
+            Some(codex::ProductionSession { state_dir, handle })
+        } else {
+            session_state::clear(history.directory(), workspace.record.id, history.chat_id())?;
+            None
+        };
+        let codex_state = codex_session
+            .as_ref()
+            .map(|session| session.state_dir.clone());
         let decisions = history.review_decisions()?;
         let working = if decisions.is_empty() && prepared.selection.is_none() {
             None
@@ -1406,6 +1517,7 @@ impl Conversation {
         let cursor_place = prepared
             .cursor_approval
             .as_ref()
+            .filter(|approval| approval.persisting())
             .map(|approval| approval.place().clone());
         let stream = adapter.start(ProviderContext {
             prompt: &prepared.prompt,
@@ -1420,6 +1532,8 @@ impl Conversation {
             research: self.grant.clone(),
             native: native.clone(),
             cursor: prepared.cursor_approval,
+            codex_session,
+            research_followup,
         });
         let cursor_worker = adapter.cursor_worker();
         let worker = take_published_worker();
@@ -1436,8 +1550,8 @@ impl Conversation {
             worker,
             session_account,
             session_generation: prepared.history_revision,
-            cursor_resume: prepared.cursor_route == Some(cursor::Route::Resume),
             cursor_place,
+            codex_state,
             session_lease: Some(session_lease),
         }));
         Ok(message)
@@ -1677,10 +1791,19 @@ impl Conversation {
         self.grant = None;
         let place = turn.cursor_place.clone();
         release_provider(&mut turn);
+        let retire = (turn.codex_state.is_some() || turn.cursor_place.is_some())
+            && !matches!(turn.message.outcome, Outcome::Complete);
         if let Some(place) = place {
-            let _ = cursor::commit_resumable(&place);
+            if retire {
+                let _ = cursor::retire_cancelled(&place);
+            } else {
+                let _ = cursor::commit_resumable(&place);
+            }
         }
-        if !history.finish_turn(&turn.message, false)? {
+        if retire && let Some(path) = turn.codex_state.take() {
+            session_state::remove(&path)?;
+        }
+        if !history.finish_turn(&turn.message, retire)? {
             return Ok(Update::Revoked);
         }
         Ok(Update::Done {
@@ -1695,8 +1818,14 @@ impl Conversation {
         };
         turn.message.outcome = Outcome::Failed;
         self.grant = None;
-        let resume_failed = turn.cursor_resume;
+        let resume_failed = turn.cursor_place.is_some() || turn.codex_state.is_some();
         release_provider(&mut turn);
+        if let Some(place) = turn.cursor_place.take() {
+            let _ = cursor::retire_cancelled(&place);
+        }
+        if let Some(path) = turn.codex_state.take() {
+            session_state::remove(&path)?;
+        }
         if !history.finish_turn(&turn.message, resume_failed)? {
             return Ok(Update::Revoked);
         }
@@ -1740,6 +1869,11 @@ impl Conversation {
                 return Err(error);
             }
         }
+        if let Phase::Streaming(turn) = &self.phase
+            && turn.codex_state.is_some()
+        {
+            history.seal_cancelled_turn(Provider::Codex, &turn.session_account)?;
+        }
         let mut stop = self.detach_provider();
         let Some(message) = stop.message.take() else {
             return Ok(CancelStart::Ready(None));
@@ -1751,6 +1885,7 @@ impl Conversation {
             lease: stop.lease.take(),
             native: stop.native.take(),
             cursor_place: stop.cursor_place.take(),
+            codex_state: stop.codex_state.take(),
         }))
     }
 
@@ -1762,6 +1897,10 @@ impl Conversation {
     }
 
     pub fn revoke(&mut self) {
+        let stop = self.detach_provider();
+        if stop.lease.is_some() {
+            std::thread::spawn(move || drop(stop));
+        }
         *self = Self::default();
     }
 
@@ -1808,6 +1947,7 @@ impl Conversation {
             lease: turn.session_lease.take(),
             native,
             cursor_place: turn.cursor_place.take(),
+            codex_state: turn.codex_state.take(),
         }
     }
 

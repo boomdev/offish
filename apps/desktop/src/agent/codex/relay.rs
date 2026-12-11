@@ -1193,6 +1193,7 @@ int main(int argc, char **argv) {
             None,
             |_| {},
             None,
+            None,
             &mut super::NativeProgress::NotStarted,
             &mut |_| {},
         )

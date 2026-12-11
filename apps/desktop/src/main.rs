@@ -132,7 +132,9 @@ mod desktop {
             if let Some(import) = &self.import_job {
                 let _ = import.control().cancel();
             }
-            self.conversations.clear();
+            for (_, mut conversation) in self.conversations.drain() {
+                conversation.revoke();
+            }
             self.chat_scope += 1;
             self.creation_receipt = None;
             self.docx_selection = None;
@@ -1179,7 +1181,9 @@ mod desktop {
         if let Some(workspace) = current.active.as_mut() {
             workspace.remove_root(record, position);
         }
-        current.conversations.clear();
+        for (_, mut conversation) in current.conversations.drain() {
+            conversation.revoke();
+        }
         current.chat_scope += 1;
         current.creation_receipt = None;
         current.search = Arc::default();

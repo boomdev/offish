@@ -18,6 +18,11 @@ npm --prefix apps/desktop run build
 cargo run --locked -p offish -- /absolute/path/to/a/test-folder
 ```
 
+The Codex integration requires Codex CLI 0.172.0 or newer with a compatible
+App Server protocol. Offish looks for the native executable, including in
+mise installs and the Arch package. Set `OFFISH_CODEX_BINARY` to an absolute
+executable path to use a specific installation.
+
 Launch without a folder argument to restore the last workspace. If no
 workspace was active, choose a saved workspace or select **Create Workspace**
 to pick one or more folders. **File → Add Folder to Workspace** appends folders
