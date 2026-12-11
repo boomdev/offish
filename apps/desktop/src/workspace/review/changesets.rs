@@ -609,8 +609,20 @@ mod tests {
 
     impl Fixture {
         fn new(name: &str) -> Self {
-            let location =
-                std::env::temp_dir().join(format!("offish-group-{}-{name}", std::process::id()));
+            let temp = std::env::temp_dir();
+            let location = (0..)
+                .find_map(|index| {
+                    let path = temp.join(format!(
+                        "offish-group-{}-{name}-{index}",
+                        std::process::id()
+                    ));
+                    match fs::create_dir(&path) {
+                        Ok(()) => Some(path),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                        Err(error) => panic!("could not create changeset fixture: {error}"),
+                    }
+                })
+                .unwrap();
             fs::create_dir_all(location.join("first")).unwrap();
             fs::create_dir_all(location.join("second")).unwrap();
             fs::write(location.join("first/first.md"), "# Original\n").unwrap();

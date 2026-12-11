@@ -2462,6 +2462,18 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
         finish(&mut restarted, &message.id, &chat1).answer,
         "resumed"
     );
+    let debug =
+        fs::read_to_string(history.directory().join("provider-sessions.debug.ndjson")).unwrap();
+    let launches: Vec<_> = debug
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["event"] == "launched")
+        .collect();
+    assert_eq!(launches.len(), 3);
+    assert_eq!(launches[0]["route"], "fresh");
+    assert_eq!(launches[1]["route"], "fresh");
+    assert_eq!(launches[2]["route"], "resume");
+    assert!(launches[2]["history_entries"].is_null());
     let place = cursor::Place {
         root: chat2.directory().to_owned(),
         workspace: project.workspace.record.id,
@@ -2768,7 +2780,14 @@ print(json.dumps({"type": "result", "session_id": sid, "result": body}))
     };
     let hold = |conversation: &mut Conversation, prompt: &str| {
         let (_prepared, message) = send(conversation, prompt);
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !logs().contains(prompt) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Cursor did not receive the held prompt"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         message
     };
     let mut conversation = Conversation::default();
@@ -2802,6 +2821,28 @@ print(json.dumps({"type": "result", "session_id": sid, "result": body}))
     assert!(resume_block.contains("MODE fresh"));
     assert!(!resume_block.contains("secret-beta"));
     assert!(!resume_block.contains("--resume"));
+    let debug =
+        fs::read_to_string(chat.directory().join("provider-sessions.debug.ndjson")).unwrap();
+    let events: Vec<serde_json::Value> = debug
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let cancelled = events
+        .iter()
+        .find(|row| row["event"] == "cancelled" && row["route"] == "resume")
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|row| row["event"] == "launched" && row["attempt"] == cancelled["attempt"])
+    );
+    let next = events
+        .iter()
+        .rev()
+        .find(|row| row["event"] == "launched")
+        .unwrap();
+    assert_eq!(next["route"], "fresh");
+    assert_ne!(next["attempt"], cancelled["attempt"]);
 
     let mut failing = Conversation::default();
     let message = hold(&mut failing, "HOLD-FAULT secret-gamma");
@@ -3599,6 +3640,37 @@ print(json.dumps({"type": "result", "session_id": session, "result": reply}))
         logged[2]["payload"]["conversation_history"],
         preview["followup"]
     );
+    let debug =
+        fs::read_to_string(history.directory().join("provider-sessions.debug.ndjson")).unwrap();
+    let events: Vec<serde_json::Value> = debug
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let launches: Vec<_> = events
+        .iter()
+        .filter(|row| row["event"] == "launched")
+        .collect();
+    assert_eq!(launches.len(), 3);
+    assert_eq!(launches[0]["route"], "fresh");
+    assert_eq!(launches[1]["route"], "resume");
+    assert!(launches[1]["history_entries"].is_null());
+    assert_eq!(launches[2]["route"], "fresh");
+    assert_eq!(launches[2]["history_entries"], 1);
+    assert_ne!(launches[1]["attempt"], launches[2]["attempt"]);
+    assert!(
+        events
+            .iter()
+            .any(|row| row["attempt"] == launches[1]["attempt"] && row["event"] == "failed")
+    );
+    for secret in [
+        "Old question.",
+        "Saved response.",
+        "sess-old",
+        "sess-new",
+        "fixture-token",
+    ] {
+        assert!(!debug.contains(secret));
+    }
     let mut saved = Vec::new();
     for generation in fs::read_dir(&chat_bindings).unwrap() {
         let generation = generation.unwrap().path();
@@ -6330,4 +6402,163 @@ fn rollback_child() {
         Err(error) => error.to_string(),
     };
     fs::write(temp.join("rollback-child"), format!("{send}\n{created}")).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "uses the signed-in Cursor account and sends synthetic prompts"]
+fn signed_in_cursor_session_routes() {
+    const RUN: &str = "OFFISH_TEST_LIVE_CURSOR";
+    const CHILD: &str = "OFFISH_TEST_CURSOR_RESTART_ROOT";
+    assert_eq!(std::env::var(RUN).as_deref(), Ok("1"));
+    if let Some(path) = std::env::var_os(CHILD) {
+        let temp = PathBuf::from(path);
+        let workspace = ActiveWorkspace::open(
+            SavedWorkspace {
+                id: 1,
+                roots: vec![temp.join("pilot")],
+                custom_name: None,
+                retired_root_ids: Default::default(),
+            },
+            &temp.join("recovery"),
+        );
+        let history = HistoryStore::new(&temp.join("chat"), &workspace).unwrap();
+        let cursor = cursor::auth::AccountStore::new(temp.join("cursor"));
+        let codex = codex::auth::AccountStore::new(temp.join("codex"));
+        let send = |chat: u32, mut request: Request| {
+            let history = history.clone().for_chat(chat);
+            let mut conversation = Conversation::default();
+            request.provider = Provider::Cursor;
+            let turn = conversation
+                .send_workspace_turn(&workspace, &[], request, &history, &codex, &cursor)
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(125);
+            loop {
+                match conversation
+                    .poll(&turn.id, &workspace, &[], &history)
+                    .unwrap()
+                {
+                    Update::Waiting | Update::Delta { .. }
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Update::Done { message, staged } => return (message.answer, staged),
+                    Update::Failed { error, .. } => panic!("Cursor turn failed: {error}"),
+                    _ => panic!("Cursor turn did not complete"),
+                }
+            }
+        };
+        let ask = |chat, prompt| send(chat, plain_request(prompt)).0;
+        if history.load().unwrap().is_empty() {
+            ask(
+                1,
+                "Remember the synthetic validation word LANTERN-QUARTZ. Reply only OK.",
+            );
+        } else {
+            assert!(
+                ask(1, "What exact validation word did I ask you to remember?")
+                    .contains("LANTERN-QUARTZ")
+            );
+            history
+                .change(None, crate::workspace::context::history::ChatAction::New)
+                .unwrap();
+            assert!(
+                ask(
+                    2,
+                    "What exact validation word did I ask you to remember? If none, reply UNKNOWN."
+                )
+                .contains("UNKNOWN")
+            );
+            let path = "root-0/validation.md";
+            let (_, root, relative) = workspace.route(path).unwrap();
+            let original = "# Synthetic draft\n";
+            fs::write(temp.join("pilot/validation.md"), original).unwrap();
+            for (heading, accept) in [("Rejected draft", false), ("Accepted draft", true)] {
+                let mut request = plain_request(&format!(
+                    "Replace the entire document with the Markdown heading: # {heading}"
+                ));
+                request.mode = Mode::Edit;
+                request.selection = Some(Selection {
+                    path: path.into(),
+                    base: Some(root.read(relative).unwrap().revision),
+                    from: None,
+                    to: None,
+                });
+                let (_, Some(Staged::Edit { proposal, .. })) = send(1, request) else {
+                    panic!("Cursor did not stage a single-file edit");
+                };
+                assert_eq!(root.read(relative).unwrap().text.as_deref(), Some(original));
+                let hunk = &proposal.hunks[0].id;
+                if accept {
+                    assert!(matches!(
+                        accept_chat_hunk(&history, root, &proposal, hunk, path).unwrap(),
+                        Acceptance::Accepted { .. }
+                    ));
+                    assert!(root.read(relative).unwrap().text.unwrap().contains(heading));
+                } else {
+                    note_review_decision(
+                        &history,
+                        &proposal.operation_id,
+                        &proposal.base_revision,
+                        "rejected",
+                        std::slice::from_ref(hunk),
+                        path,
+                    )
+                    .unwrap();
+                    assert_eq!(root.read(relative).unwrap().text.as_deref(), Some(original));
+                }
+            }
+        }
+        return;
+    }
+    let project = Project::new();
+    for _ in 0..2 {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "agent::tests::signed_in_cursor_session_routes",
+            ])
+            .env(CHILD, &project.temp)
+            .env_remove("OFFISH_CURSOR_BINARY")
+            .env_remove("OFFISH_CURSOR_FIXTURE_TOKEN")
+            .status()
+            .unwrap();
+        assert!(result.success(), "signed-in Cursor process failed");
+    }
+    let debug = fs::read_to_string(
+        project
+            .history()
+            .directory()
+            .join("provider-sessions.debug.ndjson"),
+    )
+    .unwrap();
+    let events: Vec<serde_json::Value> = debug
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let launches: Vec<_> = events
+        .iter()
+        .filter(|row| row["event"] == "launched")
+        .collect();
+    assert_eq!(launches.len(), 5);
+    assert_eq!(launches[0]["route"], "fresh");
+    assert_eq!(launches[1]["route"], "resume");
+    assert!(launches[1]["history_entries"].is_null());
+    assert_eq!(launches[2]["route"], "fresh");
+    assert_eq!(launches[2]["history_entries"], 0);
+    assert!(
+        launches[3..]
+            .iter()
+            .all(|row| row["route"] == "resume" && row["history_entries"].is_null())
+    );
+    for launch in launches {
+        assert!(
+            events
+                .iter()
+                .any(|row| row["attempt"] == launch["attempt"] && row["event"] == "reply_ready")
+        );
+        println!("Cursor validation: {launch}");
+    }
 }

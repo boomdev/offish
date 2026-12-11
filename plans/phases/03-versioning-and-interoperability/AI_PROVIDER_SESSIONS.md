@@ -425,9 +425,9 @@ separate pipe test verifies that a genuinely closed reader reports BrokenPipe.
 Accept, reject, and conflict decisions still project after restart.
 Automatic compaction that finishes the original turn is not qualified.
 Production Codex native sessions stay behind the feature switch. Slice 4
-has not started. Windows AppContainer execution and a signed-in editing or
-restart round trip remain unqualified. The 2026-12-11 Linux Cursor question
-and answer is not evidence for those gates.
+has not started. See the signed-in Linux Cursor evidence under session
+diagnostics. The Windows AppContainer and desktop UI restart and review
+checks remain open.
 Grouped proposals of two to four files already go through changeset review.
 Accept journals the files and can undo them. Reject and conflict leave the
 files unchanged. That path is implemented and covered by the existing
@@ -437,6 +437,81 @@ the earlier statement that multi-file proposal delivery remains in Phase 6.
 the approved direction. The current research, relay and ephemeral
 retention ADRs remain authoritative for shipped behavior pending qualified
 rollout and explicit updates to their affected decisions.
+
+### Cursor session diagnostics
+
+The signed-in Linux check passed on 2026-12-11 with Cursor CLI
+`2026.12.04-3564be9`. It used Offish's ordinary workspace send path in
+two separate test processes with a disposable workspace. The five launches
+were fresh, resume, fresh, resume and resume. All three resume launches
+omitted conversation history. The reopened chat recalled its synthetic
+fact and the independent chat reported no memory of it. Both edit proposals
+left the file unchanged before review. Rejection left it unchanged and
+acceptance applied the expected heading. All five launches had
+`reply_ready` records. The test can be repeated on Linux with
+`OFFISH_TEST_LIVE_CURSOR=1 cargo test --locked --no-default-features signed_in_cursor_session_routes -- --ignored --nocapture`.
+
+The simulated Linux provider also validates cancellation followed by a fresh
+turn and a failed resume followed by an explicit retry. The failed resume
+launch omits history. The retry has a new attempt and includes one eligible
+earlier turn. The diagnostic log is checked for fixture prompts, answers,
+credentials and provider handles.
+
+Set `OFFISH_DEBUG_PROVIDER_SESSIONS=1` before starting a debug build of
+Offish. The setting is read when a Cursor turn starts. The log lives in
+`chat/provider-sessions.debug.ndjson` under the application's local data
+directory. It holds up to 256 KiB and starts over at the limit. Each line is
+a JSON record. The `attempt` value correlates events within one Offish turn
+and across multiple Cursor invocations during research. It is generated
+locally and contains no provider or chat identifier. The log contains no
+prompts, answers, file paths, credentials, provider session IDs or raw errors.
+
+On Linux, build the frontend and launch Offish from the repository root.
+
+```sh
+npm --prefix apps/desktop run build
+OFFISH_DEBUG_PROVIDER_SESSIONS=1 cargo run --locked -p offish -- /absolute/path/to/a/test-folder
+```
+
+In another terminal, follow the log after the first Cursor turn.
+
+```sh
+tail -F "${XDG_DATA_HOME:-$HOME/.local/share}/org.offish.desktop/chat/provider-sessions.debug.ndjson"
+```
+
+On Windows, use PowerShell from the repository root.
+
+```powershell
+npm --prefix apps/desktop run build
+$env:OFFISH_DEBUG_PROVIDER_SESSIONS = '1'
+cargo run --locked -p offish -- C:\absolute\path\to\a\test-folder
+```
+
+Read the log from a second PowerShell window.
+
+```powershell
+Get-Content "$env:LOCALAPPDATA\org.offish.desktop\chat\provider-sessions.debug.ndjson" -Wait -Tail 20
+```
+
+For restart and isolation, send a synthetic fact to Cursor, close Offish
+normally, then reopen with logging enabled and ask for the fact in the same
+chat. The first `launched` row of that follow-up should have
+`route: "resume"` and `history_entries: null`. A `reply_ready` row with
+the same attempt shows that Cursor returned a validated reply. Check the
+answer in Offish as well. A new chat should launch `fresh` with
+`history_entries: 0` and should not know the fact.
+
+To check edit review, request an edit to a disposable Markdown file after
+restart. Verify the file stays unchanged until acceptance, reject one
+proposal, and accept a second. A `reply_ready` row confirms a reply reached
+the host review flow. The file and review UI show the actual edit outcome.
+For cancellation, stop an in-flight turn and check that the next turn
+starts fresh. For a failed resume, look for a failed attempt with only one
+launch and no history field. A manually sent retry has a different attempt
+and may include eligible earlier turns. Research can launch several
+processes under one attempt, so use the first launch to check the original
+route. The `cancelled` event reflects a worker stopped before delivering
+its reply.
 
 ### Slice 1 acceptance
 

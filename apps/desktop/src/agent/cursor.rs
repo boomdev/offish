@@ -2,6 +2,9 @@
 //! the text Offish already approved. It does not see the workspace.
 
 pub mod auth;
+mod debug_log;
+
+use debug_log::Trace;
 #[cfg(windows)]
 mod windows;
 
@@ -225,6 +228,7 @@ pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
         &stop,
         Instant::now() + Duration::from_secs(20),
         None,
+        None,
     )?;
     let _ = accounts.store_rotation(&material.refresh, &output.access, &output.refresh);
     if output.code != 0 {
@@ -307,14 +311,31 @@ impl Adapter for Cursor {
         let (send, events) = mpsc::channel();
         thread::spawn(move || {
             let _finished = Finished(worker_done);
+            let trace = input
+                .place
+                .as_ref()
+                .and_then(|place| Trace::new(&place.root));
+            let resume = approval
+                .as_ref()
+                .is_some_and(|approved| approved.session.is_some());
+            if let Some(trace) = &trace {
+                trace.event("started", resume, None);
+            }
             let result = (|| {
                 let approved = approval
                     .ok_or_else(|| io::Error::other("Review the Cursor session before sending."))?;
-                let reply = execute(&store, &input, &approved, &worker_stop, &mut |text| {
-                    if !text.is_empty() {
-                        let _ = send.send(Event::Text(text.to_owned()));
-                    }
-                })?;
+                let reply = execute(
+                    &store,
+                    &input,
+                    &approved,
+                    &worker_stop,
+                    trace.as_ref(),
+                    &mut |text| {
+                        if !text.is_empty() {
+                            let _ = send.send(Event::Text(text.to_owned()));
+                        }
+                    },
+                )?;
                 if contains_secret(&reply, &store) {
                     return Err(io::Error::other(
                         "Cursor returned a reply Offish could not show.",
@@ -358,6 +379,14 @@ impl Adapter for Cursor {
                 };
                 send.send(event).map_err(|_| cancelled())
             })();
+            if let Some(trace) = &trace {
+                let outcome = match &result {
+                    Ok(()) => "reply_ready",
+                    Err(_) if worker_stop.load(Ordering::Acquire) => "cancelled",
+                    Err(_) => "failed",
+                };
+                trace.event(outcome, resume, None);
+            }
             if let Err(error) = result {
                 let _ = send.send(Event::Failed(error.to_string()));
             }
@@ -468,6 +497,7 @@ fn execute(
     input: &TurnInput,
     approved: &Approval,
     stop: &AtomicBool,
+    trace: Option<&Trace>,
     progress: &mut dyn FnMut(&str),
 ) -> io::Result<Reply> {
     let binary = binary()?;
@@ -483,7 +513,7 @@ fn execute(
     if !auth::persistent_identity(&material.subject) {
         let home = TemporaryHome(tempfile_home()?);
         return turn(
-            store, &binary, &home.0, &material, input, None, stop, deadline, progress,
+            store, &binary, &home.0, &material, input, None, stop, deadline, trace, progress,
         );
     }
     let home = binding_home(&place, &material.subject)?;
@@ -496,6 +526,7 @@ fn execute(
         approved.session.clone(),
         stop,
         deadline,
+        trace,
         progress,
     );
     if result.is_err()
@@ -517,6 +548,7 @@ fn turn(
     resume: Option<String>,
     stop: &AtomicBool,
     deadline: Instant,
+    trace: Option<&Trace>,
     progress: &mut dyn FnMut(&str),
 ) -> io::Result<Reply> {
     let find_target = input
@@ -532,7 +564,8 @@ fn turn(
         if input.place.as_ref().is_some_and(retired) {
             return Err(cleared_session());
         }
-        let prompt = prompt_for(input, include_history && step == 0, find_target, &notes);
+        let history = include_history && step == 0;
+        let prompt = prompt_for(input, history, find_target, &notes);
         let model = model_argument(&input.settings)?;
         let output = run(
             binary,
@@ -546,6 +579,7 @@ fn turn(
             stop,
             deadline,
             input.place.as_ref(),
+            trace.map(|trace| (trace, step + 1, history.then_some(input.followup.len()))),
         )?;
         let _ = store.store_rotation(&material.refresh, &output.access, &output.refresh);
         if output.code != 0 {
@@ -992,6 +1026,7 @@ fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
         stop,
         Instant::now() + Duration::from_secs(8),
         None,
+        None,
     )?;
     let reported = output.lines.join("\n");
     if output.code == 0 && reported.split_whitespace().any(|word| word == VERSION) {
@@ -1013,6 +1048,7 @@ fn run(
     stop: &AtomicBool,
     deadline: Instant,
     place: Option<&Place>,
+    trace: Option<(&Trace, usize, Option<usize>)>,
 ) -> io::Result<RunOutput> {
     check(stop, deadline)?;
     if let Run::Prompt { prompt, .. } = run {
@@ -1031,6 +1067,11 @@ fn run(
         Ok(process) => process,
         Err(error) => return Err(error),
     };
+    if let Some((trace, step, history)) = trace
+        && let Run::Prompt { resume, .. } = run
+    {
+        trace.event("launched", resume.is_some(), Some((step, history)));
+    }
     let mut writer = spawn_prompt(process.take_stdin(), run);
     let Some(stdout) = process.take_stdout() else {
         let _ = release(&mut process, &mut writer, &mut None);
@@ -2311,7 +2352,7 @@ mod tests {
         progress: &mut dyn FnMut(&str),
     ) -> io::Result<Reply> {
         let approved = Approval::prepare(input.place.clone().unwrap(), store)?;
-        execute(store, input, &approved, stop, progress)
+        execute(store, input, &approved, stop, None, progress)
     }
 
     #[test]
@@ -2429,6 +2470,7 @@ print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps
             &input("Stale resume"),
             &approved,
             &stop,
+            None,
             &mut |_| {},
         )
         .err()
@@ -2686,6 +2728,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             &AtomicBool::new(false),
             Instant::now() + Duration::from_secs(8),
             None,
+            None,
         );
         assert!(error.is_err());
         assert!(started.elapsed() < Duration::from_secs(8));
@@ -2759,6 +2802,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
                 },
                 &AtomicBool::new(false),
                 Instant::now() + Duration::from_secs(3),
+                None,
                 None,
             );
             let error = match error {
