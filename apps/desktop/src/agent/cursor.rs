@@ -21,7 +21,6 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -30,9 +29,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
 
 const VERSION: &str = "2026.12.04-3564be9";
 const PERMISSIONS: &str = r#"{"permissions":{"allow":[],"deny":["Shell(*)","Read(*)","Write(*)","WebFetch(*)","Mcp(*:*)"]}}"#;
+#[cfg(target_os = "linux")]
 const SANDBOX_HOME: &str = "/tmp/offish";
 /// Approved JSON can expand when encoded. Four mebibytes covers eight 48 KiB
 /// references, the open document, the message, follow-up, and research notes.

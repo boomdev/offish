@@ -11,14 +11,14 @@ use std::{
     ffi::{OsStr, OsString, c_void},
     fs::{File, OpenOptions},
     io,
-    marker::PhantomData,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt as _,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
-    sync::OnceLock,
+    sync::{mpsc, OnceLock},
+    thread,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -658,42 +658,61 @@ pub(crate) fn set_private(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A named mutex keyed by the directory identity. Release happens on the
-/// acquiring thread when the guard drops.
+/// A named mutex keyed by the directory identity.
+///
+/// Windows releases a mutex only on the thread that acquired it. This guard
+/// moves with the app state, so the acquiring thread is a worker that lives
+/// until the guard drops and releases the mutex there.
 pub(crate) struct Lock {
-    mutex: HANDLE,
-    _thread: PhantomData<*const ()>,
+    release: Option<mpsc::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        unsafe {
-            ReleaseMutex(self.mutex);
-            CloseHandle(self.mutex);
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
 
-fn mutex(file: &File) -> io::Result<HANDLE> {
+fn mutex_name(file: &File) -> io::Result<Vec<u16>> {
     let status = stat(file)?;
-    let name = wide(OsStr::new(&format!(
+    Ok(wide(OsStr::new(&format!(
         r"Local\org.offish.desktop.lock.{:x}.{:x}",
         status.volume, status.index
-    )));
-    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if mutex.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(mutex)
+    ))))
 }
 
-fn acquire(file: &File, wait: u32) -> io::Result<Lock> {
-    let mutex = mutex(file)?;
+fn hold_mutex(
+    name: Vec<u16>,
+    wait: u32,
+    ready: mpsc::Sender<io::Result<()>>,
+    release: mpsc::Receiver<()>,
+) {
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if mutex.is_null() {
+        let _ = ready.send(Err(io::Error::last_os_error()));
+        return;
+    }
     match unsafe { WaitForSingleObject(mutex, wait) } {
-        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Lock {
-            mutex,
-            _thread: PhantomData,
-        }),
+        WAIT_OBJECT_0 | WAIT_ABANDONED => {
+            if ready.send(Ok(())).is_err() {
+                unsafe {
+                    ReleaseMutex(mutex);
+                    CloseHandle(mutex);
+                }
+                return;
+            }
+            let _ = release.recv();
+            unsafe {
+                ReleaseMutex(mutex);
+                CloseHandle(mutex);
+            }
+        }
         result => {
             let error = if result == WAIT_TIMEOUT {
                 io::Error::from(io::ErrorKind::WouldBlock)
@@ -701,7 +720,30 @@ fn acquire(file: &File, wait: u32) -> io::Result<Lock> {
                 io::Error::last_os_error()
             };
             unsafe { CloseHandle(mutex) };
+            let _ = ready.send(Err(error));
+        }
+    }
+}
+
+fn acquire(file: &File, wait: u32) -> io::Result<Lock> {
+    let name = mutex_name(file)?;
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker = thread::Builder::new()
+        .name("offish-lock".to_owned())
+        .spawn(move || hold_mutex(name, wait, ready_tx, release_rx))?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(Lock {
+            release: Some(release_tx),
+            worker: Some(worker),
+        }),
+        Ok(Err(error)) => {
+            let _ = worker.join();
             Err(error)
+        }
+        Err(_) => {
+            let _ = worker.join();
+            Err(io::Error::other("The lock thread stopped."))
         }
     }
 }

@@ -102,6 +102,8 @@ pub(super) fn launch(
 }
 
 struct WindowsProcess {
+    /// Kept alive so its drop deletes the AppContainer profile.
+    #[allow(dead_code)]
     container: Container,
     child: Contained,
     stderr: Arc<Mutex<String>>,
@@ -208,7 +210,7 @@ fn command(binary: &Path, work: &Path, run: &Run) -> (PathBuf, Vec<OsString>) {
     }
 }
 
-fn collect_stderr(mut file: fs::File, output: &Mutex<String>) {
+fn collect_stderr(file: fs::File, output: &Mutex<String>) {
     let mut bytes = Vec::new();
     let _ = file.take(8192).read_to_end(&mut bytes);
     let text: String = bytes
