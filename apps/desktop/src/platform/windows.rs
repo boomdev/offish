@@ -17,7 +17,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
-    sync::{mpsc, OnceLock},
+    sync::{OnceLock, mpsc},
     thread,
 };
 use windows_sys::Win32::{

@@ -18,6 +18,8 @@ use auth::Material;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
 use std::{
     env,
     ffi::OsString,
@@ -32,8 +34,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-#[cfg(target_os = "linux")]
-use std::process::{Command, Stdio};
 
 const VERSION: &str = "2026.12.04-3564be9";
 const PERMISSIONS: &str = r#"{"permissions":{"allow":[],"deny":["Shell(*)","Read(*)","Write(*)","WebFetch(*)","Mcp(*:*)"]}}"#;
@@ -1029,15 +1029,83 @@ fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
         None,
     )?;
     let reported = output.lines.join("\n");
-    if output.code == 0 && reported.split_whitespace().any(|word| word == VERSION) {
+    if output.code == 0 && supported_cli(&reported) {
         return Ok(());
     }
     let detail = output.stderr.trim();
-    Err(io::Error::other(if detail.is_empty() {
-        format!("Offish expects Cursor CLI {VERSION}.")
-    } else {
-        format!("Offish expects Cursor CLI {VERSION}. {detail}")
-    }))
+    Err(io::Error::other(version_refusal(&reported, detail)))
+}
+
+/// `YYYY.M.D-commit` or `YYYY.M.D-HH-MM-SS-commit`, compared by date and time.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CliVersion {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+}
+
+fn parse_cli_version(token: &str) -> Option<CliVersion> {
+    let mut parts = token.split('-');
+    let date = parts.next()?;
+    let mut numbers = date.split('.');
+    let year = numbers.next()?.parse::<u16>().ok()?;
+    let month = numbers.next()?.parse::<u8>().ok()?;
+    let day = numbers.next()?.parse::<u8>().ok()?;
+    if numbers.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let rest: Vec<&str> = parts.collect();
+    let (hour, minute, second, hash) = match rest.as_slice() {
+        [hash] => (0, 0, 0, *hash),
+        [hour, minute, second, hash] => (
+            hour.parse::<u8>().ok()?,
+            minute.parse::<u8>().ok()?,
+            second.parse::<u8>().ok()?,
+            *hash,
+        ),
+        _ => return None,
+    };
+    if hour > 23
+        || minute > 59
+        || second > 59
+        || hash.is_empty()
+        || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(CliVersion {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    })
+}
+
+fn supported_cli(reported: &str) -> bool {
+    let minimum = parse_cli_version(VERSION).expect("minimum Cursor CLI version");
+    reported
+        .split_whitespace()
+        .any(|word| parse_cli_version(word).is_some_and(|version| version >= minimum))
+}
+
+fn version_refusal(reported: &str, detail: &str) -> String {
+    let mut message = format!("Offish needs Cursor CLI {VERSION} or newer.");
+    if let Some(found) = reported
+        .split_whitespace()
+        .find(|word| parse_cli_version(word).is_some())
+    {
+        message.push_str(&format!(" This CLI is {found}."));
+    }
+    if !detail.is_empty() {
+        message.push(' ');
+        message.push_str(detail);
+    }
+    message
 }
 
 fn run(
@@ -2278,6 +2346,17 @@ fn binary() -> io::Result<PathBuf> {
             }
         }
     }
+    // The Windows installer writes the user PATH, which an already-open
+    // terminal does not pick up. The files are still in this folder.
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let directory = PathBuf::from(local).join("cursor-agent");
+        for name in ["cursor-agent.exe", "cursor-agent.cmd"] {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
     Err(io::Error::other(
         "Install the Cursor CLI before connecting Cursor.",
     ))
@@ -2353,6 +2432,26 @@ mod tests {
     ) -> io::Result<Reply> {
         let approved = Approval::prepare(input.place.clone().unwrap(), store)?;
         execute(store, input, &approved, stop, None, progress)
+    }
+
+    #[test]
+    fn cursor_cli_floor_accepts_the_qualified_build_and_newer_ones() {
+        assert!(supported_cli("2026.12.04-3564be9"));
+        assert!(supported_cli(
+            "Tip: You can start the Cursor CLI with `agent` (same as `cursor-agent`).\n2026.12.10-bbb5732"
+        ));
+        assert!(supported_cli("2026.12.04-12-30-00-abcdef1"));
+        assert!(!supported_cli("2026.12.02-8b70b6c"));
+        assert!(!supported_cli("2026.11.22-e9042b2"));
+        assert!(!supported_cli("Tip: update the CLI"));
+        assert_eq!(
+            version_refusal("2026.12.02-8b70b6c", ""),
+            "Offish needs Cursor CLI 2026.12.04-3564be9 or newer. This CLI is 2026.12.02-8b70b6c."
+        );
+        assert_eq!(
+            version_refusal("not a version", "sandbox failed"),
+            "Offish needs Cursor CLI 2026.12.04-3564be9 or newer. sandbox failed"
+        );
     }
 
     #[test]
