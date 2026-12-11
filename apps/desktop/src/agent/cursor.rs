@@ -1088,17 +1088,22 @@ fn parse_cli_version(token: &str) -> Option<CliVersion> {
 
 fn supported_cli(reported: &str) -> bool {
     let minimum = parse_cli_version(VERSION).expect("minimum Cursor CLI version");
+    let reported = strip_ansi(reported);
+    reported_cli_version(&reported).is_some_and(|(_, version)| version >= minimum)
+}
+
+fn reported_cli_version(reported: &str) -> Option<(&str, CliVersion)> {
     reported
-        .split_whitespace()
-        .any(|word| parse_cli_version(word).is_some_and(|version| version >= minimum))
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find_map(|line| parse_cli_version(line).map(|version| (line, version)))
 }
 
 fn version_refusal(reported: &str, detail: &str) -> String {
     let mut message = format!("Offish needs Cursor CLI {VERSION} or newer.");
-    if let Some(found) = reported
-        .split_whitespace()
-        .find(|word| parse_cli_version(word).is_some())
-    {
+    let reported = strip_ansi(reported);
+    if let Some((found, _)) = reported_cli_version(&reported) {
         message.push_str(&format!(" This CLI is {found}."));
     }
     if !detail.is_empty() {
@@ -2348,6 +2353,7 @@ fn binary() -> io::Result<PathBuf> {
     }
     // The Windows installer writes the user PATH, which an already-open
     // terminal does not pick up. The files are still in this folder.
+    #[cfg(windows)]
     if let Some(local) = env::var_os("LOCALAPPDATA") {
         let directory = PathBuf::from(local).join("cursor-agent");
         for name in ["cursor-agent.exe", "cursor-agent.cmd"] {
@@ -2441,6 +2447,10 @@ mod tests {
             "Tip: You can start the Cursor CLI with `agent` (same as `cursor-agent`).\n2026.12.10-bbb5732"
         ));
         assert!(supported_cli("2026.12.04-12-30-00-abcdef1"));
+        assert!(supported_cli("\u{1b}[32m2026.12.10-bbb5732\u{1b}[0m"));
+        assert!(!supported_cli(
+            "Update available: 2026.12.10-bbb5732\n2026.12.02-8b70b6c"
+        ));
         assert!(!supported_cli("2026.12.02-8b70b6c"));
         assert!(!supported_cli("2026.11.22-e9042b2"));
         assert!(!supported_cli("Tip: update the CLI"));

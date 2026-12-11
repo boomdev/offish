@@ -9,9 +9,11 @@
 
 use super::{Process, Run, auth::Material};
 use crate::platform::windows::{
+    self as platform, MetadataExt,
     process::{self, Job},
     sandbox::Container,
 };
+use std::os::windows::fs::MetadataExt as WindowsMetadataExt;
 use std::{
     ffi::OsString,
     fs,
@@ -21,6 +23,7 @@ use std::{
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 pub(super) fn launch(
     binary: &Path,
@@ -36,12 +39,12 @@ pub(super) fn launch(
     let _ = super::remove_private_file(&super::auth_file(home));
     let container = Container::create("cursor")?;
     if home.is_dir() {
-        copy_tree(home, container.folder(), true)?;
+        copy_tree(home, container.folder())?;
     }
     let staged = super::stage_auth(container.folder(), material)?;
     let work = container.folder().join("work");
     fs::create_dir_all(&work)?;
-    let (program, args) = command(binary, &work, run);
+    let (program, args) = command(binary, &work, run)?;
     let folder = container.folder().to_owned();
     let env = process_env(&folder);
     let (mut child, job) = spawn_cli(
@@ -99,7 +102,7 @@ impl WindowsProcess {
         self.copied = true;
         self.staged.take();
         let _ = super::remove_private_file(&super::auth_file(&self.folder));
-        let _ = copy_tree(&self.folder, &self.persistent, true);
+        let _ = copy_tree(&self.folder, &self.persistent);
     }
 }
 
@@ -175,7 +178,6 @@ fn process_env(folder: &Path) -> Vec<(OsString, OsString)> {
         ("TEMP", folder.clone()),
         ("TMP", folder),
         ("SystemRoot", system.clone()),
-        ("SYSTEMROOT", system.clone()),
         ("windir", system),
         ("SystemDrive", drive),
         ("PATH", path.as_os_str().to_owned()),
@@ -214,33 +216,27 @@ fn spawn_cli(
     })
 }
 
-fn command(binary: &Path, work: &Path, run: &Run) -> (PathBuf, Vec<OsString>) {
+fn command(binary: &Path, work: &Path, run: &Run) -> io::Result<(PathBuf, Vec<OsString>)> {
     let mut args = super::arguments(work, run);
-    // The published launcher is a cmd script that starts PowerShell.
-    // AppContainer refuses that start. The package also ships node.exe.
-    if let Some((node, script)) = node_entry(binary) {
-        args.insert(0, script);
-        return (node, args);
-    }
     if binary
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
     {
-        let system = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join("System32")
-            .join("cmd.exe");
-        let mut command = vec![
-            OsString::from("/d"),
-            OsString::from("/c"),
-            binary.as_os_str().to_owned(),
-        ];
-        command.append(&mut args);
-        (system, command)
-    } else {
-        (binary.to_owned(), args)
+        return Ok((binary.to_owned(), args));
     }
+    // Use the installed package's Node entry point for the official launcher.
+    // Avoid passing options or paths through a command interpreter.
+    if binary
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("cursor-agent.cmd"))
+        && let Some((node, script)) = node_entry(binary)
+    {
+        args.insert(0, script);
+        return Ok((node, args));
+    }
+    Err(io::Error::other(
+        "Offish could not find the Cursor CLI executable or its Node entry point. Reinstall Cursor CLI or set OFFISH_CURSOR_BINARY to its executable.",
+    ))
 }
 
 /// `node.exe` and `index.js` beside the launcher, or in its newest version folder.
@@ -276,9 +272,11 @@ fn newest_version(directory: &Path) -> Option<(PathBuf, OsString)> {
     best.and_then(|(_, path)| node_in(&path))
 }
 
-fn collect_stderr(pipe: impl Read, output: &Mutex<String>) {
+fn collect_stderr(mut pipe: impl Read, output: &Mutex<String>) {
     let mut bytes = Vec::new();
-    let _ = pipe.take(8192).read_to_end(&mut bytes);
+    let _ = (&mut pipe).take(8192).read_to_end(&mut bytes);
+    // Keep draining even when the retained diagnostic reaches its cap.
+    let _ = io::copy(&mut pipe, &mut io::sink());
     let text: String = bytes
         .into_iter()
         .map(|byte| {
@@ -306,26 +304,38 @@ fn read_rotation(path: &Path, previous: &str) -> Option<(String, String)> {
         .then_some((access, refresh))
 }
 
-fn copy_tree(from: &Path, to: &Path, skip_auth: bool) -> io::Result<()> {
-    fs::create_dir_all(to)?;
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
-        let meta = fs::symlink_metadata(entry.path())?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
+        let source = entry.path();
         let name = entry.file_name();
-        if skip_auth && name == "auth.json" {
+        let meta = fs::symlink_metadata(&source)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || name.eq_ignore_ascii_case("auth.json")
+        {
             continue;
         }
         let target = to.join(&name);
-        if meta.is_dir() {
-            copy_tree(&entry.path(), &target, skip_auth)?;
-        } else if meta.is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+        match platform::lstat_path(&target) {
+            Ok(existing)
+                if existing.attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    || existing.is_dir() != meta.is_dir()
+                    || (!existing.is_dir() && existing.nlink() != 1) =>
+            {
+                continue;
             }
-            fs::copy(entry.path(), target)?;
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if meta.is_dir() {
+                    fs::create_dir(&target)?;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        if meta.is_dir() {
+            copy_tree(&source, &target)?;
+        } else if meta.is_file() && platform::lstat_path(&source)?.nlink() == 1 {
+            fs::copy(source, target)?;
         }
     }
     Ok(())
@@ -347,16 +357,46 @@ mod tests {
         fs::write(versions.join("2026.12.10-bbb5732").join("node.exe"), b"new").unwrap();
         fs::write(versions.join("2026.12.10-bbb5732").join("index.js"), b"new").unwrap();
         fs::write(root.join("cursor-agent.cmd"), b"@echo off").unwrap();
-        let (node, script) = node_entry(&root.join("cursor-agent.cmd")).unwrap();
+        let (node, args) = command(&root.join("cursor-agent.cmd"), &root, &Run::Version).unwrap();
+        let script = &args[0];
+        let exe = root.join("cursor-agent.exe");
+        let (program, args) = command(&exe, &root, &Run::Version).unwrap();
+        assert_eq!(program, exe);
+        assert_eq!(args, [OsString::from("--version")]);
+        assert!(command(&root.join("custom.cmd"), &root, &Run::Version).is_err());
         assert_eq!(node, versions.join("2026.12.10-bbb5732").join("node.exe"));
         assert_eq!(
-            script,
+            script.as_os_str(),
             versions
                 .join("2026.12.10-bbb5732")
                 .join("index.js")
                 .as_os_str()
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_back_skips_credentials_and_linked_destinations() {
+        let root = super::super::TemporaryHome(super::super::tempfile_home().unwrap());
+        let source = root.0.join("source");
+        let destination = root.0.join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(source.join("AUTH.JSON"), b"credential").unwrap();
+        fs::write(source.join("linked"), b"replacement").unwrap();
+        fs::write(source.join("session"), b"session data").unwrap();
+        let outside = root.0.join("outside");
+        fs::write(&outside, b"original").unwrap();
+        fs::hard_link(&outside, destination.join("linked")).unwrap();
+
+        copy_tree(&source, &destination).unwrap();
+
+        assert!(!destination.join("auth.json").exists());
+        assert_eq!(fs::read(outside).unwrap(), b"original");
+        assert_eq!(
+            fs::read(destination.join("session")).unwrap(),
+            b"session data"
+        );
     }
 
     #[test]
@@ -370,36 +410,6 @@ mod tests {
         if !binary.is_file() {
             return;
         }
-        let work = std::env::temp_dir().join(format!("offish-cursor-ver-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&work);
-        fs::create_dir_all(&work).unwrap();
-        let (program, args) = command(&binary, &work, &Run::Version);
-        let env = process_env(&work);
-        let (mut child, _job) = spawn_cli(&program, &args, &env, &work, false).unwrap();
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let stdout_thread = thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = stdout_pipe {
-                let _ = pipe.read_to_string(&mut text);
-            }
-            text
-        });
-        let stderr_thread = thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = stderr_pipe {
-                let _ = pipe.read_to_string(&mut text);
-            }
-            text
-        });
-        let code = child.wait().unwrap().code().unwrap_or(-1);
-        let stdout = stdout_thread.join().unwrap();
-        let stderr = stderr_thread.join().unwrap();
-        let _ = fs::remove_dir_all(&work);
-        assert!(
-            code == 0 && super::super::supported_cli(&stdout),
-            "code {code}\nprogram {}\nstdout {stdout}\nstderr {stderr}",
-            program.display()
-        );
+        super::super::verify_version(&binary, &std::sync::atomic::AtomicBool::new(false)).unwrap();
     }
 }

@@ -292,7 +292,7 @@ demonstrates its scope. Applied edits and checkpoints remain in the
 workspace. Keep rollback available through the feature switch and verify
 catalog downgrade and fallback behavior before default rollout.
 
-Cursor's adapter uses a per-chat CLI home and session handle bound to the workspace, chat generation, and account. A placeholder or missing subject uses a temporary home under the same generation lock as persistent sends. Clear and Delete tombstone the generation, block competing requests in that chat, and drain before removing provider files on a blocking thread. The catalog checks the expected generation within the same locked update as Clear or Delete. Linux regressions cover stale retirement, an independent turn-only worker, and releasing the local reservation after a failure or unwind. The locked Linux build, 187 headless Rust tests, four desktop tests, and 80 editor tests passed for this correction. On 2026-12-11 the maintainer sent a question from an open Linux chat to the signed-in Cursor account and received an answer. Windows AppContainer execution still needs qualification. The adapter ignores the legacy shared Cursor state. See [ADR-0026](../../decisions/ADR-0026-cursor-mediated-provider.md) for cleanup and transport details.
+Cursor's adapter uses a per-chat CLI home and session handle bound to the workspace, chat generation, and account. A placeholder or missing subject uses a temporary home under the same generation lock as persistent sends. Clear and Delete tombstone the generation, block competing requests in that chat, and drain before removing provider files on a blocking thread. The catalog checks the expected generation within the same locked update as Clear or Delete. Linux regressions cover stale retirement, an independent turn-only worker, and releasing the local reservation after a failure or unwind. The locked Linux build, 187 headless Rust tests, four desktop tests, and 80 editor tests passed for this correction. On 2026-12-11 the maintainer sent a question from an open Linux chat to the signed-in Cursor account and received an answer. See the Windows desktop evidence and containment limitation under session diagnostics. The adapter ignores the legacy shared Cursor state. See [ADR-0026](../../decisions/ADR-0026-cursor-mediated-provider.md) for cleanup and transport details.
 
 ## Delivery sequence and acceptance
 
@@ -426,7 +426,7 @@ Accept, reject, and conflict decisions still project after restart.
 Automatic compaction that finishes the original turn is not qualified.
 Production Codex native sessions stay behind the feature switch. Slice 4
 has not started. The signed-in Linux desktop restart and edit review
-checks passed. Windows AppContainer validation remains open.
+checks passed. Signed-in Windows chat and edit review also passed. Windows restart and filesystem isolation remain open.
 Grouped proposals of two to four files already go through changeset review.
 Accept journals the files and can undo them. Reject and conflict leave the
 files unchanged. That path is implemented and covered by the existing
@@ -450,6 +450,15 @@ continuity through the desktop UI without Offish replaying the transcript.
 **Linux desktop edit review passed.** The maintainer rejected a Cursor
 proposal and confirmed that the file stayed unchanged. They accepted a
 separate proposal and confirmed that Offish saved the edit to the file.
+
+**Windows desktop chat and edit review passed.** The maintainer confirmed
+that signed-in Cursor chat worked, rejecting a proposal left the file
+unchanged, and accepting a separate proposal saved the edit. Windows
+native resume after restart still needs a route check. The Windows Cursor
+CLI runs in a job under the current user, which manages process lifetime
+but does not restrict filesystem access. Edit review validates Offish’s
+proposal flow. Filesystem containment remains a separate release gate.
+See [ADR-0026](../../decisions/ADR-0026-cursor-mediated-provider.md#isolation).
 
 The signed-in Linux check passed on 2026-12-11 with Cursor CLI
 `2026.12.04-3564be9`. It used Offish's ordinary workspace send path in
