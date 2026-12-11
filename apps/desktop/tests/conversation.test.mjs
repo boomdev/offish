@@ -590,6 +590,8 @@ test("Cursor retry sends the previous user draft without a context approval", as
     await Promise.resolve();
     assert.equal(sent, 1);
     assert.equal($("conversation-cursor-retry").hidden, false);
+    assert.match($("conversation-status").textContent, /Nothing was sent again/);
+    assert.match($("conversation-status").textContent, /new provider session/);
     await $("conversation-cursor-retry").onclick();
     assert.equal(sent, 2);
     assert.equal($("context-dialog").open, false);
@@ -682,7 +684,7 @@ test("an Edit result opens inline review automatically and a whole document need
     assert.equal($("context-dialog").open, false);
     assert.deepEqual(onEditApproved.mock.calls.map(call => call.arguments), [[captured.path]]);
     t.mock.timers.tick(400);
-    assert.deepEqual(await entered.promise, staged);
+    assert.deepEqual(await entered.promise, {...staged, chatId: 1});
     await Promise.resolve();
     assert.equal($("conversation-review").hidden, true);
     assert.equal($("conversation-target").hidden, true);

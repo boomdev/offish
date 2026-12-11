@@ -292,7 +292,7 @@ demonstrates its scope. Applied edits and checkpoints remain in the
 workspace. Keep rollback available through the feature switch and verify
 catalog downgrade and fallback behavior before default rollout.
 
-Cursor's adapter uses a per-chat CLI home and session handle bound to the workspace, chat generation, and account. A placeholder or missing subject uses a temporary home under the same generation lock as persistent sends. Clear and Delete tombstone the generation, block competing requests in that chat, and drain before removing provider files on a blocking thread. The catalog checks the expected generation within the same locked update as Clear or Delete. Linux regressions cover stale retirement, an independent turn-only worker, and releasing the local reservation after a failure or unwind. The locked Linux build, 187 headless Rust tests, four desktop tests, and 80 editor tests passed for this correction. Windows AppContainer execution and the signed-in Cursor round trip still need qualification. The adapter ignores the legacy shared Cursor state. See [ADR-0026](../../decisions/ADR-0026-cursor-mediated-provider.md) for cleanup and transport details.
+Cursor's adapter uses a per-chat CLI home and session handle bound to the workspace, chat generation, and account. A placeholder or missing subject uses a temporary home under the same generation lock as persistent sends. Clear and Delete tombstone the generation, block competing requests in that chat, and drain before removing provider files on a blocking thread. The catalog checks the expected generation within the same locked update as Clear or Delete. Linux regressions cover stale retirement, an independent turn-only worker, and releasing the local reservation after a failure or unwind. The locked Linux build, 187 headless Rust tests, four desktop tests, and 80 editor tests passed for this correction. On 2026-12-11 the maintainer sent a question from an open Linux chat to the signed-in Cursor account and received an answer. Windows AppContainer execution still needs qualification. The adapter ignores the legacy shared Cursor state. See [ADR-0026](../../decisions/ADR-0026-cursor-mediated-provider.md) for cleanup and transport details.
 
 ## Delivery sequence and acceptance
 
@@ -312,8 +312,127 @@ observed one prompt invocation for the failed resume, with no history field.
 Preparing the retry sent no prompt, and the approved fresh request sent the
 exact history displayed in its preview. The editor test exercises both
 previews and the explicit retry action.
-Use the session contract as a prerequisite for future reuse of AI Chat
-across document types. Multi-file proposal delivery remains in Phase 6.
+
+The host session ledger is stored in the private chat catalog, outside
+workspace folders. A leftover `provider-sessions-<workspace>.json` is read
+only while the catalog has no ledger of its own, then removed after the
+catalog replace. One replace commits the chats and the ledger together. The
+ledger records binding identity (chat, generation, provider, account hash,
+and workspace roots), lifecycle, an opaque handle, and a dispatch intent
+bound to the local turn id. A handle is stored only for that turn and that
+identity. A failed Cursor resume retires the old generation in the same
+write as the failed turn. The next approved send uses a new generation and
+can accept a different session id. The old handle cannot resume.
+Restart of an unchanged binding stays resumable. A dispatch intent whose
+owner has exited becomes ambiguous: the local turn stays interrupted and
+unshareable, and that turn id cannot be dispatched again. A later send uses
+a new id. A turn still owned by a live process is left alone. A second
+process cannot mark it interrupted or start another turn in that chat.
+The lease is the canonical lease-file path plus a POSIX record lock held
+until that descriptor closes. Same-process turns are excluded by the
+in-memory claim, because a second descriptor in this process would replace
+the record lock. Closing the descriptor releases the lock even if a forked
+child still has a copy of it. Account, provider, and root changes retire
+the previous binding through the existing generation boundary. Cancelling
+a turn keeps that chat’s writer lease until the provider worker has exited.
+The wait runs off the UI thread, including when a later drain fails to
+start or finish and when the drain is dropped. The cancelled turn is not
+shareable, and its id cannot be dispatched again. A late result cannot
+start or alter another turn. A cancelled native session is uncertain: the
+provider may already have incorporated the prompt. Offish clears that
+handle, bumps the binding generation, and does not resume it. Cancelling
+a Cursor turn seals the ledger and writes the uncertain marker before the
+worker is joined. The seal clears that generation’s resume handle, so a
+restart or a failed marker write still cannot pass `--resume`. After the
+worker exits, Offish deletes the session file and rewrites the marker, then
+bumps the generation. The cancelled prompt is not copied into the fresh
+prompt. A marker that cannot be created or synced still leaves the turn
+unresumable. Cleanup retries retirement after a failed delete. A later
+successful turn can resume the session it saved. An interrupted Cursor
+turn is treated the same way on the next prepare: an ambiguous dispatch
+drops the resume handle instead of continuing the provider session. A follow-up
+starts a fresh session and does not replay the cancelled prompt. The chat
+stays available. An interrupted native failure that is not a cancellation
+still leaves the binding blocked until an explicit retry. Rollback is a
+desktop command and an exclusive workspace operation. The guard and chat
+creation, deletion, clear, and dispatch share one critical section through
+the catalog commit. Same-process exclusion is the in-memory claim. Other
+processes see a POSIX record lock on the rollback file. A chat creation
+that already passed its availability check still fails while rollback holds
+the section. Every started drain is waited, and its lease is kept, if a
+later tombstone or cleanup fails. Rollback removes the current Cursor
+generation and only then bumps every chat generation. A removal failure
+leaves the ledger unchanged so a retry can remove the binding and then bump.
+It keeps visible messages and clears shareable replay. Clear and
+Delete seal that chat’s bindings and do not remove another chat’s state.
+Retired bindings are not reactivated at the same identity. Ambiguous turn
+ids and retired bindings older than the chat generation are compacted.
+Unresolved dispatched intents are kept. Ordinary and grouped review
+decisions are stored on the originating chat, at most eight per chat, and
+projected on that chat’s next provider turn as `offish_working_state`.
+A decision is keyed by the chat, the proposal, and the selected hunk ids,
+so a mixed accept and reject both remain. Accepting one hunk records that
+hunk, the saved revision, and the remaining proposal. A later hunk is
+applied on its own. Retrying the current head still requires the hunk set,
+the saved bytes, and the revision hash to agree, and does not apply the
+edit again. An earlier accepted hunk stays recoverable after a later hunk
+is head: its saved revision is the next checkpoint’s before-revision on
+that chain. A pending journal, or a document that no longer matches the
+head, is not reported as accepted. An external edit is a conflict, not a
+successful retry. Switching chats does not move a decision. Decisions do
+not include document text and do not grant permission to apply a change.
+A conflict or rejection does not write the workspace file. The recovery
+record is `review-recovery-<workspace>.json` in the chat directory and
+stores the workspace id. The old shared `review-recovery.json` is adopted
+only when one numeric catalog proves the owner; with more than one catalog
+it stays on disk and is not projected. A decision for another workspace is
+not applied. Offish writes the intent and syncs it before a file or group
+can commit. An accept intent with no committed checkpoint or completed
+group journal is not reported as accepted. After the commit, the ledger
+records the verified revision. A rejected or conflicting decision is
+recorded from the intent. The next prepare reconciles that outcome onto
+the originating chat and does not apply the edit again. Group journals
+store the originating chat id, and a group is projected only when that
+journal is complete for the same chat.
+Linux tests cover a failed resume that returns a new session id, a second
+process holding a live turn and then exiting, a cancelled turn whose worker
+is still held, a cancelled Cursor session that is not resumed after restart,
+a process exit before the marker is synced, a marker write or sync failure,
+a session-file delete failure, or a cleanup failure, a fork that does not keep a released turn lease, rollback
+paused against a send and a new chat in this process and another, a drain
+that keeps the worker lease when a later tombstone fails, a binding-removal
+failure that does not bump the ledger, sequential hunk acceptance compared
+with disk, mixed review decisions, an external edit between apply and retry,
+cross-chat review attribution, and fault injection around dispatch, append,
+handle persistence, completion, clear, delete, account switch, rollback, and
+review recording, two workspaces sharing chat ids, a recovery write that
+fails before the file or group commit, an earlier hunk under a later head,
+and an external edit that must not be reported as accepted. A recovery
+publish that crashes or fails before replacing the previous workspace
+record leaves that record in place, and a torn recovery file is not
+projected. The fixture switch that enables synthetic native sessions is
+confined to the thread that provisioned it. Compaction past the old intent and binding caps is covered.
+On 2026-12-11, three consecutive normal-concurrency Linux runs of
+`cargo test --locked --no-default-features` passed: each had 184 library,
+8 Markdown and 22 workspace tests pass, with 10 ignored. The desktop binary
+tests (5), clean frontend build and 81 Node tests also passed, as did the
+locked desktop build, formatting and diff checks. Native test fixtures now
+claim a new temporary directory and clean it up, preventing stale chat state
+from an earlier process with the same PID. Cursor's sandbox transport test
+sets its own binary under the environment lock. Bubblewrap can retain stdin
+after its child closes it, so that sandbox case must time out cleanly; a
+separate pipe test verifies that a genuinely closed reader reports BrokenPipe.
+Accept, reject, and conflict decisions still project after restart.
+Automatic compaction that finishes the original turn is not qualified.
+Production Codex native sessions stay behind the feature switch. Slice 4
+has not started. Windows AppContainer execution and a signed-in editing or
+restart round trip remain unqualified. The 2026-12-11 Linux Cursor question
+and answer is not evidence for those gates.
+Grouped proposals of two to four files already go through changeset review.
+Accept journals the files and can undo them. Reject and conflict leave the
+files unchanged. That path is implemented and covered by the existing
+changeset tests. It is not the Slice 4 default rollout, and it supersedes
+the earlier statement that multi-file proposal delivery remains in Phase 6.
 [ADR-0022](../../decisions/ADR-0022-native-provider-sessions.md) records
 the approved direction. The current research, relay and ephemeral
 retention ADRs remain authoritative for shipped behavior pending qualified

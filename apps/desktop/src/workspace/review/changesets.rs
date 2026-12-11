@@ -29,6 +29,8 @@ pub struct Change {
 struct Journal {
     version: u8,
     id: String,
+    #[serde(default)]
+    chat: u32,
     complete: bool,
     undo: bool,
     files: Vec<Entry>,
@@ -130,8 +132,19 @@ impl Store {
         workspace: &ActiveWorkspace,
         private: &[PathBuf],
         group: &Group,
+        chat: u32,
     ) -> io::Result<Status> {
-        self.accept_with_hook(workspace, private, group, |_| Ok(()))
+        self.accept_with_hook(workspace, private, group, chat, |_| Ok(()))
+    }
+
+    pub(crate) fn committed_chat(&self, id: &str) -> io::Result<Option<u32>> {
+        let Some(journal) = self.load()? else {
+            return Ok(None);
+        };
+        if journal.id == id && journal.complete && !journal.undo && journal.chat != 0 {
+            return Ok(Some(journal.chat));
+        }
+        Ok(None)
     }
 
     fn accept_with_hook(
@@ -139,15 +152,21 @@ impl Store {
         workspace: &ActiveWorkspace,
         private: &[PathBuf],
         group: &Group,
+        chat: u32,
         hook: impl FnMut(usize) -> io::Result<()>,
     ) -> io::Result<Status> {
         if !(2..=MAX_FILES).contains(&group.files.len()) || group.id.is_empty() {
             return Err(invalid("A changeset needs two to four reviewed files."));
         }
-        if self.load()?.is_some_and(|journal| !journal.complete) {
-            return Err(invalid(
-                "Resolve the interrupted changeset before accepting another.",
-            ));
+        if let Some(journal) = self.load()? {
+            if journal.id == group.id && journal.complete && !journal.undo {
+                return Ok(journal.status(None));
+            }
+            if !journal.complete {
+                return Err(invalid(
+                    "Resolve the interrupted changeset before accepting another.",
+                ));
+            }
         }
         let paths = group.files.iter().map(|change| change.path.as_str());
         let targets = Targets::lock(workspace, private, paths)?;
@@ -161,7 +180,8 @@ impl Store {
             base: change.base.as_deref(),
             output: Some(&change.after),
         });
-        let journal = self.prepare(group.id.clone(), &targets, operations, false)?;
+        let mut journal = self.prepare(group.id.clone(), &targets, operations, false)?;
+        journal.chat = chat;
         self.apply(workspace, private, journal, &targets, hook)
     }
 
@@ -354,6 +374,7 @@ impl Store {
         let journal = Journal {
             version: 1,
             id,
+            chat: 0,
             complete: false,
             undo,
             files,
@@ -649,13 +670,13 @@ mod tests {
         let group = fixture.group();
         let store = fixture.store();
         fs::write(&second, "Other writer").unwrap();
-        assert!(store.accept(&fixture.workspace, &[], &group).is_err());
+        assert!(store.accept(&fixture.workspace, &[], &group, 1).is_err());
         assert_eq!(fs::read_to_string(&first).unwrap(), "# Original\n");
         assert_eq!(fs::read_to_string(&second).unwrap(), "Other writer");
         fs::remove_file(&second).unwrap();
         assert!(
             store
-                .accept(&fixture.workspace, &[], &group)
+                .accept(&fixture.workspace, &[], &group, 1)
                 .unwrap()
                 .can_undo
         );
@@ -731,7 +752,7 @@ mod tests {
         let fixture = Fixture::open(location.into());
         fixture
             .store()
-            .accept_with_hook(&fixture.workspace, &[], &fixture.group(), |index| {
+            .accept_with_hook(&fixture.workspace, &[], &fixture.group(), 1, |index| {
                 assert_eq!(index, 0);
                 std::process::exit(73);
             })

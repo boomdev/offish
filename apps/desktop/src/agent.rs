@@ -5,7 +5,9 @@ use crate::{
     workspace::{
         context::{
             ContextReader, Snippet,
-            history::{FollowUp, HistoryStore, Message, Outcome, Provider},
+            history::{
+                FollowUp, HistoryStore, Message, Outcome, Provider, RollbackGuard, SessionResume,
+            },
         },
         review::{Hunk, Proposal, changesets},
     },
@@ -13,9 +15,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     io,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -44,6 +50,186 @@ pub fn revoke_fixture_access(
 
 pub fn forget_fixture_chat(workspace: &ActiveWorkspace, history: &HistoryStore) -> io::Result<()> {
     native::forget_chat(workspace, history)
+}
+
+/// Retire provider bindings without deleting local chats or documents.
+pub fn record_review_decision(
+    history: &HistoryStore,
+    id: &str,
+    revision: &str,
+    state: &str,
+    hunks: &[String],
+    path: &str,
+) -> io::Result<()> {
+    history.record_review(Provider::Offline, "", id, revision, state, hunks, path)
+}
+
+pub fn note_review_decision(
+    history: &HistoryStore,
+    id: &str,
+    revision: &str,
+    state: &str,
+    hunks: &[String],
+    path: &str,
+) -> io::Result<()> {
+    if !history.load()?.iter().any(|message| message.id == id) {
+        return Err(io::Error::other("The review does not belong to this chat."));
+    }
+    history.stage_review_intent(id, revision, state, hunks, path)?;
+    record_review_decision(history, id, revision, state, hunks, path)
+}
+
+/// Reconcile decisions whose files were saved but whose ledger write did not
+/// finish. This records the existing outcome; it does not apply the edit again.
+pub fn recover_review_decisions(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+) -> io::Result<()> {
+    let pending = history.pending_reviews()?;
+    for decision in pending
+        .into_iter()
+        .filter(|item| item.workspace == history.workspace_id() && item.chat == history.chat_id())
+    {
+        let revision = match decision.state.as_str() {
+            "rejected" | "conflict" => Some(decision.revision.clone()),
+            "accepted" if decision.path.is_empty() => match workspace.available_roots().next() {
+                Some((_, root)) => match root.recovery_path() {
+                    Some(recovery) => {
+                        let committed = changesets::Store::open(recovery, workspace)?
+                            .committed_chat(&decision.id)?;
+                        (committed == Some(history.chat_id())).then(|| decision.revision.clone())
+                    }
+                    None => None,
+                },
+                None => None,
+            },
+            "accepted" => {
+                let Ok((_, root, relative)) = workspace.route(&decision.path) else {
+                    continue;
+                };
+                root.committed_selection(relative, &decision.id, &decision.hunks)?
+            }
+            _ => None,
+        };
+        let Some(revision) = revision else {
+            continue;
+        };
+        history.record_review(
+            Provider::Offline,
+            "",
+            &decision.id,
+            &revision,
+            &decision.state,
+            &decision.hunks,
+            &decision.path,
+        )?;
+    }
+    Ok(())
+}
+
+/// Stage recoverable ownership, then apply one hunk. A crash before the file
+/// commit leaves an intent that is not reported as accepted. A crash after the
+/// commit is recorded from the checkpoint, including when a later hunk is head.
+pub fn accept_chat_hunk(
+    history: &HistoryStore,
+    root: &crate::workspace::Workspace,
+    proposal: &Proposal,
+    hunk_id: &str,
+    path: &str,
+) -> io::Result<crate::workspace::review::Acceptance> {
+    let selected = [hunk_id.to_owned()];
+    history.stage_review_intent(
+        &proposal.operation_id,
+        &proposal.base_revision,
+        "accepted",
+        &selected,
+        path,
+    )?;
+    if let Some(recovered) = root.recover_selected_hunks(proposal, &selected)? {
+        if let crate::workspace::review::Acceptance::Accepted { revision, .. } = &recovered {
+            history
+                .record_review(
+                    Provider::Offline,
+                    "",
+                    &proposal.operation_id,
+                    revision,
+                    "accepted",
+                    &selected,
+                    path,
+                )
+                .map_err(saved_but_unrecorded)?;
+        }
+        return Ok(recovered);
+    }
+    let result = root.accept_proposal(proposal, &selected)?;
+    match &result {
+        crate::workspace::review::Acceptance::Accepted { revision, .. } => {
+            history
+                .record_review(
+                    Provider::Offline,
+                    "",
+                    &proposal.operation_id,
+                    revision,
+                    "accepted",
+                    &selected,
+                    path,
+                )
+                .map_err(saved_but_unrecorded)?;
+        }
+        crate::workspace::review::Acceptance::Conflict { .. } => {
+            history.record_review(
+                Provider::Offline,
+                "",
+                &proposal.operation_id,
+                &proposal.base_revision,
+                "conflict",
+                &selected,
+                path,
+            )?;
+        }
+    }
+    Ok(result)
+}
+
+fn saved_but_unrecorded(error: io::Error) -> io::Error {
+    io::Error::other(format!(
+        "The edit was saved, but the review decision was not recorded. Retry to record it. {error}"
+    ))
+}
+
+pub fn rollback_provider_sessions(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+) -> io::Result<()> {
+    let guard = history.begin_rollback()?;
+    complete_provider_rollback(workspace, history, &guard)
+}
+
+pub fn complete_provider_rollback(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+    guard: &RollbackGuard,
+) -> io::Result<()> {
+    if !guard.holds(history) {
+        return Err(io::Error::other("Provider sessions are being rolled back."));
+    }
+    history.quiesce_turns()?;
+    let generations = history.chat_generations()?;
+    for (chat, generation) in &generations {
+        let place = cursor::Place {
+            root: history.directory().to_owned(),
+            workspace: workspace.record.id,
+            chat: *chat,
+            generation: *generation,
+        };
+        cursor::tombstone(&place)?;
+        cursor::remove_binding(&place)?;
+        if native_fixture_enabled() {
+            let scoped = HistoryStore::new(history.directory(), workspace)?.for_chat(*chat);
+            forget_fixture_chat(workspace, &scoped)?;
+        }
+    }
+    history.rollback_sessions()
 }
 
 pub fn resolve_fixture_review(
@@ -168,6 +354,8 @@ pub struct Prepared {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     followup: Vec<FollowUp>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    continuity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cursor_route: Option<cursor::Route>,
     #[serde(skip)]
     cursor_approval: Option<cursor::Approval>,
@@ -211,11 +399,28 @@ struct Captured {
     crlf: bool,
 }
 
+#[derive(Clone, Serialize)]
+struct ReviewDecision {
+    id: String,
+    revision: String,
+    state: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hunks: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct WorkingNote {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    decisions: Vec<ReviewDecision>,
+}
+
 struct ProviderContext<'a> {
     prompt: &'a str,
     followup: &'a [FollowUp],
     selection: Option<&'a Captured>,
     creation_folder: Option<&'a creation::Folder>,
+    working: Option<&'a WorkingNote>,
     mode: Mode,
     settings: &'a codex::Settings,
     files: &'a [Snippet],
@@ -231,6 +436,58 @@ trait Adapter {
     fn cursor_worker(&self) -> Option<cursor::Control> {
         None
     }
+}
+
+/// The provider thread holds `WorkerDone` until it returns. Waiting is how a
+/// cancelled turn keeps its lease until that thread has actually exited.
+#[derive(Clone)]
+pub(crate) struct Worker {
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+pub(crate) struct WorkerDone(Arc<(Mutex<bool>, Condvar)>);
+
+impl Worker {
+    pub(crate) fn pair() -> (Self, WorkerDone) {
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        (
+            Self {
+                done: Arc::clone(&done),
+            },
+            WorkerDone(done),
+        )
+    }
+
+    pub(crate) fn wait(self) {
+        let (lock, condition) = &*self.done;
+        let mut done = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while !*done {
+            done = condition
+                .wait(done)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+}
+
+impl Drop for WorkerDone {
+    fn drop(&mut self) {
+        let (lock, condition) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(|error| error.into_inner());
+        *done = true;
+        condition.notify_all();
+    }
+}
+
+thread_local! {
+    static PUBLISHED_WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn publish_worker(worker: Worker) {
+    PUBLISHED_WORKER.with(|slot| *slot.borrow_mut() = Some(worker));
+}
+
+fn take_published_worker() -> Option<Worker> {
+    PUBLISHED_WORKER.with(|slot| slot.borrow_mut().take())
 }
 
 enum Event {
@@ -376,6 +633,12 @@ struct Running {
     stream: Box<dyn Iterator<Item = Event> + Send>,
     held: Option<Event>,
     cursor: Option<cursor::Control>,
+    worker: Option<Worker>,
+    session_account: String,
+    session_generation: Option<u64>,
+    cursor_resume: bool,
+    cursor_place: Option<cursor::Place>,
+    session_lease: Option<crate::workspace::context::history::TurnLease>,
 }
 
 #[derive(Serialize)]
@@ -432,11 +695,57 @@ enum Phase {
     Streaming(Box<Running>),
 }
 
-/// Clear or Delete for one Cursor chat. The tombstone is durable before the
-/// worker is cancelled. `finish` waits and then removes that generation.
+/// Clear, Delete, or rollback for one Cursor generation. The tombstone is
+/// durable before the worker is cancelled. The turn lease stays with the
+/// drain until `finish` has seen the worker exit.
 pub struct CursorDrain {
-    worker: Option<cursor::Control>,
+    stop: ProviderStop,
     place: cursor::Place,
+}
+
+struct ProviderStop {
+    message: Option<Message>,
+    cursor: Option<cursor::Control>,
+    worker: Option<Worker>,
+    lease: Option<crate::workspace::context::history::TurnLease>,
+    native: Option<native::Turn>,
+    cursor_place: Option<cursor::Place>,
+}
+
+impl ProviderStop {
+    fn empty() -> Self {
+        Self {
+            message: None,
+            cursor: None,
+            worker: None,
+            lease: None,
+            native: None,
+            cursor_place: None,
+        }
+    }
+
+    fn wait(mut self) {
+        self.drain();
+    }
+
+    fn drain(&mut self) {
+        if let Some(cursor) = self.cursor.take() {
+            cursor.cancel_and_wait();
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.wait();
+        }
+        drop(self.lease.take());
+    }
+}
+
+impl Drop for ProviderStop {
+    fn drop(&mut self) {
+        self.drain();
+        if let Some(place) = self.cursor_place.take() {
+            let _ = cursor::retire_cancelled(&place);
+        }
+    }
 }
 
 impl CursorDrain {
@@ -445,15 +754,83 @@ impl CursorDrain {
         place: cursor::Place,
     ) -> io::Result<Self> {
         cursor::tombstone(&place)?;
-        let worker = conversation.and_then(|conversation| conversation.take_cursor_worker());
-        Ok(Self { worker, place })
+        let stop = conversation
+            .map(Conversation::detach_provider)
+            .unwrap_or_else(ProviderStop::empty);
+        Ok(Self { stop, place })
     }
 
     pub fn finish(self) -> io::Result<()> {
-        if let Some(worker) = self.worker {
-            worker.cancel_and_wait();
-        }
+        self.stop.wait();
         cursor::remove_chat_bindings_through(&self.place)
+    }
+}
+
+pub enum CancelStart {
+    Ready(Option<Message>),
+    Draining(TurnDrain),
+}
+
+pub struct TurnDrain {
+    message: Option<Message>,
+    cursor: Option<cursor::Control>,
+    worker: Option<Worker>,
+    lease: Option<crate::workspace::context::history::TurnLease>,
+    native: Option<native::Turn>,
+    cursor_place: Option<cursor::Place>,
+}
+
+impl TurnDrain {
+    pub fn finish(mut self, history: &HistoryStore) -> io::Result<Option<Message>> {
+        // Mark the native session before waiting so a provider thread that
+        // releases during the wait cannot keep the cancelled prompt resumable.
+        if let Some(turn) = self.native.as_ref() {
+            let _ = native::abandon_cancelled(turn);
+        }
+        if let Some(cursor) = self.cursor.take() {
+            cursor.cancel_and_wait();
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.wait();
+        }
+        // Retire the Cursor session file before the ledger write. A ledger
+        // failure must not leave `--resume` pointed at the cancelled prompt.
+        let cursor_session = self.cursor_place.is_some();
+        if let Some(place) = self.cursor_place.clone() {
+            cursor::retire_cancelled(&place)?;
+            self.cursor_place = None;
+        }
+        let mut message = self
+            .message
+            .take()
+            .ok_or_else(|| io::Error::other("Finish or cancel the active turn first."))?;
+        message.outcome = Outcome::Cancelled;
+        message.shareable = false;
+        // A provider may already have incorporated the cancelled prompt.
+        // Retire that generation instead of resuming a session that hides it
+        // or replaying the prompt into a later turn.
+        let uncertain = self.native.is_some() || cursor_session;
+        let saved = history.finish_turn(&message, uncertain)?;
+        drop(self.lease.take());
+        Ok(saved.then_some(message))
+    }
+}
+
+impl Drop for TurnDrain {
+    fn drop(&mut self) {
+        if let Some(turn) = self.native.take() {
+            let _ = native::abandon_cancelled(&turn);
+        }
+        if let Some(cursor) = self.cursor.take() {
+            cursor.cancel_and_wait();
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.wait();
+        }
+        if let Some(place) = self.cursor_place.take() {
+            let _ = cursor::retire_for_cleanup(&place);
+        }
+        drop(self.lease.take());
     }
 }
 
@@ -572,7 +949,12 @@ impl Conversation {
         workspace_access: bool,
         account: Option<&str>,
     ) -> io::Result<Prepared> {
-        let (generation, mut followup) = if workspace_access {
+        recover_review_decisions(workspace, history)?;
+        if history.rollback_blocked()? {
+            return Err(io::Error::other("Provider sessions are being rolled back."));
+        }
+        history.reconcile_interrupted()?;
+        let (mut generation, mut followup) = if workspace_access {
             history.workspace_followup(request.provider, account)?
         } else {
             history.followup()?
@@ -580,8 +962,31 @@ impl Conversation {
         let cursor = if request.provider == Provider::Cursor {
             let store = cursor_accounts
                 .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
-            let approval =
+            let mut approval =
                 cursor::Approval::prepare(cursor_place(workspace, history, generation), store)?;
+            if cursor::cancellation_pending(approval.place()) {
+                history.release_cancelled_session(Provider::Cursor, approval.account())?;
+            }
+            let resume = history.session_resume(Provider::Cursor, approval.account())?;
+            if resume == SessionResume::Retired {
+                generation =
+                    history.advance_retired_generation(Provider::Cursor, approval.account())?;
+                if !workspace_access {
+                    followup = history.followup()?.1;
+                }
+                approval =
+                    cursor::Approval::prepare(cursor_place(workspace, history, generation), store)?;
+                if history.session_resume(Provider::Cursor, approval.account())?
+                    != SessionResume::Continue
+                    || cursor::cancellation_pending(approval.place())
+                {
+                    approval.suppress_resume();
+                }
+            } else if resume != SessionResume::Continue
+                || cursor::cancellation_pending(approval.place())
+            {
+                approval.suppress_resume();
+            }
             if approval.route() == cursor::Route::Resume {
                 followup.clear();
             }
@@ -598,6 +1003,9 @@ impl Conversation {
         )?;
         if let Some(approval) = cursor {
             prepared.cursor_route = Some(approval.route());
+            if approval.route() == cursor::Route::Fresh && !prepared.followup.is_empty() {
+                prepared.continuity = Some("new_session".into());
+            }
             prepared.cursor_approval = Some(approval);
             self.phase = Phase::AwaitingApproval(prepared.clone());
         }
@@ -749,6 +1157,7 @@ impl Conversation {
             stored_prompt,
             history_revision,
             followup,
+            continuity: None,
             cursor_route: None,
             cursor_approval: None,
             selection,
@@ -853,7 +1262,11 @@ impl Conversation {
                     .as_ref()
                     .ok_or_else(|| io::Error::other("Review the Cursor session before sending."))?;
                 let validation = history.generation().and_then(|generation| {
-                    approved.revalidate(cursor_place(workspace, history, generation), store)
+                    let place = cursor_place(workspace, history, generation);
+                    let resume = history.session_resume(Provider::Cursor, approved.account())?
+                        == SessionResume::Continue
+                        && !cursor::cancellation_pending(&place);
+                    approved.revalidate(place, store, resume)
                 });
                 if let Err(error) = validation {
                     self.clear_turn();
@@ -941,18 +1354,65 @@ impl Conversation {
             outcome: Outcome::Interrupted,
             sources: Vec::new(),
         };
+        let session_account = prepared
+            .cursor_approval
+            .as_ref()
+            .map(cursor::Approval::account)
+            .unwrap_or("")
+            .to_owned();
+        let session_lease = match history.dispatch_turn(
+            prepared.provider,
+            &session_account,
+            &message.id,
+            prepared.history_revision,
+        ) {
+            Ok(lease) => lease,
+            Err(error) => {
+                if let Some(turn) = &native {
+                    let _ = native::release(turn, None);
+                }
+                self.grant = None;
+                return Err(error);
+            }
+        };
         if let Err(error) = history.append(message.clone(), prepared.history_revision) {
+            drop(session_lease);
             if let Some(turn) = &native {
                 let _ = native::release(turn, None);
             }
             self.grant = None;
             return Err(error);
         }
+        let decisions = history.review_decisions()?;
+        let working = if decisions.is_empty() && prepared.selection.is_none() {
+            None
+        } else {
+            Some(WorkingNote {
+                revision: prepared
+                    .selection
+                    .as_ref()
+                    .map(|selection| selection.base.clone()),
+                decisions: decisions
+                    .into_iter()
+                    .map(|(id, revision, state, hunks)| ReviewDecision {
+                        id,
+                        revision,
+                        state,
+                        hunks,
+                    })
+                    .collect(),
+            })
+        };
+        let cursor_place = prepared
+            .cursor_approval
+            .as_ref()
+            .map(|approval| approval.place().clone());
         let stream = adapter.start(ProviderContext {
             prompt: &prepared.prompt,
             followup: &prepared.followup,
             selection: prepared.selection.as_ref(),
             creation_folder: prepared.creation_folder.as_ref(),
+            working: working.as_ref(),
             mode: prepared.mode,
             settings: &prepared.settings,
             files: &prepared.files,
@@ -962,6 +1422,7 @@ impl Conversation {
             cursor: prepared.cursor_approval,
         });
         let cursor_worker = adapter.cursor_worker();
+        let worker = take_published_worker();
         self.phase = Phase::Streaming(Box::new(Running {
             selection: prepared.selection,
             creation_folder: prepared.creation_folder,
@@ -972,6 +1433,12 @@ impl Conversation {
             stream,
             held: None,
             cursor: cursor_worker,
+            worker,
+            session_account,
+            session_generation: prepared.history_revision,
+            cursor_resume: prepared.cursor_route == Some(cursor::Route::Resume),
+            cursor_place,
+            session_lease: Some(session_lease),
         }));
         Ok(message)
     }
@@ -1021,6 +1488,17 @@ impl Conversation {
                             history,
                             "The provider session did not match this chat.".into(),
                         );
+                    }
+                    if let Some(generation) = turn.session_generation
+                        && let Err(error) = history.note_provider_handle(
+                            turn.message.provider,
+                            &turn.session_account,
+                            generation,
+                            &turn.message.id,
+                            &handle,
+                        )
+                    {
+                        return self.fail(history, error.to_string());
                     }
                     continue;
                 }
@@ -1197,7 +1675,12 @@ impl Conversation {
             turn.message.sources = grant.sources.clone();
         }
         self.grant = None;
-        if !history.finish(&turn.message)? {
+        let place = turn.cursor_place.clone();
+        release_provider(&mut turn);
+        if let Some(place) = place {
+            let _ = cursor::commit_resumable(&place);
+        }
+        if !history.finish_turn(&turn.message, false)? {
             return Ok(Update::Revoked);
         }
         Ok(Update::Done {
@@ -1212,7 +1695,9 @@ impl Conversation {
         };
         turn.message.outcome = Outcome::Failed;
         self.grant = None;
-        if !history.finish(&turn.message)? {
+        let resume_failed = turn.cursor_resume;
+        release_provider(&mut turn);
+        if !history.finish_turn(&turn.message, resume_failed)? {
             return Ok(Update::Revoked);
         }
         Ok(Update::Failed {
@@ -1221,7 +1706,7 @@ impl Conversation {
         })
     }
 
-    pub fn cancel(&mut self, id: &str, history: &HistoryStore) -> io::Result<Option<Message>> {
+    pub fn begin_cancel(&mut self, id: &str, history: &HistoryStore) -> io::Result<CancelStart> {
         if self
             .creation
             .as_ref()
@@ -1232,21 +1717,47 @@ impl Conversation {
         if self.changeset.as_ref().is_some_and(|group| group.id == id) {
             self.changeset = None;
         }
-        match &self.phase {
-            Phase::AwaitingApproval(prepared) if prepared.id == id => {
-                self.phase = Phase::Idle;
-                self.grant = None;
-                Ok(None)
+        if matches!(&self.phase, Phase::AwaitingApproval(prepared) if prepared.id == id) {
+            self.phase = Phase::Idle;
+            self.grant = None;
+            return Ok(CancelStart::Ready(None));
+        }
+        if !matches!(&self.phase, Phase::Streaming(turn) if turn.message.id == id) {
+            return Ok(CancelStart::Ready(
+                history.load()?.into_iter().find(|message| message.id == id),
+            ));
+        }
+        if let Phase::Streaming(turn) = &self.phase
+            && let Some(place) = turn.cursor_place.clone()
+        {
+            // The ledger seal is the backstop when the marker cannot be
+            // created. Either one is enough to stop a later `--resume`.
+            let sealed = history.seal_cancelled_turn(Provider::Cursor, &turn.session_account);
+            let marked = cursor::mark_uncertain(&place);
+            if let Err(error) = sealed
+                && marked.is_err()
+            {
+                return Err(error);
             }
-            Phase::Streaming(turn) if turn.message.id == id => {
-                let Phase::Streaming(mut turn) = std::mem::take(&mut self.phase) else {
-                    unreachable!()
-                };
-                turn.message.outcome = Outcome::Cancelled;
-                self.grant = None;
-                Ok(history.finish(&turn.message)?.then_some(turn.message))
-            }
-            _ => Ok(history.load()?.into_iter().find(|message| message.id == id)),
+        }
+        let mut stop = self.detach_provider();
+        let Some(message) = stop.message.take() else {
+            return Ok(CancelStart::Ready(None));
+        };
+        Ok(CancelStart::Draining(TurnDrain {
+            message: Some(message),
+            cursor: stop.cursor.take(),
+            worker: stop.worker.take(),
+            lease: stop.lease.take(),
+            native: stop.native.take(),
+            cursor_place: stop.cursor_place.take(),
+        }))
+    }
+
+    pub fn cancel(&mut self, id: &str, history: &HistoryStore) -> io::Result<Option<Message>> {
+        match self.begin_cancel(id, history)? {
+            CancelStart::Ready(message) => Ok(message),
+            CancelStart::Draining(drain) => drain.finish(history),
         }
     }
 
@@ -1279,15 +1790,25 @@ impl Conversation {
         CursorDrain::start(Some(self), place)
     }
 
-    /// Cancel the active Cursor worker, if this chat has one, and return the
-    /// handle the caller waits on outside the application lock.
-    pub fn take_cursor_worker(&mut self) -> Option<cursor::Control> {
-        let control = match &self.phase {
-            Phase::Streaming(turn) => turn.cursor.clone(),
-            _ => None,
+    fn detach_provider(&mut self) -> ProviderStop {
+        let phase = std::mem::take(&mut self.phase);
+        let Phase::Streaming(turn) = phase else {
+            self.phase = phase;
+            return ProviderStop::empty();
         };
-        self.clear_turn();
-        control
+        self.grant = None;
+        let mut turn = *turn;
+        let native = turn.native.take();
+        let stream = std::mem::replace(&mut turn.stream, Box::new(std::iter::empty()));
+        drop(stream);
+        ProviderStop {
+            message: Some(turn.message),
+            cursor: turn.cursor.take(),
+            worker: turn.worker.take(),
+            lease: turn.session_lease.take(),
+            native,
+            cursor_place: turn.cursor_place.take(),
+        }
     }
 
     pub fn resolve_creation(
@@ -1329,15 +1850,22 @@ impl Conversation {
         workspace: &ActiveWorkspace,
         private: &[PathBuf],
         recovery: &std::path::Path,
+        history: &HistoryStore,
     ) -> io::Result<Option<changesets::Status>> {
         let group = self
             .changeset
             .as_ref()
             .filter(|group| group.id == id)
             .ok_or_else(|| io::Error::other("This changeset proposal has expired."))?;
+        if !history.load()?.iter().any(|message| message.id == id) {
+            return Err(io::Error::other("The review does not belong to this chat."));
+        }
+        let group = group.clone();
+        let state = if accept { "accepted" } else { "rejected" };
+        history.stage_review_intent(id, "group", state, &[], "")?;
         let status = if accept {
             let store = changesets::Store::open(recovery, workspace)?;
-            match store.accept(workspace, private, group) {
+            match store.accept(workspace, private, &group, history.chat_id()) {
                 Ok(result) => Some(result),
                 Err(error) => {
                     if store
@@ -1354,8 +1882,14 @@ impl Conversation {
         } else {
             None
         };
+        history.record_review(Provider::Offline, "", id, "group", state, &[], "")?;
         self.changeset = None;
         Ok(status)
+    }
+
+    #[cfg(test)]
+    pub fn stage_changeset_for_test(&mut self, group: changesets::Group) {
+        self.changeset = Some(group);
     }
 
     pub fn take_creation_receipt(&mut self) -> Option<CreationReceipt> {
@@ -1374,6 +1908,17 @@ impl Conversation {
         let result = receipt.undo(workspace, path)?;
         self.receipt = None;
         Ok(result)
+    }
+}
+
+fn release_provider(turn: &mut Running) {
+    let stream = std::mem::replace(&mut turn.stream, Box::new(std::iter::empty()));
+    drop(stream);
+    if let Some(cursor) = turn.cursor.take() {
+        cursor.cancel_and_wait();
+    }
+    if let Some(worker) = turn.worker.take() {
+        worker.wait();
     }
 }
 

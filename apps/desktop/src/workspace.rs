@@ -130,6 +130,10 @@ impl Workspace {
         self
     }
 
+    pub(crate) fn recovery_path(&self) -> Option<&Path> {
+        self.recovery.as_deref()
+    }
+
     fn recovery_directory(&self) -> io::Result<Option<File>> {
         let Some(path) = &self.recovery else {
             return Ok(None);

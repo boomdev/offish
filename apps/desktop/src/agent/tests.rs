@@ -1696,6 +1696,79 @@ fn native_request(prompt: &str) -> Request {
 }
 
 #[test]
+fn native_fixture_switch_stays_on_the_provisioning_thread() {
+    let harness = native::Harness::provision(true);
+    let workspace = harness.open();
+    let private = vec![harness.app_data.clone()];
+    let history = HistoryStore::new(&harness.app_data.join("chat"), &workspace).unwrap();
+    let worker = std::thread::spawn(|| {
+        let project = Project::new();
+        let history = project.history();
+        let mut conversation = Conversation::default();
+        let mut request = project.request(&[]);
+        request.mode = Mode::Ask;
+        request.selection = None;
+        request.prompt = "Independent of the fixture.".into();
+        let prepared = conversation
+            .prepare_in_chat(&project.workspace, &project.private, request, &history)
+            .unwrap();
+        assert!(prepared.fixture_access.is_none());
+        conversation
+            .approve_with(
+                &prepared.id,
+                &project.workspace,
+                &project.private,
+                &history,
+                &Listed(vec![
+                    Event::Text("ok".into()),
+                    Event::Answer("Independent answer".into()),
+                    Event::Complete,
+                ]),
+            )
+            .unwrap();
+        loop {
+            match conversation
+                .poll(&prepared.id, &project.workspace, &project.private, &history)
+                .unwrap()
+            {
+                Update::Waiting | Update::Delta { .. } => {}
+                Update::Done { .. } => break,
+                Update::Failed { error, .. } => panic!("{error}"),
+                Update::Revoked => panic!("revoked"),
+            }
+        }
+    });
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &workspace,
+            &private,
+            native_request("Remember a synthetic fact."),
+            &history,
+        )
+        .unwrap();
+    conversation
+        .approve_with(
+            &prepared.id,
+            &workspace,
+            &private,
+            &history,
+            &NativeScript(vec![
+                Event::Bound("thread-one".into()),
+                Event::Text("Partial ".into()),
+            ]),
+        )
+        .unwrap();
+    assert!(matches!(
+        conversation
+            .poll(&prepared.id, &workspace, &private, &history)
+            .unwrap(),
+        Update::Delta { .. }
+    ));
+    worker.join().unwrap();
+}
+
+#[test]
 fn native_ask_streams_and_cancel_does_not_complete_or_cross_chats() {
     let harness = native::Harness::provision(true);
     let workspace = harness.open();
@@ -1739,12 +1812,19 @@ fn native_ask_streams_and_cancel_does_not_complete_or_cross_chats() {
             .unwrap(),
         Update::Revoked
     ));
-    assert_eq!(
+    assert!(
         native::active_handle(&harness.app_data, &workspace, 1)
             .unwrap()
-            .as_deref(),
-        Some("thread-one")
+            .is_none(),
+        "a cancelled native session is not resumed"
     );
+    let (_, followup) = history.followup().unwrap();
+    assert!(
+        followup
+            .iter()
+            .all(|turn| !turn.prompt.contains("Remember a synthetic fact."))
+    );
+    assert!(!history.load().unwrap()[0].shareable);
 
     let mut conversation = Conversation::default();
     let prepared = conversation
@@ -1763,28 +1843,45 @@ fn native_ask_streams_and_cancel_does_not_complete_or_cross_chats() {
             &history,
             &NativeScript(vec![
                 Event::Bound("thread-two".into()),
-                Event::Answer("Wrong chat".into()),
+                Event::Answer("Fresh session".into()),
                 Event::Complete,
             ]),
         )
         .unwrap();
-    let update = conversation
-        .poll(&message.id, &workspace, &private, &history)
-        .unwrap();
-    let Update::Failed { error, .. } = update else {
-        panic!("a foreign thread must be rejected");
-    };
-    assert!(error.contains("did not match"), "{error}");
+    loop {
+        match conversation
+            .poll(&message.id, &workspace, &private, &history)
+            .unwrap()
+        {
+            Update::Waiting | Update::Delta { .. } => {}
+            Update::Done { .. } => break,
+            Update::Failed { error, .. } => panic!("{error}"),
+            Update::Revoked => panic!("revoked"),
+        }
+    }
     assert_eq!(
         native::active_handle(&harness.app_data, &workspace, 1)
             .unwrap()
             .as_deref(),
-        Some("thread-one")
+        Some("thread-two")
     );
     assert!(
         native::active_handle(&harness.app_data, &workspace, 2)
             .unwrap()
             .is_none()
+    );
+    let restarted = HistoryStore::new(&harness.app_data.join("chat"), &workspace).unwrap();
+    let (_, followup) = restarted.followup().unwrap();
+    assert!(
+        followup
+            .iter()
+            .all(|turn| !turn.prompt.contains("Remember a synthetic fact."))
+    );
+    assert!(
+        native::active_handle(&harness.app_data, &workspace, 1)
+            .unwrap()
+            .as_deref()
+            == Some("thread-two")
     );
 }
 
@@ -1980,7 +2077,7 @@ fn cancelled_native_turn_keeps_its_reservation_until_the_worker_drains() {
                 &private,
                 &history,
                 &NativeScript(vec![
-                    Event::Bound("thread-drain".into()),
+                    Event::Bound("thread-fresh".into()),
                     Event::Answer("Ready".into()),
                     Event::Complete,
                 ]),
@@ -2004,12 +2101,18 @@ fn cancelled_native_turn_keeps_its_reservation_until_the_worker_drains() {
     }
     let resumed = resumed.expect("the reservation clears after worker teardown");
     let stale = saved.lock().expect("saved").clone().expect("first turn");
-    native::release(&stale, Some("thread-replaced")).unwrap();
+    let _ = native::release(&stale, Some("thread-replaced"));
     assert_eq!(
         native::active_handle(&harness.app_data, &workspace, 1)
             .unwrap()
             .as_deref(),
-        Some("thread-drain")
+        Some("thread-fresh")
+    );
+    let (_, followup) = history.followup().unwrap();
+    assert!(
+        followup
+            .iter()
+            .all(|turn| !turn.prompt.contains("Remember a synthetic fact."))
     );
     let saved = history.load().unwrap();
     assert!(saved.iter().any(|message| {
@@ -2457,7 +2560,7 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
             None,
         )
         .unwrap();
-    assert_eq!(finish(&mut other, &message.id, &chat1).answer, "resumed");
+    assert_eq!(finish(&mut other, &message.id, &chat1).answer, "fresh");
     let mut running = Conversation::default();
     let prepared = running
         .prepare_in_chat_with_cursor(
@@ -2543,6 +2646,522 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
         false
     }
     assert!(!overlap(&chat1.directory()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelled_cursor_session_is_not_resumed() {
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    let root = std::env::temp_dir().join(format!("offish-cursor-cancel-{}", std::process::id()));
+    let script = root.join("fake-cursor");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        &script,
+        r#"#!/usr/bin/python3
+import json, os, sys, time
+if "--version" in sys.argv:
+    print("2026.12.04-3564be9")
+    raise SystemExit(0)
+prompt = sys.stdin.read()
+resume = None
+if "--resume" in sys.argv:
+    resume = sys.argv[sys.argv.index("--resume") + 1]
+sid = resume if resume else "sess-" + os.urandom(4).hex()
+mode = "resumed" if resume else "fresh"
+with open("seen-prompts", "a") as handle:
+    handle.write("MODE %s ID %s\n%s\n---\n" % (mode, sid, prompt))
+    handle.flush()
+if "HOLD" in prompt:
+    time.sleep(30)
+body = json.dumps({"summary": mode, "requires_edit": False})
+print(json.dumps({"type": "result", "session_id": sid, "result": body}))
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("OFFISH_CURSOR_BINARY");
+                std::env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");
+            }
+        }
+    }
+    let _restore = Restore;
+    unsafe {
+        std::env::set_var("OFFISH_CURSOR_BINARY", &script);
+        std::env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
+    }
+    let project = Project::new();
+    let history = project.history();
+    history
+        .change(None, crate::workspace::context::history::ChatAction::New)
+        .unwrap();
+    let store = cursor::auth::AccountStore::new(root.join("accounts"));
+    let chat = history.clone().for_chat(1);
+    let ask = |prompt: &str| {
+        let mut request = project.request(&[]);
+        request.provider = Provider::Cursor;
+        request.mode = Mode::Ask;
+        request.selection = None;
+        request.prompt = prompt.into();
+        request
+    };
+    let logs = || {
+        fn walk(path: &std::path::Path, found: &mut String) {
+            let Ok(entries) = fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                if entry.file_name() == "seen-prompts" {
+                    found.push_str(&fs::read_to_string(entry.path()).unwrap_or_default());
+                } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    walk(&entry.path(), found);
+                }
+            }
+        }
+        let mut found = String::new();
+        walk(chat.directory(), &mut found);
+        found
+    };
+    let finish = |conversation: &mut Conversation, id: &str| {
+        for _ in 0..400 {
+            match conversation
+                .poll(id, &project.workspace, &project.private, &chat)
+                .unwrap()
+            {
+                Update::Waiting | Update::Delta { .. } => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Update::Done { message, .. } => return message,
+                Update::Failed { error, .. } => panic!("{error}"),
+                Update::Revoked => panic!("revoked"),
+            }
+        }
+        panic!("cursor turn timed out");
+    };
+    let send = |conversation: &mut Conversation, prompt: &str| {
+        let prepared = conversation
+            .prepare_in_chat_with_cursor(
+                &project.workspace,
+                &project.private,
+                ask(prompt),
+                &chat,
+                Some(&store),
+            )
+            .unwrap();
+        let message = conversation
+            .approve_with_fixture_access(
+                &prepared.id,
+                &project.workspace,
+                &project.private,
+                &chat,
+                None,
+                Some(&store),
+                None,
+            )
+            .unwrap();
+        (prepared, message)
+    };
+    let hold = |conversation: &mut Conversation, prompt: &str| {
+        let (_prepared, message) = send(conversation, prompt);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        message
+    };
+    let mut conversation = Conversation::default();
+    let message = hold(&mut conversation, "HOLD-FRESH unique-alpha");
+    conversation.cancel(&message.id, &chat).unwrap();
+    let (prepared, message) = send(&mut conversation, "AFTER-FRESH");
+    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert_eq!(finish(&mut conversation, &message.id).answer, "fresh");
+    let after_fresh = logs();
+    let fresh_block = after_fresh
+        .split("---\n")
+        .find(|block| block.contains("AFTER-FRESH"))
+        .expect("fresh follow-up");
+    assert!(fresh_block.contains("MODE fresh"));
+    assert!(!fresh_block.contains("unique-alpha"));
+
+    let (_prepared, message) = send(&mut conversation, "KEEP-THIS");
+    assert_eq!(finish(&mut conversation, &message.id).answer, "resumed");
+    let message = hold(&mut conversation, "HOLD-RESUME secret-beta");
+    conversation.cancel(&message.id, &chat).unwrap();
+    let mut restarted = Conversation::default();
+    let (prepared, message) = send(&mut restarted, "AFTER-RESUME");
+    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert_eq!(prepared.continuity.as_deref(), Some("new_session"));
+    assert_eq!(finish(&mut restarted, &message.id).answer, "fresh");
+    let after_resume = logs();
+    let resume_block = after_resume
+        .split("---\n")
+        .find(|block| block.contains("AFTER-RESUME"))
+        .expect("resumed follow-up");
+    assert!(resume_block.contains("MODE fresh"));
+    assert!(!resume_block.contains("secret-beta"));
+    assert!(!resume_block.contains("--resume"));
+
+    let mut failing = Conversation::default();
+    let message = hold(&mut failing, "HOLD-FAULT secret-gamma");
+    cursor::fail_next_cursor_retirement();
+    let error = match failing.cancel(&message.id, &chat) {
+        Err(error) => error,
+        Ok(_) => panic!("retirement should fail"),
+    };
+    assert!(error.to_string().contains("could not be retired"));
+    let (prepared, message) = send(&mut failing, "AFTER-FAULT");
+    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert_eq!(finish(&mut failing, &message.id).answer, "fresh");
+    let fault_block = logs()
+        .split("---\n")
+        .find(|block| block.contains("AFTER-FAULT"))
+        .expect("fault follow-up")
+        .to_owned();
+    assert!(fault_block.contains("MODE fresh"));
+    assert!(!fault_block.contains("secret-gamma"));
+
+    let mut blocked = Conversation::default();
+    let message = hold(&mut blocked, "HOLD-BLOCK secret-block");
+    let _markers = cursor::block_cursor_markers();
+    let error = match blocked.cancel(&message.id, &chat) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("a marker that cannot be created must not report success"),
+    };
+    assert!(error.contains("marked uncertain"), "{error}");
+    drop(_markers);
+    let (prepared, message) = send(&mut blocked, "AFTER-BLOCK");
+    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert_eq!(finish(&mut blocked, &message.id).answer, "fresh");
+    let block = logs()
+        .split("---\n")
+        .find(|block| block.contains("AFTER-BLOCK"))
+        .expect("blocked follow-up")
+        .to_owned();
+    assert!(block.contains("MODE fresh"));
+    assert!(!block.contains("secret-block"));
+
+    let mut unsynced = Conversation::default();
+    let message = hold(&mut unsynced, "HOLD-SYNC secret-sync");
+    let _sync = cursor::block_cursor_marker_sync();
+    let error = match unsynced.cancel(&message.id, &chat) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("a marker that cannot be synced must not report success"),
+    };
+    assert!(error.contains("could not be synced"), "{error}");
+    drop(_sync);
+    let (prepared, message) = send(&mut unsynced, "AFTER-SYNC");
+    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert_eq!(finish(&mut unsynced, &message.id).answer, "fresh");
+    let synced = logs()
+        .split("---\n")
+        .find(|block| block.contains("AFTER-SYNC"))
+        .expect("sync follow-up")
+        .to_owned();
+    assert!(synced.contains("MODE fresh"));
+    assert!(!synced.contains("secret-sync"));
+
+    let mut deleting = Conversation::default();
+    let message = hold(&mut deleting, "HOLD-DELETE secret-delete");
+    cursor::fail_next_cursor_session_delete();
+    let error = match deleting.cancel(&message.id, &chat) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("session cleanup must surface a delete failure"),
+    };
+    assert!(error.contains("could not be retired"), "{error}");
+    let (prepared, message) = send(&mut deleting, "AFTER-DELETE");
+    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert_eq!(finish(&mut deleting, &message.id).answer, "fresh");
+    let deleted = logs()
+        .split("---\n")
+        .find(|block| block.contains("AFTER-DELETE"))
+        .expect("delete follow-up")
+        .to_owned();
+    assert!(deleted.contains("MODE fresh"));
+    assert!(!deleted.contains("secret-delete"));
+
+    let mut cleaning = Conversation::default();
+    let message = hold(&mut cleaning, "HOLD-CLEAN secret-clean");
+    let started = cleaning.begin_cancel(&message.id, &chat).unwrap();
+    let super::CancelStart::Draining(drain) = started else {
+        panic!("the held turn should drain");
+    };
+    cursor::fail_next_cursor_cleanup();
+    drop(drain);
+    let mut cleaned = Conversation::default();
+    let (prepared, message) = send(&mut cleaned, "AFTER-CLEAN");
+    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert_eq!(finish(&mut cleaned, &message.id).answer, "fresh");
+    let cleaned_log = logs()
+        .split("---\n")
+        .find(|block| block.contains("AFTER-CLEAN"))
+        .expect("cleanup follow-up")
+        .to_owned();
+    assert!(cleaned_log.contains("MODE fresh"));
+    assert!(!cleaned_log.contains("secret-clean"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cursor_cancel_survives_exit_before_the_marker() {
+    if std::env::var("OFFISH_CURSOR_CRASH_ROLE").ok().as_deref() == Some("child") {
+        cursor_crash_child();
+        return;
+    }
+    for mode in ["before", "sync"] {
+        let dir =
+            std::env::temp_dir().join(format!("offish-cursor-exit-{}-{mode}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "agent::tests::cursor_cancel_survives_exit_before_the_marker",
+                "--nocapture",
+            ])
+            .env("OFFISH_CURSOR_CRASH_ROLE", "child")
+            .env("OFFISH_CURSOR_CRASH_DIR", &dir)
+            .env("OFFISH_CURSOR_MARKER_EXIT", mode)
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(7),
+            "{mode} stderr {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let temp = PathBuf::from(fs::read_to_string(dir.join("project")).unwrap().trim());
+        let workspace = ActiveWorkspace::open(
+            SavedWorkspace {
+                id: 1,
+                roots: vec![temp.join("pilot")],
+                custom_name: None,
+                retired_root_ids: Default::default(),
+            },
+            &temp.join("recovery"),
+        );
+        let history = HistoryStore::new(&temp.join("chat"), &workspace).unwrap();
+        let private = vec![temp.join("pilot/private")];
+        let _guard = cursor::ENV_LOCK.lock().unwrap();
+        unsafe {
+            std::env::set_var("OFFISH_CURSOR_BINARY", dir.join("fake-cursor"));
+            std::env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
+        }
+        let store = cursor::auth::AccountStore::new(dir.join("accounts"));
+        let mut conversation = Conversation::default();
+        let mut ask = project_cursor_request();
+        ask.prompt = format!("AFTER-EXIT-{mode}");
+        let prepared = conversation
+            .prepare_in_chat_with_cursor(&workspace, &private, ask, &history, Some(&store))
+            .unwrap();
+        assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+        assert_eq!(prepared.continuity.as_deref(), Some("new_session"));
+        let message = conversation
+            .approve_with_fixture_access(
+                &prepared.id,
+                &workspace,
+                &private,
+                &history,
+                None,
+                Some(&store),
+                None,
+            )
+            .unwrap();
+        let mut answered = false;
+        for _ in 0..400 {
+            match conversation
+                .poll(&message.id, &workspace, &private, &history)
+                .unwrap()
+            {
+                Update::Waiting | Update::Delta { .. } => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Update::Done { message, .. } => {
+                    assert_eq!(message.answer, "fresh");
+                    answered = true;
+                    break;
+                }
+                Update::Failed { error, .. } => panic!("{error}"),
+                Update::Revoked => panic!("revoked"),
+            }
+        }
+        assert!(answered, "{mode} follow-up did not finish");
+        let mut seen = String::new();
+        fn walk(path: &std::path::Path, found: &mut String) {
+            let Ok(entries) = fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                if entry.file_name() == "seen-prompts" {
+                    found.push_str(&fs::read_to_string(entry.path()).unwrap_or_default());
+                } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    walk(&entry.path(), found);
+                }
+            }
+        }
+        walk(history.directory(), &mut seen);
+        let block = seen
+            .split("---\n")
+            .find(|block| block.contains(&format!("AFTER-EXIT-{mode}")))
+            .unwrap_or("");
+        assert!(block.contains("MODE fresh"), "{mode} {block}");
+        assert!(!block.contains("secret-exit"), "{mode} {block}");
+        unsafe {
+            std::env::remove_var("OFFISH_CURSOR_BINARY");
+            std::env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");
+        }
+        drop(_guard);
+        let _ = fs::remove_dir_all(&temp);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn project_cursor_request() -> Request {
+    Request {
+        inline: Vec::new(),
+        provider: Provider::Cursor,
+        prompt: String::new(),
+        mode: Mode::Ask,
+        folder: None,
+        settings: codex::Settings::default(),
+        selection: None,
+        mentions: Vec::new(),
+        research: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cursor_crash_child() {
+    let dir = PathBuf::from(std::env::var("OFFISH_CURSOR_CRASH_DIR").unwrap());
+    let script = dir.join("fake-cursor");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/python3
+import json, os, sys, time
+if "--version" in sys.argv:
+    print("2026.12.04-3564be9")
+    raise SystemExit(0)
+prompt = sys.stdin.read()
+resume = None
+if "--resume" in sys.argv:
+    resume = sys.argv[sys.argv.index("--resume") + 1]
+sid = resume if resume else "sess-" + os.urandom(4).hex()
+mode = "resumed" if resume else "fresh"
+with open("seen-prompts", "a") as handle:
+    handle.write("MODE %s ID %s\n%s\n---\n" % (mode, sid, prompt))
+    handle.flush()
+if "HOLD" in prompt:
+    time.sleep(30)
+body = json.dumps({"summary": mode, "requires_edit": False})
+print(json.dumps({"type": "result", "session_id": sid, "result": body}))
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe {
+        std::env::set_var("OFFISH_CURSOR_BINARY", &script);
+        std::env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
+    }
+    let project = Project::new();
+    fs::write(dir.join("project"), project.temp.to_str().unwrap()).unwrap();
+    let history = project.history();
+    history
+        .change(None, crate::workspace::context::history::ChatAction::New)
+        .unwrap();
+    let store = cursor::auth::AccountStore::new(dir.join("accounts"));
+    let chat = history.clone().for_chat(1);
+    let mut conversation = Conversation::default();
+    let mut ask = project_cursor_request();
+    ask.prompt = "KEEP-EXIT".into();
+    let prepared = conversation
+        .prepare_in_chat_with_cursor(
+            &project.workspace,
+            &project.private,
+            ask,
+            &chat,
+            Some(&store),
+        )
+        .unwrap();
+    let message = conversation
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    for _ in 0..400 {
+        match conversation
+            .poll(&message.id, &project.workspace, &project.private, &chat)
+            .unwrap()
+        {
+            Update::Waiting | Update::Delta { .. } => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Update::Done { .. } => break,
+            Update::Failed { error, .. } => panic!("{error}"),
+            Update::Revoked => panic!("revoked"),
+        }
+    }
+    let mut again = Conversation::default();
+    let mut ask = project_cursor_request();
+    ask.prompt = "HOLD secret-exit".into();
+    let prepared = again
+        .prepare_in_chat_with_cursor(
+            &project.workspace,
+            &project.private,
+            ask,
+            &chat,
+            Some(&store),
+        )
+        .unwrap();
+    let message = again
+        .approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &chat,
+            None,
+            Some(&store),
+            None,
+        )
+        .unwrap();
+    for _ in 0..50 {
+        if logs_under(chat.directory()).contains("secret-exit") {
+            break;
+        }
+        let _ = again.poll(&message.id, &project.workspace, &project.private, &chat);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        logs_under(chat.directory()).contains("secret-exit"),
+        "the provider did not see the cancelled prompt"
+    );
+    let _ = again.begin_cancel(&message.id, &chat);
+    panic!("the marker hook should have exited");
+}
+
+fn logs_under(path: &std::path::Path) -> String {
+    fn walk(path: &std::path::Path, found: &mut String) {
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name() == "seen-prompts" {
+                found.push_str(&fs::read_to_string(entry.path()).unwrap_or_default());
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                walk(&entry.path(), found);
+            }
+        }
+    }
+    let mut found = String::new();
+    walk(path, &mut found);
+    found
 }
 
 #[cfg(target_os = "linux")]
@@ -2819,7 +3438,8 @@ with open("calls.jsonl", "a") as log:
 if resume:
     raise SystemExit(2)
 reply = json.dumps({"summary": "Saved response.", "requires_edit": False})
-print(json.dumps({"type": "result", "session_id": "test-session", "result": reply}))
+session = "sess-new" if payload.get("request") == "Use your memory." else "sess-old"
+print(json.dumps({"type": "result", "session_id": session, "result": reply}))
 "#,
     )
     .unwrap();
@@ -2893,24 +3513,32 @@ print(json.dumps({"type": "result", "session_id": "test-session", "result": repl
         poll(&mut conversation, message),
         Update::Done { .. }
     ));
-    let generation = history
+    let chat_bindings = history
         .directory()
         .join("cursor-bindings")
         .join(project.workspace.record.id.to_string())
-        .join(history.chat_id().to_string())
-        .join(history.generation().unwrap().to_string());
-    let binding = fs::read_dir(generation)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .join(history.chat_id().to_string());
     let calls = || {
-        fs::read_to_string(binding.join("home/work/calls.jsonl"))
+        let mut generations: Vec<_> = fs::read_dir(&chat_bindings)
             .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .collect::<Vec<_>>()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect();
+        generations.sort();
+        let mut logged = Vec::new();
+        for generation in generations {
+            for account in fs::read_dir(generation).unwrap() {
+                let path = account.unwrap().path().join("home/work/calls.jsonl");
+                let Ok(text) = fs::read_to_string(path) else {
+                    continue;
+                };
+                logged.extend(
+                    text.lines()
+                        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()),
+                );
+            }
+        }
+        logged
     };
     let outdated = prepare(&mut conversation, "Use your memory.");
     assert!(outdated.cursor_route == Some(cursor::Route::Resume));
@@ -2938,9 +3566,21 @@ print(json.dumps({"type": "result", "session_id": "test-session", "result": repl
     assert_eq!(logged[1]["resume"], true);
     assert!(logged[1]["payload"].get("conversation_history").is_none());
 
+    history
+        .record_review(
+            Provider::Offline,
+            "",
+            "edit-1",
+            "abc123",
+            "rejected",
+            &[],
+            "",
+        )
+        .unwrap();
     let retry = prepare(&mut conversation, "Use your memory.");
     let preview = serde_json::to_value(&retry).unwrap();
     assert_eq!(preview["cursor_route"], "fresh");
+    assert_eq!(preview["continuity"], "new_session");
     assert_eq!(preview["followup"][0]["prompt"], "Old question.");
     assert_eq!(calls().len(), 2, "preparing recovery must not send");
     let message = approve(&mut conversation, &retry).unwrap();
@@ -2952,8 +3592,32 @@ print(json.dumps({"type": "result", "session_id": "test-session", "result": repl
     assert_eq!(logged.len(), 3);
     assert_eq!(logged[2]["resume"], false);
     assert_eq!(
+        logged[2]["payload"]["offish_working_state"]["decisions"][0]["state"],
+        "rejected"
+    );
+    assert_eq!(
         logged[2]["payload"]["conversation_history"],
         preview["followup"]
+    );
+    let mut saved = Vec::new();
+    for generation in fs::read_dir(&chat_bindings).unwrap() {
+        let generation = generation.unwrap().path();
+        if !generation.is_dir() {
+            continue;
+        }
+        for account in fs::read_dir(generation).unwrap() {
+            let path = account.unwrap().path().join("session.json");
+            let Ok(text) = fs::read_to_string(path) else {
+                continue;
+            };
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            saved.push(value["session"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(saved, vec!["sess-new".to_owned()]);
+    assert_eq!(
+        history.session_resume(Provider::Cursor, "fixture").unwrap(),
+        crate::workspace::context::history::SessionResume::Continue
     );
 }
 
@@ -3143,10 +3807,15 @@ print(json.dumps({'type': 'result', 'session_id': 'workspace-session', 'result':
                 false,
                 &project.workspace,
                 &project.private,
-                &recovery
+                &recovery,
+                &history,
             )
             .unwrap()
             .is_none()
+    );
+    assert_eq!(
+        history.review_state(&rejected).unwrap().as_deref(),
+        Some("rejected")
     );
     let accepted = run_group(&mut conversation);
     assert!(
@@ -3156,11 +3825,16 @@ print(json.dumps({'type': 'result', 'session_id': 'workspace-session', 'result':
                 true,
                 &project.workspace,
                 &project.private,
-                &recovery
+                &recovery,
+                &history,
             )
             .unwrap()
             .unwrap()
             .can_undo
+    );
+    assert_eq!(
+        history.review_state(&accepted).unwrap().as_deref(),
+        Some("accepted")
     );
     assert!(
         fs::read_to_string(project.root().join("brief.md"))
@@ -3242,4 +3916,2418 @@ fn workspace_context_resumes_only_in_the_same_chat_provider_account_and_roots() 
         .unwrap();
     assert!(cleared > removed && followup.is_empty());
     assert!(after_removal.load().unwrap().is_empty());
+}
+
+#[test]
+fn provider_session_ledger_blocks_replay_and_rollback_keeps_chats() {
+    use crate::workspace::context::history::{ChatAction, SessionResume};
+    let project = Project::new();
+    let history = project.history();
+    let (generation, followup) = history
+        .workspace_followup(Provider::Cursor, Some("alpha"))
+        .unwrap();
+    assert!(followup.is_empty());
+    history
+        .append(
+            Message {
+                id: "turn-one".into(),
+                provider: Provider::Cursor,
+                prompt: "Visible question".into(),
+                answer: String::new(),
+                references: 0,
+                shareable: true,
+                outcome: Outcome::Interrupted,
+                sources: Vec::new(),
+            },
+            Some(generation),
+        )
+        .unwrap();
+    let lease = history
+        .dispatch_turn(Provider::Cursor, "alpha", "turn-one", Some(generation))
+        .unwrap();
+    history
+        .note_provider_handle(
+            Provider::Cursor,
+            "alpha",
+            generation,
+            "turn-one",
+            "sess-alpha",
+        )
+        .unwrap();
+    drop(lease);
+    assert_eq!(
+        history.session_resume(Provider::Cursor, "alpha").unwrap(),
+        SessionResume::Continue
+    );
+    let second_id = history
+        .change(None, ChatAction::New)
+        .unwrap()
+        .active
+        .unwrap();
+    let second = project.history().for_chat(second_id);
+    assert_eq!(
+        second.session_resume(Provider::Cursor, "alpha").unwrap(),
+        SessionResume::Fresh
+    );
+    assert!(
+        second
+            .note_provider_handle(
+                Provider::Cursor,
+                "alpha",
+                generation,
+                "turn-one",
+                "sess-alpha"
+            )
+            .is_err()
+    );
+    assert_eq!(
+        history.session_resume(Provider::Cursor, "beta").unwrap(),
+        SessionResume::Fresh
+    );
+    let restarted = project.history();
+    assert_eq!(
+        restarted.session_resume(Provider::Cursor, "alpha").unwrap(),
+        SessionResume::Continue
+    );
+    assert_eq!(restarted.load().unwrap()[0].prompt, "Visible question");
+    restarted.reconcile_interrupted().unwrap();
+    let saved = restarted.load().unwrap();
+    assert!(matches!(saved[0].outcome, Outcome::Interrupted));
+    assert!(!saved[0].shareable);
+    assert!(saved.len() == 1);
+    let (_, followup) = restarted
+        .workspace_followup(Provider::Cursor, Some("alpha"))
+        .unwrap();
+    assert!(followup.is_empty());
+    assert!(
+        restarted
+            .dispatch_turn(Provider::Cursor, "alpha", "turn-one", None)
+            .is_err()
+    );
+    restarted
+        .dispatch_turn(Provider::Cursor, "alpha", "turn-two", None)
+        .unwrap();
+    let rival = project.history();
+    assert!(
+        rival
+            .dispatch_turn(Provider::Cursor, "alpha", "turn-two", None)
+            .is_err()
+    );
+    rival.rollback_sessions().unwrap();
+    assert_eq!(rival.load().unwrap()[0].prompt, "Visible question");
+    assert!(project.workspace.route("root-0/brief.md").is_ok());
+    assert_eq!(
+        rival.session_resume(Provider::Cursor, "alpha").unwrap(),
+        SessionResume::Fresh
+    );
+    assert!(
+        rival
+            .dispatch_turn(Provider::Cursor, "alpha", "turn-one", None)
+            .is_err()
+    );
+    rival
+        .dispatch_turn(Provider::Cursor, "alpha", "turn-three", None)
+        .unwrap();
+    assert_eq!(
+        rival.session_resume(Provider::Cursor, "alpha").unwrap(),
+        SessionResume::Fresh
+    );
+    rival
+        .record_review(
+            Provider::Cursor,
+            "alpha",
+            "edit-1",
+            "abc123",
+            "rejected",
+            &[],
+            "",
+        )
+        .unwrap();
+    rival
+        .record_review(
+            Provider::Cursor,
+            "alpha",
+            "edit-2",
+            "abc123",
+            "accepted",
+            &[],
+            "",
+        )
+        .unwrap();
+    let reviewed = project.history();
+    assert_eq!(
+        reviewed.review_state("edit-1").unwrap().as_deref(),
+        Some("rejected")
+    );
+    assert_eq!(
+        reviewed.review_state("edit-2").unwrap().as_deref(),
+        Some("accepted")
+    );
+    assert_ne!(
+        reviewed.session_resume(Provider::Cursor, "alpha").unwrap(),
+        SessionResume::Continue
+    );
+    let path = project
+        .temp
+        .join("chat")
+        .join(format!("{}.json", project.workspace.record.id));
+    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored["sessions"] = serde_json::json!(1);
+    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert!(
+        project
+            .history()
+            .session_resume(Provider::Cursor, "alpha")
+            .is_err()
+    );
+    assert_eq!(
+        project.history().load().unwrap()[0].prompt,
+        "Visible question"
+    );
+}
+
+fn plain_request(prompt: &str) -> Request {
+    Request {
+        inline: Vec::new(),
+        provider: Provider::Offline,
+        prompt: prompt.into(),
+        mode: Mode::Ask,
+        folder: None,
+        settings: codex::Settings::default(),
+        selection: None,
+        mentions: Vec::new(),
+        research: None,
+    }
+}
+
+struct AnswerAdapter {
+    started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Adapter for AnswerAdapter {
+    fn start(&self, _context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        self.started
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new([Event::Answer("Saved answer.".into()), Event::Complete].into_iter())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_live_turn_survives_another_process_until_the_owner_dies() {
+    if std::env::var_os("OFFISH_LEASE_CHILD").is_some() {
+        hold_live_turn();
+        return;
+    }
+    let project = Project::new();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("agent::tests::a_live_turn_survives_another_process_until_the_owner_dies")
+        .env("OFFISH_LEASE_CHILD", "hold")
+        .env("OFFISH_LEASE_TEMP", &project.temp)
+        .spawn()
+        .unwrap();
+    struct Stop(Option<std::process::Child>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut child = Stop(Some(child));
+    let ready = project.temp.join("ready");
+    for _ in 0..200 {
+        if ready.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ready.exists(), "the holding process did not keep the turn");
+    let history = project.history();
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            plain_request("A second process"),
+            &history,
+        )
+        .unwrap();
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let error = match conversation.approve_with(
+        &prepared.id,
+        &project.workspace,
+        &project.private,
+        &history,
+        &AnswerAdapter {
+            started: started.clone(),
+        },
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("the second process started a turn"),
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("Finish or cancel the active turn first.")
+    );
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let held = history.load().unwrap();
+    assert_eq!(held.len(), 1);
+    assert!(matches!(held[0].outcome, Outcome::Interrupted));
+    if let Some(mut owner) = child.0.take() {
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+    }
+    let history = project.history();
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            plain_request("After the owner exits"),
+            &history,
+        )
+        .unwrap();
+    let old = history.load().unwrap()[0].id.clone();
+    assert!(
+        history
+            .dispatch_turn(Provider::Offline, "", &old, None)
+            .is_err()
+    );
+    let late = Message {
+        provider: Provider::Offline,
+        id: old,
+        prompt: "Hold this turn.".into(),
+        answer: "late".into(),
+        references: 0,
+        shareable: true,
+        outcome: Outcome::Complete,
+        sources: Vec::new(),
+    };
+    assert!(!history.finish_turn(&late, false).unwrap());
+    assert!(matches!(
+        history.load().unwrap()[0].outcome,
+        Outcome::Interrupted
+    ));
+    assert!(!history.load().unwrap()[0].shareable);
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &AnswerAdapter {
+                started: started.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut conversation, &prepared.id),
+        Update::Done { .. }
+    ));
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[cfg(target_os = "linux")]
+fn hold_live_turn() {
+    let temp = PathBuf::from(std::env::var("OFFISH_LEASE_TEMP").unwrap());
+    let workspace = ActiveWorkspace::open(
+        SavedWorkspace {
+            id: 1,
+            roots: vec![temp.join("pilot")],
+            custom_name: None,
+            retired_root_ids: Default::default(),
+        },
+        &temp.join("recovery"),
+    );
+    let history = HistoryStore::new(&temp.join("chat"), &workspace).unwrap();
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(&workspace, &[], plain_request("Hold this turn."), &history)
+        .unwrap();
+    struct HoldStream {
+        bound: bool,
+    }
+    impl Iterator for HoldStream {
+        type Item = Event;
+        fn next(&mut self) -> Option<Event> {
+            if !self.bound {
+                self.bound = true;
+                Some(Event::Bound("sess-live".into()))
+            } else {
+                Some(Event::Pending)
+            }
+        }
+    }
+    struct Hold;
+    impl Adapter for Hold {
+        fn start(&self, _context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            Box::new(HoldStream { bound: false })
+        }
+    }
+    conversation
+        .approve_with(&prepared.id, &workspace, &[], &history, &Hold)
+        .unwrap();
+    let _ = conversation.poll(&prepared.id, &workspace, &[], &history);
+    fs::write(temp.join("ready"), "1").unwrap();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[test]
+fn persistence_faults_do_not_duplicate_sends_or_split_retirement() {
+    use crate::workspace::context::history::{arm_write_fault, begin_write_faults};
+    let _window = begin_write_faults();
+    let project = Project::new();
+    let history = project.history();
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut conversation = Conversation::default();
+    let send = |conversation: &mut Conversation, prompt: &str| {
+        conversation
+            .prepare_in_chat(
+                &project.workspace,
+                &project.private,
+                plain_request(prompt),
+                &history,
+            )
+            .unwrap()
+    };
+    let blocked = send(&mut conversation, "Before dispatch");
+    arm_write_fault(0);
+    assert!(
+        conversation
+            .approve_with(
+                &blocked.id,
+                &project.workspace,
+                &project.private,
+                &history,
+                &AnswerAdapter {
+                    started: started.clone(),
+                },
+            )
+            .is_err()
+    );
+    assert!(history.load().unwrap().is_empty());
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let appended = send(&mut conversation, "After dispatch");
+    arm_write_fault(1);
+    assert!(
+        conversation
+            .approve_with(
+                &appended.id,
+                &project.workspace,
+                &project.private,
+                &history,
+                &AnswerAdapter {
+                    started: started.clone(),
+                },
+            )
+            .is_err()
+    );
+    assert!(history.load().unwrap().is_empty());
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let prepared = send(&mut conversation, "Ordinary answer");
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &AnswerAdapter {
+                started: started.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut conversation, &prepared.id),
+        Update::Done { .. }
+    ));
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    struct BoundAnswer;
+    impl Adapter for BoundAnswer {
+        fn start(&self, _context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            Box::new(
+                [
+                    Event::Bound("sess-bound".into()),
+                    Event::Answer("Hidden.".into()),
+                    Event::Complete,
+                ]
+                .into_iter(),
+            )
+        }
+    }
+    let handle_fault = send(&mut conversation, "Handle fault");
+    conversation
+        .approve_with(
+            &handle_fault.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &BoundAnswer,
+        )
+        .unwrap();
+    arm_write_fault(0);
+    assert!(matches!(
+        conversation
+            .poll(
+                &handle_fault.id,
+                &project.workspace,
+                &project.private,
+                &history
+            )
+            .unwrap(),
+        Update::Failed { .. }
+    ));
+    assert!(
+        history
+            .load()
+            .unwrap()
+            .iter()
+            .all(|message| message.answer != "Hidden.")
+    );
+
+    let mut edit = project.request(&[]);
+    edit.prompt = "Completion fault".into();
+    let completion = conversation
+        .prepare_in_chat(&project.workspace, &project.private, edit, &history)
+        .unwrap();
+    struct Propose;
+    impl Adapter for Propose {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            let selection = context.selection.expect("selection");
+            Box::new(std::iter::once(Event::Candidate(
+                crate::markdown::SourceEdit {
+                    from: selection.from,
+                    to: selection.to,
+                    expected: selection.text.clone(),
+                    replacement: "Replacement".into(),
+                },
+            )))
+        }
+    }
+    conversation
+        .approve_with(
+            &completion.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &Propose,
+        )
+        .unwrap();
+    arm_write_fault(0);
+    assert!(
+        conversation
+            .poll(
+                &completion.id,
+                &project.workspace,
+                &project.private,
+                &history
+            )
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(project.root().join("brief.md")).unwrap(),
+        BRIEF
+    );
+
+    let generation = history.generation().unwrap();
+    let messages = history.load().unwrap();
+    arm_write_fault(0);
+    assert!(history.clear_at_generation(generation).is_err());
+    assert_eq!(history.generation().unwrap(), generation);
+    assert_eq!(history.load().unwrap().len(), messages.len());
+    history.clear_at_generation(generation).unwrap();
+    assert!(history.generation().unwrap() > generation);
+    assert!(history.load().unwrap().is_empty());
+
+    let kept = send(&mut conversation, "Keep this chat");
+    conversation
+        .approve_with(
+            &kept.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &AnswerAdapter {
+                started: started.clone(),
+            },
+        )
+        .unwrap();
+    let _ = project.poll(&mut conversation, &kept.id);
+    let created = history
+        .change(None, crate::workspace::context::history::ChatAction::New)
+        .unwrap();
+    let second = project.history().for_chat(created.active.unwrap());
+    let generation = second.generation().unwrap();
+    arm_write_fault(0);
+    assert!(second.delete_at_generation(generation).is_err());
+    assert!(second.load().unwrap().is_empty());
+    assert_eq!(history.load().unwrap()[0].prompt, "Keep this chat");
+    second.delete_at_generation(generation).unwrap();
+    assert_eq!(history.load().unwrap()[0].prompt, "Keep this chat");
+
+    let (before, _) = history
+        .workspace_followup(Provider::Offline, Some("alpha"))
+        .unwrap();
+    arm_write_fault(0);
+    assert!(
+        history
+            .workspace_followup(Provider::Offline, Some("beta"))
+            .is_err()
+    );
+    let (unchanged, _) = history
+        .workspace_followup(Provider::Offline, Some("alpha"))
+        .unwrap();
+    assert_eq!(unchanged, before);
+    let (switched, followup) = history
+        .workspace_followup(Provider::Offline, Some("beta"))
+        .unwrap();
+    assert!(switched > before && followup.is_empty());
+
+    let before_rollback = history.generation().unwrap();
+    arm_write_fault(0);
+    assert!(rollback_provider_sessions(&project.workspace, &history).is_err());
+    assert_eq!(history.generation().unwrap(), before_rollback);
+    rollback_provider_sessions(&project.workspace, &history).unwrap();
+    assert!(history.generation().unwrap() > before_rollback);
+    let resumed = send(&mut conversation, "After rollback");
+    conversation
+        .approve_with(
+            &resumed.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &AnswerAdapter {
+                started: started.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut conversation, &resumed.id),
+        Update::Done { .. }
+    ));
+}
+
+#[test]
+fn ledger_compaction_keeps_a_live_turn_and_allows_later_sends() {
+    let project = Project::new();
+    let history = project.history();
+    let live = history
+        .dispatch_turn(Provider::Offline, "", "turn-live", None)
+        .unwrap();
+    history
+        .record_review(
+            Provider::Offline,
+            "",
+            "edit-live",
+            "rev",
+            "accepted",
+            &[],
+            "",
+        )
+        .unwrap();
+    let competing = match history.dispatch_turn(Provider::Offline, "", "turn-other", None) {
+        Err(error) => error,
+        Ok(_) => panic!("a second turn started while the first was live"),
+    };
+    assert!(competing.to_string().contains("Finish or cancel"));
+    drop(live);
+    for index in 0..40 {
+        let id = format!("turn-{index:02}");
+        let lease = history
+            .dispatch_turn(Provider::Offline, "", &id, None)
+            .unwrap();
+        drop(lease);
+        history.reconcile_interrupted().unwrap();
+    }
+    for _ in 0..70 {
+        let generation = history.generation().unwrap();
+        history.clear_at_generation(generation).unwrap();
+    }
+    let history = project.history();
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            plain_request("After compaction"),
+            &history,
+        )
+        .unwrap();
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &AnswerAdapter {
+                started: started.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut conversation, &prepared.id),
+        Update::Done { .. }
+    ));
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(
+        history
+            .dispatch_turn(Provider::Offline, "", "turn-live", None)
+            .is_err()
+    );
+}
+
+#[test]
+fn review_decisions_reach_the_next_provider_turn() {
+    let project = Project::new();
+    let history = project.history();
+    for index in 0..10 {
+        history
+            .record_review(
+                Provider::Offline,
+                "",
+                &format!("edit-{index:02}"),
+                "rev-1",
+                if index == 3 { "conflict" } else { "accepted" },
+                &[],
+                "",
+            )
+            .unwrap();
+    }
+    history
+        .record_review(
+            Provider::Offline,
+            "",
+            "edit-09",
+            "rev-2",
+            "rejected",
+            &[],
+            "",
+        )
+        .unwrap();
+    let restarted = project.history();
+    assert!(restarted.review_state("edit-00").unwrap().is_none());
+    assert_eq!(
+        restarted.review_state("edit-03").unwrap().as_deref(),
+        Some("conflict")
+    );
+    assert_eq!(
+        restarted.review_state("edit-09").unwrap().as_deref(),
+        Some("rejected")
+    );
+    let seen = String::new();
+    struct Watch {
+        seen: std::sync::Arc<std::sync::Mutex<String>>,
+    }
+    impl Adapter for Watch {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            let note = context.working.expect("working state");
+            let rendered = serde_json::to_value(note).unwrap();
+            *self.seen.lock().unwrap() = rendered.to_string();
+            Box::new([Event::Answer("Noted.".into()), Event::Complete].into_iter())
+        }
+    }
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(seen));
+    let mut conversation = Conversation::default();
+    let mut request = project.request(&[]);
+    request.mode = Mode::Ask;
+    request.prompt = "Use the review.".into();
+    let prepared = conversation
+        .prepare_in_chat(&project.workspace, &project.private, request, &restarted)
+        .unwrap();
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &restarted,
+            &Watch { seen: seen.clone() },
+        )
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut conversation, &prepared.id),
+        Update::Done { .. }
+    ));
+    let rendered = seen.lock().unwrap().clone();
+    assert!(rendered.contains("edit-09"));
+    assert!(rendered.contains("rejected"));
+    assert!(rendered.contains("conflict"));
+    assert!(!rendered.contains("edit-00"));
+    assert_eq!(
+        fs::read_to_string(project.root().join("brief.md")).unwrap(),
+        BRIEF
+    );
+}
+
+fn owned_message(id: &str) -> Message {
+    Message {
+        provider: Provider::Offline,
+        id: id.into(),
+        prompt: "Revise.".into(),
+        answer: "Done.".into(),
+        references: 0,
+        shareable: true,
+        outcome: Outcome::Complete,
+        sources: Vec::new(),
+    }
+}
+
+#[test]
+fn review_decisions_stay_with_the_originating_chat_and_retries_do_not_reapply() {
+    use crate::markdown::{PROFILE_VERSION, SourceEdit};
+    use crate::workspace::context::history::ChatAction;
+    use crate::workspace::review::{Hunk, Proposal, changesets};
+
+    let project = Project::new();
+    let history = project.history();
+    history.append(owned_message("edit-owned"), None).unwrap();
+    let other_id = history
+        .change(None, ChatAction::New)
+        .unwrap()
+        .active
+        .unwrap();
+    let other = project.history().for_chat(other_id);
+    let wrong = note_review_decision(&other, "edit-owned", "rev", "rejected", &[], "");
+    assert!(
+        wrong
+            .unwrap_err()
+            .to_string()
+            .contains("does not belong to this chat")
+    );
+    assert!(other.review_state("edit-owned").unwrap().is_none());
+
+    let (_, root, relative) = project.workspace.route("root-0/brief.md").unwrap();
+    let source = root.read(relative).unwrap().text.unwrap();
+    let expected = "current schedule";
+    let from = source.find(expected).unwrap();
+    let proposal = Proposal {
+        operation_id: "edit-owned".into(),
+        path: relative.into(),
+        base_revision: root.read(relative).unwrap().revision,
+        profile: PROFILE_VERSION,
+        hunks: vec![Hunk {
+            id: "hunk-1".into(),
+            edit: SourceEdit {
+                from,
+                to: from + expected.len(),
+                expected: expected.into(),
+                replacement: "revised schedule".into(),
+            },
+        }],
+    };
+    let accepted = root.accept_proposal(&proposal, &["hunk-1".into()]).unwrap();
+    let Acceptance::Accepted { revision, .. } = &accepted else {
+        panic!("the proposal should apply once");
+    };
+    let saved = fs::read(project.root().join("brief.md")).unwrap();
+    assert!(
+        std::str::from_utf8(&saved)
+            .unwrap()
+            .contains("revised schedule")
+    );
+    let window = crate::workspace::context::history::begin_write_faults();
+    crate::workspace::context::history::arm_write_fault(0);
+    assert!(
+        note_review_decision(
+            &history,
+            "edit-owned",
+            revision,
+            "accepted",
+            &["hunk-1".into()],
+            relative
+        )
+        .is_err()
+    );
+    drop(window);
+    assert_eq!(fs::read(project.root().join("brief.md")).unwrap(), saved);
+    note_review_decision(
+        &history,
+        "edit-owned",
+        revision,
+        "accepted",
+        &["hunk-1".into()],
+        relative,
+    )
+    .unwrap();
+    assert_eq!(fs::read(project.root().join("brief.md")).unwrap(), saved);
+    assert!(
+        root.accepted_operation(relative, "edit-owned")
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        root.accept_proposal(&proposal, &["hunk-1".into()]).unwrap(),
+        Acceptance::Conflict { .. }
+    ));
+    assert_eq!(fs::read(project.root().join("brief.md")).unwrap(), saved);
+    let restarted = project.history();
+    assert_eq!(
+        restarted.review_state("edit-owned").unwrap().as_deref(),
+        Some("accepted")
+    );
+    assert!(
+        restarted
+            .for_chat(other_id)
+            .review_state("edit-owned")
+            .unwrap()
+            .is_none()
+    );
+
+    history.append(owned_message("edit-reject"), None).unwrap();
+    let window = crate::workspace::context::history::begin_write_faults();
+    crate::workspace::context::history::arm_write_fault(0);
+    assert!(note_review_decision(&history, "edit-reject", "rev", "rejected", &[], "").is_err());
+    drop(window);
+    assert!(
+        project
+            .history()
+            .review_state("edit-reject")
+            .unwrap()
+            .is_none()
+    );
+    note_review_decision(&history, "edit-reject", "rev", "rejected", &[], "").unwrap();
+    assert_eq!(
+        project
+            .history()
+            .review_state("edit-reject")
+            .unwrap()
+            .as_deref(),
+        Some("rejected")
+    );
+
+    fs::write(project.root().join("notes.md"), "Notes.\n").unwrap();
+    history.append(owned_message("group-turn"), None).unwrap();
+    let brief = root.read(relative).unwrap();
+    let notes_path = "root-0/notes.md";
+    let (_, notes_root, notes_relative) = project.workspace.route(notes_path).unwrap();
+    let notes = notes_root.read(notes_relative).unwrap();
+    let mut conversation = Conversation::default();
+    conversation.stage_changeset_for_test(changesets::Group {
+        id: "group-turn".into(),
+        files: vec![
+            changesets::Change {
+                path: "root-0/brief.md".into(),
+                before: brief.text.clone(),
+                after: "Grouped brief.\n".into(),
+                base: Some(brief.revision.clone()),
+                parent: None,
+            },
+            changesets::Change {
+                path: notes_path.into(),
+                before: notes.text.clone(),
+                after: "Grouped notes.\n".into(),
+                base: Some(notes.revision.clone()),
+                parent: None,
+            },
+        ],
+    });
+    let window = crate::workspace::context::history::begin_write_faults();
+    crate::workspace::context::history::arm_write_fault(0);
+    assert!(
+        conversation
+            .resolve_changeset(
+                "group-turn",
+                true,
+                &project.workspace,
+                &project.private,
+                &project.temp.join("recovery"),
+                &history,
+            )
+            .is_err()
+    );
+    drop(window);
+    assert!(conversation.owns_changeset("group-turn"));
+    let grouped = fs::read(project.root().join("notes.md")).unwrap();
+    assert_eq!(grouped, b"Grouped notes.\n");
+    conversation
+        .resolve_changeset(
+            "group-turn",
+            true,
+            &project.workspace,
+            &project.private,
+            &project.temp.join("recovery"),
+            &history,
+        )
+        .unwrap();
+    assert!(!conversation.owns_changeset("group-turn"));
+    assert_eq!(fs::read(project.root().join("notes.md")).unwrap(), grouped);
+    assert_eq!(
+        project
+            .history()
+            .review_state("group-turn")
+            .unwrap()
+            .as_deref(),
+        Some("accepted")
+    );
+
+    history.append(owned_message("group-reject"), None).unwrap();
+    let brief_now = root.read(relative).unwrap();
+    let notes_now = notes_root.read(notes_relative).unwrap();
+    conversation.stage_changeset_for_test(changesets::Group {
+        id: "group-reject".into(),
+        files: vec![
+            changesets::Change {
+                path: "root-0/brief.md".into(),
+                before: brief_now.text.clone(),
+                after: "Rejected brief.\n".into(),
+                base: Some(brief_now.revision),
+                parent: None,
+            },
+            changesets::Change {
+                path: notes_path.into(),
+                before: notes_now.text,
+                after: "Rejected notes.\n".into(),
+                base: Some(notes_now.revision),
+                parent: None,
+            },
+        ],
+    });
+    let window = crate::workspace::context::history::begin_write_faults();
+    crate::workspace::context::history::arm_write_fault(0);
+    assert!(
+        conversation
+            .resolve_changeset(
+                "group-reject",
+                false,
+                &project.workspace,
+                &project.private,
+                &project.temp.join("recovery"),
+                &history,
+            )
+            .is_err()
+    );
+    drop(window);
+    assert!(conversation.owns_changeset("group-reject"));
+    assert_eq!(fs::read(project.root().join("notes.md")).unwrap(), grouped);
+    conversation
+        .resolve_changeset(
+            "group-reject",
+            false,
+            &project.workspace,
+            &project.private,
+            &project.temp.join("recovery"),
+            &history,
+        )
+        .unwrap();
+    assert!(!conversation.owns_changeset("group-reject"));
+    assert_eq!(fs::read(project.root().join("notes.md")).unwrap(), grouped);
+    assert_eq!(
+        project
+            .history()
+            .review_state("group-reject")
+            .unwrap()
+            .as_deref(),
+        Some("rejected")
+    );
+}
+
+#[test]
+fn hunk_decisions_recover_exactly_and_survive_restart() {
+    use crate::markdown::{PROFILE_VERSION, SourceEdit};
+    use crate::workspace::review::{Hunk, Proposal};
+
+    let project = Project::new();
+    let history = project.history();
+    history.append(owned_message("edit-hunks"), None).unwrap();
+    let (_, root, relative) = project.workspace.route("root-0/brief.md").unwrap();
+    let source = root.read(relative).unwrap().text.unwrap();
+    let status_at = source.find("status: draft").unwrap();
+    let schedule_at = source.find("current schedule").unwrap();
+    let proposal = Proposal {
+        operation_id: "edit-hunks".into(),
+        path: relative.into(),
+        base_revision: root.read(relative).unwrap().revision,
+        profile: PROFILE_VERSION,
+        hunks: vec![
+            Hunk {
+                id: "status".into(),
+                edit: SourceEdit {
+                    from: status_at,
+                    to: status_at + "status: draft".len(),
+                    expected: "status: draft".into(),
+                    replacement: "status: review".into(),
+                },
+            },
+            Hunk {
+                id: "schedule".into(),
+                edit: SourceEdit {
+                    from: schedule_at,
+                    to: schedule_at + "current schedule".len(),
+                    expected: "current schedule".into(),
+                    replacement: "revised schedule".into(),
+                },
+            },
+        ],
+    };
+    let apply = |proposal: &Proposal, hunk: &str| {
+        let selected = [hunk.to_owned()];
+        if let Some(recovered) = root.recover_selected_hunks(proposal, &selected).unwrap() {
+            return recovered;
+        }
+        root.accept_proposal(proposal, &selected).unwrap()
+    };
+    let first = apply(&proposal, "status");
+    let Acceptance::Accepted {
+        revision,
+        remaining,
+        ..
+    } = &first
+    else {
+        panic!("the first hunk should apply");
+    };
+    let after_status = fs::read(project.root().join("brief.md")).unwrap();
+    let after_status_text = std::str::from_utf8(&after_status).unwrap();
+    assert!(after_status_text.contains("status: review"));
+    assert!(after_status_text.contains("current schedule"));
+    assert_eq!(&root.read(relative).unwrap().revision, revision);
+    let remaining = remaining.as_ref().expect("the schedule hunk remains");
+    assert_eq!(
+        remaining
+            .hunks
+            .iter()
+            .map(|hunk| hunk.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["schedule"]
+    );
+    let second = apply(&remaining, "schedule");
+    let Acceptance::Accepted {
+        revision: second_revision,
+        remaining: none,
+        ..
+    } = &second
+    else {
+        panic!("the second hunk should apply");
+    };
+    assert!(none.is_none());
+    let after_both = fs::read(project.root().join("brief.md")).unwrap();
+    let after_both_text = std::str::from_utf8(&after_both).unwrap();
+    assert!(after_both_text.contains("status: review"));
+    assert!(after_both_text.contains("revised schedule"));
+    assert_eq!(&root.read(relative).unwrap().revision, second_revision);
+    note_review_decision(
+        &history,
+        "edit-hunks",
+        revision,
+        "accepted",
+        &["status".into()],
+        "root-0/brief.md",
+    )
+    .unwrap();
+    note_review_decision(
+        &history,
+        "edit-hunks",
+        second_revision,
+        "rejected",
+        &["schedule".into()],
+        "root-0/brief.md",
+    )
+    .unwrap();
+    let decisions = history.review_decisions().unwrap();
+    assert!(decisions.iter().any(|decision| {
+        decision.0 == "edit-hunks" && decision.2 == "accepted" && decision.3 == ["status"]
+    }));
+    assert!(decisions.iter().any(|decision| {
+        decision.0 == "edit-hunks" && decision.2 == "rejected" && decision.3 == ["schedule"]
+    }));
+
+    fs::write(project.root().join("extra.md"), "Alpha line.\n").unwrap();
+    history.append(owned_message("edit-extra"), None).unwrap();
+    let (_, extra_root, extra_relative) = project.workspace.route("root-0/extra.md").unwrap();
+    let extra = extra_root.read(extra_relative).unwrap();
+    let from = extra.text.as_deref().unwrap().find("Alpha").unwrap();
+    let extra_proposal = Proposal {
+        operation_id: "edit-extra".into(),
+        path: extra_relative.into(),
+        base_revision: extra.revision.clone(),
+        profile: PROFILE_VERSION,
+        hunks: vec![Hunk {
+            id: "alpha".into(),
+            edit: SourceEdit {
+                from,
+                to: from + "Alpha".len(),
+                expected: "Alpha".into(),
+                replacement: "Beta".into(),
+            },
+        }],
+    };
+    let saved = if let Some(recovered) = extra_root
+        .recover_selected_hunks(&extra_proposal, &["alpha".into()])
+        .unwrap()
+    {
+        recovered
+    } else {
+        extra_root
+            .accept_proposal(&extra_proposal, &["alpha".into()])
+            .unwrap()
+    };
+    let Acceptance::Accepted {
+        revision: extra_revision,
+        ..
+    } = &saved
+    else {
+        panic!("the extra hunk should apply");
+    };
+    let extra_bytes = fs::read(project.root().join("extra.md")).unwrap();
+    assert_eq!(extra_bytes, b"Beta line.\n");
+    let window = crate::workspace::context::history::begin_write_faults();
+    crate::workspace::context::history::arm_write_fault(0);
+    assert!(
+        note_review_decision(
+            &history,
+            "edit-extra",
+            extra_revision,
+            "accepted",
+            &["alpha".into()],
+            "root-0/extra.md",
+        )
+        .is_err()
+    );
+    drop(window);
+    assert!(history.review_state("edit-extra").unwrap().is_none());
+    let restarted = project.history();
+    recover_review_decisions(&project.workspace, &restarted).unwrap();
+    assert_eq!(
+        restarted.review_state("edit-extra").unwrap().as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(
+        fs::read(project.root().join("extra.md")).unwrap(),
+        extra_bytes
+    );
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            plain_request("After the saved edit."),
+            &restarted,
+        )
+        .unwrap();
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &restarted,
+            &AnswerAdapter {
+                started: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut conversation, &prepared.id),
+        Update::Done { .. }
+    ));
+
+    history.append(owned_message("edit-keep"), None).unwrap();
+    let window = crate::workspace::context::history::begin_write_faults();
+    crate::workspace::context::history::arm_write_fault(0);
+    assert!(
+        note_review_decision(
+            &history,
+            "edit-keep",
+            "rev",
+            "rejected",
+            &["alpha".into()],
+            "root-0/extra.md",
+        )
+        .is_err()
+    );
+    drop(window);
+    assert!(history.review_state("edit-keep").unwrap().is_none());
+    assert_eq!(
+        fs::read(project.root().join("extra.md")).unwrap(),
+        extra_bytes
+    );
+    let restarted = project.history();
+    recover_review_decisions(&project.workspace, &restarted).unwrap();
+    assert_eq!(
+        restarted.review_state("edit-keep").unwrap().as_deref(),
+        Some("rejected")
+    );
+    assert_eq!(
+        fs::read(project.root().join("extra.md")).unwrap(),
+        extra_bytes
+    );
+
+    fs::write(project.root().join("extra.md"), "External line.\n").unwrap();
+    assert!(
+        extra_root
+            .recover_selected_hunks(&extra_proposal, &["alpha".into()])
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        extra_root
+            .accept_proposal(&extra_proposal, &["alpha".into()])
+            .unwrap(),
+        Acceptance::Conflict { .. }
+    ));
+    assert_eq!(
+        fs::read(project.root().join("extra.md")).unwrap(),
+        b"External line.\n"
+    );
+
+    fs::write(project.root().join("notes.md"), "Notes.\n").unwrap();
+    history
+        .append(owned_message("group-restart"), None)
+        .unwrap();
+    let brief_now = root.read(relative).unwrap();
+    let notes = root.read("notes.md").unwrap();
+    let mut grouped = Conversation::default();
+    grouped.stage_changeset_for_test(crate::workspace::review::changesets::Group {
+        id: "group-restart".into(),
+        files: vec![
+            crate::workspace::review::changesets::Change {
+                path: "root-0/brief.md".into(),
+                before: brief_now.text.clone(),
+                after: format!("{after_both_text}Grouped.\n"),
+                base: Some(brief_now.revision),
+                parent: None,
+            },
+            crate::workspace::review::changesets::Change {
+                path: "root-0/notes.md".into(),
+                before: notes.text.clone(),
+                after: "Grouped notes.\n".into(),
+                base: Some(notes.revision),
+                parent: None,
+            },
+        ],
+    });
+    let window = crate::workspace::context::history::begin_write_faults();
+    crate::workspace::context::history::arm_write_fault(0);
+    assert!(
+        grouped
+            .resolve_changeset(
+                "group-restart",
+                true,
+                &project.workspace,
+                &project.private,
+                &project.temp.join("recovery"),
+                &history,
+            )
+            .is_err()
+    );
+    drop(window);
+    assert!(grouped.owns_changeset("group-restart"));
+    let grouped_notes = fs::read(project.root().join("notes.md")).unwrap();
+    assert_eq!(grouped_notes, b"Grouped notes.\n");
+    let restarted = project.history();
+    recover_review_decisions(&project.workspace, &restarted).unwrap();
+    assert_eq!(
+        restarted.review_state("group-restart").unwrap().as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(
+        fs::read(project.root().join("notes.md")).unwrap(),
+        grouped_notes
+    );
+    assert!(
+        !grouped.owns_changeset("group-restart")
+            || restarted.review_state("group-restart").unwrap().as_deref() == Some("accepted")
+    );
+}
+
+#[test]
+fn review_recovery_survives_a_crash_and_a_failed_publish() {
+    if std::env::var("OFFISH_RECOVERY_ROLE").ok().as_deref() == Some("child") {
+        let temp = PathBuf::from(std::env::var("OFFISH_RECOVERY_TEMP").unwrap());
+        let workspace = ActiveWorkspace::open(
+            SavedWorkspace {
+                id: 1,
+                roots: vec![temp.join("pilot")],
+                custom_name: None,
+                retired_root_ids: Default::default(),
+            },
+            &temp.join("recovery"),
+        );
+        let history = HistoryStore::new(&temp.join("chat"), &workspace).unwrap();
+        let _ = history.stage_review_intent(
+            "crashed",
+            "base",
+            "accepted",
+            &["status".into()],
+            "root-0/note.md",
+        );
+        panic!("recovery publish should have exited");
+    }
+    let project = Project::new();
+    let history = project.history();
+    history.append(owned_message("kept"), None).unwrap();
+    history
+        .stage_review_intent("kept", "base", "rejected", &["only".into()], "")
+        .unwrap();
+    let original = fs::read(project.temp.join("chat/review-recovery-1.json")).unwrap();
+    assert!(std::str::from_utf8(&original).unwrap().contains("kept"));
+    crate::workspace::context::history::fail_before_recovery_publish();
+    let error = history
+        .stage_review_intent(
+            "torn",
+            "base",
+            "accepted",
+            &["status".into()],
+            "root-0/note.md",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("could not be saved"), "{error}");
+    assert_eq!(
+        fs::read(project.temp.join("chat/review-recovery-1.json")).unwrap(),
+        original
+    );
+    assert!(history.review_state("torn").unwrap().is_none());
+    fs::write(
+        project.temp.join("chat/review-recovery-1.json"),
+        b"{\"not\":\"a decision list\"",
+    )
+    .unwrap();
+    assert!(history.pending_reviews().is_err());
+    fs::write(project.temp.join("chat/review-recovery-1.json"), &original).unwrap();
+    let root_b = project.temp.join("pilot-b");
+    fs::create_dir_all(&root_b).unwrap();
+    let workspace_b = ActiveWorkspace::open(
+        SavedWorkspace {
+            id: 2,
+            roots: vec![root_b],
+            custom_name: None,
+            retired_root_ids: Default::default(),
+        },
+        &project.temp.join("recovery"),
+    );
+    HistoryStore::new(&project.temp.join("chat"), &workspace_b)
+        .unwrap()
+        .append(owned_message("other"), None)
+        .unwrap();
+    fs::write(
+        project.temp.join("chat/review-recovery.json"),
+        r#"[{"chat":1,"id":"legacy-kept","hunks":["only"],"revision":"base","state":"rejected","path":""}]"#,
+    )
+    .unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "agent::tests::review_recovery_survives_a_crash_and_a_failed_publish",
+            "--nocapture",
+        ])
+        .env("OFFISH_RECOVERY_ROLE", "child")
+        .env("OFFISH_RECOVERY_EXIT", "1")
+        .env("OFFISH_RECOVERY_TEMP", &project.temp)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(
+        fs::read(project.temp.join("chat/review-recovery-1.json")).unwrap(),
+        original
+    );
+    assert!(!std::str::from_utf8(&original).unwrap().contains("crashed"));
+    recover_review_decisions(&project.workspace, &history).unwrap();
+    assert_eq!(
+        history.review_state("kept").unwrap().as_deref(),
+        Some("rejected")
+    );
+    assert!(history.review_state("crashed").unwrap().is_none());
+    assert!(history.review_state("legacy-kept").unwrap().is_none());
+    assert!(project.temp.join("chat/review-recovery.json").is_file());
+}
+
+#[test]
+fn review_recovery_stays_in_its_workspace_and_follows_the_commit() {
+    use crate::markdown::{PROFILE_VERSION, SourceEdit};
+    use crate::workspace::review::{Hunk, Proposal};
+
+    let project = Project::new();
+    let history_a = project.history();
+    history_a
+        .append(owned_message("owned-legacy"), None)
+        .unwrap();
+    let chat_dir = project.temp.join("chat");
+    fs::write(
+        chat_dir.join("review-recovery.json"),
+        r#"[{"chat":1,"id":"owned-legacy","hunks":["only"],"revision":"base","state":"rejected","path":""}]"#,
+    )
+    .unwrap();
+    let pending = history_a.pending_reviews().unwrap();
+    assert!(pending.iter().any(|item| {
+        item.id == "owned-legacy" && item.workspace == project.workspace.record.id
+    }));
+    assert!(!chat_dir.join("review-recovery.json").exists());
+    recover_review_decisions(&project.workspace, &history_a).unwrap();
+    assert_eq!(
+        history_a.review_state("owned-legacy").unwrap().as_deref(),
+        Some("rejected")
+    );
+
+    let root_b = project.temp.join("pilot-b");
+    fs::create_dir_all(root_b.join(".git")).unwrap();
+    fs::write(root_b.join("note.md"), "status: draft\n").unwrap();
+    let workspace_b = ActiveWorkspace::open(
+        SavedWorkspace {
+            id: 2,
+            roots: vec![root_b.clone()],
+            custom_name: None,
+            retired_root_ids: Default::default(),
+        },
+        &project.temp.join("recovery"),
+    );
+    let history_b = HistoryStore::new(&chat_dir, &workspace_b).unwrap();
+    history_b.append(owned_message("shared"), None).unwrap();
+    fs::write(
+        chat_dir.join("review-recovery.json"),
+        r#"[{"chat":1,"id":"foreign-legacy","hunks":["only"],"revision":"base","state":"rejected","path":""}]"#,
+    )
+    .unwrap();
+    assert!(history_a.pending_reviews().unwrap().is_empty());
+    assert!(history_b.pending_reviews().unwrap().is_empty());
+    assert!(chat_dir.join("review-recovery.json").is_file());
+    recover_review_decisions(&project.workspace, &history_a).unwrap();
+    recover_review_decisions(&workspace_b, &history_b).unwrap();
+    assert!(history_a.review_state("foreign-legacy").unwrap().is_none());
+    assert!(history_b.review_state("foreign-legacy").unwrap().is_none());
+
+    let (_, root, relative) = workspace_b.route("root-0/note.md").unwrap();
+    let base = root.read(relative).unwrap().revision;
+    let note = Proposal {
+        operation_id: "shared".into(),
+        path: relative.into(),
+        base_revision: base.clone(),
+        profile: PROFILE_VERSION,
+        hunks: vec![Hunk {
+            id: "status".into(),
+            edit: SourceEdit {
+                from: 0,
+                to: "status: draft".len(),
+                expected: "status: draft".into(),
+                replacement: "status: review".into(),
+            },
+        }],
+    };
+    let left = history_a.clone();
+    let right = history_b.clone();
+    let recorded = std::thread::scope(|scope| {
+        let reject = scope.spawn(|| {
+            left.stage_review_intent(
+                "shared",
+                "base",
+                "rejected",
+                &["status".into()],
+                "root-0/note.md",
+            )
+        });
+        let accept = scope.spawn(|| {
+            right.stage_review_intent(
+                "shared",
+                &base,
+                "accepted",
+                &["status".into()],
+                "root-0/note.md",
+            )
+        });
+        (reject.join().unwrap(), accept.join().unwrap())
+    });
+    recorded.0.unwrap();
+    recorded.1.unwrap();
+    root.accept_proposal(&note, &["status".into()]).unwrap();
+    let committed = fs::read(root_b.join("note.md")).unwrap();
+    assert_eq!(committed, b"status: review\n");
+
+    let restarted_a = project.history();
+    let restarted_b = HistoryStore::new(&chat_dir, &workspace_b).unwrap();
+    recover_review_decisions(&project.workspace, &restarted_a).unwrap();
+    recover_review_decisions(&workspace_b, &restarted_b).unwrap();
+    assert_eq!(
+        restarted_a.review_state("shared").unwrap().as_deref(),
+        Some("rejected")
+    );
+    assert_eq!(
+        restarted_b.review_state("shared").unwrap().as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(fs::read(root_b.join("note.md")).unwrap(), committed);
+    recover_review_decisions(&workspace_b, &restarted_b).unwrap();
+    assert_eq!(fs::read(root_b.join("note.md")).unwrap(), committed);
+    assert!(chat_dir.join("review-recovery.json").is_file());
+    let owned_recovery = fs::read_to_string(chat_dir.join("review-recovery-1.json"))
+        .unwrap_or_default()
+        + &fs::read_to_string(chat_dir.join("review-recovery-2.json")).unwrap_or_default();
+    assert!(!owned_recovery.contains("foreign-legacy"));
+
+    let (_, brief_root, brief) = project.workspace.route("root-0/brief.md").unwrap();
+    let source = brief_root.read(brief).unwrap();
+    let text = source.text.clone().unwrap();
+    let status_at = text.find("status: draft").unwrap();
+    let schedule_at = text.find("current schedule").unwrap();
+    let proposal = Proposal {
+        operation_id: "edit-order".into(),
+        path: brief.into(),
+        base_revision: source.revision.clone(),
+        profile: PROFILE_VERSION,
+        hunks: vec![
+            Hunk {
+                id: "status".into(),
+                edit: SourceEdit {
+                    from: status_at,
+                    to: status_at + "status: draft".len(),
+                    expected: "status: draft".into(),
+                    replacement: "status: review".into(),
+                },
+            },
+            Hunk {
+                id: "schedule".into(),
+                edit: SourceEdit {
+                    from: schedule_at,
+                    to: schedule_at + "current schedule".len(),
+                    expected: "current schedule".into(),
+                    replacement: "revised schedule".into(),
+                },
+            },
+        ],
+    };
+    let before_fault = fs::read(project.root().join("brief.md")).unwrap();
+    crate::workspace::context::history::fail_next_recovery_write();
+    assert!(
+        accept_chat_hunk(
+            &history_a,
+            brief_root,
+            &proposal,
+            "status",
+            "root-0/brief.md",
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::read(project.root().join("brief.md")).unwrap(),
+        before_fault
+    );
+    assert!(history_a.review_state("edit-order").unwrap().is_none());
+
+    history_a
+        .stage_review_intent(
+            "intent-only",
+            &proposal.base_revision,
+            "accepted",
+            &["status".into()],
+            "root-0/brief.md",
+        )
+        .unwrap();
+    let staged = project.history();
+    recover_review_decisions(&project.workspace, &staged).unwrap();
+    assert!(staged.review_state("intent-only").unwrap().is_none());
+    assert_eq!(
+        fs::read(project.root().join("brief.md")).unwrap(),
+        before_fault
+    );
+
+    history_a
+        .stage_review_intent(
+            "edit-order",
+            &proposal.base_revision,
+            "accepted",
+            &["status".into()],
+            "root-0/brief.md",
+        )
+        .unwrap();
+    let first = brief_root
+        .accept_proposal(&proposal, &["status".into()])
+        .unwrap();
+    let Acceptance::Accepted { remaining, .. } = first else {
+        panic!("the status hunk should apply");
+    };
+    let remaining = remaining.expect("the schedule hunk remains");
+    accept_chat_hunk(
+        &history_a,
+        brief_root,
+        &remaining,
+        "schedule",
+        "root-0/brief.md",
+    )
+    .unwrap();
+    let after_both = fs::read(project.root().join("brief.md")).unwrap();
+    let recovered = project.history();
+    recover_review_decisions(&project.workspace, &recovered).unwrap();
+    let decisions = recovered.review_decisions().unwrap();
+    let status = decisions
+        .iter()
+        .find(|item| item.0 == "edit-order" && item.3 == ["status".to_owned()])
+        .expect("earlier hunk");
+    assert_eq!(status.1, remaining.base_revision);
+    assert_eq!(status.2, "accepted");
+    assert_eq!(
+        fs::read(project.root().join("brief.md")).unwrap(),
+        after_both
+    );
+    recover_review_decisions(&project.workspace, &recovered).unwrap();
+    assert_eq!(
+        fs::read(project.root().join("brief.md")).unwrap(),
+        after_both
+    );
+
+    fs::write(project.root().join("extra.md"), "Alpha.\n").unwrap();
+    let (_, extra_root, extra) = project.workspace.route("root-0/extra.md").unwrap();
+    let extra_base = extra_root.read(extra).unwrap().revision;
+    history_a
+        .stage_review_intent(
+            "edit-external",
+            &extra_base,
+            "accepted",
+            &["alpha".into()],
+            "root-0/extra.md",
+        )
+        .unwrap();
+    fs::write(project.root().join("extra.md"), "External line.\n").unwrap();
+    let external = project.history();
+    recover_review_decisions(&project.workspace, &external).unwrap();
+    assert!(external.review_state("edit-external").unwrap().is_none());
+    assert_eq!(
+        fs::read(project.root().join("extra.md")).unwrap(),
+        b"External line.\n"
+    );
+
+    fs::write(project.root().join("left.md"), "Left.\n").unwrap();
+    fs::write(project.root().join("right.md"), "Right.\n").unwrap();
+    history_a
+        .append(owned_message("group-apply"), None)
+        .unwrap();
+    history_a
+        .append(owned_message("group-missing"), None)
+        .unwrap();
+    let left_doc = brief_root.read("left.md").unwrap();
+    let right_doc = brief_root.read("right.md").unwrap();
+    let mut grouped = Conversation::default();
+    grouped.stage_changeset_for_test(crate::workspace::review::changesets::Group {
+        id: "group-apply".into(),
+        files: vec![
+            crate::workspace::review::changesets::Change {
+                path: "root-0/left.md".into(),
+                before: left_doc.text.clone(),
+                after: "Left grouped.\n".into(),
+                base: Some(left_doc.revision),
+                parent: None,
+            },
+            crate::workspace::review::changesets::Change {
+                path: "root-0/right.md".into(),
+                before: right_doc.text.clone(),
+                after: "Right grouped.\n".into(),
+                base: Some(right_doc.revision),
+                parent: None,
+            },
+        ],
+    });
+    crate::workspace::context::history::fail_next_recovery_write();
+    assert!(
+        grouped
+            .resolve_changeset(
+                "group-apply",
+                true,
+                &project.workspace,
+                &project.private,
+                &project.temp.join("recovery"),
+                &history_a,
+            )
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(project.root().join("left.md")).unwrap(),
+        b"Left.\n"
+    );
+    assert_eq!(
+        fs::read(project.root().join("right.md")).unwrap(),
+        b"Right.\n"
+    );
+    assert!(grouped.owns_changeset("group-apply"));
+    grouped
+        .resolve_changeset(
+            "group-apply",
+            true,
+            &project.workspace,
+            &project.private,
+            &project.temp.join("recovery"),
+            &history_a,
+        )
+        .unwrap();
+    let grouped_left = fs::read(project.root().join("left.md")).unwrap();
+    assert_eq!(grouped_left, b"Left grouped.\n");
+    history_a
+        .stage_review_intent("group-missing", "group", "accepted", &[], "")
+        .unwrap();
+    let restarted = project.history();
+    recover_review_decisions(&project.workspace, &restarted).unwrap();
+    assert_eq!(
+        restarted.review_state("group-apply").unwrap().as_deref(),
+        Some("accepted")
+    );
+    assert!(restarted.review_state("group-missing").unwrap().is_none());
+    assert_eq!(
+        fs::read(project.root().join("left.md")).unwrap(),
+        grouped_left
+    );
+    recover_review_decisions(&project.workspace, &restarted).unwrap();
+    assert_eq!(
+        fs::read(project.root().join("left.md")).unwrap(),
+        grouped_left
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn forked_child_does_not_keep_a_released_turn_lease() {
+    let project = Project::new();
+    let history = project.history();
+    let live = history
+        .dispatch_turn(Provider::Offline, "", "turn-held", None)
+        .unwrap();
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork");
+    if pid == 0 {
+        let delay = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 200_000_000,
+        };
+        unsafe {
+            libc::nanosleep(&delay, std::ptr::null_mut());
+            libc::_exit(0);
+        }
+    }
+    drop(live);
+    history
+        .dispatch_turn(Provider::Offline, "", "turn-after-fork", None)
+        .unwrap();
+    unsafe {
+        let mut status = 0;
+        libc::waitpid(pid, &mut status, 0);
+    }
+}
+
+#[test]
+fn parallel_turn_leases_do_not_block_other_histories() {
+    let mut threads = Vec::new();
+    for _ in 0..8 {
+        threads.push(std::thread::spawn(|| {
+            let project = Project::new();
+            let history = project.history();
+            let live = history
+                .dispatch_turn(Provider::Offline, "", "turn-live", None)
+                .unwrap();
+            let competing = history.dispatch_turn(Provider::Offline, "", "turn-other", None);
+            assert!(competing.is_err());
+            drop(live);
+            for index in 0..20 {
+                let id = format!("turn-{index:02}");
+                let lease = history
+                    .dispatch_turn(Provider::Offline, "", &id, None)
+                    .unwrap();
+                drop(lease);
+            }
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
+
+#[test]
+fn rollback_blocks_chat_creation_that_passed_the_availability_check() {
+    if std::env::var_os("OFFISH_CREATE_CHILD").is_some() {
+        create_during_rollback();
+        return;
+    }
+    let project = Project::new();
+    let history = project.history();
+    let before = history.list().unwrap().chats.len();
+    let gate = std::sync::Arc::new(crate::workspace::context::history::CatalogPause {
+        open: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+        reached: std::sync::atomic::AtomicBool::new(false),
+    });
+    let worker_history = project.history();
+    let worker_gate = std::sync::Arc::clone(&gate);
+    let worker = std::thread::spawn(move || {
+        crate::workspace::context::history::pause_before_new_chat(worker_gate);
+        worker_history.change(None, crate::workspace::context::history::ChatAction::New)
+    });
+    while !gate.reached.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let rollback = history.begin_rollback().unwrap();
+    {
+        let (lock, condition) = (&gate.open, &gate.cv);
+        *lock.lock().unwrap() = true;
+        condition.notify_all();
+    }
+    let created = worker.join().unwrap();
+    let error = match created {
+        Ok(_) => panic!("a chat was created during rollback"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("rolled back"), "{error}");
+    assert_eq!(history.list().unwrap().chats.len(), before);
+    drop(rollback);
+
+    #[cfg(target_os = "linux")]
+    {
+        let gate_path = project.temp.join("create-gate");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("agent::tests::rollback_blocks_chat_creation_that_passed_the_availability_check")
+            .env("OFFISH_CREATE_CHILD", "1")
+            .env("OFFISH_CREATE_TEMP", &project.temp)
+            .env("OFFISH_CREATE_GATE", &gate_path)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        struct Stop(Option<std::process::Child>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let mut child = Stop(Some(child));
+        let paused = project.temp.join("create-gate.paused");
+        for _ in 0..200 {
+            if paused.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(paused.exists(), "creation did not reach the catalog gate");
+        let rollback = history.begin_rollback().unwrap();
+        fs::write(project.temp.join("create-gate.go"), b"1").unwrap();
+        let status = child.0.take().unwrap().wait().unwrap();
+        assert!(status.success());
+        let report = fs::read_to_string(project.temp.join("create-child")).unwrap();
+        assert!(report.contains("rolled back"), "{report}");
+        assert_eq!(history.list().unwrap().chats.len(), before);
+        drop(rollback);
+    }
+}
+
+fn create_during_rollback() {
+    let temp = PathBuf::from(std::env::var("OFFISH_CREATE_TEMP").unwrap());
+    let workspace = ActiveWorkspace::open(
+        SavedWorkspace {
+            id: 1,
+            roots: vec![temp.join("pilot")],
+            custom_name: None,
+            retired_root_ids: Default::default(),
+        },
+        &temp.join("recovery"),
+    );
+    let history = HistoryStore::new(&temp.join("chat"), &workspace).unwrap();
+    let error = match history.change(None, crate::workspace::context::history::ChatAction::New) {
+        Ok(_) => "created".into(),
+        Err(error) => error.to_string(),
+    };
+    fs::write(temp.join("create-child"), error).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rollback_drain_keeps_the_worker_lease_when_a_later_tombstone_fails() {
+    if std::env::var_os("OFFISH_TOMBSTONE_CHILD").is_some() {
+        tombstone_child();
+        return;
+    }
+    let project = Project::new();
+    let history = project.history();
+    let second = history
+        .change(None, crate::workspace::context::history::ChatAction::New)
+        .unwrap()
+        .active
+        .unwrap();
+    let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    struct Held {
+        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    struct HeldEvents;
+    impl Iterator for HeldEvents {
+        type Item = Event;
+        fn next(&mut self) -> Option<Event> {
+            Some(Event::Pending)
+        }
+    }
+    impl Adapter for Held {
+        fn start(&self, _context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            let (worker, done) = Worker::pair();
+            let release = self.release.clone();
+            std::thread::spawn(move || {
+                let _done = done;
+                let (lock, condition) = &*release;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = condition.wait(open).unwrap();
+                }
+            });
+            publish_worker(worker);
+            Box::new(HeldEvents)
+        }
+    }
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            plain_request("Hold this worker."),
+            &history,
+        )
+        .unwrap();
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &Held {
+                release: release.clone(),
+            },
+        )
+        .unwrap();
+    let place = cursor::Place {
+        root: history.directory().to_owned(),
+        workspace: project.workspace.record.id,
+        chat: history.chat_id(),
+        generation: history.generation().unwrap(),
+    };
+    let drain = CursorDrain::start(Some(&mut conversation), place).unwrap();
+    let later = cursor::Place {
+        root: history.directory().to_owned(),
+        workspace: project.workspace.record.id,
+        chat: second,
+        generation: 0,
+    };
+    cursor::fail_next_tombstone();
+    let failed = CursorDrain::start(None, later);
+    assert!(failed.is_err(), "the later tombstone should fail");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("agent::tests::rollback_drain_keeps_the_worker_lease_when_a_later_tombstone_fails")
+        .env("OFFISH_TOMBSTONE_CHILD", "1")
+        .env("OFFISH_TOMBSTONE_TEMP", &project.temp)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    struct Stop(Option<std::process::Child>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut child = Stop(Some(child));
+    let marker = project.temp.join("tombstone-child");
+    for _ in 0..200 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let report = fs::read_to_string(&marker).unwrap();
+    assert!(
+        report.contains("Finish or cancel the active turn first."),
+        "{report}"
+    );
+    {
+        let (lock, condition) = &*release;
+        *lock.lock().unwrap() = true;
+        condition.notify_all();
+    }
+    drop(drain);
+    let status = child.0.take().unwrap().wait().unwrap();
+    assert!(status.success());
+    history
+        .dispatch_turn(Provider::Offline, "", "turn-after-drain", None)
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn tombstone_child() {
+    let temp = PathBuf::from(std::env::var("OFFISH_TOMBSTONE_TEMP").unwrap());
+    let workspace = ActiveWorkspace::open(
+        SavedWorkspace {
+            id: 1,
+            roots: vec![temp.join("pilot")],
+            custom_name: None,
+            retired_root_ids: Default::default(),
+        },
+        &temp.join("recovery"),
+    );
+    let history = HistoryStore::new(&temp.join("chat"), &workspace).unwrap();
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &workspace,
+            &[],
+            plain_request("From the other process."),
+            &history,
+        )
+        .unwrap();
+    let error = match conversation.approve_with(
+        &prepared.id,
+        &workspace,
+        &[],
+        &history,
+        &AnswerAdapter {
+            started: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        },
+    ) {
+        Ok(_) => "started".into(),
+        Err(error) => error.to_string(),
+    };
+    fs::write(temp.join("tombstone-child"), error).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancellation_keeps_the_lease_until_the_worker_exits() {
+    if std::env::var_os("OFFISH_CANCEL_CHILD").is_some() {
+        cancel_child();
+        return;
+    }
+    let project = Project::new();
+    let history = project.history();
+    let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct Held {
+        started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    struct HeldEvents;
+    impl Iterator for HeldEvents {
+        type Item = Event;
+        fn next(&mut self) -> Option<Event> {
+            Some(Event::Pending)
+        }
+    }
+    impl Adapter for Held {
+        fn start(&self, _context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            self.started
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (worker, done) = Worker::pair();
+            let release = self.release.clone();
+            std::thread::spawn(move || {
+                let _done = done;
+                let (lock, condition) = &*release;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = condition.wait(open).unwrap();
+                }
+            });
+            publish_worker(worker);
+            Box::new(HeldEvents)
+        }
+    }
+    struct Open(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            let (lock, condition) = &*self.0;
+            *lock.lock().unwrap() = true;
+            condition.notify_all();
+        }
+    }
+    let _open = Open(release.clone());
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            plain_request("Hold the worker."),
+            &history,
+        )
+        .unwrap();
+    let first = prepared.id.clone();
+    conversation
+        .approve_with(
+            &first,
+            &project.workspace,
+            &project.private,
+            &history,
+            &Held {
+                started: started.clone(),
+                release: release.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let CancelStart::Draining(drain) = conversation.begin_cancel(&first, &history).unwrap() else {
+        panic!("the running turn should drain");
+    };
+    let again = conversation
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            plain_request("Send again immediately."),
+            &history,
+        )
+        .unwrap();
+    let error = match conversation.approve_with(
+        &again.id,
+        &project.workspace,
+        &project.private,
+        &history,
+        &Held {
+            started: started.clone(),
+            release: release.clone(),
+        },
+    ) {
+        Ok(_) => panic!("a second provider call started before the worker exited"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("Finish or cancel the active turn first.")
+    );
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("agent::tests::cancellation_keeps_the_lease_until_the_worker_exits")
+        .env("OFFISH_CANCEL_CHILD", "send")
+        .env("OFFISH_CANCEL_TEMP", &project.temp)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    struct Stop(Option<std::process::Child>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut child = Stop(Some(child));
+    let marker = project.temp.join("cancel-child");
+    for _ in 0..200 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let report = fs::read_to_string(&marker).unwrap();
+    assert!(
+        report.contains("Finish or cancel the active turn first."),
+        "{report}"
+    );
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 1);
+    if let Some(mut process) = child.0.take() {
+        let _ = process.wait();
+    }
+
+    {
+        let (lock, condition) = &*release;
+        *lock.lock().unwrap() = true;
+        condition.notify_all();
+    }
+    let cancelled = drain.finish(&history).unwrap().unwrap();
+    assert!(matches!(cancelled.outcome, Outcome::Cancelled));
+    assert!(!cancelled.shareable);
+    let restarted = project.history();
+    assert!(matches!(
+        restarted.load().unwrap()[0].outcome,
+        Outcome::Cancelled
+    ));
+    assert!(!restarted.load().unwrap()[0].shareable);
+    assert!(restarted.followup().unwrap().1.is_empty());
+    assert!(
+        restarted
+            .dispatch_turn(Provider::Offline, "", &first, None)
+            .is_err()
+    );
+    let mut resumed = Conversation::default();
+    let next = resumed
+        .prepare_in_chat(
+            &project.workspace,
+            &project.private,
+            plain_request("After the worker exited."),
+            &restarted,
+        )
+        .unwrap();
+    resumed
+        .approve_with(
+            &next.id,
+            &project.workspace,
+            &project.private,
+            &restarted,
+            &AnswerAdapter {
+                started: started.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        project.poll(&mut resumed, &next.id),
+        Update::Done { .. }
+    ));
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[cfg(target_os = "linux")]
+fn cancel_child() {
+    let temp = PathBuf::from(std::env::var("OFFISH_CANCEL_TEMP").unwrap());
+    let workspace = ActiveWorkspace::open(
+        SavedWorkspace {
+            id: 1,
+            roots: vec![temp.join("pilot")],
+            custom_name: None,
+            retired_root_ids: Default::default(),
+        },
+        &temp.join("recovery"),
+    );
+    let history = HistoryStore::new(&temp.join("chat"), &workspace).unwrap();
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat(
+            &workspace,
+            &[],
+            plain_request("From the other process."),
+            &history,
+        )
+        .unwrap();
+    let error = match conversation.approve_with(
+        &prepared.id,
+        &workspace,
+        &[],
+        &history,
+        &AnswerAdapter {
+            started: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        },
+    ) {
+        Ok(_) => "started".into(),
+        Err(error) => error.to_string(),
+    };
+    fs::write(temp.join("cancel-child"), error).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rollback_excludes_sends_and_new_chats_until_cleanup_commits() {
+    if std::env::var_os("OFFISH_ROLLBACK_CHILD").is_some() {
+        rollback_child();
+        return;
+    }
+    let project = Project::new();
+    let history = project.history();
+    let lease = history
+        .dispatch_turn(Provider::Offline, "", "turn-one", None)
+        .unwrap();
+    history
+        .note_provider_handle(
+            Provider::Offline,
+            "",
+            history.generation().unwrap(),
+            "turn-one",
+            "sess-alpha",
+        )
+        .unwrap();
+    drop(lease);
+    let before = history.generation().unwrap();
+    let guard = history.begin_rollback().unwrap();
+    let blocked = match history.dispatch_turn(Provider::Offline, "", "turn-two", None) {
+        Ok(_) => panic!("a send started during rollback"),
+        Err(error) => error,
+    };
+    assert!(
+        blocked
+            .to_string()
+            .contains("Provider sessions are being rolled back.")
+    );
+    let created = match history.change(None, crate::workspace::context::history::ChatAction::New) {
+        Ok(_) => panic!("a chat was created during rollback"),
+        Err(error) => error,
+    };
+    assert!(
+        created
+            .to_string()
+            .contains("Provider sessions are being rolled back.")
+    );
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("agent::tests::rollback_excludes_sends_and_new_chats_until_cleanup_commits")
+        .env("OFFISH_ROLLBACK_CHILD", "send")
+        .env("OFFISH_ROLLBACK_TEMP", &project.temp)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    struct Stop(Option<std::process::Child>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut child = Stop(Some(child));
+    let marker = project.temp.join("rollback-child");
+    for _ in 0..200 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let report = fs::read_to_string(&marker).unwrap();
+    assert!(
+        report.contains("Provider sessions are being rolled back."),
+        "{report}"
+    );
+    if let Some(mut process) = child.0.take() {
+        let _ = process.wait();
+    }
+    cursor::fail_next_binding_removal();
+    let failed = complete_provider_rollback(&project.workspace, &history, &guard).unwrap_err();
+    assert!(failed.to_string().contains("could not be removed"));
+    assert_eq!(history.generation().unwrap(), before);
+    complete_provider_rollback(&project.workspace, &history, &guard).unwrap();
+    drop(guard);
+    assert!(history.generation().unwrap() > before);
+    let restarted = project.history();
+    assert!(matches!(
+        restarted.session_resume(Provider::Offline, "").unwrap(),
+        crate::workspace::context::history::SessionResume::Fresh
+    ));
+    assert!(
+        restarted
+            .dispatch_turn(Provider::Offline, "", "turn-one", None)
+            .is_err()
+    );
+    restarted
+        .change(None, crate::workspace::context::history::ChatAction::New)
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn rollback_child() {
+    let temp = PathBuf::from(std::env::var("OFFISH_ROLLBACK_TEMP").unwrap());
+    let workspace = ActiveWorkspace::open(
+        SavedWorkspace {
+            id: 1,
+            roots: vec![temp.join("pilot")],
+            custom_name: None,
+            retired_root_ids: Default::default(),
+        },
+        &temp.join("recovery"),
+    );
+    let history = HistoryStore::new(&temp.join("chat"), &workspace).unwrap();
+    let send = match history.dispatch_turn(Provider::Offline, "", "turn-child", None) {
+        Ok(_) => "started".into(),
+        Err(error) => error.to_string(),
+    };
+    let created = match history.change(None, crate::workspace::context::history::ChatAction::New) {
+        Ok(_) => "created".into(),
+        Err(error) => error.to_string(),
+    };
+    fs::write(temp.join("rollback-child"), format!("{send}\n{created}")).unwrap();
 }

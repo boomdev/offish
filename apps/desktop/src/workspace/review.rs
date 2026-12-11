@@ -127,6 +127,11 @@ pub enum Acceptance {
     },
 }
 
+struct MatchedCheckpoint {
+    revision: String,
+    checkpoint_id: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Head {
     revision: String,
@@ -605,6 +610,169 @@ impl Workspace {
             interrupted_id: state.pending.map(|pending| pending.id),
             checkpoints,
         })
+    }
+
+    pub fn accepted_operation(
+        &self,
+        path: &str,
+        operation_id: &str,
+    ) -> io::Result<Option<(String, u64)>> {
+        let Some(matched) = self.latest_checkpoint(path, operation_id, None)? else {
+            return Ok(None);
+        };
+        Ok(Some((matched.revision, matched.checkpoint_id)))
+    }
+
+    /// Replay a saved hunk selection only when that exact checkpoint is still
+    /// the document on disk. A later hunk, or an edit from outside the
+    /// checkpoint, is not reported as this selection.
+    pub fn recover_selected_hunks(
+        &self,
+        proposal: &Proposal,
+        selected: &[String],
+    ) -> io::Result<Option<Acceptance>> {
+        let Some(matched) =
+            self.latest_checkpoint(&proposal.path, &proposal.operation_id, Some(selected))?
+        else {
+            return Ok(None);
+        };
+        let locked = self.locked_markdown(&proposal.path)?;
+        let private = self.review_private()?;
+        let Some(store) = self.review_store(&locked, &private, false)? else {
+            return Ok(None);
+        };
+        let state = store.load()?;
+        let checkpoint = state
+            .checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.id == matched.checkpoint_id)
+            .ok_or_else(|| invalid("Checkpoint unavailable."))?;
+        let preimage = store.preimage(checkpoint.id, &checkpoint.before)?;
+        let (output, remaining) = proposal.select(&preimage, selected)?;
+        let (_, bytes) = snapshot(&locked.target())?;
+        if bytes != output.as_bytes() {
+            return Ok(None);
+        }
+        if matched.revision.rsplit(':').next() != Some(checksum(&bytes).as_str()) {
+            return Ok(None);
+        }
+        let revision = matched.revision.clone();
+        Ok(Some(Acceptance::Accepted {
+            revision: revision.clone(),
+            checkpoint_id: matched.checkpoint_id,
+            remaining: (!remaining.is_empty()).then(|| Proposal {
+                operation_id: proposal.operation_id.clone(),
+                path: proposal.path.clone(),
+                base_revision: revision,
+                profile: proposal.profile,
+                hunks: remaining,
+            }),
+        }))
+    }
+
+    /// Revision produced by this hunk selection once it is on the current head
+    /// chain. A later checkpoint's `before` is the revision this accept saved.
+    /// An uncommitted intent, a pending journal, or a document that diverged
+    /// returns nothing and is not treated as accepted.
+    pub(crate) fn committed_selection(
+        &self,
+        path: &str,
+        operation_id: &str,
+        hunks: &[String],
+    ) -> io::Result<Option<String>> {
+        let locked = self.locked_markdown(path)?;
+        let private = match self.review_private() {
+            Ok(private) => private,
+            Err(_) => return Ok(None),
+        };
+        let Some(store) = self.review_store(&locked, &private, false)? else {
+            return Ok(None);
+        };
+        let disk = disk_revision(&locked)?;
+        let mut state = store.load()?;
+        if store.reconcile(&locked, &mut state, disk.as_deref())? == ReviewRecovery::Conflict {
+            return Ok(None);
+        }
+        let Some(head) = state.head.as_ref() else {
+            return Ok(None);
+        };
+        if disk.as_deref() != Some(head.revision.as_str()) {
+            return Ok(None);
+        }
+        let mut wanted = hunks.to_vec();
+        wanted.sort();
+        let mut chain: Vec<&Checkpoint> = state
+            .checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.chain == Some(head.chain))
+            .collect();
+        chain.sort_by_key(|checkpoint| checkpoint.id);
+        let Some(index) = chain.iter().position(|checkpoint| {
+            if checkpoint.operation_id != operation_id {
+                return false;
+            }
+            let mut found = checkpoint.hunk_ids.clone();
+            found.sort();
+            found == wanted
+        }) else {
+            return Ok(None);
+        };
+        if index + 1 == chain.len() {
+            return Ok(Some(head.revision.clone()));
+        }
+        Ok(Some(chain[index + 1].before.clone()))
+    }
+
+    fn latest_checkpoint(
+        &self,
+        path: &str,
+        operation_id: &str,
+        hunks: Option<&[String]>,
+    ) -> io::Result<Option<MatchedCheckpoint>> {
+        let locked = self.locked_markdown(path)?;
+        let private = match self.review_private() {
+            Ok(private) => private,
+            Err(_) => return Ok(None),
+        };
+        let Some(store) = self.review_store(&locked, &private, false)? else {
+            return Ok(None);
+        };
+        let disk = disk_revision(&locked)?;
+        let mut state = store.load()?;
+        let recovery = store.reconcile(&locked, &mut state, disk.as_deref())?;
+        if recovery == ReviewRecovery::Conflict {
+            return Ok(None);
+        }
+        let Some(head) = state.head.as_ref() else {
+            return Ok(None);
+        };
+        if disk.as_deref() != Some(head.revision.as_str()) {
+            return Ok(None);
+        }
+        let Some(latest) = state
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|checkpoint| checkpoint.chain == Some(head.chain))
+        else {
+            return Ok(None);
+        };
+        if latest.operation_id != operation_id {
+            return Ok(None);
+        }
+        if let Some(hunks) = hunks {
+            let mut wanted = hunks.to_vec();
+            let mut found = latest.hunk_ids.clone();
+            wanted.sort();
+            found.sort();
+            if wanted != found {
+                return Ok(None);
+            }
+        }
+        Ok(Some(MatchedCheckpoint {
+            revision: head.revision.clone(),
+            checkpoint_id: latest.id,
+        }))
     }
 
     pub fn restore_checkpoint(&self, path: &str, base: &str, id: u64) -> io::Result<Save> {

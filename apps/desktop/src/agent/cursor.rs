@@ -64,6 +64,10 @@ pub(super) struct Approval {
 }
 
 impl Approval {
+    pub(super) fn place(&self) -> &Place {
+        &self.place
+    }
+
     pub(super) fn prepare(place: Place, store: &auth::AccountStore) -> io::Result<Self> {
         Self::snapshot(place, store.binding()?)
     }
@@ -92,11 +96,32 @@ impl Approval {
         }
     }
 
-    pub(super) fn revalidate(&self, place: Place, store: &auth::AccountStore) -> io::Result<()> {
-        self.require_same(Self::prepare(place, store)?)
+    pub(super) fn suppress_resume(&mut self) {
+        self.session = None;
     }
 
-    fn require_same(&self, current: Self) -> io::Result<()> {
+    pub(super) fn account(&self) -> &str {
+        &self.account.subject
+    }
+
+    pub(super) fn revalidate(
+        &self,
+        place: Place,
+        store: &auth::AccountStore,
+        resume: bool,
+    ) -> io::Result<()> {
+        let mut current = Self::prepare(place, store)?;
+        if !resume {
+            current.suppress_resume();
+        }
+        self.require_same(current)
+    }
+
+    fn require_same(&self, mut current: Self) -> io::Result<()> {
+        // A fresh approval refused the file on purpose. Reloading it is not a change.
+        if self.session.is_none() {
+            current.suppress_resume();
+        }
         if self != &current {
             return Err(io::Error::other(
                 "The Cursor account or session changed. Review the context again.",
@@ -131,6 +156,11 @@ pub fn retire(place: &Place) -> io::Result<()> {
 }
 
 pub fn tombstone(place: &Place) -> io::Result<()> {
+    if TOMBSTONE_FAULT.with(|flag| flag.replace(false)) {
+        return Err(io::Error::other(
+            "The provider binding could not be tombstoned.",
+        ));
+    }
     mark_retired(place)
 }
 
@@ -258,6 +288,7 @@ impl Adapter for Cursor {
                 .cursor
                 .as_ref()
                 .map(|approval| approval.place.clone()),
+            working: context.working.cloned(),
         };
         let approval = context.cursor;
         let store = self.accounts.clone();
@@ -288,6 +319,9 @@ impl Adapter for Cursor {
                     ));
                 }
                 let text = codex::reply_text(input.mode, reply.requires_edit, reply.summary);
+                if let Some(session) = reply.session.clone() {
+                    send.send(Event::Bound(session)).map_err(|_| cancelled())?;
+                }
                 send.send(Event::Answer(text)).map_err(|_| cancelled())?;
                 let event = if let Some(changes) = reply.changes {
                     Event::Group(changes)
@@ -380,6 +414,7 @@ struct TurnInput {
     research: Option<Arc<Mutex<crate::workspace::research::Grant>>>,
     selection: Option<SelectionSnap>,
     place: Option<Place>,
+    working: Option<super::WorkingNote>,
 }
 
 struct SelectionSnap {
@@ -405,6 +440,7 @@ struct Reply {
     capture_id: Option<String>,
     changes: Option<Vec<GroupCandidate>>,
     research: Option<ResearchRequest>,
+    session: Option<String>,
 }
 
 enum Run {
@@ -539,17 +575,21 @@ fn turn(
                 "Cursor returned a reply Offish could not show.",
             ));
         }
-        let parsed = interpret(&text, input.mode, find_target && input.folder.is_none())?;
+        let mut parsed = interpret(&text, input.mode, find_target && input.folder.is_none())?;
         if let Some(note) = research_note(input, &parsed, step, stop, deadline)? {
             progress("Searching the approved scope. ");
             notes.push(note);
             continue;
         }
-        if let (Some(place), Some(session)) = (&input.place, &resume)
+        let saved = if let (Some(place), Some(session)) = (&input.place, &resume)
             && auth::persistent_identity(&material.subject)
         {
             save_session(place, &material.subject, session)?;
-        }
+            Some(session.clone())
+        } else {
+            None
+        };
+        parsed.session = saved;
         return Ok(parsed);
     }
     Err(io::Error::other("The research budget is exhausted."))
@@ -625,6 +665,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
                 capture_id: None,
                 changes: None,
                 research: None,
+                session: None,
             });
         }
         return Err(io::Error::other(
@@ -640,6 +681,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
                 create: None,
                 capture_id: None,
                 changes: None,
+                session: None,
                 research: Some(ResearchRequest {
                     tool: research
                         .get("tool")
@@ -763,6 +805,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
         capture_id,
         changes,
         research: None,
+        session: None,
     })
 }
 
@@ -777,6 +820,9 @@ fn prompt_for(input: &TurnInput, history: bool, find_target: bool, notes: &[Stri
         "instructions": instructions(input.mode, input.research.is_some(), find_target, input.folder.is_some()),
         "workspace_routes": input.research.as_ref().and_then(|grant| grant.lock().ok()).map(|grant| json!(grant.routes())),
     });
+    if let Some(working) = &input.working {
+        body["offish_working_state"] = serde_json::to_value(working).unwrap_or(json!({}));
+    }
     if history {
         body["conversation_history"] = json!(input.followup);
     }
@@ -1536,7 +1582,27 @@ fn lease_path(place: &Place) -> PathBuf {
     chat_binding(place).join(format!("lease-{}", place.generation))
 }
 
+thread_local! {
+    static REMOVAL_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TOMBSTONE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_binding_removal() {
+    REMOVAL_FAULT.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_tombstone() {
+    TOMBSTONE_FAULT.with(|flag| flag.set(true));
+}
+
 fn remove_generation(place: &Place) -> io::Result<()> {
+    if REMOVAL_FAULT.with(|flag| flag.replace(false)) {
+        return Err(io::Error::other(
+            "The provider binding could not be removed.",
+        ));
+    }
     let _lease = retire_lease(place)?;
     remove_tree(&generation_dir(place))
 }
@@ -1646,7 +1712,7 @@ fn binding_home(place: &Place, subject: &str) -> io::Result<PathBuf> {
 }
 
 fn load_session(place: &Place, subject: &str) -> io::Result<Option<String>> {
-    if retired(place) {
+    if retired(place) || uncertain(place) {
         return Ok(None);
     }
     let path = session_path(place, subject);
@@ -1680,11 +1746,147 @@ fn save_session(place: &Place, subject: &str, session: &str) -> io::Result<()> {
     }
     let body = json!({"version": 1, "account": subject, "session": session});
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
-    write_private(&path, &bytes)
+    write_private(&path, &bytes)?;
+    // The marker stays until a completed turn publishes this session. A
+    // cancelled worker must not clear it.
+    Ok(())
+}
+
+/// Publish a session saved by a completed turn. Cancellation does not call this.
+pub(crate) fn commit_resumable(place: &Place) -> io::Result<()> {
+    if retired(place) {
+        return Ok(());
+    }
+    let generation = generation_dir(place);
+    let mut saved = false;
+    if let Ok(entries) = fs::read_dir(&generation) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry.path().join("session.json").is_file()
+            {
+                saved = true;
+                break;
+            }
+        }
+    }
+    if saved {
+        remove_private_file(&uncertain_marker(place))?;
+    }
+    Ok(())
 }
 
 fn clear_session(place: &Place, subject: &str) -> io::Result<()> {
     remove_private_file(&session_path(place, subject))
+}
+
+/// Make a cancelled Cursor session unusable before the ledger is updated.
+/// The marker blocks `--resume` even when deleting the session file fails.
+pub(crate) fn mark_uncertain(place: &Place) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        match std::env::var("OFFISH_CURSOR_MARKER_EXIT").ok().as_deref() {
+            Some("before") => unsafe { libc::_exit(7) },
+            _ => {}
+        }
+        if MARKER_BLOCK.with(|flag| flag.get()) {
+            return Err(io::Error::other(
+                "The Cursor session could not be marked uncertain.",
+            ));
+        }
+    }
+    let generation = generation_dir(place);
+    ensure_dir(&generation)?;
+    replace_private(&uncertain_marker(place), b"cancelled\n")?;
+    Ok(())
+}
+
+pub(crate) fn retire_cancelled(place: &Place) -> io::Result<()> {
+    mark_uncertain(place)?;
+    let generation = generation_dir(place);
+    if let Ok(entries) = fs::read_dir(&generation) {
+        for entry in entries.flatten() {
+            let directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if directory {
+                #[cfg(test)]
+                if DELETE_FAULT.with(|flag| flag.replace(false)) {
+                    return Err(io::Error::other("The Cursor session could not be retired."));
+                }
+                remove_private_file(&entry.path().join("session.json"))?;
+            }
+        }
+    }
+    #[cfg(test)]
+    if RETIRE_FAULT.with(|flag| flag.replace(false)) {
+        return Err(io::Error::other("The Cursor session could not be retired."));
+    }
+    Ok(())
+}
+
+pub(crate) fn retire_for_cleanup(place: &Place) -> io::Result<()> {
+    #[cfg(test)]
+    if CLEANUP_FAULT.with(|flag| flag.replace(false)) {
+        return Err(io::Error::other("The Cursor session could not be retired."));
+    }
+    retire_cancelled(place)
+}
+
+fn uncertain_marker(place: &Place) -> PathBuf {
+    generation_dir(place).join("uncertain")
+}
+
+fn uncertain(place: &Place) -> bool {
+    fs::symlink_metadata(uncertain_marker(place)).is_ok_and(|meta| meta.is_file())
+}
+
+pub(crate) fn cancellation_pending(place: &Place) -> bool {
+    uncertain(place)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static RETIRE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DELETE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLEANUP_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MARKER_BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MARKER_SYNC_BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_cursor_retirement() {
+    RETIRE_FAULT.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_cursor_session_delete() {
+    DELETE_FAULT.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_cursor_cleanup() {
+    CLEANUP_FAULT.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+pub(crate) struct CursorMarkerBlock;
+
+#[cfg(test)]
+impl Drop for CursorMarkerBlock {
+    fn drop(&mut self) {
+        MARKER_BLOCK.with(|flag| flag.set(false));
+        MARKER_SYNC_BLOCK.with(|flag| flag.set(false));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn block_cursor_markers() -> CursorMarkerBlock {
+    MARKER_BLOCK.with(|flag| flag.set(true));
+    CursorMarkerBlock
+}
+
+#[cfg(test)]
+pub(crate) fn block_cursor_marker_sync() -> CursorMarkerBlock {
+    MARKER_SYNC_BLOCK.with(|flag| flag.set(true));
+    CursorMarkerBlock
 }
 
 struct TemporaryHome(PathBuf);
@@ -1825,6 +2027,7 @@ fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
             other => other?,
         };
         file.write_all(bytes)?;
+        marker_sync_gate(path)?;
         file.sync_all()?;
         return Ok(());
     }
@@ -1835,9 +2038,28 @@ fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         let mut file = fs::File::create(path)?;
         file.write_all(bytes)?;
+        marker_sync_gate(path)?;
         file.sync_all()?;
         Ok(())
     }
+}
+
+fn marker_sync_gate(path: &Path) -> io::Result<()> {
+    if path.file_name().is_none_or(|name| name != "uncertain") {
+        return Ok(());
+    }
+    #[cfg(test)]
+    {
+        if std::env::var("OFFISH_CURSOR_MARKER_EXIT").ok().as_deref() == Some("sync") {
+            unsafe { libc::_exit(7) }
+        }
+        if MARKER_SYNC_BLOCK.with(|flag| flag.get()) {
+            return Err(io::Error::other(
+                "The Cursor session marker could not be synced.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn remove_private_file(path: &Path) -> io::Result<()> {
@@ -2188,6 +2410,7 @@ print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps
             research: None,
             selection: None,
             place: Some(place.clone()),
+            working: None,
         };
         let store = auth::AccountStore::new(home.join("unused-account"));
         let stop = AtomicBool::new(false);
@@ -2282,6 +2505,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             research: None,
             selection: None,
             place: Some(place.clone()),
+            working: None,
         };
         let store = auth::AccountStore::new(root.join("accounts"));
         let reply = execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -2337,6 +2561,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             research: None,
             selection: None,
             place: Some(place),
+            working: None,
         };
         let store = auth::AccountStore::new(root.join("accounts"));
         let error = match execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}) {
@@ -2379,6 +2604,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             research: None,
             selection: None,
             place: Some(place.clone()),
+            working: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
@@ -2472,6 +2698,19 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
     #[cfg(target_os = "linux")]
     #[test]
     fn closed_output_unread_input_and_closed_stdin_finish_without_credentials() {
+        let _guard = super::ENV_LOCK.lock().unwrap();
+        struct RestoreBinary(Option<std::ffi::OsString>);
+        impl Drop for RestoreBinary {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(value) => env::set_var("OFFISH_CURSOR_BINARY", value),
+                        None => env::remove_var("OFFISH_CURSOR_BINARY"),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreBinary(env::var_os("OFFISH_CURSOR_BINARY"));
         let root = env::temp_dir().join(format!("offish-cursor-io-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -2498,6 +2737,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             fs::write(&script, script_body).unwrap();
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            unsafe { env::set_var("OFFISH_CURSOR_BINARY", &script) };
             let place = Place {
                 root: root.clone(),
                 workspace: 4,
@@ -2529,10 +2769,45 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             );
             assert!(!auth_file(&home).exists(), "{name}");
             if name == "stdin" {
-                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{error}");
+                // Bubblewrap keeps its own copy of stdin open while it
+                // supervises the sandbox, even after the agent closes fd 0.
+                assert_eq!(error.to_string(), "Cursor timed out.");
             }
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prompt_writer_reports_a_closed_pipe() {
+        use std::io::BufRead;
+        let mut child = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import os, time; os.close(0); print('ready', flush=True); time.sleep(60)",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let input = child.stdin.take().unwrap();
+        let mut writer = spawn_prompt(
+            Some(Box::new(input)),
+            &Run::Prompt {
+                model: None,
+                resume: None,
+                prompt: "y".repeat(256 * 1024),
+            },
+        );
+        let error = writer.join().unwrap_err();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[cfg(target_os = "linux")]
@@ -2598,6 +2873,7 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
             research: None,
             selection: None,
             place: Some(place.clone()),
+            working: None,
         };
         let store = auth::AccountStore::new(root.join("accounts"));
         let reply = execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();

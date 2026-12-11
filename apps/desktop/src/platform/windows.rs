@@ -714,6 +714,10 @@ pub(crate) fn try_lock(file: &File) -> io::Result<Lock> {
     acquire(file, 0)
 }
 
+pub(crate) fn try_process_lock(file: &File) -> io::Result<Lock> {
+    try_lock(file)
+}
+
 pub(crate) fn rename_noreplace(
     source: &File,
     old: &Path,

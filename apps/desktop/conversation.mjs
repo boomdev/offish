@@ -770,6 +770,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             }
             for (const file of prepared.files) appendExcerpt(items, file.label || labelForPath(file.path), file.text);
             $("context-limit").hidden = !prepared.limited;
+            $("context-continuity").hidden = prepared.continuity !== "new_session";
             status("");
             context.showModal();
         } catch (error) {
@@ -849,7 +850,9 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                         "No change proposal was available. Check the reply or try again.";
                 } else {
                     if (!update.message) message.outcome = "interrupted";
-                    owner.status = update.type === "failed" ? update.error : "The turn was interrupted.";
+                    owner.status = update.type === "failed"
+                        ? (owner.cursorRetry ? `${update.error} Nothing was sent again. Retry starts a new provider session.` : update.error)
+                        : "The turn was interrupted.";
                 }
                 if (owner !== chat) return;
                 const wasFocused = document.activeElement === $("conversation-cancel");
@@ -956,7 +959,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         busy = true;
         render();
         try {
-            await reviewProposal(proposal);
+            await reviewProposal({...proposal, chatId: chat.id});
             if (current === generation) {
                 chat.staged = null;
                 status(proposal.kind === "edit" ? "Proposal opened in the editor." : "");

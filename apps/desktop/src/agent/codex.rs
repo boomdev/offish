@@ -233,7 +233,9 @@ impl Adapter for Codex {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let (send, events) = mpsc::channel();
+        let (worker, done) = super::Worker::pair();
         std::thread::spawn(move || {
+            let _done = done;
             let mut native_progress = NativeProgress::NotStarted;
             let result = (|| {
                 let binary = binary()?;
@@ -353,6 +355,7 @@ impl Adapter for Codex {
                 let _ = send.send(Event::Failed(error.to_string()));
             }
         });
+        super::publish_worker(worker);
         Box::new(Events { events, stop })
     }
 }
@@ -753,6 +756,9 @@ fn provider_input(context: &ProviderContext<'_>) -> Value {
         {
             input["offish_working_state"] = json!(working);
         }
+    }
+    if context.working.is_some() && input.get("offish_working_state").is_none() {
+        input["offish_working_state"] = serde_json::to_value(context.working).unwrap_or(json!({}));
     }
     if let Some(grant) = context
         .research

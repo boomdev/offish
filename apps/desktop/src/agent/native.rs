@@ -25,9 +25,9 @@ pub(super) use editing::Projection;
 pub use editing::{Access, AccessStatus, Scope};
 
 #[cfg(test)]
-static FIXTURE_OVERRIDE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
-#[cfg(test)]
-static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+std::thread_local! {
+    static FIXTURE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Turn {
@@ -69,6 +69,8 @@ struct Binding {
     handle: Option<String>,
     retired: bool,
     in_flight: bool,
+    #[serde(default)]
+    uncertain: bool,
     #[serde(default)]
     owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,7 +373,7 @@ pub(super) fn review_decision(
                 return Err(unverified_fixture());
             }
             history.load()?;
-            return update_record(&fixture.root, |record| {
+            let result = update_record(&fixture.root, |record| {
                 record.editing.verify(&fixture.editing_key()?)?;
                 let checkpoints = root.review_history(relative)?.checkpoints;
                 let index = record
@@ -385,7 +387,26 @@ pub(super) fn review_decision(
                     record.editing.reject(index, sequence);
                 }
                 Ok(result)
-            });
+            })?;
+            let state = match &result {
+                Some(Acceptance::Accepted { .. }) => "accepted",
+                Some(Acceptance::Conflict { .. }) => "conflict",
+                _ if hunk_id.is_none() => "rejected",
+                _ => "",
+            };
+            if !state.is_empty() {
+                let hunks = hunk_id.into_iter().collect::<Vec<_>>();
+                history.record_review(
+                    Provider::Codex,
+                    ACCOUNT,
+                    &proposal.operation_id,
+                    &proposal.base_revision,
+                    state,
+                    &hunks,
+                    relative,
+                )?;
+            }
+            return Ok(result);
         }
     }
     let _ = history;
@@ -410,6 +431,33 @@ pub(super) fn check_access(turn: &Turn) -> io::Result<()> {
     })
 }
 
+pub(super) fn abandon_cancelled(turn: &Turn) -> io::Result<()> {
+    if !turn.persistent {
+        return Ok(());
+    }
+    update_record(&turn.root, |record| {
+        let Some(binding) = find_mut(record, turn.workspace_id, turn.chat_id) else {
+            return Ok(());
+        };
+        if binding.generation != turn.generation || binding.retired {
+            return Ok(());
+        }
+        binding.uncertain = true;
+        if !binding.in_flight {
+            clear_uncertain(binding);
+        }
+        Ok(())
+    })
+}
+
+fn clear_uncertain(binding: &mut Binding) {
+    binding.handle = None;
+    binding.owner = None;
+    binding.in_flight = false;
+    binding.uncertain = false;
+    binding.generation = binding.generation.saturating_add(1);
+}
+
 pub(super) fn release(turn: &Turn, bound: Option<&str>) -> io::Result<()> {
     if !turn.persistent {
         return Ok(());
@@ -428,6 +476,10 @@ pub(super) fn release(turn: &Turn, bound: Option<&str>) -> io::Result<()> {
         }
         if binding.generation != turn.generation || binding.retired {
             return Err(rejected_binding());
+        }
+        if binding.uncertain {
+            clear_uncertain(binding);
+            return Ok(());
         }
         if let Some(handle) = bound {
             if binding
@@ -765,6 +817,7 @@ fn acquire(
                     handle: None,
                     retired: false,
                     in_flight: true,
+                    uncertain: false,
                     owner: Some(turn_id.to_owned()),
                     event_watermark: None,
                 };
@@ -954,7 +1007,7 @@ fn single_root(workspace: &ActiveWorkspace) -> io::Result<PathBuf> {
 
 pub(super) fn fixture_switch() -> bool {
     #[cfg(test)]
-    if let Some(enabled) = FIXTURE_OVERRIDE.lock().ok().and_then(|guard| *guard) {
+    if let Some(enabled) = FIXTURE_OVERRIDE.with(|flag| flag.get()) {
         return enabled;
     }
     std::env::var("OFFISH_NATIVE_SESSION_FIXTURE")
@@ -1256,25 +1309,18 @@ fn mismatched_session() -> io::Error {
 }
 
 #[cfg(test)]
-pub(super) struct FixtureOverride {
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
+pub(super) struct FixtureOverride;
 
 #[cfg(test)]
 pub(super) fn override_fixture(enabled: Option<bool>) -> FixtureOverride {
-    let guard = FIXTURE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    *FIXTURE_OVERRIDE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = enabled;
-    FixtureOverride { _guard: guard }
+    FIXTURE_OVERRIDE.with(|flag| flag.set(enabled));
+    FixtureOverride
 }
 
 #[cfg(test)]
 impl Drop for FixtureOverride {
     fn drop(&mut self) {
-        *FIXTURE_OVERRIDE.lock().expect("fixture path") = None;
+        FIXTURE_OVERRIDE.with(|flag| flag.set(None));
     }
 }
 
@@ -1292,14 +1338,20 @@ pub(super) struct Harness {
 #[cfg(test)]
 impl Harness {
     pub(super) fn provision(lock: bool) -> Self {
-        let serial = STAGE.fetch_add(1, Ordering::Relaxed);
-        let scratch = platform::canonicalize(&std::env::temp_dir())
-            .unwrap()
-            .join(format!(
+        let temp = platform::canonicalize(&std::env::temp_dir()).unwrap();
+        let (serial, scratch) = loop {
+            let serial = STAGE.fetch_add(1, Ordering::Relaxed);
+            let scratch = temp.join(format!(
                 "offish-native-session-{}-{}",
                 std::process::id(),
                 serial
             ));
+            match fs::create_dir(&scratch) {
+                Ok(()) => break (serial, scratch),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("could not create fixture directory: {error}"),
+            }
+        };
         let workspace = scratch.join("workspace");
         let app_data = scratch.join("app-data");
         fs::create_dir_all(&workspace).unwrap();
@@ -1387,7 +1439,7 @@ impl Harness {
 #[cfg(test)]
 impl Drop for Harness {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(self.descriptor.parent().unwrap());
+        let _ = fs::remove_dir_all(self.workspace.parent().unwrap());
     }
 }
 

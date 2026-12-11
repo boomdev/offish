@@ -93,6 +93,27 @@ pub(crate) fn try_lock(file: &File) -> io::Result<Lock> {
     Ok(Lock(()))
 }
 
+/// Exclusive record lock on `file`. A forked child inherits the descriptor but
+/// not this lock, so closing it here releases the lock even if that child has
+/// not exec'd yet. `flock` would stay held by the child until then.
+pub(crate) fn try_process_lock(file: &File) -> io::Result<Lock> {
+    let mut record = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut record) } == -1 {
+        let error = io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, error));
+        }
+        return Err(error);
+    }
+    Ok(Lock(()))
+}
+
 pub(crate) fn rename_noreplace(
     source: &File,
     old: &Path,

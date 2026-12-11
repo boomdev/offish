@@ -557,8 +557,25 @@ async function decideReview(item, accept, hunk) {
             renderDetails();
             status("Change rejected.");
         };
-        if (fixtureChat === undefined) reject();
-        else await reviewOperation(item, "Could not reject change", async ({path}) => {
+        if (fixtureChat === undefined) {
+            if (item.reviewChat == null) {
+                status("This proposal is not tied to a chat.");
+                return;
+            }
+            try {
+                await invoke("note_review_decision", {
+                    chatId: item.reviewChat,
+                    id: proposal.operation_id,
+                    revision: proposal.base_revision,
+                    stateName: "rejected",
+                    hunkIds: [hunk.id],
+                });
+            } catch (error) {
+                report(error);
+                return;
+            }
+            reject();
+        } else await reviewOperation(item, "Could not reject change", async ({path}) => {
             await invoke("reject_fixture_review", {path, proposal, fixtureChat});
             reject();
         });
@@ -571,7 +588,9 @@ async function decideReview(item, accept, hunk) {
         }
         await reviewOperation(item, "Could not accept change", async ({path}) => {
             const text = item.text.slice(0, hunk.start) + hunk.edit.replacement + item.text.slice(hunk.end);
-            const result = await invoke("accept_review_hunk", {path, proposal, hunkId: hunk.id, fixtureChat});
+            const result = await invoke("accept_review_hunk", {
+                path, proposal, hunkId: hunk.id, fixtureChat, chatId: item.reviewChat,
+            });
             if (result.status === "conflict") {
                 installReviewVersion(item, result.disk);
                 status("The file changed on disk. The proposal was dismissed.");
@@ -2545,7 +2564,7 @@ const resetConversation = setupConversation({
         if (mutating && (matchingFileViews(path, views, roots).length || affectedTabs(path).length)) return undefined;
         return editTargetSelection(path, views, roots);
     },
-    async reviewProposal({kind, id, path, proposal, text, fixture_chat, group}) {
+    async reviewProposal({kind, id, path, proposal, text, fixture_chat, group, chatId}) {
         if (kind === "group") return showChangesetReview(group);
         if (kind === "create") {
             if (choosing || mutating || document.querySelector("dialog[open]")) {
@@ -2579,6 +2598,7 @@ const resetConversation = setupConversation({
         }
         display(item, false);
         item.fixtureReview = fixture_chat === undefined ? null : {operation: proposal.operation_id, chat: fixture_chat};
+        item.reviewChat = chatId;
         item.review = proposal;
         updateReviewEditor(item);
         renderTabs();

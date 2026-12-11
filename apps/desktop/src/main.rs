@@ -52,6 +52,7 @@ mod desktop {
         pdf_selection: Option<HostSelection>,
         next_pdf_selection: u64,
         closing: HashSet<(u64, u32)>,
+        rolling_back: Option<u64>,
         folder_change: Option<FolderChange>,
     }
 
@@ -115,6 +116,7 @@ mod desktop {
                 pdf_selection: None,
                 next_pdf_selection: 0,
                 closing: HashSet::new(),
+                rolling_back: None,
                 folder_change: None,
             }
         }
@@ -276,6 +278,9 @@ mod desktop {
             .lock()
             .map_err(|_| "Conversation state is unavailable.")?;
         chat_workspace(&current, scope)?;
+        if current.rolling_back == Some(scope) {
+            return Err("Provider sessions are being rolled back.".into());
+        }
         ensure_chat_available(&current, scope, chat_id)?;
         let Runtime {
             active,
@@ -342,6 +347,9 @@ mod desktop {
             .lock()
             .map_err(|_| "Conversation state is unavailable.")?;
         let workspace = chat_workspace(&current, scope)?;
+        if current.rolling_back == Some(scope) {
+            return Err("Provider sessions are being rolled back.".into());
+        }
         if let Some(id) = chat_id {
             ensure_chat_available(&current, scope, id)?;
         }
@@ -421,6 +429,9 @@ mod desktop {
                 .lock()
                 .map_err(|_| "Conversation state is unavailable.")?;
             let workspace = chat_workspace(&current, scope)?;
+            if current.rolling_back == Some(scope) {
+                return Err("Provider sessions are being rolled back.".into());
+            }
             ensure_chat_available(&current, scope, chat_id)?;
             let history = HistoryStore::new(&current.chat, workspace)
                 .map_err(|error| error.to_string())?
@@ -745,15 +756,52 @@ mod desktop {
     }
 
     #[tauri::command]
-    fn cancel_agent_turn(
+    async fn cancel_agent_turn(
         state: State<'_, Current>,
         scope: u64,
         chat_id: u32,
         id: String,
     ) -> Response<Option<Message>> {
-        with_conversation(&state, scope, chat_id, |conversation, _, _, history| {
-            conversation.cancel(&id, history)
-        })
+        let started = {
+            let mut current = state
+                .lock()
+                .map_err(|_| "Conversation state is unavailable.")?;
+            chat_workspace(&current, scope)?;
+            if current.rolling_back == Some(scope) {
+                return Err("Provider sessions are being rolled back.".into());
+            }
+            ensure_chat_available(&current, scope, chat_id)?;
+            let Runtime {
+                active,
+                chat,
+                conversations,
+                ..
+            } = &mut *current;
+            let workspace = active.as_ref().ok_or("Open a workspace folder first.")?;
+            let history = HistoryStore::new(chat, workspace)
+                .map_err(|error| error.to_string())?
+                .for_chat(chat_id);
+            let conversation = match conversations.entry(chat_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    history.load().map_err(|error| error.to_string())?;
+                    entry.insert(Conversation::default())
+                }
+            };
+            conversation
+                .begin_cancel(&id, &history)
+                .map(|start| (start, history))
+                .map_err(|error| error.to_string())?
+        };
+        match started {
+            (offish::agent::CancelStart::Ready(message), _) => Ok(message),
+            (offish::agent::CancelStart::Draining(drain), history) => {
+                tauri::async_runtime::spawn_blocking(move || drain.finish(&history))
+                    .await
+                    .map_err(|_| "Could not cancel this turn.")?
+                    .map_err(|error| error.to_string())
+            }
+        }
     }
 
     #[tauri::command]
@@ -839,8 +887,11 @@ mod desktop {
         HistoryStore::new(chat, workspace)
             .and_then(|store| store.for_chat(*owner).load())
             .map_err(|error| error.to_string())?;
+        let history = HistoryStore::new(chat, workspace)
+            .map_err(|error| error.to_string())?
+            .for_chat(*owner);
         conversation
-            .resolve_changeset(&id, accept, workspace, private_paths, recovery)
+            .resolve_changeset(&id, accept, workspace, private_paths, recovery, &history)
             .map_err(|error| error.to_string())
     }
 
@@ -1871,6 +1922,7 @@ mod desktop {
         path: String,
         proposal: Proposal,
         hunk_id: String,
+        chat_id: Option<u32>,
         fixture_chat: Option<u32>,
     ) -> Response<Acceptance> {
         let current = state
@@ -1878,21 +1930,158 @@ mod desktop {
             .map_err(|_| "Workspace state is unavailable.")?;
         let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
         let (_, root, relative) = workspace.route(&path).map_err(|error| error.to_string())?;
-        let accept = || {
-            if proposal.path != relative {
-                return Err(io::Error::other("The proposal targets another document."));
-            }
-            root.accept_proposal(&proposal, std::slice::from_ref(&hunk_id))
-        };
-        if !offish::agent::native_fixture_enabled() {
-            return accept().map_err(|error| error.to_string());
+        if offish::agent::native_fixture_enabled() {
+            let history = HistoryStore::new(&current.chat, workspace)
+                .map_err(|error| error.to_string())?
+                .for_chat(fixture_chat.unwrap_or(0));
+            let result = offish::agent::resolve_fixture_review(
+                workspace,
+                &history,
+                &path,
+                &proposal,
+                Some(hunk_id.clone()),
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "No fixture edit was applied.".to_owned())?;
+            let (revision, state) = match &result {
+                Acceptance::Accepted { revision, .. } => (revision.clone(), "accepted"),
+                Acceptance::Conflict { .. } => (proposal.base_revision.clone(), "conflict"),
+            };
+            offish::agent::record_review_decision(
+                &history,
+                &proposal.operation_id,
+                &revision,
+                state,
+                std::slice::from_ref(&hunk_id),
+                &path,
+            )
+            .map_err(|error| error.to_string())?;
+            return Ok(result);
         }
+        let chat_id = chat_id.ok_or("The review does not belong to a chat.")?;
         let history = HistoryStore::new(&current.chat, workspace)
             .map_err(|error| error.to_string())?
-            .for_chat(fixture_chat.unwrap_or(0));
-        offish::agent::resolve_fixture_review(workspace, &history, &path, &proposal, Some(hunk_id))
+            .for_chat(chat_id);
+        if !history
+            .load()
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| "No fixture edit was applied.".into())
+            .iter()
+            .any(|message| message.id == proposal.operation_id)
+        {
+            return Err("The review does not belong to this chat.".into());
+        }
+        if proposal.path != relative {
+            return Err("The proposal targets another document.".into());
+        }
+        offish::agent::accept_chat_hunk(&history, root, &proposal, &hunk_id, &path)
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    fn note_review_decision(
+        state: State<'_, Current>,
+        chat_id: u32,
+        id: String,
+        revision: String,
+        state_name: String,
+        hunk_ids: Option<Vec<String>>,
+    ) -> Response<()> {
+        if !matches!(state_name.as_str(), "accepted" | "rejected" | "conflict") {
+            return Err("The review decision is not valid.".into());
+        }
+        let current = state
+            .lock()
+            .map_err(|_| "Workspace state is unavailable.")?;
+        let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+        let history = HistoryStore::new(&current.chat, workspace)
+            .map_err(|error| error.to_string())?
+            .for_chat(chat_id);
+        offish::agent::note_review_decision(
+            &history,
+            &id,
+            &revision,
+            &state_name,
+            hunk_ids.as_deref().unwrap_or(&[]),
+            "",
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    async fn rollback_provider_sessions(app: AppHandle, scope: u64) -> Response<()> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<Current>();
+            // Drains and the rollback guard outlive the app mutex. A later
+            // tombstone or removal failure must still wait for workers that
+            // already started, and only then release their leases.
+            let mut drains = Vec::new();
+            let mut guard = None;
+            let setup = (|| {
+                let mut current = state
+                    .lock()
+                    .map_err(|_| "Conversation state is unavailable.")?;
+                if current.rolling_back == Some(scope) {
+                    return Err("Provider sessions are being rolled back.".into());
+                }
+                let workspace = chat_workspace(&current, scope)?;
+                let workspace_id = workspace.record.id;
+                let history = HistoryStore::new(&current.chat, workspace)
+                    .map_err(|error| error.to_string())?;
+                guard = Some(
+                    history
+                        .begin_rollback()
+                        .map_err(|error| error.to_string())?,
+                );
+                current.rolling_back = Some(scope);
+                let root = history.directory().to_owned();
+                let generations = history
+                    .chat_generations()
+                    .map_err(|error| error.to_string())?;
+                for (chat, generation) in generations {
+                    let place = offish::agent::cursor::Place {
+                        root: root.clone(),
+                        workspace: workspace_id,
+                        chat,
+                        generation,
+                    };
+                    match offish::agent::CursorDrain::start(
+                        current.conversations.get_mut(&chat),
+                        place,
+                    ) {
+                        Ok(drain) => drains.push(drain),
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+                Ok(())
+            })();
+            let finished = setup.and_then(|()| {
+                let mut pending = std::mem::take(&mut drains);
+                for drain in pending.drain(..) {
+                    offish::agent::CursorDrain::finish(drain).map_err(|error| error.to_string())?;
+                }
+                let guard = guard
+                    .as_ref()
+                    .ok_or("Provider sessions are being rolled back.")?;
+                let current = state
+                    .lock()
+                    .map_err(|_| "Conversation state is unavailable.")?;
+                let workspace = chat_workspace(&current, scope)?;
+                let history = HistoryStore::new(&current.chat, workspace)
+                    .map_err(|error| error.to_string())?;
+                offish::agent::complete_provider_rollback(workspace, &history, guard)
+                    .map_err(|error| error.to_string())
+            });
+            drop(drains);
+            if let Ok(mut current) = state.lock() {
+                if current.rolling_back == Some(scope) {
+                    current.rolling_back = None;
+                }
+            }
+            drop(guard);
+            finished
+        })
+        .await
+        .map_err(|_| "Could not roll provider sessions back.")?
     }
 
     #[tauri::command]
@@ -2154,6 +2343,8 @@ mod desktop {
                 save_document,
                 save_source_edits,
                 accept_review_hunk,
+                note_review_decision,
+                rollback_provider_sessions,
                 reject_fixture_review,
                 review_history,
                 restore_review_checkpoint,
