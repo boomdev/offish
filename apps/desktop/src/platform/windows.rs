@@ -30,7 +30,7 @@ use windows_sys::Win32::{
         ACE_HEADER, ACL,
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
         },
         CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetLengthSid,
         GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
@@ -469,20 +469,6 @@ pub(crate) fn system() -> &'static Sid {
 pub(crate) fn all_packages() -> &'static Sid {
     static PACKAGES: OnceLock<Sid> = OnceLock::new();
     PACKAGES.get_or_init(|| well_known(windows_sys::Win32::Security::WinBuiltinAnyPackageSid))
-}
-
-/// AppContainer internet-client capability, `S-1-15-3-1`.
-pub(crate) fn internet_client() -> &'static Sid {
-    static SID: OnceLock<Sid> = OnceLock::new();
-    SID.get_or_init(|| {
-        let text = wide(OsStr::new("S-1-15-3-1"));
-        let mut sid = std::ptr::null_mut();
-        let created = unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) };
-        assert!(created != 0, "internet client capability");
-        let copied = Sid::copy(sid);
-        unsafe { LocalFree(sid.cast()) };
-        copied
-    })
 }
 
 pub(crate) fn administrators() -> &'static Sid {

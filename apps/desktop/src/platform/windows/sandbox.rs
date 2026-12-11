@@ -45,7 +45,7 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-        FILE_READ_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SYNCHRONIZE,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     },
     System::{
         Com::CoTaskMemFree,
@@ -289,8 +289,10 @@ impl Contained {
         Ok(Some(code as i32))
     }
 
-    /// Waits for the process, then the job. A stuck process is terminated
-    /// instead of blocking the caller indefinitely.
+    /// Waits for the process. A stuck process is terminated instead of
+    /// blocking the caller indefinitely. Production code ends the job from
+    /// `Drop`; this is how the container tests read an exit code.
+    #[cfg(test)]
     pub fn wait(&mut self) -> io::Result<i32> {
         let handle = self.process.as_raw_handle() as HANDLE;
         if unsafe { WaitForSingleObject(handle, 5_000) } != WAIT_OBJECT_0 {
@@ -702,18 +704,6 @@ pub fn grant(path: &Path, sid: &Sid, rights: u32) -> io::Result<()> {
     grant_access(path, sid, rights, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
 }
 
-/// Allow reading this directory's attributes, without granting its children.
-///
-/// Node resolves an absolute path by querying every ancestor. The container
-/// can already traverse them. It still needs the attributes of each directory
-/// the user owns, and those directories must not become readable themselves.
-pub fn grant_attributes(path: &Path, sid: &Sid) -> io::Result<()> {
-    if allows(path, sid, FILE_READ_ATTRIBUTES)? {
-        return Ok(());
-    }
-    grant_access(path, sid, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0)
-}
-
 fn grant_access(path: &Path, sid: &Sid, rights: u32, inherit: u32) -> io::Result<()> {
     let text = wide(super::extended(path).as_os_str());
     let mut old: *mut ACL = std::ptr::null_mut();
@@ -754,47 +744,6 @@ fn grant_access(path: &Path, sid: &Sid, rights: u32, inherit: u32) -> io::Result
     let result = apply(path, DACL_SECURITY_INFORMATION, new, std::ptr::null());
     unsafe { LocalFree(new.cast()) };
     result
-}
-
-fn allows(path: &Path, sid: &Sid, rights: u32) -> io::Result<bool> {
-    let text = wide(super::extended(path).as_os_str());
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut descriptor = std::ptr::null_mut();
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            text.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut dacl,
-            std::ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    let _descriptor = Descriptor(descriptor);
-    if dacl.is_null() {
-        return Ok(true);
-    }
-    for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
-        let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let header = unsafe { &*(ace as *const ACE_HEADER) };
-        if header.AceType != 0 || header.AceFlags & 0x08 != 0 {
-            continue;
-        }
-        let mask = unsafe { *((ace as *const u8).add(size_of::<ACE_HEADER>()) as *const u32) };
-        let ace_sid = unsafe { (ace as *mut u8).add(size_of::<ACE_HEADER>() + 4) } as PSID;
-        if mask & rights == rights && sid.matches(ace_sid) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// The server side of a per-task named pipe. Only the current user and the

@@ -123,6 +123,10 @@ h2 { font-size: .9rem; }
   align-items: stretch;
   min-height: 37px;
   overflow-x: auto;
+  /* Setting only overflow-x computes overflow-y to auto. Windows then draws
+     scrollbar buttons beside the mode control and the history button, and a
+     wheel tick scrolls the active tab's top border out of view. */
+  overflow-y: hidden;
 }
 #tabs:empty { display: none; }
 #markdown-mode, #svg-mode {

@@ -23,7 +23,12 @@ use windows_sys::Win32::{
 const LIMIT: u64 = 1024 * 1024;
 
 fn entry_path(directory: &Path, entry: &str) -> io::Result<PathBuf> {
-    if entry.is_empty() || !entry.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+    // One filename component. Hyphens are required for `cursor-account`.
+    if entry.is_empty()
+        || !entry
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
         return Err(io::Error::other("Invalid secret entry."));
     }
     Ok(directory.join(format!("{entry}.dpapi")))
@@ -186,4 +191,32 @@ pub fn system_directory() -> PathBuf {
         return PathBuf::from(r"C:\Windows\System32");
     }
     PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_account_round_trip() {
+        let directory =
+            std::env::temp_dir().join(format!("offish-cursor-secret-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        crate::platform::create_private_dir(&directory, true).unwrap();
+        store(&directory, "cursor-account", b"token").unwrap();
+        assert_eq!(
+            lookup(&directory, "cursor-account").unwrap().as_deref(),
+            Some(b"token".as_slice())
+        );
+        clear(&directory, "cursor-account").unwrap();
+        assert_eq!(lookup(&directory, "cursor-account").unwrap(), None);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn entry_rejects_a_path() {
+        assert!(entry_path(Path::new("secrets"), "cursor/account").is_err());
+        assert!(entry_path(Path::new("secrets"), r"cursor\account").is_err());
+        assert!(entry_path(Path::new("secrets"), "..").is_err());
+    }
 }

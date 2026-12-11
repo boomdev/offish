@@ -1,20 +1,23 @@
-//! One Cursor CLI turn in a Windows AppContainer.
+//! One Cursor CLI turn on Windows.
 //!
-//! The container can reach Cursor's API and the CLI install. It does not
-//! receive the workspace, the user profile, or Offish chat transcripts.
+//! The published CLI is Node. Node checks that the drive root exists before
+//! it loads, and an AppContainer is not allowed to see that root. The process
+//! runs as the user in a kill-on-close job instead. Its home, profile, and
+//! temporary directories are a private folder that is deleted with the job.
+//! The environment does not include the real profile or the user `PATH`.
+//! Codex stays in its AppContainer.
 
 use super::{Process, Run, auth::Material};
 use crate::platform::windows::{
-    self,
-    sandbox::{
-        self, CURSOR_CAPABILITY, Contained, Container, Launch, Limits, READ_EXECUTE, Stream,
-    },
+    process::{self, Job},
+    sandbox::Container,
 };
 use std::{
     ffi::OsString,
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
@@ -27,58 +30,27 @@ pub(super) fn launch(
 ) -> io::Result<Box<dyn Process>> {
     if !binary.is_file() {
         return Err(io::Error::other(
-            "The isolated Cursor executable could not run in its Windows AppContainer.",
+            "The Cursor executable could not be started.",
         ));
-    }
-    let capability = sandbox::capability(CURSOR_CAPABILITY)?;
-    let capabilities = cursor_capabilities(capability)?;
-    if let Some(parent) = binary.parent() {
-        if !sandbox::readable_by_packages(parent, capability)? {
-            sandbox::grant(parent, capability, READ_EXECUTE)?;
-        }
-        // Node queries every ancestor of an absolute path. Grant attribute
-        // reads on the profile directories the user owns. The drive root is
-        // not one of them: Windows refuses the volume-root capability for
-        // this container, and a normal user cannot change C:\.
-        open_profile_ancestors(parent, capability)?;
     }
     let _ = super::remove_private_file(&super::auth_file(home));
     let container = Container::create("cursor")?;
     if home.is_dir() {
         copy_tree(home, container.folder(), true)?;
     }
-    open_profile_ancestors(container.folder(), capability)?;
     let staged = super::stage_auth(container.folder(), material)?;
     let work = container.folder().join("work");
+    fs::create_dir_all(&work)?;
     let (program, args) = command(binary, &work, run);
     let folder = container.folder().to_owned();
     let env = process_env(&folder);
-    let mut child = sandbox::spawn(
-        &container,
-        &Launch {
-            program: &program,
-            args: &args,
-            env: &env,
-            directory: &work,
-            capabilities: &capabilities,
-            stdin: if matches!(run, Run::Prompt { .. }) {
-                Stream::Piped
-            } else {
-                Stream::Null
-            },
-            stdout: Stream::Piped,
-            stderr: Stream::Piped,
-            limits: Limits {
-                processes: Some(64),
-                ..Limits::default()
-            },
-        },
-    )
-    .map_err(|_| {
-        io::Error::other(
-            "The isolated Cursor executable could not run in its Windows AppContainer.",
-        )
-    })?;
+    let (mut child, job) = spawn_cli(
+        &program,
+        &args,
+        &env,
+        &work,
+        matches!(run, Run::Prompt { .. }),
+    )?;
     let stderr = Arc::new(Mutex::new(String::new()));
     let stderr_thread = child.stderr.take().map(|file| {
         let stderr = Arc::clone(&stderr);
@@ -87,6 +59,7 @@ pub(super) fn launch(
     Ok(Box::new(WindowsProcess {
         container,
         child,
+        job,
         stderr,
         stderr_thread,
         previous_refresh: material.refresh.clone(),
@@ -98,10 +71,11 @@ pub(super) fn launch(
 }
 
 struct WindowsProcess {
-    /// Kept alive so its drop deletes the AppContainer profile.
+    /// Kept alive so its drop deletes the private home.
     #[allow(dead_code)]
     container: Container,
-    child: Contained,
+    child: Child,
+    job: Job,
     stderr: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
     previous_refresh: String,
@@ -131,7 +105,8 @@ impl WindowsProcess {
 
 impl Process for WindowsProcess {
     fn kill(&mut self) {
-        self.child.kill();
+        self.job.terminate();
+        let _ = self.child.kill();
     }
 
     fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
@@ -142,11 +117,14 @@ impl Process for WindowsProcess {
     }
 
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        self.child.try_wait()
+        Ok(self
+            .child
+            .try_wait()?
+            .map(|status| status.code().unwrap_or(-1)))
     }
 
     fn wait(&mut self) -> io::Result<i32> {
-        let code = self.child.wait();
+        let code = self.child.wait().map(|status| status.code().unwrap_or(-1));
         self.finish_stderr();
         code
     }
@@ -176,26 +154,32 @@ impl Process for WindowsProcess {
 
 impl Drop for WindowsProcess {
     fn drop(&mut self) {
-        self.child.kill();
+        self.job.terminate();
+        let _ = self.child.kill();
         let _ = self.child.wait();
         self.finish_stderr();
         self.copy_back();
     }
 }
 
-fn cursor_capabilities(cursor: &'static windows::Sid) -> io::Result<Vec<&'static windows::Sid>> {
-    Ok(vec![cursor, windows::internet_client()])
-}
-
 fn process_env(folder: &Path) -> Vec<(OsString, OsString)> {
     let system = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| OsString::from("C:"));
+    let path = PathBuf::from(&system).join("System32");
+    let folder = folder.as_os_str().to_owned();
     [
-        ("HOME", folder.as_os_str().to_owned()),
-        ("USERPROFILE", folder.as_os_str().to_owned()),
-        ("APPDATA", folder.as_os_str().to_owned()),
-        ("LOCALAPPDATA", folder.as_os_str().to_owned()),
+        ("HOME", folder.clone()),
+        ("USERPROFILE", folder.clone()),
+        ("APPDATA", folder.clone()),
+        ("LOCALAPPDATA", folder.clone()),
+        ("TEMP", folder.clone()),
+        ("TMP", folder),
         ("SystemRoot", system.clone()),
-        ("SYSTEMROOT", system),
+        ("SYSTEMROOT", system.clone()),
+        ("windir", system),
+        ("SystemDrive", drive),
+        ("PATH", path.as_os_str().to_owned()),
+        ("PATHEXT", OsString::from(".COM;.EXE;.BAT;.CMD")),
         ("AGENT_CLI_CREDENTIAL_STORE", OsString::from("file")),
         ("CURSOR_AGENT_DISABLE_DEBUG_LOG", OsString::from("1")),
     ]
@@ -204,41 +188,30 @@ fn process_env(folder: &Path) -> Vec<(OsString, OsString)> {
     .collect()
 }
 
-/// Attribute reads for profile directories on the way to `path`.
-///
-/// The profile directory itself is left unchanged. Changing its access list
-/// can stall, and Windows already lets the user-profile capability traverse it.
-fn open_profile_ancestors(path: &Path, capability: &windows::Sid) -> io::Result<()> {
-    let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
-        return Ok(());
-    };
-    let mut current = path.to_owned();
-    loop {
-        if !under_profile(&current, &profile)
-            || current
-                .as_os_str()
-                .eq_ignore_ascii_case(profile.as_os_str())
-        {
-            break;
-        }
-        if !sandbox::readable_by_packages(&current, capability)? {
-            sandbox::grant_attributes(&current, capability)?;
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        current = parent.to_owned();
-    }
-    Ok(())
-}
-
-fn under_profile(path: &Path, profile: &Path) -> bool {
-    let path = path.as_os_str().to_string_lossy();
-    let profile = profile.as_os_str().to_string_lossy();
-    path.len() >= profile.len()
-        && path.as_bytes()[..profile.len()].eq_ignore_ascii_case(profile.as_bytes())
-        && (path.len() == profile.len()
-            || matches!(path.as_bytes().get(profile.len()), Some(b'\\' | b'/')))
+fn spawn_cli(
+    program: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+    directory: &Path,
+    piped_stdin: bool,
+) -> io::Result<(Child, Job)> {
+    let mut command = Command::new(program);
+    command.args(args);
+    command.current_dir(directory);
+    command.env_clear();
+    command.envs(env.iter().map(|(name, value)| (name, value)));
+    command.stdin(if piped_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    process::spawn_in_job(&mut command).map_err(|error| {
+        io::Error::other(format!(
+            "The Cursor executable could not be started. {error}"
+        ))
+    })
 }
 
 fn command(binary: &Path, work: &Path, run: &Run) -> (PathBuf, Vec<OsString>) {
@@ -303,9 +276,9 @@ fn newest_version(directory: &Path) -> Option<(PathBuf, OsString)> {
     best.and_then(|(_, path)| node_in(&path))
 }
 
-fn collect_stderr(file: fs::File, output: &Mutex<String>) {
+fn collect_stderr(pipe: impl Read, output: &Mutex<String>) {
     let mut bytes = Vec::new();
-    let _ = file.take(8192).read_to_end(&mut bytes);
+    let _ = pipe.take(8192).read_to_end(&mut bytes);
     let text: String = bytes
         .into_iter()
         .map(|byte| {
@@ -384,5 +357,49 @@ mod tests {
                 .as_os_str()
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installed_cli_prints_a_version_as_the_user() {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let binary = PathBuf::from(local)
+            .join("cursor-agent")
+            .join("cursor-agent.cmd");
+        if !binary.is_file() {
+            return;
+        }
+        let work = std::env::temp_dir().join(format!("offish-cursor-ver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+        let (program, args) = command(&binary, &work, &Run::Version);
+        let env = process_env(&work);
+        let (mut child, _job) = spawn_cli(&program, &args, &env, &work, false).unwrap();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_thread = thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_string(&mut text);
+            }
+            text
+        });
+        let stderr_thread = thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_string(&mut text);
+            }
+            text
+        });
+        let code = child.wait().unwrap().code().unwrap_or(-1);
+        let stdout = stdout_thread.join().unwrap();
+        let stderr = stderr_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&work);
+        assert!(
+            code == 0 && super::super::supported_cli(&stdout),
+            "code {code}\nprogram {}\nstdout {stdout}\nstderr {stderr}",
+            program.display()
+        );
     }
 }
