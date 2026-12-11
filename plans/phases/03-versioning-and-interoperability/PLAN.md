@@ -24,6 +24,8 @@ The [native provider sessions plan](AI_PROVIDER_SESSIONS.md) follows
 P3-16. The architecture is approved for prototyping under
 [ADR-0022](../../decisions/ADR-0022-native-provider-sessions.md) and has
 separate implementation and rollout gates.
+The [workspace AI access plan](WORKSPACE_AI_ACCESS.md) governs folder
+disclosure, default workspace research, and reviewed changes.
 
 ## 2. Scope
 
@@ -58,7 +60,8 @@ separate implementation and rollout gates.
 ## 3. Out of scope
 
 XLSX, PPTX, OpenDocument, and HTML import or export belong to later phases.
-Multi-file proposals stay in Phase 6. A template designer, page layout, and
+Multi-file proposals require coherent review, conflict handling and crash
+recovery before rollout. A template designer, page layout, and
 headers and footers stay deferred. Screen-reader verification and the
 power-cut test stay in Phase 7
 ([ADR-0014](../../decisions/ADR-0014-defer-screen-reader-verification.md),

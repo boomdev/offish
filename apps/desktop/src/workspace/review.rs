@@ -4,6 +4,7 @@ use super::*;
 use crate::markdown::SourceEdit;
 use std::collections::BTreeSet;
 
+pub mod changesets;
 mod locations;
 
 #[cfg(test)]

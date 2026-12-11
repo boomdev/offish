@@ -4,6 +4,8 @@ Status: Planned · 30 November 2026
 Requirements: AI-01, AI-02, WS-03, CHG-01, NFR-04, NFR-05  
 [Phase 3](PLAN.md) · [Phase 2 acceptance](../02-ai-document-editor/PLAN.md)
 
+The [workspace AI access plan](WORKSPACE_AI_ACCESS.md) supersedes the earlier per-turn context prompts and the proposed Phase 6 scheduling of multi-file Edit. The transaction and recovery gate still applies.
+
 ## Scheduling
 
 Keep the completed Phase 2 release evidence and P3-02 acceptance. Schedule
@@ -170,7 +172,7 @@ selected explicitly. No live provider calls were made.
 
 ### Multi-file Edit
 
-Schedule multi-file Edit under Phase 6 and CHG-02, using this research and
+Gate multi-file Edit on CHG-02 using this research and
 targeting foundation. The user can start a changeset with no file open,
 review each creation or edit, and accept a coherent group. Define and test
 dependent changes, partial acceptance, concurrent edits, cancellation,

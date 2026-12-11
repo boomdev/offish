@@ -57,6 +57,8 @@ fn root_label(path: &Path) -> String {
 pub struct Catalog {
     pub last: Option<u64>,
     pub saved: Vec<SavedWorkspace>,
+    #[serde(default)]
+    pub suppress_workspace_ai_notice: bool,
 }
 
 impl Catalog {

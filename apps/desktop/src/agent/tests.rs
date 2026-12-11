@@ -1332,7 +1332,7 @@ impl Clone for Event {
                 replacement: edit.replacement.clone(),
             }),
             Event::Bound(handle) => Event::Bound(handle.clone()),
-            Event::Create(_) | Event::Failed(_) => Event::Pending,
+            Event::Create(_) | Event::Group(_) | Event::Failed(_) => Event::Pending,
         }
     }
 }
@@ -2955,4 +2955,291 @@ print(json.dumps({"type": "result", "session_id": "test-session", "result": repl
         logged[2]["payload"]["conversation_history"],
         preview["followup"]
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workspace_send_discovers_and_reviews_files_across_roots() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    let mut project = Project::new();
+    let second = project.temp.join("second");
+    fs::create_dir(&second).unwrap();
+    let existing = second.join("agenda.md");
+    fs::write(&existing, "# Agenda\n\nOriginal plan.\n").unwrap();
+    fs::write(second.join(".offishignore"), "blocked.md\n").unwrap();
+    fs::write(second.join("blocked.md"), "agenda.md PRIVATE-CANARY\n").unwrap();
+    let mut record = project.workspace.record.clone();
+    record.roots.push(second.clone());
+    project
+        .workspace
+        .extend(record, &project.temp.join("recovery"));
+    let script = project.temp.join("fake-cursor");
+    fs::write(&script, r#"#!/usr/bin/python3
+import json, sys, time
+if '--version' in sys.argv:
+    print('2026.12.04-3564be9')
+    raise SystemExit(0)
+payload = json.load(sys.stdin)
+assert payload['references'] == []
+assert payload['document'] is None
+notes = payload.get('research_results', [])
+assert 'PRIVATE-CANARY' not in str(notes)
+request = payload['request']
+if request == 'hold':
+    time.sleep(30)
+if request == 'route':
+    result = {'summary': 'resumed' if '--resume' in sys.argv else 'fresh', 'requires_edit': False}
+elif request == 'create':
+    result = {'summary': 'Draft', 'create': {'path': 'root-1/new.md', 'text': '# New\n'}}
+elif request == 'group':
+    if len(notes) < 2:
+        path = ['root-1/agenda.md', 'root-0/brief.md'][len(notes)]
+        result = {'research': {'tool': 'read_excerpt', 'path': path, 'start_line': 1, 'end_line': 1000000}}
+    else:
+        assert 'capture_id=capture-1' in notes[0]
+        assert 'capture_id=capture-2' in notes[1]
+        result = {'summary': 'Dependent updates', 'changes': [
+            {'capture_id': 'capture-1', 'replacement': '# Group agenda\n'},
+            {'capture_id': 'capture-2', 'replacement': '# Group brief\n'},
+            {'create': {'path': 'root-1/group.md', 'text': '# Group note\n'}},
+        ]}
+elif not notes:
+    assert payload['workspace_routes'][1]['path'] == 'root-1'
+    result = {'research': {'tool': 'search_text', 'query': 'agenda.md'}}
+elif len(notes) == 1:
+    assert 'root-1/agenda.md' in notes[0]
+    result = {'research': {'tool': 'read_excerpt', 'path': 'root-1/agenda.md', 'start_line': 1,
+                           'end_line': 1 if request == 'ask' else 1000000}}
+elif request == 'ask':
+    assert '# Agenda' in notes[1]
+    result = {'summary': 'Found the agenda', 'requires_edit': False}
+else:
+    assert 'capture_id=capture-2' in notes[1]
+    result = {'summary': 'Revision', 'replacement': '# Agenda\n\nUpdated plan.\n', 'capture_id': 'capture-2'}
+print(json.dumps({'type': 'result', 'session_id': 'workspace-session', 'result': json.dumps(result)}))
+"#).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("OFFISH_CURSOR_BINARY");
+                std::env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");
+            }
+        }
+    }
+    let _restore = Restore;
+    unsafe {
+        std::env::set_var("OFFISH_CURSOR_BINARY", &script);
+        std::env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
+    }
+    let codex = codex::auth::AccountStore::new(project.temp.join("codex-accounts"));
+    let cursor = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
+    let history = project.history();
+    let send = |conversation: &mut Conversation, mode, prompt: &str| {
+        let mut request = project.request(&[]);
+        request.provider = Provider::Cursor;
+        request.mode = mode;
+        request.selection = None;
+        request.prompt = prompt.into();
+        conversation
+            .send_workspace_turn(
+                &project.workspace,
+                &project.private,
+                request,
+                &history,
+                &codex,
+                &cursor,
+            )
+            .unwrap()
+    };
+    let finish = |conversation: &mut Conversation, id: &str| {
+        for _ in 0..400 {
+            match project.poll(conversation, id) {
+                Update::Waiting | Update::Delta { .. } => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Update::Done { message, staged } => return (message, staged),
+                Update::Failed { error, .. } => panic!("{error}"),
+                Update::Revoked => panic!("revoked"),
+            }
+        }
+        panic!("Cursor turn timed out");
+    };
+    let mut conversation = Conversation::default();
+    let ask = send(&mut conversation, Mode::Ask, "ask");
+    let (answer, proposal) = finish(&mut conversation, &ask.id);
+    assert_eq!(answer.answer, "Found the agenda");
+    assert!(
+        answer
+            .sources
+            .iter()
+            .all(|source| source.path == "root-1/agenda.md")
+    );
+    assert!(proposal.is_none());
+
+    let edit = send(&mut conversation, Mode::Edit, "edit");
+    let (_, Some(Staged::Edit { path, proposal, .. })) = finish(&mut conversation, &edit.id) else {
+        panic!("expected a framed edit proposal");
+    };
+    assert_eq!(path, "root-1/agenda.md");
+    assert!(
+        fs::read_to_string(&existing)
+            .unwrap()
+            .contains("Original plan")
+    );
+    let (_, root, _) = project.workspace.route(&path).unwrap();
+    fs::write(&existing, "Changed independently.\n").unwrap();
+    assert!(matches!(
+        root.accept_proposal(&proposal, &["document".into()])
+            .unwrap(),
+        Acceptance::Conflict { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(&existing).unwrap(),
+        "Changed independently.\n"
+    );
+
+    let create = send(&mut conversation, Mode::Edit, "create");
+    let (_, Some(Staged::Create { id, path, .. })) = finish(&mut conversation, &create.id) else {
+        panic!("expected a framed creation proposal");
+    };
+    assert_eq!(path, "root-1/new.md");
+    assert!(!second.join("new.md").exists());
+    assert!(
+        conversation
+            .resolve_creation(&id, false, &project.workspace, &project.private)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!second.join("new.md").exists());
+
+    let run_group = |conversation: &mut Conversation| {
+        let pending = send(conversation, Mode::Edit, "group");
+        let (_, Some(Staged::Group { group })) = finish(conversation, &pending.id) else {
+            panic!("expected a framed changeset proposal");
+        };
+        assert_eq!(group.files.len(), 3);
+        assert!(
+            fs::read_to_string(project.root().join("brief.md"))
+                .unwrap()
+                .contains(PASSAGE)
+        );
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            "Changed independently.\n"
+        );
+        assert!(!second.join("group.md").exists());
+        group.id
+    };
+    let recovery = project.temp.join("recovery");
+    let rejected = run_group(&mut conversation);
+    assert!(
+        conversation
+            .resolve_changeset(
+                &rejected,
+                false,
+                &project.workspace,
+                &project.private,
+                &recovery
+            )
+            .unwrap()
+            .is_none()
+    );
+    let accepted = run_group(&mut conversation);
+    assert!(
+        conversation
+            .resolve_changeset(
+                &accepted,
+                true,
+                &project.workspace,
+                &project.private,
+                &recovery
+            )
+            .unwrap()
+            .unwrap()
+            .can_undo
+    );
+    assert!(
+        fs::read_to_string(project.root().join("brief.md"))
+            .unwrap()
+            .contains("# Group brief")
+    );
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "# Group agenda\n");
+    assert!(second.join("group.md").exists());
+
+    let held = send(&mut conversation, Mode::Ask, "hold");
+    assert!(matches!(
+        conversation
+            .cancel(&held.id, &history)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        Outcome::Cancelled
+    ));
+    assert!(matches!(
+        project.poll(&mut conversation, &held.id),
+        Update::Revoked
+    ));
+}
+
+#[test]
+fn workspace_context_resumes_only_in_the_same_chat_provider_account_and_roots() {
+    let mut project = Project::new();
+    let extra = project.temp.join("extra");
+    fs::create_dir(&extra).unwrap();
+    let mut record = project.workspace.record.clone();
+    record.roots.push(extra);
+    project
+        .workspace
+        .extend(record, &project.temp.join("recovery"));
+    let history = project.history();
+    let (generation, followup) = history
+        .workspace_followup(Provider::Codex, Some("a"))
+        .unwrap();
+    assert!(followup.is_empty());
+    let message = Message {
+        id: "turn".into(),
+        provider: Provider::Codex,
+        prompt: "Topic".into(),
+        answer: "Previously visible".into(),
+        references: 0,
+        shareable: true,
+        outcome: Outcome::Complete,
+        sources: Vec::new(),
+    };
+    history.append(message.clone(), Some(generation)).unwrap();
+    let restarted = project.history();
+    let (same, followup) = restarted
+        .workspace_followup(Provider::Codex, Some("a"))
+        .unwrap();
+    assert_eq!(same, generation);
+    assert_eq!(followup[0].answer, "Previously visible");
+    let (other_account, followup) = restarted
+        .workspace_followup(Provider::Codex, Some("b"))
+        .unwrap();
+    assert!(other_account > same && followup.is_empty());
+    assert_eq!(restarted.load().unwrap()[0].answer, "Previously visible");
+    let (other_provider, followup) = restarted
+        .workspace_followup(Provider::Cursor, None)
+        .unwrap();
+    assert!(other_provider > other_account && followup.is_empty());
+    let mut trimmed = project.workspace.record.clone();
+    trimmed.roots.pop();
+    trimmed.retired_root_ids.insert(1);
+    project.workspace.remove_root(trimmed, 1);
+    let after_removal = project.history();
+    let (removed, followup) = after_removal
+        .workspace_followup(Provider::Cursor, None)
+        .unwrap();
+    assert!(removed > other_provider && followup.is_empty());
+    assert!(after_removal.append(message, Some(other_provider)).is_err());
+    after_removal.clear().unwrap();
+    let (cleared, followup) = after_removal
+        .workspace_followup(Provider::Cursor, None)
+        .unwrap();
+    assert!(cleared > removed && followup.is_empty());
+    assert!(after_removal.load().unwrap().is_empty());
 }

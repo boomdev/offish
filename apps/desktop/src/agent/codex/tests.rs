@@ -918,6 +918,7 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         mode: Mode::Ask,
         settings: &settings,
         files: &files,
+        folders: &[],
         research: None,
         native: None,
         cursor: None,

@@ -6,6 +6,8 @@ Owner and reviewers: Project maintainer (direction accepted 2026-11-26); reviewe
 Requirements and phase: WS-02, CHG-01, CHG-02, NFR-03 · Phase 0 (P0-05), applies from Phase 2\
 Related decisions: [ADR-0001](ADR-0001-markdown-source-preservation.md), [ADR-0005](ADR-0005-mediated-agent-integration.md)
 
+The [workspace AI access plan](../phases/03-versioning-and-interoperability/WORKSPACE_AI_ACCESS.md#chg-02-transaction-and-recovery) updates the multi-file deferral for dependent Markdown changesets. The single-file checkpoint rules below continue to apply to single-file review.
+
 ## Context
 
 Proposals need isolation before review, granular acceptance, exact restore

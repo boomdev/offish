@@ -38,6 +38,8 @@ let keyboardPaneFocus = false;
 let pathCopyTimer;
 let creationReviewId = null;
 let creationUndoPath = null;
+let changesetReview = null;
+let changesetStatus = null;
 const editorLabel = new Compartment();
 const editorPreview = new Compartment();
 const editorReview = new Compartment();
@@ -1797,6 +1799,9 @@ function setWorkspace(name, id = "") {
     workspaceId = id == null ? "" : String(id);
     creationReviewId = null;
     if ($("creation-review").open) $("creation-review").close();
+    changesetReview = null;
+    if ($("changeset-review").open) $("changeset-review").close();
+    showChangesetStatus(null);
     if ($("git-dialog").open) $("git-dialog").close();
     $("creation-text").textContent = "";
     setCreationUndo(null);
@@ -1821,6 +1826,7 @@ function setWorkspace(name, id = "") {
     renderTabs();
     renderDetails();
     renderTree();
+    if (name) recoverChangeset().catch(report);
 }
 
 function renderWorkspaceHome(saved) {
@@ -1839,8 +1845,45 @@ function renderWorkspaceHome(saved) {
     $("saved-workspaces").hidden = saved.length === 0;
 }
 
+function dialogResult(dialog) {
+    dialog.returnValue = "";
+    return new Promise(resolve => {
+        dialog.addEventListener("close", () => resolve(dialog.returnValue), {once: true});
+        dialog.showModal();
+    });
+}
+
+async function confirmWorkspaceFolders(result) {
+    if (result?.type !== "notice") return result;
+    const dialog = $("workspace-ai-notice");
+    const suppress = $("workspace-ai-notice-suppress");
+    suppress.checked = false;
+    $("workspace-ai-notice-paths").replaceChildren(...result.paths.map(path => {
+        const row = document.createElement("li");
+        row.textContent = path;
+        return row;
+    }));
+    const accepted = await dialogResult(dialog) === "accept";
+    return invoke("confirm_workspace_folders", {accepted, suppress: accepted && suppress.checked});
+}
+
+async function showWorkspaceAiSettings() {
+    const show = $("workspace-ai-settings-show");
+    show.checked = await invoke("workspace_ai_notice");
+    if (await dialogResult($("workspace-ai-settings")) === "save") {
+        await invoke("workspace_ai_notice", {show: show.checked});
+    }
+}
+
 async function loadWorkspaceState() {
-    const {name, id, saved, warning} = await invoke("workspace_state");
+    let {name, id, saved, warning, startup_folder_notice} = await invoke("workspace_state");
+    if (startup_folder_notice) {
+        choosing = true;
+        try {
+            await confirmWorkspaceFolders({type: "notice", paths: startup_folder_notice});
+            ({name, id, saved, warning} = await invoke("workspace_state"));
+        } finally { choosing = false; }
+    }
     setWorkspace(name ?? "", id ?? "");
     if (name) {
         await reloadTree();
@@ -1863,13 +1906,14 @@ async function selectWorkspace(command, args) {
             ($("saved-workspaces").querySelector("button") ?? $("create-workspace")).focus();
             return;
         }
-        const selected = await invoke(command, args);
+        const selected = await confirmWorkspaceFolders(await invoke(command, args));
         if (!selected) return;
         status("");
-        if (adding) workspace = selected;
+        const name = selected.name ?? selected;
+        if (adding) workspace = name;
         else {
             const state = await invoke("workspace_state");
-            setWorkspace(state.name ?? selected, state.id ?? "");
+            setWorkspace(state.name ?? name, state.id ?? "");
         }
         await reloadTree();
         if (!adding) setTreeFocus(treeFocusPath, true);
@@ -1883,7 +1927,7 @@ async function chooseFile() {
     choosing = true;
     let selected;
     try {
-        selected = await invoke("choose_file", {preserveWorkspace: unsaved()});
+        selected = await confirmWorkspaceFolders(await invoke("choose_file", {preserveWorkspace: unsaved()}));
         if (!selected) return;
         if (selected.switched) {
             const state = await invoke("workspace_state");
@@ -2063,6 +2107,7 @@ $("file-menu").onclick = () => menus.open($("file-menu"), [
     {label: "Add Folder to Workspace…", run: () => selectWorkspace("add_workspace_folders")},
     {label: "Create Workspace…", run: () => selectWorkspace("create_workspace")},
     {label: "Close Workspace", run: () => selectWorkspace("close_workspace"), disabled: !workspace},
+    {label: "Workspace AI Settings…", run: showWorkspaceAiSettings},
     null,
     {label: "Save", run: () => save(), disabled: !active || active.readOnly || active.saving || !hasChanges(active)},
     {label: "Close tab", run: () => closeTab(active), disabled: !active},
@@ -2196,6 +2241,150 @@ $("creation-reject").onclick = () => resolveCreation(false).catch(report);
 $("creation-review").oncancel = event => {
     event.preventDefault();
     resolveCreation(false).catch(report);
+};
+
+function showChangesetStatus(result) {
+    changesetStatus = result;
+    $("changeset-actions").hidden = !result;
+    $("changeset-undo").hidden = !result?.can_undo;
+    $("changeset-retry").hidden = !result?.conflict;
+    $("changeset-keep").hidden = !result?.conflict;
+    $("changeset-status").textContent = result?.conflict ?? "";
+}
+
+function changesetBlocked(paths) {
+    const roots = branches.get("") ?? [];
+    return paths.some(path => reviewTarget(path, fileViews(), roots).blocked);
+}
+
+async function recoverChangeset(retrying = false) {
+    const epoch = viewEpoch;
+    if (retrying && (choosing || mutating || changesetBlocked(changesetStatus.paths))) {
+        return status("Save or close open changes before recovering this changeset.");
+    }
+    const result = await invoke("recover_workspace_changeset", {retry: retrying});
+    if (epoch !== viewEpoch) return;
+    showChangesetStatus(result);
+    if (result?.conflict) status("The workspace has an interrupted changeset.");
+    if (retrying && !result?.conflict) await reloadTree();
+    return result;
+}
+
+function updateChangesetPreview() {
+    const file = changesetReview?.files[Number($("changeset-file").value)];
+    $("changeset-before-title").textContent = file?.before == null ? "New file" : "Before";
+    const before = file?.before?.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    const after = file?.after?.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    let start = 0;
+    let end = 0;
+    while (start < before.length && start < after.length && before[start] === after[start]) start++;
+    while (end < before.length - start && end < after.length - start &&
+        before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
+    for (const [id, tag, lines] of [["changeset-before", "del", before], ["changeset-after", "ins", after]]) {
+        const marked = document.createElement(tag);
+        const boundary = lines.length - end;
+        marked.textContent = lines.slice(start, boundary).join("");
+        $(id).replaceChildren(lines.slice(0, start).join(""), marked, lines.slice(boundary).join(""));
+    }
+}
+
+function showChangesetReview(group) {
+    if (choosing || mutating || document.querySelector("dialog[open]")) {
+        throw new Error("Close the open dialog before reviewing this changeset.");
+    }
+    changesetReview = group;
+    $("changeset-file").replaceChildren(...group.files.map((file, index) => {
+        const option = document.createElement("option");
+        option.value = String(index);
+        option.textContent = shownPath(file.path);
+        return option;
+    }));
+    $("changeset-error").textContent = "";
+    updateChangesetPreview();
+    $("changeset-review").showModal();
+}
+
+async function resolveChangeset(accept) {
+    if (!changesetReview || mutating || choosing) return;
+    const group = changesetReview;
+    const paths = group.files.map(file => file.path);
+    const problem = $("changeset-error");
+    if (accept && changesetBlocked(paths)) {
+        problem.textContent = "Save open drafts and finish active file reviews before accepting.";
+        return;
+    }
+    mutating = true;
+    $("changeset-accept").disabled = $("changeset-reject").disabled = true;
+    let result;
+    try {
+        result = await invoke("resolve_agent_changeset", {id: group.id, accept});
+    } catch (error) {
+        problem.textContent = String(error);
+        if (accept) {
+            const recovery = await recoverChangeset().catch(report);
+            if (recovery?.id === group.id && recovery.conflict) {
+                changesetReview = null;
+                $("changeset-review").close();
+                $("changeset-file").replaceChildren();
+                updateChangesetPreview();
+            }
+        }
+        return;
+    } finally {
+        mutating = false;
+        $("changeset-accept").disabled = $("changeset-reject").disabled = false;
+    }
+    changesetReview = null;
+    $("changeset-review").close();
+    $("changeset-file").replaceChildren();
+    updateChangesetPreview();
+    if (result) {
+        showChangesetStatus(result);
+        for (const path of paths) for (const parent of ancestorFolders(path)) expanded.add(parent);
+        await reloadTree();
+        await refresh();
+    }
+    status(result ? "Changeset accepted." : "Changeset rejected.");
+}
+
+$("changeset-file").onchange = updateChangesetPreview;
+$("changeset-accept").onclick = () => resolveChangeset(true).catch(report);
+$("changeset-reject").onclick = () => resolveChangeset(false).catch(report);
+$("changeset-review").oncancel = event => {
+    event.preventDefault();
+    resolveChangeset(false).catch(report);
+};
+$("changeset-retry").onclick = () => recoverChangeset(true).catch(report);
+$("changeset-keep").onclick = async () => {
+    const result = changesetStatus;
+    if (!result?.conflict || choosing || mutating) return;
+    if (!window.confirm("Stop recovering this changeset and keep the files as they are?")) return;
+    await invoke("keep_interrupted_changeset", {id: result.id});
+    showChangesetStatus(null);
+    await reloadTree();
+    status("Stopped changeset recovery. Current files were kept.");
+};
+$("changeset-undo").onclick = async () => {
+    const result = changesetStatus;
+    if (!result?.can_undo || choosing || mutating || changesetBlocked(result.paths)) {
+        return status("Save open drafts and finish file reviews before undoing the changeset.");
+    }
+    if (!window.confirm("Undo all changes in the accepted changeset?")) return;
+    mutating = true;
+    try {
+        await invoke("undo_workspace_changeset", {id: result.id});
+        showChangesetStatus(null);
+    } catch (error) {
+        return report(error);
+    } finally {
+        mutating = false;
+    }
+    for (const path of result.created_paths) {
+        for (const opened of affectedTabs(path)) await closeTab(documents.get(opened));
+    }
+    await reloadTree().catch(report);
+    await refresh().catch(report);
+    status("Changeset undone.");
 };
 $("undo-created-file").onclick = async () => {
     const path = creationUndoPath;
@@ -2338,7 +2527,8 @@ const resetConversation = setupConversation({
         if (mutating && (matchingFileViews(path, views, roots).length || affectedTabs(path).length)) return undefined;
         return editTargetSelection(path, views, roots);
     },
-    async reviewProposal({kind, id, path, proposal, text, fixture_chat}) {
+    async reviewProposal({kind, id, path, proposal, text, fixture_chat, group}) {
+        if (kind === "group") return showChangesetReview(group);
         if (kind === "create") {
             if (choosing || mutating || document.querySelector("dialog[open]")) {
                 throw new Error("Close the open dialog before reviewing this proposal.");

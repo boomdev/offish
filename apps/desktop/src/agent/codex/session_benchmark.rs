@@ -63,7 +63,7 @@ impl Live<'_> {
             "threadId":handle,
             "input":[{"type":"text","text":payload.to_string(),"text_elements":[]}],
             "effort":null,"serviceTierForTurn":"default",
-            "outputSchema":reply_schema_for(mode, false),
+            "outputSchema":reply_schema_for(mode, false, false),
         }}))?;
         let mut first = None;
         let reply = finish_turn(&mut server, &handle, self.token, |_| {

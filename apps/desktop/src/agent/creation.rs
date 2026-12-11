@@ -55,6 +55,9 @@ impl Folder {
             ));
         }
         if let Some((prefix, relative)) = path.split_once('/') {
+            if prefix.starts_with("root-") && workspace.root_position(prefix).is_ok() {
+                return Ok(format!("{prefix}/{relative}"));
+            }
             let roots = workspace.root_entries();
             let mut matches = roots
                 .iter()
@@ -83,7 +86,7 @@ pub(super) struct Pending {
     pub(super) id: String,
     pub(super) path: String,
     pub(super) text: String,
-    parent: (u64, u64),
+    pub(super) parent: (u64, u64),
 }
 
 #[derive(Serialize)]

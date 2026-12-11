@@ -6,7 +6,7 @@ pub mod auth;
 mod windows;
 
 use super::{
-    Adapter, Event, Mode, ProviderContext, REPLACEMENT_BYTES,
+    Adapter, Event, GroupCandidate, Mode, ProviderContext, REPLACEMENT_BYTES,
     codex::{self, Settings},
     creation,
 };
@@ -138,6 +138,26 @@ pub fn remove_binding(place: &Place) -> io::Result<()> {
     remove_generation(place)
 }
 
+pub(super) fn remove_chat_bindings_through(place: &Place) -> io::Result<()> {
+    let directory = chat_binding(place);
+    ensure_dir(&directory)?;
+    for entry in fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        let Some(generation) = name.to_str().and_then(|name| name.parse::<u64>().ok()) else {
+            continue;
+        };
+        if name != generation.to_string().as_str() || generation >= place.generation {
+            continue;
+        }
+        let previous = Place {
+            generation,
+            ..place.clone()
+        };
+        retire(&previous)?;
+    }
+    remove_binding(place)
+}
+
 pub fn check_runtime() -> io::Result<()> {
     let binary = binary()?;
     let stop = AtomicBool::new(false);
@@ -224,6 +244,7 @@ impl Adapter for Cursor {
             }),
             folder: context.creation_folder.map(|folder| folder.label.clone()),
             files: serde_json::to_value(context.files).unwrap_or(json!([])),
+            folders: serde_json::to_value(context.folders).unwrap_or(json!([])),
             mode: context.mode,
             settings: context.settings.clone(),
             research: context.research.clone(),
@@ -268,8 +289,20 @@ impl Adapter for Cursor {
                 }
                 let text = codex::reply_text(input.mode, reply.requires_edit, reply.summary);
                 send.send(Event::Answer(text)).map_err(|_| cancelled())?;
-                let capture = input.research.as_ref().and_then(|grant| {
-                    grant.lock().ok().and_then(|grant| {
+                let event = if let Some(changes) = reply.changes {
+                    Event::Group(changes)
+                } else {
+                    let capture = input.research.as_ref().and_then(|grant| {
+                        let mut grant = grant.lock().ok()?;
+                        if let Some(id) = &reply.capture_id
+                            && let Some(chosen) = grant
+                                .group_captures
+                                .iter()
+                                .find(|capture| &capture.id == id)
+                                .cloned()
+                        {
+                            grant.capture = Some(chosen);
+                        }
                         grant.capture.as_ref().map(|capture| Chosen {
                             id: capture.id.clone(),
                             from: capture.from,
@@ -277,16 +310,16 @@ impl Adapter for Cursor {
                             text: capture.text.clone(),
                             crlf: capture.crlf,
                         })
-                    })
-                });
-                let event = proposal(
-                    input.mode,
-                    input.selection.as_ref(),
-                    reply.replacement,
-                    reply.create,
-                    capture,
-                    reply.capture_id,
-                )?;
+                    });
+                    proposal(
+                        input.mode,
+                        input.selection.as_ref(),
+                        reply.replacement,
+                        reply.create,
+                        capture,
+                        reply.capture_id,
+                    )?
+                };
                 send.send(event).map_err(|_| cancelled())
             })();
             if let Err(error) = result {
@@ -341,6 +374,7 @@ struct TurnInput {
     document_scope: Option<String>,
     folder: Option<String>,
     files: Value,
+    folders: Value,
     mode: Mode,
     settings: Settings,
     research: Option<Arc<Mutex<crate::workspace::research::Grant>>>,
@@ -369,6 +403,7 @@ struct Reply {
     replacement: Option<String>,
     create: Option<creation::Candidate>,
     capture_id: Option<String>,
+    changes: Option<Vec<GroupCandidate>>,
     research: Option<ResearchRequest>,
 }
 
@@ -504,7 +539,7 @@ fn turn(
                 "Cursor returned a reply Offish could not show.",
             ));
         }
-        let parsed = interpret(&text, input.mode, find_target)?;
+        let parsed = interpret(&text, input.mode, find_target && input.folder.is_none())?;
         if let Some(note) = research_note(input, &parsed, step, stop, deadline)? {
             progress("Searching the approved scope. ");
             notes.push(note);
@@ -588,6 +623,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
                 replacement: None,
                 create: None,
                 capture_id: None,
+                changes: None,
                 research: None,
             });
         }
@@ -603,6 +639,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
                 replacement: None,
                 create: None,
                 capture_id: None,
+                changes: None,
                 research: Some(ResearchRequest {
                     tool: research
                         .get("tool")
@@ -629,6 +666,18 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
             });
         }
     }
+    if value.as_object().is_some_and(|object| {
+        object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "summary" | "requires_edit" | "replacement" | "create" | "capture_id" | "changes"
+            )
+        })
+    }) {
+        return Err(io::Error::other(
+            "Cursor did not return a single supported reply.",
+        ));
+    }
     let summary = value
         .get("summary")
         .and_then(Value::as_str)
@@ -646,7 +695,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
     };
     let create = match value.get("create") {
         None | Some(Value::Null) => None,
-        Some(value) if value.is_object() => {
+        Some(value) if value.as_object().is_some_and(|object| object.len() == 2) => {
             let path = value
                 .get("path")
                 .and_then(Value::as_str)
@@ -686,7 +735,17 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
             ));
         }
     };
-    if mode == Mode::Ask && (replacement.is_some() || create.is_some() || capture_id.is_some()) {
+    let changes = match value.get("changes") {
+        None | Some(Value::Null) => None,
+        Some(changes) => Some(
+            serde_json::from_value(changes.clone())
+                .map_err(|_| io::Error::other("Cursor did not return a supported changeset."))?,
+        ),
+    };
+    if (mode == Mode::Ask || changes.is_some())
+        && (replacement.is_some() || create.is_some() || capture_id.is_some())
+        || mode == Mode::Ask && changes.is_some()
+    {
         return Err(io::Error::other(
             "Cursor did not return the expected reply.",
         ));
@@ -702,6 +761,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
         replacement,
         create,
         capture_id,
+        changes,
         research: None,
     })
 }
@@ -713,7 +773,9 @@ fn prompt_for(input: &TurnInput, history: bool, find_target: bool, notes: &[Stri
         "document_scope": input.document_scope,
         "creation_folder": input.folder,
         "references": input.files,
-        "instructions": instructions(input.mode, input.research.is_some(), find_target),
+        "folder_references": input.folders,
+        "instructions": instructions(input.mode, input.research.is_some(), find_target, input.folder.is_some()),
+        "workspace_routes": input.research.as_ref().and_then(|grant| grant.lock().ok()).map(|grant| json!(grant.routes())),
     });
     if history {
         body["conversation_history"] = json!(input.followup);
@@ -724,7 +786,10 @@ fn prompt_for(input: &TurnInput, history: bool, find_target: bool, notes: &[Stri
     body.to_string()
 }
 
-fn instructions(mode: Mode, research: bool, find_target: bool) -> &'static str {
+fn instructions(mode: Mode, research: bool, find_target: bool, creating: bool) -> &'static str {
+    if find_target && creating {
+        return r#"Do not call CLI tools. Ask Offish to search by replying with {"research":{"tool":"search_text","query":string}} or read with {"research":{"tool":"read_excerpt","path":string,"start_line":number,"end_line":number}}. Search can match content or paths. To edit a saved Markdown file, capture it by reading lines 1 through 1000000. Its change object has replacement and the matching capture_id. To create, use a change object with create containing path and complete raw Markdown text. Use an existing directory and a path relative to creation_folder or prefixed by a workspace route or root name. Return one JSON object with summary. For a single file, put the change fields alongside summary. For two to four dependent files, put all change objects in a changes array. If the request exceeds this capacity or no proposal is possible, return only summary explaining why. Offish applies changes only after user review."#;
+    }
     match (mode, research, find_target) {
         (Mode::Ask, false, _) => {
             "You cannot read or write files. Do not call tools. Reply with one JSON object and no markdown: {\"summary\": string, \"requires_edit\": boolean}. Set requires_edit to true only when the user asked for a document change."
@@ -733,10 +798,10 @@ fn instructions(mode: Mode, research: bool, find_target: bool) -> &'static str {
             "You cannot read or write files. Do not call tools. To search the approved scope, reply with {\"research\":{\"tool\":\"search_text\",\"query\":string}} or {\"research\":{\"tool\":\"read_excerpt\",\"path\":string,\"start_line\":number,\"end_line\":number}}. Otherwise reply with {\"summary\": string, \"requires_edit\": boolean} and no markdown."
         }
         (Mode::Edit, _, true) => {
-            "You cannot read or write files. Do not call tools. Search with {\"research\":{\"tool\":\"search_text\",\"query\":string}} or read with {\"research\":{\"tool\":\"read_excerpt\",\"path\":string,\"start_line\":number,\"end_line\":number}}. The final reply is one JSON object and no markdown: {\"summary\": string, \"replacement\": string, \"capture_id\": string}. capture_id must be the id from the excerpt you choose."
+            "You cannot read or write files. Do not call tools. If asked to change several files, explain that only one proposal can be reviewed and ask which to handle first. Search with {\"research\":{\"tool\":\"search_text\",\"query\":string}} or read with {\"research\":{\"tool\":\"read_excerpt\",\"path\":string,\"start_line\":number,\"end_line\":number}}. The final reply is one JSON object and no markdown: {\"summary\": string, \"replacement\": string, \"capture_id\": string}. capture_id must be the id from the excerpt you choose."
         }
         (Mode::Edit, true, false) => {
-            "You cannot read or write files. Do not call tools. Search with {\"research\":{\"tool\":\"search_text\",\"query\":string}} or read with {\"research\":{\"tool\":\"read_excerpt\",\"path\":string,\"start_line\":number,\"end_line\":number}}. The final reply is one JSON object and no markdown: {\"summary\": string, \"replacement\": string or null, \"create\": null or {\"path\": string, \"text\": string}}. Set replacement when changing the approved document. Set create when making a new Markdown file. Leave the other one null."
+            "You cannot read or write files. Do not call tools. If asked to change several files, explain that only one proposal can be reviewed and ask which to handle first. Search with {\"research\":{\"tool\":\"search_text\",\"query\":string}} or read with {\"research\":{\"tool\":\"read_excerpt\",\"path\":string,\"start_line\":number,\"end_line\":number}}. The final reply is one JSON object and no markdown: {\"summary\": string, \"replacement\": string or null, \"create\": null or {\"path\": string, \"text\": string}}. Set replacement when changing the approved document. Set create when making a new Markdown file. Leave the other one null."
         }
         (Mode::Edit, false, false) => {
             "You cannot read or write files. Do not call tools. Reply with one JSON object and no markdown: {\"summary\": string, \"replacement\": string or null, \"create\": null or {\"path\": string, \"text\": string}}. Set replacement when changing the approved document. Set create when making a new Markdown file. Leave the other one null."
@@ -757,17 +822,14 @@ fn proposal(
             "Cursor returned a proposal Offish could not apply.",
         ));
     }
-    if capture.is_some() && create.is_some() {
-        return Err(io::Error::other(
-            "Cursor returned a proposal Offish could not apply.",
-        ));
-    }
     match (mode, replacement, create) {
         (Mode::Ask | Mode::Edit, None, None) if capture_id.is_none() => Ok(Event::Complete),
-        (Mode::Edit, None, Some(file)) if selection.is_none() && capture.is_none() => {
+        (Mode::Edit, None, Some(file)) if selection.is_none() && capture_id.is_none() => {
             Ok(Event::Create(file))
         }
-        (Mode::Edit, Some(replacement), None) if selection.is_none() && capture.is_some() => {
+        (Mode::Edit, Some(replacement), None)
+            if selection.is_none() && capture.is_some() && capture_id.is_some() =>
+        {
             let capture = capture.ok_or_else(|| {
                 io::Error::other("Cursor returned a proposal Offish could not apply.")
             })?;
@@ -814,6 +876,10 @@ fn contains_secret(reply: &Reply, store: &auth::AccountStore) -> bool {
             .replacement
             .as_ref()
             .is_some_and(|text| text.contains(&token))
+        || reply
+            .changes
+            .as_ref()
+            .is_some_and(|changes| changes.iter().any(|change| change.contains(&token)))
         || reply
             .create
             .as_ref()
@@ -2116,6 +2182,7 @@ print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps
             document_scope: None,
             folder: None,
             files: json!([]),
+            folders: json!([]),
             mode: Mode::Ask,
             settings: Settings::default(),
             research: None,
@@ -2209,6 +2276,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             document_scope: Some("whole document".into()),
             folder: None,
             files,
+            folders: json!([]),
             mode: Mode::Ask,
             settings: Settings::default(),
             research: None,
@@ -2263,6 +2331,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             document_scope: None,
             folder: None,
             files: json!([]),
+            folders: json!([]),
             mode: Mode::Ask,
             settings: Settings::default(),
             research: None,
@@ -2304,6 +2373,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             document_scope: None,
             folder: None,
             files: json!([]),
+            folders: json!([]),
             mode: Mode::Ask,
             settings: Settings::default(),
             research: None,
@@ -2522,6 +2592,7 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
             document_scope: None,
             folder: None,
             files: json!([]),
+            folders: json!([]),
             mode: Mode::Ask,
             settings: Settings::default(),
             research: None,

@@ -38,12 +38,20 @@ pub struct Capture {
     pub crlf: bool,
 }
 
+#[derive(Serialize)]
+pub(crate) struct RouteLabel {
+    path: String,
+    name: String,
+}
+
 pub struct Grant {
     roots: Vec<ScopeRoot>,
     private: Vec<PathBuf>,
     private_ids: Vec<(u64, u64)>,
     pub label: String,
+    routes: Vec<RouteLabel>,
     pub find_target: bool,
+    pub(crate) explicit_capture: bool,
     calls: u8,
     visited: usize,
     disk: u64,
@@ -51,6 +59,7 @@ pub struct Grant {
     seen_calls: Vec<String>,
     pub sources: Vec<SourceRef>,
     pub capture: Option<Capture>,
+    pub(crate) group_captures: Vec<Capture>,
 }
 
 struct ScopeRoot {
@@ -102,12 +111,14 @@ impl Grant {
                 "Open a workspace folder before researching.",
             ));
         }
-        let grant = Self {
+        let mut grant = Self {
             roots,
             private,
             private_ids,
             label: String::new(),
+            routes: Vec::new(),
             find_target,
+            explicit_capture: false,
             calls: 0,
             visited: 0,
             disk: 0,
@@ -115,19 +126,42 @@ impl Grant {
             seen_calls: Vec::new(),
             sources: Vec::new(),
             capture: None,
+            group_captures: Vec::new(),
         };
         let stop = AtomicBool::new(false);
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
-        for index in 0..grant.roots.len() {
-            grant.open_scope(index, "", true, &stop, deadline)?;
+        for index in (0..grant.roots.len()).rev() {
+            match grant.open_scope(index, "", true, &stop, deadline) {
+                Ok(_) => {}
+                Err(error) if scope == "workspace" && excluded_error(&error) => {
+                    grant.roots.remove(index);
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let label = grant
+        if grant.roots.is_empty() {
+            return Err(io::Error::other(
+                "No workspace folders are available for AI research.",
+            ));
+        }
+        let routes: Vec<_> = grant
             .roots
             .iter()
-            .map(|root| display_scope(workspace, root))
+            .map(|root| RouteLabel {
+                path: root.route(),
+                name: display_scope(workspace, root),
+            })
+            .collect();
+        let label = routes
+            .iter()
+            .map(|route| route.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        Ok(Self { label, ..grant })
+        Ok(Self {
+            label,
+            routes,
+            ..grant
+        })
     }
 
     pub fn revalidate(&self, workspace: &ActiveWorkspace) -> io::Result<()> {
@@ -170,6 +204,14 @@ impl Grant {
         )
     }
 
+    pub(crate) fn routes(&self) -> &[RouteLabel] {
+        &self.routes
+    }
+
+    pub(crate) fn check_routed_path(&self, path: &str) -> io::Result<()> {
+        self.locate(path).map(|_| ())
+    }
+
     pub fn search(
         &mut self,
         call_id: &str,
@@ -191,10 +233,14 @@ impl Grant {
                     limited = true;
                     return false;
                 }
-                let Some(line) = text.lines().position(|line| line.contains(query)) else {
+                let Some(line) = text
+                    .lines()
+                    .position(|line| line.contains(query))
+                    .or_else(|| (grant.explicit_capture && path.contains(query)).then_some(0))
+                else {
                     return true;
                 };
-                let excerpt = text.lines().nth(line).unwrap_or("");
+                let excerpt = text.lines().nth(line).unwrap_or("(empty file)");
                 let Some((piece, end_line)) = grant.preview(&path, line + 1, line + 1, excerpt)
                 else {
                     limited = true;
@@ -256,13 +302,34 @@ impl Grant {
         }
         let (text, metadata) = self.load(path, stop, deadline)?;
         let line_count = text.lines().count();
-        let full = start_line == 1 && end_line >= line_count && line_count > 0;
+        let full = start_line == 1
+            && end_line >= line_count
+            && if self.explicit_capture {
+                end_line == 1_000_000
+            } else {
+                line_count > 0
+            };
         if (!full || !self.find_target) && end_line - start_line > 40 {
             return Err(io::Error::other("The line range is invalid."));
         }
         self.ready(stop, deadline)?;
-        if self.find_target && full && self.capture.is_none() {
-            return self.capture_reply(path, &text, &metadata);
+        if self.find_target && full {
+            if self.capture.is_none()
+                || self.explicit_capture
+                    && self.group_captures.len() < super::review::changesets::MAX_FILES
+                    && !self
+                        .group_captures
+                        .iter()
+                        .any(|capture| capture.path == path)
+            {
+                return self.capture_reply(path, &text, &metadata);
+            }
+            if self.explicit_capture {
+                return self.bounded_reply(
+                    "That target was already captured or the changeset capture budget was reached."
+                        .into(),
+                );
+            }
         }
         let excerpt = text
             .lines()
@@ -382,7 +449,7 @@ impl Grant {
             line: start_line,
             end_line,
         });
-        self.capture = Some(Capture {
+        let capture = Capture {
             id,
             path: path.to_owned(),
             revision: revision(metadata, text.as_bytes()),
@@ -390,7 +457,13 @@ impl Grant {
             from,
             to,
             crlf: text.contains("\r\n"),
-        });
+        };
+        if self.explicit_capture {
+            self.group_captures.push(capture.clone());
+        }
+        if self.capture.is_none() {
+            self.capture = Some(capture);
+        }
         Ok(reply)
     }
 
@@ -617,12 +690,15 @@ fn descend(
     let metadata = platform::stat(handle)?;
     let inside = location == scope.expected || location.starts_with(&scope.expected);
     let inside_root = location.starts_with(&scope.root_path);
-    if !inside_root
-        || grant
-            .private
-            .iter()
-            .any(|private| location.starts_with(private))
+    if grant
+        .private
+        .iter()
+        .any(|private| location.starts_with(private))
         || grant.private_ids.contains(&identity(&metadata))
+    {
+        return Err(io::Error::other("That path is excluded."));
+    }
+    if !inside_root
         || (prefix.len() >= scope.prefix.len() && !inside)
         || if is_dir {
             !metadata.is_dir()
@@ -756,8 +832,9 @@ fn trim_utf8(text: &str, max: usize) -> &str {
 fn display_scope(workspace: &ActiveWorkspace, root: &ScopeRoot) -> String {
     let entries = workspace.root_entries();
     let label = entries
-        .get(root.index)
-        .and_then(|entry| entry.label.clone())
+        .into_iter()
+        .find(|entry| entry.name == format!("root-{}", root.index))
+        .and_then(|entry| entry.label)
         .unwrap_or_else(|| format!("root-{}", root.index));
     if root.prefix.is_empty() {
         label

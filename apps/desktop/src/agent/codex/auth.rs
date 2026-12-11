@@ -32,7 +32,7 @@ const PLAN_SCOPES: [&str; 2] = ["resource.invoke", "chatgpt.tokens.use.direct"];
 const MAX_RESPONSE: usize = 256 * 1024;
 
 #[derive(Clone)]
-pub struct AccountStore(PathBuf);
+pub struct AccountStore(PathBuf, Option<String>);
 
 #[derive(Serialize, Deserialize)]
 struct Account {
@@ -74,12 +74,20 @@ struct Code {
 
 impl AccountStore {
     pub fn new(path: PathBuf) -> Self {
-        Self(path)
+        Self(path, None)
     }
 
     pub fn connected(&self) -> io::Result<bool> {
         let _lock = self.lock()?;
         Ok(load::<Account>(&self.0, "account")?.is_some())
+    }
+
+    pub(crate) fn bind_turn(&self) -> io::Result<(Self, String)> {
+        let _lock = self.lock()?;
+        let saved: Account = load(&self.0, "account")?
+            .ok_or_else(|| io::Error::other("Connect your ChatGPT account first."))?;
+        let subject = saved.subject;
+        Ok((Self(self.0.clone(), Some(subject.clone())), subject))
     }
 
     pub fn disconnect(&self) -> io::Result<()> {
@@ -164,6 +172,15 @@ impl AccountStore {
         let _lock = self.lock()?;
         let saved: Account = load(&self.0, "account")?
             .ok_or_else(|| io::Error::other("Connect your ChatGPT account first."))?;
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|subject| subject != &saved.subject)
+        {
+            return Err(io::Error::other(
+                "The ChatGPT account changed. Send the message again.",
+            ));
+        }
         if saved.expires_at > now().saturating_add(60) {
             return Ok(saved.token);
         }

@@ -4,6 +4,8 @@ Status: Implemented for P3-16. Supersedes [ADR-0007](ADR-0007-pilot-conversation
 Date: 2026-12-03\
 Requirements: AI-01, WS-03, NFR-04.
 
+The [workspace AI access plan](../phases/03-versioning-and-interoperability/WORKSPACE_AI_ACCESS.md) supersedes per-turn follow-up approval for ordinary chat. Offish binds replay to the chat, workspace roots, provider, and applicable account. The private chat storage and deletion rules below still apply.
+
 ## Decision
 
 Store up to 32 chats per saved workspace and up to 20 visible turns per

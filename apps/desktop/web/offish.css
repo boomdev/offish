@@ -247,8 +247,6 @@ h2 { font-size: .9rem; }
 #add-to-chat { position: fixed; z-index: 4; }
 #add-to-chat kbd { margin-inline-start: .4em; color: var(--muted); font: inherit; font-size: .8em; }
 #conversation-toolbar { display: flex; align-items: stretch; gap: .2rem; font-size: .85rem; }
-#conversation-find-target-label { display: flex; align-items: center; gap: .25rem; margin-block: .2rem .55rem; }
-#conversation-find-target-label[hidden] { display: none; }
 #conversation-toolbar > button { padding: .15rem .35rem; }
 #conversation-mode { font: inherit; }
 #conversation-model-open { flex: 1; min-width: 0; text-align: start; }
@@ -271,6 +269,8 @@ h2 { font-size: .9rem; }
 #conversation-history small, #conversation-status { color: var(--muted); }
 #conversation-status, #conversation-mentions { max-height: 13vh; margin-block: 0 .35rem; overflow: auto; font-size: .85rem; }
 #conversation-status:empty { display: none; }
+#conversation-destination { color: var(--muted); font-size: .75rem; margin-block: 0 .35rem; }
+#workspace-ai-notice-paths { overflow-wrap: anywhere; }
 #conversation-mentions li, #conversation-target { display: flex; justify-content: space-between; align-items: baseline; gap: .4rem; margin-block: .25rem; }
 #conversation-target { font-size: .85rem; font-weight: 650; }
 #conversation-target[hidden], #conversation-target-open[hidden] { display: none; }
@@ -451,6 +451,13 @@ textarea { display: block; width: 100%; margin: .4rem 0; font: inherit; }
 .floating-menu hr { margin: .2rem .3rem; border: 0; border-top: 1px solid var(--line); }
 dialog { background: var(--surface); color: inherit; border: 1px solid var(--line); }
 dialog::backdrop { background: #0006; }
+#changeset-review { width: min(58rem, calc(100vw - 3rem)); }
+#changeset-preview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+#changeset-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 48vh; overflow: auto; }
+#changeset-preview del { background: light-dark(#fde4e4, #572b35); }
+#changeset-preview ins { background: light-dark(#dff4e7, #244c3a); }
+#changeset-status:empty, #changeset-error:empty { display: none; }
+#workspace-ai-notice, #workspace-ai-settings { width: min(32rem, calc(100vw - 3rem)); }
 #entry-dialog input, #import-dialog input { display: block; margin: .3rem 0 .8rem; font: inherit; }
 #import-dialog { width: min(36rem, calc(100% - 2rem)); }
 #import-losses { margin: .2rem 0 .6rem; padding-left: 1.2rem; }

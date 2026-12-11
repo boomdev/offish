@@ -136,6 +136,10 @@ impl ContextReader {
         }
     }
 
+    pub(crate) fn check_folder(&self, workspace: &Workspace, path: &str) -> io::Result<()> {
+        self.resolve(workspace, path, true).map(|_| ())
+    }
+
     fn resolve(
         &self,
         workspace: &Workspace,

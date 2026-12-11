@@ -1,4 +1,4 @@
-// Local conversation UI. Approval grants refer to host-owned snapshots.
+// Conversation UI. Offish owns workspace reads and proposal review.
 
 import { createComposer } from "./composer.mjs";
 import { icon } from "./icons.mjs";
@@ -12,7 +12,7 @@ const PROVIDERS = {
         label: "Message to Codex",
         idle: "Codex",
         fallback: "Pilot default",
-        intro: "This turn sends your message and the exact text shown here to OpenAI using your ChatGPT plan.",
+        destination: "OpenAI via your ChatGPT plan",
         connectedCommand: "chatgpt_connected",
         modelsCommand: "codex_models",
         connectCommand: "connect_chatgpt",
@@ -30,7 +30,7 @@ const PROVIDERS = {
         label: "Message to Cursor",
         idle: "Cursor",
         fallback: "Account default",
-        intro: "This turn sends your message and the exact text shown here to Cursor using your Cursor account.",
+        destination: "Cursor via your Cursor account",
         connectedCommand: "cursor_connected",
         modelsCommand: "cursor_models",
         connectCommand: "connect_cursor",
@@ -58,6 +58,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     const effort = $("conversation-effort");
     const fast = $("conversation-fast");
     const context = $("context-dialog");
+    const resetDialog = $("conversation-reset");
     const picker = $("mention-dialog");
     const confirmDelete = $("conversation-delete");
     const fixtureScope = $("fixture-scope");
@@ -113,13 +114,17 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         if (historyButton.parentNode !== historyHost) historyHost.append(historyButton);
         historyButton.hidden = empty && catalog.chats.length === 0;
         $("chat-empty-new").disabled = $("chat-new").disabled = scope === undefined || busy || Boolean(pending) || accountBusy;
+        $("conversation-reset-open").disabled = chat.id === null || locked;
         prompt.readOnly = locked;
         provider.disabled = locked || accountBusy;
         mode.disabled = locked;
         modelButton.disabled = locked;
         const modelName = models.find(entry => entry.model === model.value)?.name;
         const modelLabel = cloud ? modelName ?? (connected ? cloud.fallback : cloud.idle) : "Offline";
-        $("conversation-model-current").textContent = modelLabel;
+        $("conversation-model-current").textContent = cloud && modelLabel !== cloud.name ? `${cloud.name} · ${modelLabel}` : modelLabel;
+        const destination = $("conversation-destination");
+        destination.hidden = !cloud || fixtureStatus !== null;
+        destination.textContent = cloud ? `Messages and relevant workspace content go to ${cloud.destination}.` : "";
         modelButton.title = `Model settings · ${modelLabel}`;
         modelButton.setAttribute("aria-description", modelLabel);
         model.disabled = effort.disabled = fast.disabled = locked || accountBusy;
@@ -139,13 +144,11 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         composer.setEditable(!locked);
         $("conversation-target-open").hidden = mode.value !== "edit" && fixtureStatus !== "editing";
         $("fixture-grants").hidden = provider.value !== "codex" || fixtureStatus !== "editing";
-        const findTarget = $("conversation-find-target");
-        $("conversation-find-target-label").hidden = mode.value !== "edit";
-        findTarget.disabled = locked || !$("conversation-research").value;
         $("conversation-target-open").disabled = locked;
         $("conversation-target-clear").disabled = locked;
         $("conversation-cancel").hidden = !chat.running;
         $("conversation-review").hidden = !chat.staged;
+        $("conversation-review").textContent = chat.staged?.kind === "group" ? "Review changeset" : "Review proposal";
         $("conversation-review").disabled = locked;
         $("context-approve").disabled = busy;
         $("context-deny").disabled = busy;
@@ -453,7 +456,6 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 button.onclick = () => {
                     if (editable) {
                         target = child;
-                        $("conversation-find-target").checked = false;
                         picker.close();
                         renderTarget();
                         render();
@@ -520,9 +522,9 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         if (provider.value === "cursor") return fixtureStatus === null && connected;
         if (fixtureStatus === null) return connected;
         if (fixtureStatus === "editing") {
-            return !$("conversation-research").value && (mode.value === "ask" || Boolean(target));
+            return mode.value === "ask" || Boolean(target);
         }
-        return fixtureStatus && mode.value === "ask" && !$("conversation-research").value;
+        return fixtureStatus && mode.value === "ask";
     }
 
     async function loadModels() {
@@ -554,21 +556,11 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     mode.onchange = () => {
         if (mode.value !== "edit") {
             if (fixtureStatus !== "editing") clearTarget();
-            $("conversation-find-target").checked = false;
         }
         prompt.placeholder = mode.value === "edit" ? "Describe an edit or a new file." : "Ask a question.";
         renderTarget();
         render();
     };
-    $("conversation-research").onchange = () => {
-        if (!$("conversation-research").value) $("conversation-find-target").checked = false;
-        render();
-    };
-    $("conversation-find-target").onchange = () => {
-        if ($("conversation-find-target").checked) clearTarget();
-        render();
-    };
-
     provider.onchange = async () => {
         const current = generation;
         status("");
@@ -685,8 +677,6 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         const cloud = PROVIDERS[provider.value];
         if (cloud && !canSendCloud()) return;
         const modeValue = mode.value;
-        const researchScope = $("conversation-research").value;
-        const findChosen = modeValue === "edit" && Boolean(researchScope) && $("conversation-find-target").checked;
         const attachments = composer.selections();
         for (const attached of attachments) {
             const stale = attached.stale || confirmSelection?.(attached);
@@ -704,7 +694,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 return;
             }
         }
-        if (modeValue === "edit" && !findChosen) {
+        if (modeValue === "edit") {
             if (!target && attachments.length > 1) {
                 status("Choose one file to edit when attaching several passages.");
                 return;
@@ -725,21 +715,24 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         status("Preparing context…");
         render();
         try {
-            const prepared = await invoke("prepare_agent_turn", {scope, chatId: chat.id, request: {
+            const request = {
                 ...composer.requestContent(), selection, mentions: [], provider: provider.value, mode: modeValue,
-                folder: modeValue === "edit" && !selection && !findChosen ? getFolder() : null,
-                research: researchScope ? {
-                    scope: researchScope,
-                    folder: researchScope === "folder" ? getFolder() : null,
-                    find_target: findChosen,
-                } : null,
+                folder: modeValue === "edit" && !selection ? getFolder() : null,
                 settings: cloud ? {
                     model: model.value || null, effort: effort.value || null, fast: fast.checked,
                 } : {},
-            }});
+            };
+            const args = {scope, chatId: chat.id, request};
+            if (fixtureStatus === null) {
+                const message = await invoke("send_workspace_turn", args);
+                if (current !== generation) return;
+                startMessage(message, modeValue === "edit" ? selection?.path : undefined);
+                return;
+            }
+            const prepared = await invoke("prepare_agent_turn", args);
             if (current !== generation) return;
             pending = {id: prepared.id, editPath: prepared.mode === "edit" ? prepared.selection?.path : undefined,
-                fixtureAccess: prepared.fixture_access, cursorRoute: prepared.cursor_route};
+                fixtureAccess: prepared.fixture_access};
             $("fixture-access").hidden = !prepared.fixture_access;
             if (prepared.fixture_access) {
                 const {scope: existingScope} = prepared.fixture_access;
@@ -750,15 +743,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 fixtureScope.onchange();
             }
             const preparedCloud = PROVIDERS[prepared.provider];
-            const intro = preparedCloud?.intro && fixtureStatus === null
-                ? preparedCloud.intro
-                : "The offline test provider receives the message and exact text shown here.";
-            const cursorContext = prepared.cursor_route === "resume"
-                ? "Cursor will resume this chat’s session and can use its retained context."
-                : prepared.cursor_route === "fresh"
-                    ? "Cursor will start a new session. Any earlier messages being sent are listed below."
-                    : "";
-            $("context-intro").textContent = cursorContext ? `${intro} ${cursorContext}` : intro;
+            $("context-intro").textContent = "The native session fixture uses the synthetic context shown here.";
             const task = [prepared.mode === "edit" ? "Edit" : "Ask"];
             if (preparedCloud) {
                 const settings = prepared.settings;
@@ -783,9 +768,6 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             if (prepared.creation_folder) {
                 appendExcerpt(items, "Default folder for new files", prepared.creation_folder.label);
             }
-            if (prepared.research) {
-                appendExcerpt(items, prepared.research.find_target ? "Find one saved file" : "Research scope", prepared.research.summary);
-            }
             for (const file of prepared.files) appendExcerpt(items, file.label || labelForPath(file.path), file.text);
             $("context-limit").hidden = !prepared.limited;
             status("");
@@ -796,6 +778,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             if (current === generation) {
                 busy = false;
                 render();
+                if (chat.running) $("conversation-cancel").focus();
             }
         }
     };
@@ -804,15 +787,13 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         if ($("conversation-cursor-retry").disabled || $("conversation-cursor-retry").hidden) return;
         const content = composer.requestContent();
         if (content.prompt.trim() || content.inline.length) {
-            status("Clear your draft to review a retry of the previous message.");
+            status("Clear your draft before retrying the previous message.");
             return;
         }
         const retry = chat.cursorRetry;
         composer.restoreDraft(retry.draft);
         mode.value = retry.mode;
         target = retry.target;
-        $("conversation-research").value = retry.research;
-        $("conversation-find-target").checked = retry.find;
         renderTarget();
         return form.onsubmit({preventDefault() {}});
     };
@@ -893,10 +874,33 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         }, POLL_DELAY);
     }
 
+    function startMessage(message, editPath) {
+        if (editPath) onEditApproved(editPath);
+        chat.running = message;
+        chat.cursorRetry = message.provider === "cursor" ? {
+            draft: composer.saveDraft(), mode: mode.value, target,
+        } : null;
+        chat.staged = null;
+        chat.history = [...chat.history, message].slice(-HISTORY_LIMIT);
+        if (chat.history.length === 1) {
+            const entry = catalog.chats.find(entry => entry.id === chat.id);
+            if (entry && message.prompt) {
+                const chars = Array.from(message.prompt.trim().replace(/\s+/g, " "));
+                entry.title = chars.slice(0, 32).join("") + (chars.length > 32 ? "…" : "");
+                renderChats();
+            }
+        }
+        prompt.value = "";
+        clearTarget();
+        status(`Waiting for ${providerName(message.provider)}…`);
+        renderHistory();
+        schedulePoll(chat, message);
+    }
+
     $("context-approve").onclick = async () => {
         if (!pending || busy) return;
         const current = generation;
-        const {id, editPath, fixtureAccess, cursorRoute} = pending;
+        const {id, editPath, fixtureAccess} = pending;
         busy = true;
         render();
         try {
@@ -905,29 +909,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 retain: !fixtureRetain.disabled && fixtureRetain.checked};
             const message = await invoke("approve_agent_turn", args);
             if (current !== generation) return;
-            if (editPath) onEditApproved(editPath);
-            chat.running = message;
-            chat.cursorRetry = cursorRoute === "resume" ? {
-                draft: composer.saveDraft(), mode: mode.value, target,
-                research: $("conversation-research").value, find: $("conversation-find-target").checked,
-            } : null;
-            chat.staged = null;
-            chat.history = [...chat.history, message].slice(-HISTORY_LIMIT);
-            if (chat.history.length === 1) {
-                const entry = catalog.chats.find(entry => entry.id === chat.id);
-                if (entry && message.prompt) {
-                    const chars = Array.from(message.prompt.trim().replace(/\s+/g, " "));
-                    entry.title = chars.slice(0, 32).join("") + (chars.length > 32 ? "…" : "");
-                    renderChats();
-                }
-            }
-            prompt.value = "";
-            clearTarget();
-            $("conversation-research").value = "";
-            $("conversation-find-target").checked = false;
-            status(`Waiting for ${providerName(message.provider)}…`);
-            renderHistory();
-            schedulePoll(chat, message);
+            startMessage(message, editPath);
         } catch (error) {
             if (current === generation) status(String(error));
         } finally {
@@ -977,7 +959,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             await reviewProposal(proposal);
             if (current === generation) {
                 chat.staged = null;
-                status(proposal.kind === "create" ? "" : "Proposal opened in the editor.");
+                status(proposal.kind === "edit" ? "Proposal opened in the editor." : "");
             }
         } catch (error) {
             if (current === generation) status(`Proposal ready. ${error}`);
@@ -1059,7 +1041,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         chat.draft = composer.saveDraft();
         chat.controls = {
             provider: provider.value, mode: mode.value, model: model.value, effort: effort.value, fast: fast.checked,
-            target, research: $("conversation-research").value, find: $("conversation-find-target").checked,
+            target,
         };
         chat.scrollTop = $("conversation-history").scrollTop || 0;
     }
@@ -1077,8 +1059,6 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         effort.value = controls?.effort ?? "";
         fast.checked = controls?.fast ?? false;
         target = controls?.target ?? null;
-        $("conversation-research").value = controls?.research ?? "";
-        $("conversation-find-target").checked = controls?.find ?? false;
         composer.restoreDraft(chat.draft);
         const transcript = $("conversation-history");
         transcript.replaceChildren();
@@ -1142,6 +1122,36 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
 
     $("chat-new").onclick = () => changeChat("new");
     $("chat-empty-new").onclick = () => changeChat("new");
+    $("conversation-reset-open").onclick = () => {
+        library.hidePopover();
+        resetDialog.returnValue = "";
+        resetDialog.showModal();
+    };
+    resetDialog.addEventListener("close", async () => {
+        if (resetDialog.returnValue !== "clear" || chat.id === null || busy || pending || chat.running) return;
+        const owner = chat;
+        const current = generation;
+        busy = true;
+        render();
+        try {
+            const next = await invoke("clear_conversation", {scope, chatId: owner.id});
+            if (current !== generation) return;
+            owner.history = [];
+            owner.staged = owner.cursorRetry = null;
+            owner.status = "";
+            await applyCatalog(next, current);
+            renderHistory();
+            status("Chat cleared.");
+        } catch (error) {
+            if (current === generation) status(String(error));
+        } finally {
+            if (current === generation) {
+                busy = false;
+                render();
+                prompt.focus();
+            }
+        }
+    });
     library.addEventListener("beforetoggle", event => {
         if (event.newState !== "open" || !composer.contentDOM()) return;
         const box = historyButton.getBoundingClientRect();
@@ -1181,7 +1191,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         busy = Boolean(enabled);
         settings.hidePopover();
         library.hidePopover();
-        for (const dialog of [picker, context, confirmDelete]) {
+        for (const dialog of [picker, context, confirmDelete, resetDialog]) {
             if (dialog.open) dialog.close();
         }
         $("context-items").replaceChildren();

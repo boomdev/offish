@@ -4,6 +4,8 @@ Status: Architecture approved for prototyping. Implementation and default rollou
 Date: 2026-12-05\
 Requirements: AI-01, AI-02, WS-03, CHG-01, NFR-04, NFR-05, NFR-06 · Phase 3
 
+The [workspace AI access plan](../phases/03-versioning-and-interoperability/WORKSPACE_AI_ACCESS.md) supersedes granular production access and retention prompts. This decision still governs the synthetic prototype and the gate for production Codex session rollout.
+
 ## Context and decision
 
 Bounded transcript replay drops early context during long editing sessions.

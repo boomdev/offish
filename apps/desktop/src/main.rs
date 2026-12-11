@@ -52,6 +52,7 @@ mod desktop {
         pdf_selection: Option<HostSelection>,
         next_pdf_selection: u64,
         closing: HashSet<(u64, u32)>,
+        folder_change: Option<FolderChange>,
     }
 
     enum ActiveImport {
@@ -71,6 +72,26 @@ mod desktop {
         key: String,
         root: Workspace,
         relative: String,
+    }
+
+    struct FolderChange {
+        roots: Vec<PathBuf>,
+        action: FolderAction,
+        scope: u64,
+    }
+
+    enum FolderAction {
+        Open,
+        Add,
+        OpenFile(PathBuf),
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum FolderResult {
+        Notice { paths: Vec<PathBuf> },
+        Workspace { name: String },
+        File(PickedFile),
     }
 
     impl Runtime {
@@ -94,6 +115,7 @@ mod desktop {
                 pdf_selection: None,
                 next_pdf_selection: 0,
                 closing: HashSet::new(),
+                folder_change: None,
             }
         }
 
@@ -115,11 +137,117 @@ mod desktop {
             self.pdf_selection = None;
             self.active = workspace;
             self.search = Arc::default();
+            self.folder_change = None;
         }
 
+        #[cfg(test)]
         fn remember(&mut self, paths: Vec<PathBuf>) -> io::Result<SavedWorkspace> {
             let roots = canonical_roots(paths)?;
             self.catalog.update(|catalog| catalog.remember(roots))
+        }
+
+        fn request_folders(
+            &mut self,
+            paths: Vec<PathBuf>,
+            action: FolderAction,
+        ) -> io::Result<FolderResult> {
+            let roots = canonical_roots(paths)?;
+            let catalog = self.catalog.load()?;
+            let new_roots: Vec<_> = match (&action, &self.active) {
+                (FolderAction::Add, Some(active)) => roots
+                    .iter()
+                    .filter(|root| !active.record.roots.contains(root))
+                    .cloned()
+                    .collect(),
+                _ if catalog.saved.iter().any(|entry| entry.roots == roots) => Vec::new(),
+                _ => roots.clone(),
+            };
+            let change = FolderChange {
+                roots,
+                action,
+                scope: self.chat_scope,
+            };
+            if new_roots.is_empty() || catalog.suppress_workspace_ai_notice {
+                self.apply_folders(change, false)
+            } else {
+                self.folder_change = Some(change);
+                Ok(FolderResult::Notice { paths: new_roots })
+            }
+        }
+
+        fn apply_folders(
+            &mut self,
+            change: FolderChange,
+            suppress: bool,
+        ) -> io::Result<FolderResult> {
+            if self.chat_scope != change.scope {
+                return Err(io::Error::other(
+                    "The workspace changed. Choose the folders again.",
+                ));
+            }
+            let roots = canonical_roots(change.roots.clone())?;
+            if roots != change.roots {
+                return Err(io::Error::other(
+                    "A selected folder changed. Choose the folders again.",
+                ));
+            }
+            if let FolderAction::OpenFile(path) = &change.action {
+                let (workspace, path) = self.catalog.update(|catalog| {
+                    if suppress {
+                        catalog.suppress_workspace_ai_notice = true;
+                    }
+                    let record = catalog.remember(roots)?;
+                    let workspace = ActiveWorkspace::open(record, &self.recovery);
+                    let relative = workspace.selected_file(path)?.ok_or_else(|| {
+                        io::Error::other("The selected file is outside its workspace.")
+                    })?;
+                    Ok((workspace, relative))
+                })?;
+                let name = workspace.record.name();
+                self.replace_workspace(Some(workspace));
+                self.warning = None;
+                return Ok(FolderResult::File(PickedFile {
+                    workspace: name,
+                    path,
+                    switched: true,
+                }));
+            }
+            let active = self.active.as_ref();
+            let record = self.catalog.update(|catalog| {
+                if suppress {
+                    catalog.suppress_workspace_ai_notice = true;
+                }
+                if let (FolderAction::Add, Some(active)) = (&change.action, active) {
+                    catalog.add_roots(&active.record, roots)
+                } else {
+                    catalog.remember(roots)
+                }
+            })?;
+            let name = record.name();
+            if let (FolderAction::Add, Some(active)) = (change.action, &mut self.active) {
+                active.extend(record, &self.recovery);
+                Ok(FolderResult::Workspace { name })
+            } else {
+                Ok(FolderResult::Workspace {
+                    name: self.activate(record),
+                })
+            }
+        }
+
+        fn confirm_folders(
+            &mut self,
+            accepted: bool,
+            suppress: bool,
+        ) -> io::Result<Option<FolderResult>> {
+            let change = self.folder_change.take();
+            if !accepted {
+                return Ok(None);
+            }
+            self.apply_folders(
+                change.ok_or_else(|| io::Error::other("This folder request expired."))?,
+                suppress,
+            )
+            .map(Some)
         }
     }
 
@@ -346,6 +474,41 @@ mod desktop {
             chat: history.chat_id(),
             generation: history.generation()?,
         })
+    }
+
+    #[tauri::command]
+    async fn send_workspace_turn(
+        app: AppHandle,
+        scope: u64,
+        chat_id: u32,
+        request: Request,
+    ) -> Response<Message> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<Current>();
+            let (accounts, cursor_accounts) = {
+                let current = state
+                    .lock()
+                    .map_err(|_| "Conversation state is unavailable.")?;
+                (current.accounts.clone(), current.cursor_accounts.clone())
+            };
+            with_conversation(
+                &state,
+                scope,
+                chat_id,
+                |conversation, workspace, private, history| {
+                    conversation.send_workspace_turn(
+                        workspace,
+                        private,
+                        request,
+                        history,
+                        &accounts,
+                        &cursor_accounts,
+                    )
+                },
+            )
+        })
+        .await
+        .map_err(|_| "Could not send this message.")?
     }
 
     #[tauri::command]
@@ -651,6 +814,87 @@ mod desktop {
         Ok(result)
     }
 
+    #[tauri::command]
+    fn resolve_agent_changeset(
+        state: State<'_, Current>,
+        id: String,
+        accept: bool,
+    ) -> Response<Option<offish::workspace::review::changesets::Status>> {
+        let mut current = state
+            .lock()
+            .map_err(|_| "Conversation state is unavailable.")?;
+        let Runtime {
+            active,
+            chat,
+            conversations,
+            private_paths,
+            recovery,
+            ..
+        } = &mut *current;
+        let workspace = active.as_ref().ok_or("Open a workspace folder first.")?;
+        let (owner, conversation) = conversations
+            .iter_mut()
+            .find(|(_, chat)| chat.owns_changeset(&id))
+            .ok_or("This changeset proposal has expired.")?;
+        HistoryStore::new(chat, workspace)
+            .and_then(|store| store.for_chat(*owner).load())
+            .map_err(|error| error.to_string())?;
+        conversation
+            .resolve_changeset(&id, accept, workspace, private_paths, recovery)
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    fn recover_workspace_changeset(
+        state: State<'_, Current>,
+        retry: bool,
+    ) -> Response<Option<offish::workspace::review::changesets::Status>> {
+        let current = state
+            .lock()
+            .map_err(|_| "Workspace state is unavailable.")?;
+        let workspace = current
+            .active
+            .as_ref()
+            .ok_or("Open a workspace folder first.")?;
+        offish::workspace::review::changesets::Store::open(&current.recovery, workspace)
+            .and_then(|store| {
+                if retry {
+                    store.recover(workspace, &current.private_paths)
+                } else {
+                    store.status()
+                }
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    fn keep_interrupted_changeset(state: State<'_, Current>, id: String) -> Response<()> {
+        let current = state
+            .lock()
+            .map_err(|_| "Workspace state is unavailable.")?;
+        let workspace = current
+            .active
+            .as_ref()
+            .ok_or("Open a workspace folder first.")?;
+        offish::workspace::review::changesets::Store::open(&current.recovery, workspace)
+            .and_then(|store| store.keep_current(workspace, &current.private_paths, &id))
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    fn undo_workspace_changeset(state: State<'_, Current>, id: String) -> Response<()> {
+        let current = state
+            .lock()
+            .map_err(|_| "Workspace state is unavailable.")?;
+        let workspace = current
+            .active
+            .as_ref()
+            .ok_or("Open a workspace folder first.")?;
+        offish::workspace::review::changesets::Store::open(&current.recovery, workspace)
+            .and_then(|store| store.undo(workspace, &current.private_paths, &id))
+            .map_err(|error| error.to_string())
+    }
+
     fn with_workspace<T>(
         state: State<'_, Current>,
         call: impl FnOnce(&ActiveWorkspace) -> io::Result<T>,
@@ -782,57 +1026,68 @@ mod desktop {
     }
 
     #[tauri::command]
-    async fn choose_folder(app: AppHandle) -> Response<Option<String>> {
-        select_workspace(&app, "Open workspace folder", false).await
+    async fn choose_folder(app: AppHandle) -> Response<Option<FolderResult>> {
+        select_workspace(&app, "Open workspace folder", false, FolderAction::Open).await
     }
 
     #[tauri::command]
-    async fn create_workspace(app: AppHandle) -> Response<Option<String>> {
-        select_workspace(&app, "Create workspace", true).await
+    async fn create_workspace(app: AppHandle) -> Response<Option<FolderResult>> {
+        select_workspace(&app, "Create workspace", true, FolderAction::Open).await
+    }
+
+    #[tauri::command]
+    async fn add_workspace_folders(app: AppHandle) -> Response<Option<FolderResult>> {
+        select_workspace(&app, "Add folders to workspace", true, FolderAction::Add).await
     }
 
     async fn select_workspace(
         app: &AppHandle,
         title: &'static str,
         multiple: bool,
-    ) -> Response<Option<String>> {
+        action: FolderAction,
+    ) -> Response<Option<FolderResult>> {
+        let state = app.state::<Current>();
+        let scope = state.lock().map_err(|error| error.to_string())?.chat_scope;
         let Some(paths) = pick_paths(app, title, true, multiple, None).await? else {
             return Ok(None);
         };
-        let state = app.state::<Current>();
         let mut current = state.lock().map_err(|error| error.to_string())?;
-        let record = current.remember(paths).map_err(|error| error.to_string())?;
-        Ok(Some(current.activate(record)))
+        if current.chat_scope != scope {
+            return Err("The workspace changed. Choose the folders again.".into());
+        }
+        current
+            .request_folders(paths, action)
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
 
     #[tauri::command]
-    async fn add_workspace_folders(app: AppHandle) -> Response<Option<String>> {
-        let Some(paths) = pick_paths(&app, "Add folders to workspace", true, true, None).await?
-        else {
-            return Ok(None);
-        };
-        let state = app.state::<Current>();
+    fn confirm_workspace_folders(
+        state: State<'_, Current>,
+        accepted: bool,
+        suppress: bool,
+    ) -> Response<Option<FolderResult>> {
         let mut current = state.lock().map_err(|error| error.to_string())?;
-        let roots = canonical_roots(paths).map_err(|error| error.to_string())?;
-        let Some(active) = &current.active else {
-            let record = current
+        current
+            .confirm_folders(accepted, suppress)
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    fn workspace_ai_notice(state: State<'_, Current>, show: Option<bool>) -> Response<bool> {
+        let current = state.lock().map_err(|error| error.to_string())?;
+        if let Some(show) = show {
+            current.catalog.update(|catalog| {
+                catalog.suppress_workspace_ai_notice = !show;
+                Ok(show)
+            })
+        } else {
+            current
                 .catalog
-                .update(|catalog| catalog.remember(roots))
-                .map_err(|error| error.to_string())?;
-            return Ok(Some(current.activate(record)));
-        };
-        let record = current
-            .catalog
-            .update(|catalog| catalog.add_roots(&active.record, roots))
-            .map_err(|error| error.to_string())?;
-        let name = record.name();
-        let Runtime {
-            active, recovery, ..
-        } = &mut *current;
-        if let Some(active) = active {
-            active.extend(record, recovery);
+                .load()
+                .map(|catalog| !catalog.suppress_workspace_ai_notice)
         }
-        Ok(Some(name))
+        .map_err(|error| error.to_string())
     }
 
     #[tauri::command]
@@ -848,6 +1103,20 @@ mod desktop {
             None => {}
         }
         let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+        if offish::workspace::review::changesets::Store::open(&current.recovery, workspace)
+            .and_then(|store| store.status())
+            .ok()
+            .flatten()
+            .is_some_and(|status| {
+                status.conflict.is_some()
+                    && status
+                        .paths
+                        .iter()
+                        .any(|file| file.split('/').next() == Some(&path))
+            })
+        {
+            return Err("Resolve the interrupted changeset before removing this folder.".into());
+        }
         let (id, position) = workspace
             .root_position(&path)
             .map_err(|error| error.to_string())?;
@@ -914,7 +1183,10 @@ mod desktop {
     }
 
     #[tauri::command]
-    async fn choose_file(app: AppHandle, preserve_workspace: bool) -> Response<Option<PickedFile>> {
+    async fn choose_file(
+        app: AppHandle,
+        preserve_workspace: bool,
+    ) -> Response<Option<FolderResult>> {
         let Some(path) = pick_paths(&app, "Open file", false, false, None)
             .await?
             .and_then(|mut paths| paths.pop())
@@ -928,11 +1200,11 @@ mod desktop {
                 .selected_file(&path)
                 .map_err(|error| error.to_string())?
             {
-                return Ok(Some(PickedFile {
+                return Ok(Some(FolderResult::File(PickedFile {
                     workspace: workspace.record.name(),
                     path: relative,
                     switched: false,
-                }));
+                })));
             }
             if preserve_workspace {
                 return Err(
@@ -944,32 +1216,10 @@ mod desktop {
         let parent = path
             .parent()
             .ok_or("The selected file has no containing folder.")?;
-        let roots = canonical_roots(vec![parent.into()]).map_err(|error| error.to_string())?;
-        let mut workspace = ActiveWorkspace::open(
-            SavedWorkspace {
-                id: 0,
-                roots,
-                custom_name: None,
-                retired_root_ids: Default::default(),
-            },
-            &current.recovery,
-        );
-        let relative = workspace
-            .selected_file(&path)
-            .map_err(|error| error.to_string())?
-            .ok_or("The selected file is outside its workspace.")?;
-        workspace.record = current
-            .catalog
-            .update(|catalog| catalog.remember(workspace.record.roots.clone()))
-            .map_err(|error| error.to_string())?;
-        let name = workspace.record.name();
-        current.replace_workspace(Some(workspace));
-        current.warning = None;
-        Ok(Some(PickedFile {
-            workspace: name,
-            path: relative,
-            switched: true,
-        }))
+        current
+            .request_folders(vec![parent.into()], FolderAction::OpenFile(path))
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
 
     #[derive(serde::Serialize)]
@@ -1335,6 +1585,7 @@ mod desktop {
         id: Option<u64>,
         saved: Vec<WorkspaceTile>,
         warning: Option<String>,
+        startup_folder_notice: Option<Vec<PathBuf>>,
     }
 
     #[derive(serde::Serialize)]
@@ -1370,6 +1621,10 @@ mod desktop {
             id: current.active.as_ref().map(|active| active.record.id),
             saved,
             warning,
+            startup_folder_notice: current
+                .folder_change
+                .as_ref()
+                .map(|change| change.roots.clone()),
         })
     }
 
@@ -1810,18 +2065,16 @@ mod desktop {
                 let config = app.path().app_config_dir()?;
                 let data = app.path().app_local_data_dir()?;
                 let mut current = Runtime::new(config, data);
-                if let Some(path) = std::env::args_os().nth(1) {
-                    match current.remember(vec![PathBuf::from(path)]) {
-                        Ok(record) => {
-                            current.activate(record);
-                        }
-                        Err(error) => {
-                            current.warning = Some(format!("Could not open folder: {error}"))
-                        }
-                    }
-                } else if let Ok(catalog) = current.catalog.load() {
+                if let Ok(catalog) = current.catalog.load() {
                     if let Some(record) = catalog.recent().cloned() {
                         current.activate(record);
+                    }
+                }
+                if let Some(path) = std::env::args_os().nth(1) {
+                    if let Err(error) =
+                        current.request_folders(vec![PathBuf::from(path)], FolderAction::Open)
+                    {
+                        current.warning = Some(format!("Could not open folder: {error}"));
                     }
                 }
                 app.manage(Mutex::new(current));
@@ -1838,6 +2091,8 @@ mod desktop {
             })
             .invoke_handler(tauri::generate_handler![
                 choose_folder,
+                confirm_workspace_folders,
+                workspace_ai_notice,
                 choose_file,
                 choose_docx,
                 discard_docx_selection,
@@ -1860,11 +2115,16 @@ mod desktop {
                 change_chat,
                 conversation_history,
                 clear_conversation,
+                send_workspace_turn,
                 prepare_agent_turn,
                 approve_agent_turn,
                 poll_agent_turn,
                 cancel_agent_turn,
                 resolve_agent_creation,
+                resolve_agent_changeset,
+                recover_workspace_changeset,
+                keep_interrupted_changeset,
+                undo_workspace_changeset,
                 undo_agent_creation,
                 native_fixture_status,
                 revoke_native_fixture_access,
@@ -1922,6 +2182,102 @@ mod desktop {
             ModifierType as Modifiers,
             keys::constants::{ISO_Left_Tab, Tab, w},
         };
+
+        #[test]
+        fn new_workspace_roots_require_confirmation_unless_the_preference_is_persisted() {
+            use super::{FolderAction, FolderResult};
+            use std::fs;
+
+            let scratch =
+                std::env::temp_dir().join(format!("offish-folder-notice-{}", std::process::id()));
+            let config = scratch.join("config");
+            let data = scratch.join("data");
+            let first = scratch.join("first");
+            let second = scratch.join("second");
+            let third = scratch.join("third");
+            for path in [&config, &first, &second, &third] {
+                fs::create_dir_all(path).unwrap();
+            }
+            fs::write(
+                config.join("workspaces.json"),
+                r#"{"last":null,"saved":[]}"#,
+            )
+            .unwrap();
+            let mut runtime = Runtime::new(config.clone(), data.clone());
+            assert!(!runtime.catalog.load().unwrap().suppress_workspace_ai_notice);
+            assert!(matches!(
+                runtime
+                    .request_folders(vec![first.clone()], FolderAction::Open)
+                    .unwrap(),
+                FolderResult::Notice { .. }
+            ));
+            assert!(runtime.confirm_folders(false, true).unwrap().is_none());
+            assert!(runtime.active.is_none());
+            assert!(runtime.catalog.load().unwrap().saved.is_empty());
+            assert!(!runtime.catalog.load().unwrap().suppress_workspace_ai_notice);
+            assert!(runtime.confirm_folders(true, false).is_err());
+            runtime
+                .request_folders(vec![first.clone()], FolderAction::Open)
+                .unwrap();
+            assert!(matches!(
+                runtime.confirm_folders(true, false).unwrap(),
+                Some(FolderResult::Workspace { .. })
+            ));
+            let saved = runtime.catalog.load().unwrap().recent().unwrap().clone();
+            assert!(matches!(
+                runtime
+                    .request_folders(vec![second.clone()], FolderAction::Add)
+                    .unwrap(),
+                FolderResult::Notice { .. }
+            ));
+            assert_eq!(runtime.active.as_ref().unwrap().record, saved);
+            assert!(runtime.confirm_folders(false, false).unwrap().is_none());
+            runtime
+                .request_folders(vec![second.clone()], FolderAction::Add)
+                .unwrap();
+            runtime.confirm_folders(true, true).unwrap();
+            assert!(runtime.catalog.load().unwrap().suppress_workspace_ai_notice);
+
+            let mut restarted = Runtime::new(config, data);
+            assert!(matches!(
+                restarted
+                    .request_folders(vec![third.clone()], FolderAction::Open)
+                    .unwrap(),
+                FolderResult::Workspace { .. }
+            ));
+            restarted
+                .catalog
+                .update(|catalog| {
+                    catalog.suppress_workspace_ai_notice = false;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(matches!(
+                restarted
+                    .request_folders(vec![third], FolderAction::Open)
+                    .unwrap(),
+                FolderResult::Workspace { .. }
+            ));
+            let path = first.join("note.md");
+            fs::write(&path, "original").unwrap();
+            assert!(matches!(
+                restarted
+                    .request_folders(vec![first], FolderAction::OpenFile(path))
+                    .unwrap(),
+                FolderResult::Notice { .. }
+            ));
+            assert!(matches!(
+                restarted.confirm_folders(true, false).unwrap(),
+                Some(FolderResult::File(_))
+            ));
+            assert!(matches!(
+                restarted
+                    .request_folders(vec![second], FolderAction::Open)
+                    .unwrap(),
+                FolderResult::Notice { .. }
+            ));
+            fs::remove_dir_all(scratch).unwrap();
+        }
 
         #[test]
         fn chat_close_blocks_same_chat_requests_and_releases_the_reservation_on_failure() {

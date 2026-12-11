@@ -109,8 +109,8 @@ test("history boxes prompts and scrolls after layout for a new turn and streamed
     const invoke = command => {
         switch (command) {
             case "conversation_history": return [{...message, id: "old", provider: "codex", prompt: "Old prompt", answer: "Old reply"}];
-            case "prepare_agent_turn": return {id: message.id, prompt: message.prompt, files: []};
-            case "approve_agent_turn": return {...message};
+
+            case "send_workspace_turn": return {...message};
             case "poll_agent_turn": return delta.promise;
             default: assert.fail(command);
         }
@@ -129,7 +129,6 @@ test("history boxes prompts and scrolls after layout for a new turn and streamed
     list.scrollTop = 0;
     $("conversation-prompt").value = message.prompt;
     await $("conversation-form").onsubmit({preventDefault() {}});
-    await $("context-approve").onclick();
     assert.equal(list.scrollTop, 0);
     assert.equal(lastChild(list.children).children[0].textContent, "New prompt");
     list.scrollHeight = 300;
@@ -164,8 +163,8 @@ test("history shows streaming and exceptions without a routine success line", as
     const running = {id: "live", provider: "offline", prompt: "Stream", answer: "", references: 2, outcome: "complete"};
     const invoke = command => {
         if (command === "conversation_history") return restored;
-        if (command === "prepare_agent_turn") return {id: running.id, prompt: running.prompt, files: []};
-        if (command === "approve_agent_turn") return running;
+
+        if (command === "send_workspace_turn") return running;
         return new Promise(() => {});
     };
     await setupConversation({...setting, invoke})(true);
@@ -185,7 +184,6 @@ test("history shows streaming and exceptions without a routine success line", as
 
     $("conversation-prompt").value = running.prompt;
     await $("conversation-form").onsubmit({preventDefault() {}});
-    await $("context-approve").onclick();
     const live = lastChild($("conversation-history").children);
     assert.equal(live.children[0].textContent, "Stream");
     assert.equal(lastChild(live.children).textContent, "Waiting");
@@ -203,8 +201,8 @@ test("a live answer streams before the final text and cancellation drops later o
     ];
     const invoke = command => {
         if (command === "conversation_history") return [{id: "old", prompt: "Earlier", answer: "Kept", outcome: "complete"}];
-        if (command === "prepare_agent_turn") return {id: "turn", prompt: "Ask", files: []};
-        if (command === "approve_agent_turn") return {id: "turn", prompt: "Ask", answer: ""};
+
+        if (command === "send_workspace_turn") return {id: "turn", prompt: "Ask", answer: ""};
         if (command === "poll_agent_turn") return polls.shift();
         if (command === "cancel_agent_turn") return {id: "turn", prompt: "Ask", answer: "Hel", outcome: "cancelled"};
         assert.fail(command);
@@ -213,7 +211,6 @@ test("a live answer streams before the final text and cancellation drops later o
     const list = $("conversation-history");
     $("conversation-prompt").value = "Ask";
     await $("conversation-form").onsubmit({preventDefault() {}});
-    await $("context-approve").onclick();
     frames.splice(0).forEach(frame => frame());
     list.clientHeight = 120;
     list.scrollHeight = 400;
@@ -248,8 +245,8 @@ test("cancellation before or after the first delta drops queued output", async t
     let release = () => {};
     const invoke = command => {
         if (command === "conversation_history") return [];
-        if (command === "prepare_agent_turn") return {id: "turn", prompt: "Ask", files: []};
-        if (command === "approve_agent_turn") return {id: "turn", prompt: "Ask", answer: ""};
+
+        if (command === "send_workspace_turn") return {id: "turn", prompt: "Ask", answer: ""};
         if (command === "poll_agent_turn") return polls.shift();
         if (command === "cancel_agent_turn") return {id: "turn", prompt: "Ask", answer: "Seen", outcome: "cancelled"};
         assert.fail(command);
@@ -258,7 +255,6 @@ test("cancellation before or after the first delta drops queued output", async t
     async function approve() {
         $("conversation-prompt").value = "Ask";
         await $("conversation-form").onsubmit({preventDefault() {}});
-        await $("context-approve").onclick();
     }
     polls = [new Promise(resolve => { release = resolve; })];
     await approve();
@@ -304,8 +300,8 @@ test("completion, failure, and cancellation update the live row without jumping 
     ];
     const invoke = command => {
         if (command === "conversation_history") return [];
-        if (command === "prepare_agent_turn") return {id: "turn", prompt: "Ask", files: []};
-        if (command === "approve_agent_turn") return {id: "turn", prompt: "Ask", answer: ""};
+
+        if (command === "send_workspace_turn") return {id: "turn", prompt: "Ask", answer: ""};
         if (command === "poll_agent_turn") return polls.shift();
         if (command === "cancel_agent_turn") return {id: "turn", prompt: "Ask", answer: "Working", outcome: "cancelled"};
         assert.fail(command);
@@ -315,7 +311,6 @@ test("completion, failure, and cancellation update the live row without jumping 
     async function start() {
         $("conversation-prompt").value = "Ask";
         await $("conversation-form").onsubmit({preventDefault() {}});
-        await $("context-approve").onclick();
         frames.splice(0);
         list.clientHeight = 80;
         list.scrollHeight = 300;
@@ -368,8 +363,8 @@ test("growth follows the reader only while they remain at the bottom", async t =
     const polls = [];
     const invoke = command => {
         if (command === "conversation_history") return [];
-        if (command === "prepare_agent_turn") return {id: "turn", prompt: "Ask", files: []};
-        if (command === "approve_agent_turn") return {id: "turn", prompt: "Ask", answer: ""};
+
+        if (command === "send_workspace_turn") return {id: "turn", prompt: "Ask", answer: ""};
         if (command === "poll_agent_turn") return polls.shift();
         if (command === "cancel_agent_turn") return {id: "turn", prompt: "Ask", answer: "x".repeat(13), outcome: "cancelled"};
         assert.fail(command);
@@ -388,7 +383,6 @@ test("growth follows the reader only while they remain at the bottom", async t =
     frames.splice(0).forEach(frame => frame());
     $("conversation-prompt").value = "Ask";
     await $("conversation-form").onsubmit({preventDefault() {}});
-    await $("context-approve").onclick();
     frames.splice(0).forEach(frame => frame());
     assert.equal(list.scrollHeight, 200);
     assert.equal(list.scrollTop, 100);
@@ -438,7 +432,6 @@ test("growth follows the reader only while they remain at the bottom", async t =
 
     $("conversation-prompt").value = "Ask";
     await $("conversation-form").onsubmit({preventDefault() {}});
-    await $("context-approve").onclick();
     frames.splice(0).forEach(frame => frame());
     list.scrollTop = list.scrollHeight - list.clientHeight;
     polls.push({type: "delta", text: wrapped});
@@ -453,17 +446,14 @@ test("growth follows the reader only while they remain at the bottom", async t =
     assert.equal(list.scrollTop, list.scrollHeight - list.clientHeight);
 });
 
-test("Enter prepares context for approval and declining starts no provider", async t => {
+test("Enter sends one workspace turn without a context dialog", async t => {
     const $ = fixtureDOM(t);
+    t.mock.timers.enable({apis: ["setTimeout"]});
     const invoke = t.mock.fn(async (command, args) => {
         if (command === "conversation_history") return [];
-        if (command === "prepare_agent_turn") {
+        if (command === "send_workspace_turn") {
             assert.equal(args.request.prompt, "Please revise.");
-            return {
-                id: "turn", prompt: "Please revise.",
-                selection: {path: "root-0/brief.md", text: "<private>"},
-                files: [{path: "root-0/ref.txt", text: "Reference excerpt."}],
-            };
+            return {id: "turn", prompt: "Please revise.", answer: "", outcome: "interrupted"};
         }
         assert.equal(command, "cancel_agent_turn");
         assert.deepEqual(args, {scope: 1, chatId: 1, id: "turn"});
@@ -486,17 +476,13 @@ test("Enter prepares context for approval and declining starts no provider", asy
     prompt.onkeydown({key: "Enter", preventDefault});
     assert.equal(preventDefault.mock.callCount(), 2);
     await form.requestSubmit.mock.calls[0].result;
-    assert.equal($("context-dialog").open, true);
+    assert.equal($("context-dialog").open, false);
     prompt.onkeydown({key: "Enter", preventDefault});
     assert.equal(form.requestSubmit.mock.callCount(), 1);
-    assert.ok([...$("context-items").children].some(node => node.textContent === "<private>"));
     assert.deepEqual(invoke.mock.calls.map(call => call.arguments[0]),
-        ["conversation_history", "prepare_agent_turn"]);
-    await $("context-deny").onclick();
-    assert.equal($("context-dialog").open, false);
-    assert.equal($("context-items").children.length, 0);
-    assert.equal($("conversation-history").hidden, true);
-    assert.equal($("conversation-status").textContent, "Context was declined.");
+        ["conversation_history", "send_workspace_turn"]);
+    await $("conversation-cancel").onclick();
+    assert.equal($("conversation-status").textContent, "Turn cancelled.");
 });
 
 test("a proposal arriving after cancellation cannot enter inline review", async t => {
@@ -507,11 +493,7 @@ test("a proposal arriving after cancellation cannot enter inline review", async 
     const invoke = t.mock.fn(async command => {
         switch (command) {
             case "conversation_history": return [];
-            case "prepare_agent_turn": return {
-                id: message.id, prompt: message.prompt,
-                selection: {path: "root-0/brief.md", text: "Hello"}, files: [],
-            };
-            case "approve_agent_turn": return {...message};
+            case "send_workspace_turn": return {...message};
             case "poll_agent_turn": return late.promise;
             case "cancel_agent_turn": return {...message, outcome: "cancelled"};
             default: assert.fail(command);
@@ -520,7 +502,6 @@ test("a proposal arriving after cancellation cannot enter inline review", async 
     await setupConversation({...setting, invoke})(true);
     $("conversation-prompt").value = message.prompt;
     await $("conversation-form").onsubmit({preventDefault() {}});
-    await $("context-approve").onclick();
     t.mock.timers.tick(1000);
     assert.equal(invoke.mock.calls.at(-1).arguments[0], "poll_agent_turn");
     await $("conversation-cancel").onclick();
@@ -531,7 +512,7 @@ test("a proposal arriving after cancellation cannot enter inline review", async 
     assert.equal($("conversation-status").textContent, "Turn cancelled.");
 });
 
-test("Codex approval discloses the external destination and approves the prepared ID only", async t => {
+test("Codex identifies the external destination and sends the selected settings", async t => {
     const $ = fixtureDOM(t);
     t.mock.timers.enable({apis: ["setTimeout"]});
     const invoke = t.mock.fn(async (command, args) => {
@@ -542,15 +523,11 @@ test("Codex approval discloses the external destination and approves the prepare
             case "codex_models": return {account_specific: true, models: [
                 {model: "sample", name: "Sample model", efforts: ["high"], default_effort: "high", fast: true},
             ]};
-            case "prepare_agent_turn":
+            case "send_workspace_turn":
+                assert.equal(args.scope, 1);
+                assert.equal(args.chatId, 1);
                 assert.equal(args.request.provider, "codex");
                 assert.deepEqual(args.request.settings, {model: "sample", effort: "high", fast: true});
-                return {
-                    id: "codex-turn", provider: "codex", prompt: "Revise.",
-                    selection: {path: "root-0/brief.md", text: "Approved excerpt."}, files: [],
-                };
-            case "approve_agent_turn":
-                assert.deepEqual(args, {scope: 1, chatId: 1, id: "codex-turn"});
                 return {id: "codex-turn", provider: "codex", prompt: "Revise.", answer: "",
                     references: 0, outcome: "interrupted"};
             default: assert.fail(command);
@@ -560,24 +537,23 @@ test("Codex approval discloses the external destination and approves the prepare
     assert.equal($("conversation-model-current").textContent, "Offline");
     $("conversation-provider").value = "codex";
     await $("conversation-provider").onchange();
-    assert.equal($("conversation-model-current").textContent, "Sample model");
+    assert.equal($("conversation-model-current").textContent, "Codex · Sample model");
     assert.equal($("conversation-fast-label").hidden, false);
     $("conversation-effort").value = "high";
     $("conversation-fast").checked = true;
     $("conversation-prompt").value = "Revise.";
     await $("conversation-form").onsubmit({preventDefault() {}});
-    assert.match($("context-intro").textContent, /to OpenAI using your ChatGPT plan/);
+    assert.match($("conversation-destination").textContent, /to OpenAI via your ChatGPT plan/);
+    assert.equal($("context-dialog").open, false);
     assert.equal($("conversation-provider").disabled, true);
-    assert.ok(!invoke.mock.calls.some(call => call.arguments[0] === "approve_agent_turn"));
-    await $("context-approve").onclick();
-    assert.equal(invoke.mock.calls.at(-1).arguments[0], "approve_agent_turn");
+    assert.ok(!invoke.mock.calls.some(call => call.arguments[0] === "prepare_agent_turn"));
+    assert.equal(invoke.mock.calls.at(-1).arguments[0], "send_workspace_turn");
 });
 
-test("Cursor previews resumption and requires a fresh approval before replaying history", async t => {
+test("Cursor retry sends the previous user draft without a context approval", async t => {
     const $ = fixtureDOM(t);
     t.mock.timers.enable({apis: ["setTimeout"]});
-    let prepared = 0;
-    let approved = 0;
+    let sent = 0;
     const invoke = t.mock.fn(async (command, args) => {
         switch (command) {
             case "conversation_history": return [];
@@ -586,22 +562,12 @@ test("Cursor previews resumption and requires a fresh approval before replaying 
             case "cursor_models": return {account_specific: true, models: [
                 {model: "grok-4.7", name: "Grok 4.7", efforts: [], default_effort: null, fast: false},
             ]};
-            case "prepare_agent_turn":
+            case "send_workspace_turn":
                 assert.equal(args.request.provider, "cursor");
                 assert.equal(args.request.prompt, "Explain.");
                 assert.deepEqual(args.request.settings, {model: "grok-4.7", effort: null, fast: false});
-                prepared += 1;
-                const resume = prepared === 1;
-                return {
-                    id: `cursor-turn-${prepared}`, provider: "cursor", prompt: "Explain.",
-                    selection: null, files: [], settings: args.request.settings,
-                    cursor_route: resume ? "resume" : "fresh",
-                    followup: resume ? undefined : [{prompt: "Earlier question.", answer: "Earlier answer."}],
-                };
-            case "approve_agent_turn":
-                approved += 1;
-                assert.deepEqual(args, {scope: 1, chatId: 1, id: `cursor-turn-${approved}`});
-                return {id: args.id, provider: "cursor", prompt: "Explain.", answer: "",
+                sent += 1;
+                return {id: `cursor-turn-${sent}`, provider: "cursor", prompt: "Explain.", answer: "",
                     references: 0, outcome: "interrupted"};
             case "poll_agent_turn":
                 return {type: "failed", error: "Cursor could not resume."};
@@ -611,32 +577,22 @@ test("Cursor previews resumption and requires a fresh approval before replaying 
     await setupConversation({...setting, invoke})(true);
     $("conversation-provider").value = "cursor";
     await $("conversation-provider").onchange();
-    assert.equal($("conversation-model-current").textContent, "Grok 4.7");
+    assert.equal($("conversation-model-current").textContent, "Cursor · Grok 4.7");
     assert.equal($("conversation-connect").textContent, "Reconnect Cursor");
     assert.equal($("conversation-effort-label").hidden, true);
     assert.equal($("conversation-fast-label").hidden, true);
     $("conversation-prompt").value = "Explain.";
     await $("conversation-form").onsubmit({preventDefault() {}});
-    assert.match($("context-intro").textContent, /to Cursor using your Cursor account/);
-    assert.match($("context-intro").textContent, /resume .*retained context/);
-    assert.match($("context-task").textContent, /Grok 4.7/);
-    assert.deepEqual([...$("context-items").children].map(node => node.textContent), ["Message", "Explain."]);
-    await $("context-approve").onclick();
+    assert.match($("conversation-destination").textContent, /to Cursor via your Cursor account/);
+    assert.equal($("context-dialog").open, false);
     t.mock.timers.tick(400);
     await Promise.resolve();
     await Promise.resolve();
-    assert.equal(approved, 1);
-    assert.equal(prepared, 1);
+    assert.equal(sent, 1);
     assert.equal($("conversation-cursor-retry").hidden, false);
-
     await $("conversation-cursor-retry").onclick();
-    assert.match($("context-intro").textContent, /start a new session/);
-    assert.deepEqual([...$("context-items").children].map(node => node.textContent),
-        ["Message", "Explain.", "Earlier message 1 in this chat", "Earlier question.",
-            "Earlier answer 1 in this chat", "Earlier answer."]);
-    assert.equal(approved, 1);
-    await $("context-approve").onclick();
-    assert.equal(approved, 2);
+    assert.equal(sent, 2);
+    assert.equal($("context-dialog").open, false);
 });
 
 test("native fixture mode skips account access and ignores stale workspace readiness", async t => {
@@ -663,9 +619,8 @@ test("native fixture mode skips account access and ignores stale workspace readi
     mode.onchange();
     assert.equal(send.disabled, true);
     mode.value = "ask";
-    $("conversation-research").value = "workspace";
-    $("conversation-research").onchange();
-    assert.equal(send.disabled, true);
+    mode.onchange();
+    assert.equal(send.disabled, false);
     await $("conversation-connect").onclick();
 
     fixtureStatus = delayed.promise;
@@ -695,12 +650,10 @@ test("an Edit result opens inline review automatically and a whole document need
                 return args?.path
                     ? [{name: "brief.md", kind: "markdown", label: "brief.md"}]
                     : [{name: "root-0", kind: "root", label: "Pilot"}];
-            case "prepare_agent_turn":
+            case "send_workspace_turn":
                 assert.deepEqual(args.request.selection, captured);
                 assert.equal(args.request.mode, "edit");
-                return {id: entry.id, mode: "edit", prompt: entry.prompt,
-                    selection: {...captured, whole: true, text: "Body"}, files: []};
-            case "approve_agent_turn": return {...entry};
+                return {...entry};
             case "poll_agent_turn": return {type: "done", message: {...entry, outcome: "complete"}, staged};
             default: assert.fail(command);
         }
@@ -726,9 +679,7 @@ test("an Edit result opens inline review automatically and a whole document need
     assert.match($("conversation-target-name").textContent, /brief\.md/);
     $("conversation-prompt").value = entry.prompt;
     await $("conversation-form").onsubmit({preventDefault() {}});
-    assert.ok([...$("context-items").children].some(node => node.textContent === "Document body in root-0/brief.md"));
-    assert.equal(onEditApproved.mock.callCount(), 0);
-    await $("context-approve").onclick();
+    assert.equal($("context-dialog").open, false);
     assert.deepEqual(onEditApproved.mock.calls.map(call => call.arguments), [[captured.path]]);
     t.mock.timers.tick(400);
     assert.deepEqual(await entered.promise, staged);
@@ -739,11 +690,12 @@ test("an Edit result opens inline review automatically and a whole document need
 
 test("Ask and file creation ignore the open document, draft, and highlight", async t => {
     const $ = fixtureDOM(t);
+    t.mock.timers.enable({apis: ["setTimeout"]});
     const flush = async () => {
         for (let step = 0; step < 8; step += 1) await Promise.resolve();
     };
-    const decline = async () => {
-        $("context-deny").onclick();
+    const cancel = async () => {
+        await $("conversation-cancel").onclick();
         await flush();
     };
     let targetState = () => { throw new Error("Ask must not read the editor"); };
@@ -756,10 +708,8 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
                     {name: "brief.md", kind: "markdown"},
                     {name: "closed.md", kind: "markdown"},
                 ] : [{name: "root-0", kind: "root", label: "Pilot"}];
-            case "prepare_agent_turn":
-                return {id: "turn", mode: args.request.mode, prompt: args.request.prompt,
-                    selection: args.request.selection, creation_folder: args.request.folder
-                        ? {label: "Pilot"} : null, files: args.request.mentions};
+            case "send_workspace_turn":
+                return {id: args.request.prompt, prompt: args.request.prompt, answer: "", outcome: "interrupted"};
             default: assert.fail(command);
         }
     });
@@ -770,12 +720,12 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
 
     $("conversation-prompt").value = "What is the schedule?";
     await $("conversation-form").onsubmit({preventDefault() {}});
-    const ask = invoke.mock.calls.find(call => call.arguments[0] === "prepare_agent_turn").arguments[1];
+    const ask = invoke.mock.calls.find(call => call.arguments[0] === "send_workspace_turn").arguments[1];
     assert.equal(ask.request.mode, "ask");
     assert.equal(ask.request.selection, null);
     assert.deepEqual(ask.request.mentions, []);
     assert.equal(ask.request.folder, null);
-    await decline();
+    await cancel();
 
     $("conversation-prompt").value = "What does the brief say?";
     $("conversation-prompt").attachFile({path: "root-0/brief.md", name: "brief.md", directory: false});
@@ -786,7 +736,7 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
     assert.deepEqual(referenced.inline, [{
         kind: "file", at: referenced.prompt.length, path: "root-0/brief.md", directory: false,
     }]);
-    await decline();
+    await cancel();
 
     $("conversation-mode").value = "edit";
     $("conversation-mode").onchange();
@@ -795,9 +745,8 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
     const created = invoke.mock.calls.at(-1).arguments[1].request;
     assert.equal(created.selection, null);
     assert.equal(created.folder, "root-0");
-    assert.ok([...$("context-items").children].some(node =>
-        node.textContent === "Pilot" && node.tag === "pre"));
-    await decline();
+    assert.equal($("context-dialog").open, false);
+    await cancel();
 
     targetState = () => undefined;
     $("conversation-target-open").onclick();
@@ -809,7 +758,7 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
     $("conversation-prompt").value = "Revise the closed file.";
     await $("conversation-form").onsubmit({preventDefault() {}});
     assert.match($("conversation-status").textContent, /Save the edit target/);
-    assert.equal(invoke.mock.calls.filter(call => call.arguments[0] === "prepare_agent_turn").length, 3);
+    assert.equal(invoke.mock.calls.filter(call => call.arguments[0] === "send_workspace_turn").length, 3);
 
     targetState = path => {
         assert.equal(path, "root-0/closed.md");
@@ -821,11 +770,9 @@ test("Ask and file creation ignore the open document, draft, and highlight", asy
     assert.deepEqual(editing.selection, {path: "root-0/closed.md"});
     assert.equal(editing.folder, null);
     assert.equal("from" in editing.selection, false);
-    assert.deepEqual(editing.inline, [{
-        kind: "file", at: editing.prompt.length, path: "root-0/brief.md", directory: false,
-    }]);
-    await decline();
-    assert.equal($("conversation-target").hidden, false);
+    assert.deepEqual(editing.inline, []);
+    await cancel();
+    assert.equal($("conversation-target").hidden, true);
     $("conversation-target-clear").onclick();
     assert.equal($("conversation-target").hidden, true);
     $("conversation-mode").value = "ask";
@@ -851,44 +798,31 @@ test("history labels consulted sources with workspace paths and actual line rang
     assert.equal(lastChild(row.children).textContent, "Sources: Pilot/notes.md:2–4, Pilot/date.md:1");
 });
 
-test("Find target is captured before the busy render and named at approval", async t => {
+test("Edit without a target submits workspace discovery and a default folder", async t => {
     const $ = fixtureDOM(t);
+    t.mock.timers.enable({apis: ["setTimeout"]});
     const invoke = t.mock.fn(async (command, args) => {
         switch (command) {
             case "conversation_history": return [];
-            case "prepare_agent_turn":
-                return {
-                    id: "turn", mode: args.request.mode, prompt: args.request.prompt, selection: null,
-                    creation_folder: null, files: [],
-                    research: args.request.research?.find_target ? {
-                        summary: "Find one saved file in Pilot.", find_target: true,
-                    } : null,
-                };
+            case "send_workspace_turn":
+                return {id: "turn", prompt: args.request.prompt, answer: "", outcome: "interrupted"};
             default: assert.fail(command);
         }
     });
     await setupConversation({...setting, invoke})(true);
     $("conversation-mode").value = "edit";
     $("conversation-mode").onchange();
-    $("conversation-research").value = "folder";
-    $("conversation-research").onchange();
-    $("conversation-find-target").checked = true;
     $("conversation-prompt").value = "Revise the dated note.";
     await $("conversation-form").onsubmit({preventDefault() {}});
     const request = invoke.mock.calls.at(-1).arguments[1].request;
     assert.equal(request.mode, "edit");
     assert.equal(request.selection, null);
-    assert.equal(request.folder, null);
-    assert.deepEqual(request.research, {scope: "folder", folder: "root-0", find_target: true});
-    assert.equal($("conversation-find-target").checked, true);
-    assert.ok([...$("context-items").children].some(node => node.textContent === "Find one saved file"));
-    assert.ok([...$("context-items").children].some(node => node.textContent === "Find one saved file in Pilot."));
-    $("conversation-mode").value = "ask";
-    $("conversation-mode").onchange();
-    assert.equal($("conversation-find-target").checked, false);
+    assert.equal(request.folder, "root-0");
+    assert.equal(request.research, undefined);
+    assert.equal($("context-dialog").open, false);
 });
 
-test("switching and closing chats isolate drafts, late replies and approvals", async t => {
+test("switching and closing chats isolate drafts and late replies", async t => {
     const $ = fixtureDOM(t);
     const deferred = Promise.withResolvers();
     t.mock.timers.enable({apis: ["setTimeout"]});
@@ -910,13 +844,10 @@ test("switching and closing chats isolate drafts, late replies and approvals", a
                 if (args.action === "open") entries.find(entry => entry.id === args.chatId).open = true;
                 active = args.action === "open" ? args.chatId : entries.find(entry => entry.open)?.id ?? null;
                 return structuredClone({active, chats: entries});
-            case "prepare_agent_turn":
+            case "send_workspace_turn":
                 request.push(args);
-                return {id: "alder-turn", prompt: args.request.prompt, files: [],
-                    followup: args.chatId === 2 ? [{prompt: "Birch fact", answer: "Birch answer"}] : []};
-            case "approve_agent_turn":
-                assert.equal(args.chatId, 1);
-                return {id: "alder-turn", prompt: "Alder fact", answer: "", outcome: "interrupted"};
+                return {id: args.chatId === 1 ? "alder-turn" : "birch-turn", prompt: args.request.prompt,
+                    answer: "", outcome: "interrupted"};
             case "poll_agent_turn":
                 assert.deepEqual(args, {scope, chatId: 1, id: "alder-turn"});
                 return deferred.promise;
@@ -931,7 +862,6 @@ test("switching and closing chats isolate drafts, late replies and approvals", a
 
     prompt.value = "Alder fact";
     await $("conversation-form").onsubmit({preventDefault() {}});
-    await $("context-approve").onclick();
     t.mock.timers.tick(400);
     await tab(1).onclick();
     prompt.value = "Birch draft";
@@ -953,9 +883,8 @@ test("switching and closing chats isolate drafts, late replies and approvals", a
     await $("conversation-form").onsubmit({preventDefault() {}});
     assert.equal(request.at(-1).chatId, 2);
     assert.equal(request.at(-1).request.inline[0].path, "root-0/brief.md");
-    assert.ok([...$("context-items").children].some(node => node.textContent === "Birch answer"));
-    assert.ok(![...$("context-items").children].some(node => /Alder/.test(node.textContent)));
-    await $("context-deny").onclick();
+    assert.equal($("context-dialog").open, false);
+    await $("conversation-cancel").onclick();
 
     await tab(0).onclick();
     assert.equal(transcript.children.item(0).children.item(1).textContent, "Alder completed in the background");

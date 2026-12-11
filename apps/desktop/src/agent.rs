@@ -1,4 +1,4 @@
-//! Host-mediated conversation turns. Providers receive only approved snapshots.
+//! Host-mediated conversation turns with bounded workspace access.
 
 use crate::{
     markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap, front_matter_range},
@@ -7,7 +7,7 @@ use crate::{
             ContextReader, Snippet,
             history::{FollowUp, HistoryStore, Message, Outcome, Provider},
         },
-        review::{Hunk, Proposal},
+        review::{Hunk, Proposal, changesets},
     },
     workspaces::ActiveWorkspace,
 };
@@ -176,6 +176,8 @@ pub struct Prepared {
     mode: Mode,
     settings: codex::Settings,
     files: Vec<Snippet>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<FolderReference>,
     #[serde(skip)]
     inline_revisions: Vec<(String, String)>,
     limited: bool,
@@ -183,6 +185,12 @@ pub struct Prepared {
     research: Option<ResearchView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fixture_access: Option<FixtureAccessStatus>,
+}
+
+#[derive(Clone, Serialize)]
+struct FolderReference {
+    path: String,
+    label: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -211,6 +219,7 @@ struct ProviderContext<'a> {
     mode: Mode,
     settings: &'a codex::Settings,
     files: &'a [Snippet],
+    folders: &'a [FolderReference],
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
     native: Option<native::Turn>,
     /// Cursor binding for this chat generation and account. Absent for other providers.
@@ -231,8 +240,33 @@ enum Event {
     Answer(String),
     Candidate(SourceEdit),
     Create(creation::Candidate),
+    Group(Vec<GroupCandidate>),
     Bound(String),
     Failed(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupCandidate {
+    capture_id: Option<String>,
+    replacement: Option<String>,
+    create: Option<creation::Candidate>,
+}
+
+impl GroupCandidate {
+    fn contains(&self, needle: &str) -> bool {
+        self.capture_id
+            .as_ref()
+            .is_some_and(|id| id.contains(needle))
+            || self
+                .replacement
+                .as_ref()
+                .is_some_and(|text| text.contains(needle))
+            || self
+                .create
+                .as_ref()
+                .is_some_and(|file| file.path.contains(needle) || file.text.contains(needle))
+    }
 }
 
 struct Fixture;
@@ -358,6 +392,9 @@ pub enum Staged {
         path: String,
         text: String,
     },
+    Group {
+        group: changesets::Group,
+    },
 }
 
 #[derive(Serialize)]
@@ -382,6 +419,7 @@ pub enum Update {
 pub struct Conversation {
     phase: Phase,
     creation: Option<creation::Pending>,
+    changeset: Option<changesets::Group>,
     receipt: Option<creation::Receipt>,
     grant: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
 }
@@ -415,7 +453,7 @@ impl CursorDrain {
         if let Some(worker) = self.worker {
             worker.cancel_and_wait();
         }
-        cursor::remove_binding(&self.place)
+        cursor::remove_chat_bindings_through(&self.place)
     }
 }
 
@@ -433,6 +471,56 @@ fn cursor_place(
 }
 
 impl Conversation {
+    pub fn send_workspace_turn(
+        &mut self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        mut request: Request,
+        history: &HistoryStore,
+        accounts: &codex::auth::AccountStore,
+        cursor_accounts: &cursor::auth::AccountStore,
+    ) -> io::Result<Message> {
+        if matches!(self.phase, Phase::Streaming(_)) {
+            return Err(io::Error::other("Finish or cancel the active turn first."));
+        }
+        if request.provider == Provider::Codex && native::fixture_switch() {
+            return Err(io::Error::other(
+                "Use the native fixture controls for this synthetic chat.",
+            ));
+        }
+        let provider = request.provider;
+        let bound = (provider == Provider::Codex)
+            .then(|| accounts.bind_turn())
+            .transpose()?;
+        if matches!(provider, Provider::Codex | Provider::Cursor) {
+            request.research = Some(ResearchChoice {
+                scope: "workspace".into(),
+                folder: None,
+                find_target: request.mode == Mode::Edit && request.selection.is_none(),
+            });
+        } else {
+            request.research = None;
+        }
+        let prepared = self.prepare_in_chat_with_policy(
+            workspace,
+            private,
+            request,
+            history,
+            Some(cursor_accounts),
+            true,
+            bound.as_ref().map(|(_, subject)| subject.as_str()),
+        )?;
+        self.approve_with_fixture_access(
+            &prepared.id,
+            workspace,
+            private,
+            history,
+            bound.as_ref().map(|(accounts, _)| accounts),
+            Some(cursor_accounts),
+            None,
+        )
+    }
+
     pub fn prepare(
         &mut self,
         workspace: &ActiveWorkspace,
@@ -442,7 +530,7 @@ impl Conversation {
         if request.provider == Provider::Cursor {
             return Err(io::Error::other("Prepare Cursor context in a saved chat."));
         }
-        self.prepare_with_history(workspace, private, request, None)
+        self.prepare_with_history(workspace, private, request, None, false)
     }
 
     pub fn prepare_in_chat(
@@ -463,7 +551,32 @@ impl Conversation {
         history: &HistoryStore,
         cursor_accounts: Option<&cursor::auth::AccountStore>,
     ) -> io::Result<Prepared> {
-        let (generation, mut followup) = history.followup()?;
+        self.prepare_in_chat_with_policy(
+            workspace,
+            private,
+            request,
+            history,
+            cursor_accounts,
+            false,
+            None,
+        )
+    }
+
+    fn prepare_in_chat_with_policy(
+        &mut self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        request: Request,
+        history: &HistoryStore,
+        cursor_accounts: Option<&cursor::auth::AccountStore>,
+        workspace_access: bool,
+        account: Option<&str>,
+    ) -> io::Result<Prepared> {
+        let (generation, mut followup) = if workspace_access {
+            history.workspace_followup(request.provider, account)?
+        } else {
+            history.followup()?
+        };
         let cursor = if request.provider == Provider::Cursor {
             let store = cursor_accounts
                 .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
@@ -476,8 +589,13 @@ impl Conversation {
         } else {
             None
         };
-        let mut prepared =
-            self.prepare_with_history(workspace, private, request, Some((generation, followup)))?;
+        let mut prepared = self.prepare_with_history(
+            workspace,
+            private,
+            request,
+            Some((generation, followup)),
+            workspace_access,
+        )?;
         if let Some(approval) = cursor {
             prepared.cursor_route = Some(approval.route());
             prepared.cursor_approval = Some(approval);
@@ -499,6 +617,7 @@ impl Conversation {
         private: &[PathBuf],
         request: Request,
         history: Option<(u64, Vec<FollowUp>)>,
+        workspace_access: bool,
     ) -> io::Result<Prepared> {
         if matches!(self.phase, Phase::Streaming(_)) {
             return Err(io::Error::other("Finish or cancel the active turn first."));
@@ -548,7 +667,7 @@ impl Conversation {
                 "Finding a saved file is available in Edit mode.",
             ));
         }
-        if finding && (selection.is_some() || request.folder.is_some()) {
+        if finding && (selection.is_some() || (request.folder.is_some() && !workspace_access)) {
             return Err(io::Error::other(
                 "Choose an existing file, a new file, or research that finds one file.",
             ));
@@ -558,7 +677,10 @@ impl Conversation {
                 "Choose either an existing file or a folder for a new file.",
             ));
         }
-        let creation_folder = if request.mode == Mode::Edit && selection.is_none() && !finding {
+        let creation_folder = if request.mode == Mode::Edit
+            && selection.is_none()
+            && (!finding || workspace_access)
+        {
             creation::Folder::for_request(workspace, request.folder.as_deref())
         } else {
             None
@@ -576,24 +698,35 @@ impl Conversation {
             .research
             .as_ref()
             .map(|choice| {
-                crate::workspace::research::Grant::prepare(
+                let mut grant = crate::workspace::research::Grant::prepare(
                     workspace,
                     private,
                     &choice.scope,
                     choice.folder.as_deref(),
                     choice.find_target,
-                )
+                )?;
+                grant.explicit_capture = workspace_access;
+                Ok::<_, io::Error>(grant)
             })
             .transpose()?
             .map(|grant| std::sync::Arc::new(std::sync::Mutex::new(grant)));
-        // Capture explicit files before allocating the remaining budget to folders.
+        // Normal turns pass folder routes for research instead of collecting their children.
+        let mut folders = Vec::new();
         for mention in mentions
             .iter()
             .filter(|mention| !mention.directory)
             .chain(mentions.iter().filter(|mention| mention.directory))
         {
             let (index, root, relative) = workspace.route(&mention.path)?;
-            reader.mention(root, index, relative, mention.directory)?;
+            if workspace_access && mention.directory {
+                reader.check_folder(root, relative)?;
+                folders.push(FolderReference {
+                    path: mention.path.clone(),
+                    label: workspace.reference_label(&mention.path)?,
+                });
+            } else {
+                reader.mention(root, index, relative, mention.directory)?;
+            }
         }
         for file in &mut reader.files {
             file.label = Some(workspace.reference_label(&file.path)?);
@@ -621,6 +754,7 @@ impl Conversation {
             selection,
             creation_folder,
             files: reader.files,
+            folders,
             inline_revisions,
             fixture_access: None,
             limited: reader.limited,
@@ -652,6 +786,7 @@ impl Conversation {
         };
         self.grant = grant;
         self.creation = None;
+        self.changeset = None;
         self.phase = Phase::AwaitingApproval(prepared.clone());
         Ok(prepared)
     }
@@ -821,6 +956,7 @@ impl Conversation {
             mode: prepared.mode,
             settings: &prepared.settings,
             files: &prepared.files,
+            folders: &prepared.folders,
             research: self.grant.clone(),
             native: native.clone(),
             cursor: prepared.cursor_approval,
@@ -941,6 +1077,24 @@ impl Conversation {
         let approved_file = turn.selection.is_some();
         let approved_folder = turn.creation_folder.is_some();
         let mut staged = match event {
+            Some(Event::Group(candidates)) if turn.mode == Mode::Edit => {
+                match stage_changeset(turn, candidates, workspace, private, id) {
+                    Ok(group) => {
+                        let update = self.finish(
+                            history,
+                            Some(Staged::Group {
+                                group: group.clone(),
+                            }),
+                            false,
+                        )?;
+                        if matches!(update, Update::Done { .. }) {
+                            self.changeset = Some(group);
+                        }
+                        return Ok(update);
+                    }
+                    Err(error) => return self.fail(history, error.to_string()),
+                }
+            }
             Some(Event::Candidate(edit)) if turn.mode == Mode::Edit => {
                 if turn.selection.is_none() {
                     if let Some(capture) = turn
@@ -1075,6 +1229,9 @@ impl Conversation {
         {
             self.creation = None;
         }
+        if self.changeset.as_ref().is_some_and(|group| group.id == id) {
+            self.changeset = None;
+        }
         match &self.phase {
             Phase::AwaitingApproval(prepared) if prepared.id == id => {
                 self.phase = Phase::Idle;
@@ -1112,6 +1269,7 @@ impl Conversation {
     pub fn clear_turn(&mut self) {
         self.phase = Phase::Idle;
         self.creation = None;
+        self.changeset = None;
         self.grant = None;
     }
 
@@ -1160,6 +1318,46 @@ impl Conversation {
             .is_some_and(|pending| pending.id == id)
     }
 
+    pub fn owns_changeset(&self, id: &str) -> bool {
+        self.changeset.as_ref().is_some_and(|group| group.id == id)
+    }
+
+    pub fn resolve_changeset(
+        &mut self,
+        id: &str,
+        accept: bool,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        recovery: &std::path::Path,
+    ) -> io::Result<Option<changesets::Status>> {
+        let group = self
+            .changeset
+            .as_ref()
+            .filter(|group| group.id == id)
+            .ok_or_else(|| io::Error::other("This changeset proposal has expired."))?;
+        let status = if accept {
+            let store = changesets::Store::open(recovery, workspace)?;
+            match store.accept(workspace, private, group) {
+                Ok(result) => Some(result),
+                Err(error) => {
+                    if store
+                        .status()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|status| status.id == id)
+                    {
+                        self.changeset = None;
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        self.changeset = None;
+        Ok(status)
+    }
+
     pub fn take_creation_receipt(&mut self) -> Option<CreationReceipt> {
         self.receipt.take()
     }
@@ -1179,6 +1377,106 @@ impl Conversation {
     }
 }
 
+fn stage_changeset(
+    turn: &Running,
+    candidates: Vec<GroupCandidate>,
+    workspace: &ActiveWorkspace,
+    private: &[PathBuf],
+    id: &str,
+) -> io::Result<changesets::Group> {
+    let invalid = || {
+        io::Error::other(
+            "A changeset needs two to four distinct saved Markdown targets or creations.",
+        )
+    };
+    if turn.selection.is_some()
+        || turn.native.is_some()
+        || !(2..=changesets::MAX_FILES).contains(&candidates.len())
+    {
+        return Err(invalid());
+    }
+    let grant = turn
+        .research
+        .as_ref()
+        .and_then(|grant| grant.lock().ok())
+        .filter(|grant| grant.explicit_capture)
+        .ok_or_else(invalid)?;
+    let mut files = Vec::new();
+    for candidate in candidates {
+        let change = match (
+            candidate.capture_id,
+            candidate.replacement,
+            candidate.create,
+        ) {
+            (Some(capture_id), Some(replacement), None) => {
+                let capture = grant
+                    .group_captures
+                    .iter()
+                    .find(|capture| capture.id == capture_id)
+                    .ok_or_else(invalid)?;
+                let current = Captured {
+                    path: capture.path.clone(),
+                    base: capture.revision.clone(),
+                    from: capture.from,
+                    to: capture.to,
+                    text: capture.text.clone(),
+                    whole: true,
+                    crlf: capture.crlf,
+                };
+                let (source, edit) = current.validate_edit(
+                    SourceEdit {
+                        from: capture.from,
+                        to: capture.to,
+                        expected: capture.text.clone(),
+                        replacement: codex::normalize_endings(&replacement, capture.crlf),
+                    },
+                    workspace,
+                    private,
+                )?;
+                let after = SourceEdits {
+                    profile: PROFILE_VERSION,
+                    edits: vec![edit],
+                }
+                .apply(&source, changesets::MAX_TEXT)?;
+                if after == source {
+                    return Err(invalid());
+                }
+                changesets::Change {
+                    path: capture.path.clone(),
+                    before: Some(source),
+                    after,
+                    base: Some(capture.revision.clone()),
+                    parent: None,
+                }
+            }
+            (None, None, Some(create)) => {
+                let folder = turn.creation_folder.as_ref().ok_or_else(invalid)?;
+                let pending = creation::Pending::stage(workspace, private, folder, id, create)?;
+                grant.check_routed_path(&pending.path)?;
+                changesets::Change {
+                    path: pending.path,
+                    before: None,
+                    after: pending.text,
+                    base: None,
+                    parent: Some(pending.parent),
+                }
+            }
+            _ => return Err(invalid()),
+        };
+        if files
+            .iter()
+            .any(|file: &changesets::Change| file.path == change.path)
+        {
+            return Err(invalid());
+        }
+        files.push(change);
+    }
+    Ok(changesets::Group {
+        id: id.into(),
+        files,
+    })
+}
+
 impl Captured {
     fn current_source(
         &self,
@@ -1195,13 +1493,12 @@ impl Captured {
         .0)
     }
 
-    fn stage(
+    fn validate_edit(
         &self,
-        id: &str,
         mut edit: SourceEdit,
         workspace: &ActiveWorkspace,
         private: &[PathBuf],
-    ) -> io::Result<Staged> {
+    ) -> io::Result<(String, SourceEdit)> {
         if edit.from != self.from
             || edit.to != self.to
             || edit.expected != self.text
@@ -1222,6 +1519,17 @@ impl Captured {
             edit.replacement
                 .insert_str(0, if self.crlf { "\r\n" } else { "\n" });
         }
+        Ok((source, edit))
+    }
+
+    fn stage(
+        &self,
+        id: &str,
+        edit: SourceEdit,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+    ) -> io::Result<Staged> {
+        let (source, edit) = self.validate_edit(edit, workspace, private)?;
         let (_, _, relative) = workspace.route(&self.path)?;
         let edit = if self.whole { trim_edit(edit) } else { edit };
         let batch = SourceEdits {

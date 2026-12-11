@@ -5,6 +5,7 @@ use super::resolved_location;
 use crate::platform::{self, MetadataExt};
 use crate::workspaces::ActiveWorkspace;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -85,6 +86,8 @@ struct Chat {
     open: bool,
     #[serde(default)]
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_context: Option<[u8; 32]>,
     messages: Vec<Message>,
 }
 
@@ -116,6 +119,7 @@ impl Catalog {
                 id: 1,
                 open: true,
                 revision: 0,
+                workspace_context: None,
                 messages,
             }],
         }
@@ -184,23 +188,33 @@ pub struct HistoryStore {
     path: PathBuf,
     workspace_id: u64,
     chat_id: u32,
+    roots_key: [u8; 32],
 }
 
 impl HistoryStore {
     pub fn new(path: &Path, workspace: &ActiveWorkspace) -> io::Result<Self> {
         let location = resolved_location(path).ok_or_else(storage_error)?;
-        for (_, root) in workspace.available_roots() {
-            let root = platform::real_path(&root.root).map_err(|_| storage_error())?;
-            if location.starts_with(&root) || root.starts_with(&location) {
+        let mut roots = Vec::new();
+        for (index, root) in workspace.available_roots() {
+            let path = platform::real_path(&root.root).map_err(|_| storage_error())?;
+            if location.starts_with(&path) || path.starts_with(&location) {
                 return Err(io::Error::other(
                     "Open a narrower workspace to keep conversation history outside its folders.",
                 ));
             }
+            let id = crate::workspace::identity(&platform::stat(&root.root)?);
+            roots.push((index, path, id));
         }
         Ok(Self {
             path: location,
             workspace_id: workspace.record.id,
             chat_id: 1,
+            roots_key: Sha256::digest(serde_json::to_vec(&(
+                &workspace.record.roots,
+                &workspace.record.retired_root_ids,
+                roots,
+            ))?)
+            .into(),
         })
     }
 
@@ -254,7 +268,9 @@ impl HistoryStore {
                     }
                     let id = catalog.next;
                     catalog.next = id.checked_add(1).ok_or_else(storage_error)?;
-                    catalog.chats.push(Chat {id, open: true, revision: 0, messages: Vec::new()});
+                    catalog.chats.push(Chat {
+                        id, open: true, revision: 0, workspace_context: None, messages: Vec::new(),
+                    });
                     catalog.active = Some(id);
                 }
                 ChatAction::Open => {
@@ -289,6 +305,38 @@ impl HistoryStore {
         let (_directory, target, _lock) = self.lock()?;
         let catalog = Self::read(&target)?;
         let chat = catalog.chat(self.chat_id)?;
+        Self::collect_followup(chat)
+    }
+
+    pub(crate) fn workspace_followup(
+        &self,
+        provider: Provider,
+        account: Option<&str>,
+    ) -> io::Result<(u64, Vec<FollowUp>)> {
+        let context: [u8; 32] =
+            Sha256::digest(serde_json::to_vec(&(self.roots_key, provider, account))?).into();
+        let (directory, target, _lock) = self.lock()?;
+        let mut catalog = Self::read(&target)?;
+        let chat = catalog.chat_mut(self.chat_id)?;
+        if chat.workspace_context != Some(context) {
+            chat.revision = chat.revision.checked_add(1).ok_or_else(storage_error)?;
+            chat.workspace_context = Some(context);
+            for message in &mut chat.messages {
+                message.shareable = false;
+            }
+            Self::write(&directory, &target, &catalog)?;
+            let chat = catalog.chat(self.chat_id)?;
+            return Ok((chat.revision, Vec::new()));
+        }
+        // Cursor reconstructs from an account-bound native session when available.
+        // A fresh Cursor session starts without a local transcript from another account.
+        if provider == Provider::Cursor {
+            return Ok((chat.revision, Vec::new()));
+        }
+        Self::collect_followup(chat)
+    }
+
+    fn collect_followup(chat: &Chat) -> io::Result<(u64, Vec<FollowUp>)> {
         let mut turns = Vec::new();
         let mut bytes = 0;
         for message in chat
@@ -340,7 +388,9 @@ impl HistoryStore {
                 .iter_mut()
                 .find(|message| message.id == completed.id)
             {
+                let shareable = saved.shareable && completed.shareable;
                 saved.clone_from(completed);
+                saved.shareable = shareable;
                 return Ok(true);
             }
             Ok(false)

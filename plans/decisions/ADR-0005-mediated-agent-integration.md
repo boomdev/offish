@@ -6,6 +6,8 @@ Owner and reviewers: Project maintainer (direction accepted 2026-11-26); reviewe
 Requirements and phase: AI-01, AI-02, CHG-01, NFR-04 · Phase 0 (P0-06), applies from Phase 2\
 Related decisions: [ADR-0002](ADR-0002-proposals-and-recovery.md)
 
+The [workspace AI access plan](../phases/03-versioning-and-interoperability/WORKSPACE_AI_ACCESS.md) supersedes per-turn context approval for ordinary chat. Host mediation, bounded reads, and review before writes still apply.
+
 ## Context
 
 The first integration targeted for release is Codex with ChatGPT sign-in.

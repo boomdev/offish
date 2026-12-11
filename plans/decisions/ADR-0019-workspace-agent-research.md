@@ -5,6 +5,8 @@ under P3-T11b.\
 Date: 2026-11-30  
 Requirements: AI-01, AI-02, CHG-01, NFR-04 · P3-13
 
+The [workspace AI access plan](../phases/03-versioning-and-interoperability/WORKSPACE_AI_ACCESS.md) supersedes per-turn research and target authorization. Added folders supply the default scope. The path, operation, and review boundaries below still apply.
+
 ## Decision
 
 Ask and Edit work with an open workspace and no active file. Open documents

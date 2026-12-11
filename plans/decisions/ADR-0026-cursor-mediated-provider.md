@@ -5,6 +5,8 @@ Date: 2026-12-09\
 Requirements and phase: AI-01, AI-02, NFR-01, NFR-04, NFR-06 · Phase 2 provider parity\
 Related decisions: [ADR-0005](ADR-0005-mediated-agent-integration.md), [ADR-0008](ADR-0008-linux-codex-pilot.md), [ADR-0011](ADR-0011-linux-codex-network.md), [ADR-0020](ADR-0020-bounded-codex-research-relay.md), [ADR-0022](ADR-0022-native-provider-sessions.md), [ADR-0025](ADR-0025-windows-port.md)
 
+The [workspace AI access plan](../phases/03-versioning-and-interoperability/WORKSPACE_AI_ACCESS.md) supersedes per-turn text approval and enables host-mediated workspace research by default. Cursor remains isolated from workspace files and writes.
+
 ## Context
 
 Offish mediates Codex: the user approves a prepared excerpt, the adapter returns a structured reply, and research reads go through a host grant. Cursor's CLI does not speak the Codex app-server protocol. Its headless mode can write the working directory it is given, and its login is the installed CLI's browser flow rather than a partner OAuth client.
