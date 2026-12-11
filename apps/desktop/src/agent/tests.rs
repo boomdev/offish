@@ -2291,11 +2291,12 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
     let mut first = Conversation::default();
     let chat1 = history.clone().for_chat(1);
     let prepared = first
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("Remember APPLE."),
             &chat1,
+            Some(&store),
         )
         .unwrap();
     let message = first
@@ -2313,11 +2314,12 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
     let mut second = Conversation::default();
     let chat2 = history.clone().for_chat(2);
     let prepared = second
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("Remember ORANGE."),
             &chat2,
+            Some(&store),
         )
         .unwrap();
     let message = second
@@ -2334,7 +2336,13 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
     assert_eq!(finish(&mut second, &message.id, &chat2).answer, "fresh");
     let mut restarted = Conversation::default();
     let prepared = restarted
-        .prepare_in_chat(&project.workspace, &project.private, ask("Again."), &chat1)
+        .prepare_in_chat_with_cursor(
+            &project.workspace,
+            &project.private,
+            ask("Again."),
+            &chat1,
+            Some(&store),
+        )
         .unwrap();
     let message = restarted
         .approve_with_fixture_access(
@@ -2362,11 +2370,12 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
     chat2.clear().unwrap();
     let mut cleared = Conversation::default();
     let prepared = cleared
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("After clear."),
             &chat2,
+            Some(&store),
         )
         .unwrap();
     let message = cleared
@@ -2382,11 +2391,12 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
         .unwrap();
     assert_eq!(finish(&mut cleared, &message.id, &chat2).answer, "fresh");
     let prepared = restarted
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("Chat one still continues."),
             &chat1,
+            Some(&store),
         )
         .unwrap();
     let message = restarted
@@ -2406,11 +2416,12 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
     );
     let mut held = Conversation::default();
     let prepared = held
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("HOLD this turn."),
             &chat1,
+            Some(&store),
         )
         .unwrap();
     let message = held
@@ -2427,11 +2438,12 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
     held.cancel(&message.id, &chat1).unwrap();
     let mut other = Conversation::default();
     let prepared = other
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("After cancel."),
             &chat1,
+            Some(&store),
         )
         .unwrap();
     let message = other
@@ -2448,11 +2460,12 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
     assert_eq!(finish(&mut other, &message.id, &chat1).answer, "resumed");
     let mut running = Conversation::default();
     let prepared = running
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("HOLD this turn."),
             &chat2,
+            Some(&store),
         )
         .unwrap();
     let _message = running
@@ -2481,7 +2494,7 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
             crate::workspace::context::history::ChatAction::Delete,
         )
         .unwrap();
-    assert!(cursor::is_retired(&place));
+    assert!(cursor::retired(&place));
     assert!(
         !chat2
             .directory()
@@ -2492,11 +2505,12 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
             .exists()
     );
     let prepared = restarted
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("Chat one continues after chat two was cleared."),
             &chat1,
+            Some(&store),
         )
         .unwrap();
     let message = restarted
@@ -2616,11 +2630,12 @@ print(json.dumps({"type":"result","session_id":"sess-retire","result": body}))
     let mut first = Conversation::default();
     let chat1 = history.clone().for_chat(1);
     let prepared = first
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("Remember."),
             &chat1,
+            Some(&store),
         )
         .unwrap();
     let message = first
@@ -2638,11 +2653,12 @@ print(json.dumps({"type":"result","session_id":"sess-retire","result": body}))
     let mut second = Conversation::default();
     let chat2 = history.clone().for_chat(2);
     let prepared = second
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("Other chat."),
             &chat2,
+            Some(&store),
         )
         .unwrap();
     let message = second
@@ -2659,11 +2675,12 @@ print(json.dumps({"type":"result","session_id":"sess-retire","result": body}))
     assert_eq!(finish(&mut second, &message.id, &chat2).answer, "fresh");
     let mut held = Conversation::default();
     let prepared = held
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("HOLD this turn."),
             &chat1,
+            Some(&store),
         )
         .unwrap();
     let message = held
@@ -2687,11 +2704,12 @@ print(json.dumps({"type":"result","session_id":"sess-retire","result": body}))
     chat1.clear().unwrap();
     let mut owner = Conversation::default();
     let prepared = owner
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("HOLD this turn."),
             &chat2,
+            Some(&store),
         )
         .unwrap();
     let _message = owner
@@ -2715,11 +2733,12 @@ print(json.dumps({"type":"result","session_id":"sess-retire","result": body}))
     });
     let mut continued = Conversation::default();
     let prepared = continued
-        .prepare_in_chat(
+        .prepare_in_chat_with_cursor(
             &project.workspace,
             &project.private,
             ask("Chat one continues."),
             &chat1,
+            Some(&store),
         )
         .unwrap();
     let message = continued
@@ -2774,5 +2793,166 @@ fn stale_chat_retirement_cannot_clear_or_delete_a_successor() {
             .unwrap()
             .chats
             .is_empty()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cursor_failed_resume_requires_a_new_history_approval() {
+    use std::time::Duration;
+
+    crate::platform::bubblewrap_preflight().unwrap();
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    let project = Project::new();
+    let script = project.temp.join("fake-cursor");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/python3
+import json, sys
+if "--version" in sys.argv:
+    print("2026.12.04-3564be9")
+    raise SystemExit(0)
+payload = json.load(sys.stdin)
+resume = "--resume" in sys.argv
+with open("calls.jsonl", "a") as log:
+    print(json.dumps({"resume": resume, "payload": payload}), file=log)
+if resume:
+    raise SystemExit(2)
+reply = json.dumps({"summary": "Saved response.", "requires_edit": False})
+print(json.dumps({"type": "result", "session_id": "test-session", "result": reply}))
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("OFFISH_CURSOR_BINARY");
+                std::env::remove_var("OFFISH_CURSOR_FIXTURE_TOKEN");
+                std::env::remove_var("OFFISH_CURSOR_FIXTURE_SUBJECT");
+            }
+        }
+    }
+    let _restore = Restore;
+    unsafe {
+        std::env::set_var("OFFISH_CURSOR_BINARY", &script);
+        std::env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
+    }
+
+    let history = project.history();
+    let accounts = cursor::auth::AccountStore::new(project.temp.join("accounts"));
+    let mut conversation = Conversation::default();
+    let prepare = |conversation: &mut Conversation, prompt: &str| {
+        let mut request = project.request(&[]);
+        request.provider = Provider::Cursor;
+        request.mode = Mode::Ask;
+        request.prompt = prompt.into();
+        request.selection = None;
+        conversation
+            .prepare_in_chat_with_cursor(
+                &project.workspace,
+                &project.private,
+                request,
+                &history,
+                Some(&accounts),
+            )
+            .unwrap()
+    };
+    let approve = |conversation: &mut Conversation, prepared: &Prepared| {
+        conversation.approve_with_fixture_access(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            None,
+            Some(&accounts),
+            None,
+        )
+    };
+    let poll = |conversation: &mut Conversation, message: Message| {
+        for _ in 0..250 {
+            match conversation
+                .poll(&message.id, &project.workspace, &project.private, &history)
+                .unwrap()
+            {
+                Update::Waiting | Update::Delta { .. } => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                terminal => return terminal,
+            }
+        }
+        panic!("fake Cursor turn timed out");
+    };
+
+    let first = prepare(&mut conversation, "Old question.");
+    assert!(first.cursor_route == Some(cursor::Route::Fresh));
+    let message = approve(&mut conversation, &first).unwrap();
+    assert!(matches!(
+        poll(&mut conversation, message),
+        Update::Done { .. }
+    ));
+    let generation = history
+        .directory()
+        .join("cursor-bindings")
+        .join(project.workspace.record.id.to_string())
+        .join(history.chat_id().to_string())
+        .join(history.generation().unwrap().to_string());
+    let binding = fs::read_dir(generation)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let calls = || {
+        fs::read_to_string(binding.join("home/work/calls.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let outdated = prepare(&mut conversation, "Use your memory.");
+    assert!(outdated.cursor_route == Some(cursor::Route::Resume));
+    unsafe { std::env::set_var("OFFISH_CURSOR_FIXTURE_SUBJECT", "other-account") };
+    assert!(approve(&mut conversation, &outdated).is_err());
+    unsafe { std::env::remove_var("OFFISH_CURSOR_FIXTURE_SUBJECT") };
+    assert_eq!(calls().len(), 1);
+
+    let resumed = prepare(&mut conversation, "Use your memory.");
+    let preview = serde_json::to_value(&resumed).unwrap();
+    assert_eq!(preview["cursor_route"], "resume");
+    assert!(preview.get("followup").is_none());
+    assert!(!preview.to_string().contains("test-session"));
+    let message = approve(&mut conversation, &resumed).unwrap();
+    assert!(matches!(
+        poll(&mut conversation, message),
+        Update::Failed { .. }
+    ));
+    let logged = calls();
+    assert_eq!(
+        logged.len(),
+        2,
+        "a failed resume must send just one request"
+    );
+    assert_eq!(logged[1]["resume"], true);
+    assert!(logged[1]["payload"].get("conversation_history").is_none());
+
+    let retry = prepare(&mut conversation, "Use your memory.");
+    let preview = serde_json::to_value(&retry).unwrap();
+    assert_eq!(preview["cursor_route"], "fresh");
+    assert_eq!(preview["followup"][0]["prompt"], "Old question.");
+    assert_eq!(calls().len(), 2, "preparing recovery must not send");
+    let message = approve(&mut conversation, &retry).unwrap();
+    assert!(matches!(
+        poll(&mut conversation, message),
+        Update::Done { .. }
+    ));
+    let logged = calls();
+    assert_eq!(logged.len(), 3);
+    assert_eq!(logged[2]["resume"], false);
+    assert_eq!(
+        logged[2]["payload"]["conversation_history"],
+        preview["followup"]
     );
 }

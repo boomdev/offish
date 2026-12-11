@@ -125,6 +125,9 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         model.disabled = effort.disabled = fast.disabled = locked || accountBusy;
         send.disabled = locked || (cloud && !canSendCloud());
         send.hidden = Boolean(chat.running);
+        const retry = $("conversation-cursor-retry");
+        retry.hidden = !chat.cursorRetry || Boolean(chat.running) || provider.value !== "cursor";
+        retry.disabled = locked || !canSendCloud();
         $("conversation-model-options").hidden = !cloud || !connected;
         $("conversation-account").hidden = !cloud || fixtureStatus !== null;
         $("conversation-connect").disabled = locked || accountBusy;
@@ -736,7 +739,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             }});
             if (current !== generation) return;
             pending = {id: prepared.id, editPath: prepared.mode === "edit" ? prepared.selection?.path : undefined,
-                fixtureAccess: prepared.fixture_access};
+                fixtureAccess: prepared.fixture_access, cursorRoute: prepared.cursor_route};
             $("fixture-access").hidden = !prepared.fixture_access;
             if (prepared.fixture_access) {
                 const {scope: existingScope} = prepared.fixture_access;
@@ -747,9 +750,15 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 fixtureScope.onchange();
             }
             const preparedCloud = PROVIDERS[prepared.provider];
-            $("context-intro").textContent = preparedCloud?.intro && fixtureStatus === null
+            const intro = preparedCloud?.intro && fixtureStatus === null
                 ? preparedCloud.intro
                 : "The offline test provider receives the message and exact text shown here.";
+            const cursorContext = prepared.cursor_route === "resume"
+                ? "Cursor will resume this chat’s session and can use its retained context."
+                : prepared.cursor_route === "fresh"
+                    ? "Cursor will start a new session. Any earlier messages being sent are listed below."
+                    : "";
+            $("context-intro").textContent = cursorContext ? `${intro} ${cursorContext}` : intro;
             const task = [prepared.mode === "edit" ? "Edit" : "Ask"];
             if (preparedCloud) {
                 const settings = prepared.settings;
@@ -789,6 +798,23 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 render();
             }
         }
+    };
+
+    $("conversation-cursor-retry").onclick = () => {
+        if ($("conversation-cursor-retry").disabled || $("conversation-cursor-retry").hidden) return;
+        const content = composer.requestContent();
+        if (content.prompt.trim() || content.inline.length) {
+            status("Clear your draft to review a retry of the previous message.");
+            return;
+        }
+        const retry = chat.cursorRetry;
+        composer.restoreDraft(retry.draft);
+        mode.value = retry.mode;
+        target = retry.target;
+        $("conversation-research").value = retry.research;
+        $("conversation-find-target").checked = retry.find;
+        renderTarget();
+        return form.onsubmit({preventDefault() {}});
     };
 
     context.addEventListener("cancel", event => {
@@ -833,6 +859,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                     return;
                 }
                 owner.running = null;
+                if (update.type !== "failed") owner.cursorRetry = null;
                 if (update.message) owner.history[owner.history.indexOf(message)] = update.message;
                 if (update.type === "done") {
                     owner.staged = update.staged;
@@ -853,6 +880,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             } catch (error) {
                 if (!current()) return;
                 owner.running = null;
+                owner.cursorRetry = null;
                 message.outcome = "interrupted";
                 invoke("cancel_agent_turn", {scope: workspaceScope, chatId: owner.id, id: message.id}).catch(() => {});
                 owner.status = String(error);
@@ -868,7 +896,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     $("context-approve").onclick = async () => {
         if (!pending || busy) return;
         const current = generation;
-        const {id, editPath, fixtureAccess} = pending;
+        const {id, editPath, fixtureAccess, cursorRoute} = pending;
         busy = true;
         render();
         try {
@@ -879,6 +907,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             if (current !== generation) return;
             if (editPath) onEditApproved(editPath);
             chat.running = message;
+            chat.cursorRetry = cursorRoute === "resume" ? {
+                draft: composer.saveDraft(), mode: mode.value, target,
+                research: $("conversation-research").value, find: $("conversation-find-target").checked,
+            } : null;
             chat.staged = null;
             chat.history = [...chat.history, message].slice(-HISTORY_LIMIT);
             if (chat.history.length === 1) {
@@ -914,6 +946,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         const message = chat.running;
         const current = generation;
         chat.running = null;
+        chat.cursorRetry = null;
         busy = true;
         render();
         try {
@@ -958,7 +991,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     $("conversation-review").onclick = showStaged;
 
     function newChat(id) {
-        return {id, history: [], running: null, staged: null, status: "", loaded: false, draft: null, controls: null};
+        return {id, history: [], running: null, cursorRetry: null, staged: null, status: "", loaded: false, draft: null, controls: null};
     }
 
     function chatButton(label, text, action) {

@@ -292,7 +292,7 @@ demonstrates its scope. Applied edits and checkpoints remain in the
 workspace. Keep rollback available through the feature switch and verify
 catalog downgrade and fallback behavior before default rollout.
 
-Cursor's adapter uses a per-chat CLI home and session handle bound to the workspace, chat generation, and account. A placeholder or missing subject uses a temporary home under the same generation lock as persistent sends. Clear and Delete tombstone the generation, block competing requests in that chat, and drain before removing provider files on a blocking thread. The catalog checks the expected generation within the same locked update as Clear or Delete. Linux regressions cover stale retirement, an independent turn-only worker, and releasing the local reservation after a failure or unwind. The locked Linux build, 187 headless Rust tests, four desktop tests, and 80 editor tests passed for this correction. Windows AppContainer execution and the signed-in Cursor round trip still need qualification. The adapter ignores the legacy shared Cursor state. See [ADR-0026](../../decisions/ADR-0026-cursor-mediated-provider.md) for cleanup and transport details. Slice 3 remains the next milestone for the native-session prototype.
+Cursor's adapter uses a per-chat CLI home and session handle bound to the workspace, chat generation, and account. A placeholder or missing subject uses a temporary home under the same generation lock as persistent sends. Clear and Delete tombstone the generation, block competing requests in that chat, and drain before removing provider files on a blocking thread. The catalog checks the expected generation within the same locked update as Clear or Delete. Linux regressions cover stale retirement, an independent turn-only worker, and releasing the local reservation after a failure or unwind. The locked Linux build, 187 headless Rust tests, four desktop tests, and 80 editor tests passed for this correction. Windows AppContainer execution and the signed-in Cursor round trip still need qualification. The adapter ignores the legacy shared Cursor state. See [ADR-0026](../../decisions/ADR-0026-cursor-mediated-provider.md) for cleanup and transport details.
 
 ## Delivery sequence and acceptance
 
@@ -304,6 +304,14 @@ Cursor's adapter uses a per-chat CLI home and session handle bound to the worksp
 | 4 · Default rollout | Enable native persistence by default only for qualified providers, retaining eligible reconstruction as fallback. Publish the evidence, user-facing retention guarantees and approved policy changes. | All release gates pass. The maintainer verifies reopening, migration, switching, offline recovery, deletion and fallback on Omarchy. Rollback preserves local chats and documents and cannot resume retired bindings. |
 
 This work follows P3-16 and can proceed independently of import/export.
+The first Slice 3 increment binds Cursor's approval to one account and session
+route. The preview distinguishes native resumption from a fresh session with
+bounded follow-up. A failed resume requires a separate context preview and
+approval before any history can be replayed. The Linux synthetic CLI test
+observed one prompt invocation for the failed resume, with no history field.
+Preparing the retry sent no prompt, and the approved fresh request sent the
+exact history displayed in its preview. The editor test exercises both
+previews and the explicit retry action.
 Use the session contract as a prerequisite for future reuse of AI Chat
 across document types. Multi-file proposal delivery remains in Phase 6.
 [ADR-0022](../../decisions/ADR-0022-native-provider-sessions.md) records

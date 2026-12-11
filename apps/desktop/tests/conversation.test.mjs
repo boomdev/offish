@@ -573,9 +573,11 @@ test("Codex approval discloses the external destination and approves the prepare
     assert.equal(invoke.mock.calls.at(-1).arguments[0], "approve_agent_turn");
 });
 
-test("Cursor approval discloses the Cursor account and sends the selected model", async t => {
+test("Cursor previews resumption and requires a fresh approval before replaying history", async t => {
     const $ = fixtureDOM(t);
     t.mock.timers.enable({apis: ["setTimeout"]});
+    let prepared = 0;
+    let approved = 0;
     const invoke = t.mock.fn(async (command, args) => {
         switch (command) {
             case "conversation_history": return [];
@@ -586,15 +588,23 @@ test("Cursor approval discloses the Cursor account and sends the selected model"
             ]};
             case "prepare_agent_turn":
                 assert.equal(args.request.provider, "cursor");
+                assert.equal(args.request.prompt, "Explain.");
                 assert.deepEqual(args.request.settings, {model: "grok-4.7", effort: null, fast: false});
+                prepared += 1;
+                const resume = prepared === 1;
                 return {
-                    id: "cursor-turn", provider: "cursor", prompt: "Explain.",
+                    id: `cursor-turn-${prepared}`, provider: "cursor", prompt: "Explain.",
                     selection: null, files: [], settings: args.request.settings,
+                    cursor_route: resume ? "resume" : "fresh",
+                    followup: resume ? undefined : [{prompt: "Earlier question.", answer: "Earlier answer."}],
                 };
             case "approve_agent_turn":
-                assert.deepEqual(args, {scope: 1, chatId: 1, id: "cursor-turn"});
-                return {id: "cursor-turn", provider: "cursor", prompt: "Explain.", answer: "",
+                approved += 1;
+                assert.deepEqual(args, {scope: 1, chatId: 1, id: `cursor-turn-${approved}`});
+                return {id: args.id, provider: "cursor", prompt: "Explain.", answer: "",
                     references: 0, outcome: "interrupted"};
+            case "poll_agent_turn":
+                return {type: "failed", error: "Cursor could not resume."};
             default: assert.fail(command);
         }
     });
@@ -608,9 +618,25 @@ test("Cursor approval discloses the Cursor account and sends the selected model"
     $("conversation-prompt").value = "Explain.";
     await $("conversation-form").onsubmit({preventDefault() {}});
     assert.match($("context-intro").textContent, /to Cursor using your Cursor account/);
+    assert.match($("context-intro").textContent, /resume .*retained context/);
     assert.match($("context-task").textContent, /Grok 4.7/);
+    assert.deepEqual([...$("context-items").children].map(node => node.textContent), ["Message", "Explain."]);
     await $("context-approve").onclick();
-    assert.equal(invoke.mock.calls.at(-1).arguments[0], "approve_agent_turn");
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(approved, 1);
+    assert.equal(prepared, 1);
+    assert.equal($("conversation-cursor-retry").hidden, false);
+
+    await $("conversation-cursor-retry").onclick();
+    assert.match($("context-intro").textContent, /start a new session/);
+    assert.deepEqual([...$("context-items").children].map(node => node.textContent),
+        ["Message", "Explain.", "Earlier message 1 in this chat", "Earlier question.",
+            "Earlier answer 1 in this chat", "Earlier answer."]);
+    assert.equal(approved, 1);
+    await $("context-approve").onclick();
+    assert.equal(approved, 2);
 });
 
 test("native fixture mode skips account access and ignores stale workspace readiness", async t => {

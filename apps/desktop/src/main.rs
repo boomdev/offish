@@ -356,12 +356,24 @@ mod desktop {
         request: Request,
     ) -> Response<Prepared> {
         tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<Current>();
+            let cursor_accounts = state
+                .lock()
+                .map_err(|_| "Conversation state is unavailable.")?
+                .cursor_accounts
+                .clone();
             with_conversation(
-                &app.state::<Current>(),
+                &state,
                 scope,
                 chat_id,
                 |conversation, workspace, private, history| {
-                    conversation.prepare_in_chat(workspace, private, request, history)
+                    conversation.prepare_in_chat_with_cursor(
+                        workspace,
+                        private,
+                        request,
+                        history,
+                        Some(&cursor_accounts),
+                    )
                 },
             )
         })

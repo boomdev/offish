@@ -40,6 +40,27 @@ pub(super) struct Material {
     pub subject: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Binding {
+    pub subject: String,
+    token_hash: Option<[u8; 32]>,
+}
+
+impl Binding {
+    fn new(subject: &str, token: &str) -> Self {
+        Self {
+            subject: subject.into(),
+            token_hash: (!persistent_identity(subject)).then(|| Sha256::digest(token).into()),
+        }
+    }
+}
+
+impl Material {
+    pub(super) fn binding(&self) -> Binding {
+        Binding::new(&self.subject, &self.token)
+    }
+}
+
 #[derive(Deserialize)]
 struct PollBody {
     #[serde(rename = "accessToken")]
@@ -117,8 +138,7 @@ impl AccountStore {
             return Ok(material);
         }
         let _lock = self.lock()?;
-        let mut saved: Account = load(&self.0, "cursor-account")?
-            .ok_or_else(|| io::Error::other("Connect your Cursor account first."))?;
+        let mut saved = self.saved_account()?;
         if needs_refresh(&saved) {
             saved = refresh(saved)?;
             save(&self.0, "cursor-account", &saved)?;
@@ -129,6 +149,20 @@ impl AccountStore {
             dpop_key: saved.dpop_key,
             subject: saved.subject,
         })
+    }
+
+    pub(super) fn binding(&self) -> io::Result<Binding> {
+        if let Some(material) = fixture_material() {
+            return Ok(material.binding());
+        }
+        let _lock = self.lock()?;
+        let saved = self.saved_account()?;
+        Ok(Binding::new(&saved.subject, &saved.token))
+    }
+
+    fn saved_account(&self) -> io::Result<Account> {
+        load(&self.0, "cursor-account")?
+            .ok_or_else(|| io::Error::other("Connect your Cursor account first."))
     }
 
     /// Keeps a refresh token the CLI rotated during a turn.

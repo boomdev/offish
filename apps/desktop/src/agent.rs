@@ -167,6 +167,10 @@ pub struct Prepared {
     history_revision: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     followup: Vec<FollowUp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor_route: Option<cursor::Route>,
+    #[serde(skip)]
+    cursor_approval: Option<cursor::Approval>,
     selection: Option<Captured>,
     creation_folder: Option<creation::Folder>,
     mode: Mode,
@@ -210,7 +214,7 @@ struct ProviderContext<'a> {
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
     native: Option<native::Turn>,
     /// Cursor binding for this chat generation and account. Absent for other providers.
-    cursor: Option<cursor::Place>,
+    cursor: Option<cursor::Approval>,
 }
 
 trait Adapter {
@@ -415,6 +419,19 @@ impl CursorDrain {
     }
 }
 
+fn cursor_place(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+    generation: u64,
+) -> cursor::Place {
+    cursor::Place {
+        root: history.directory().to_owned(),
+        workspace: workspace.record.id,
+        chat: history.chat_id(),
+        generation,
+    }
+}
+
 impl Conversation {
     pub fn prepare(
         &mut self,
@@ -422,6 +439,9 @@ impl Conversation {
         private: &[PathBuf],
         request: Request,
     ) -> io::Result<Prepared> {
+        if request.provider == Provider::Cursor {
+            return Err(io::Error::other("Prepare Cursor context in a saved chat."));
+        }
         self.prepare_with_history(workspace, private, request, None)
     }
 
@@ -432,8 +452,37 @@ impl Conversation {
         request: Request,
         history: &HistoryStore,
     ) -> io::Result<Prepared> {
+        self.prepare_in_chat_with_cursor(workspace, private, request, history, None)
+    }
+
+    pub fn prepare_in_chat_with_cursor(
+        &mut self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        request: Request,
+        history: &HistoryStore,
+        cursor_accounts: Option<&cursor::auth::AccountStore>,
+    ) -> io::Result<Prepared> {
+        let (generation, mut followup) = history.followup()?;
+        let cursor = if request.provider == Provider::Cursor {
+            let store = cursor_accounts
+                .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
+            let approval =
+                cursor::Approval::prepare(cursor_place(workspace, history, generation), store)?;
+            if approval.route() == cursor::Route::Resume {
+                followup.clear();
+            }
+            Some(approval)
+        } else {
+            None
+        };
         let mut prepared =
-            self.prepare_with_history(workspace, private, request, Some(history.followup()?))?;
+            self.prepare_with_history(workspace, private, request, Some((generation, followup)))?;
+        if let Some(approval) = cursor {
+            prepared.cursor_route = Some(approval.route());
+            prepared.cursor_approval = Some(approval);
+            self.phase = Phase::AwaitingApproval(prepared.clone());
+        }
         if prepared.provider == Provider::Codex && native::fixture_switch() {
             if prepared.selection.is_some() {
                 prepared.fixture_access = native::access_status(workspace, history);
@@ -567,6 +616,8 @@ impl Conversation {
             stored_prompt,
             history_revision,
             followup,
+            cursor_route: None,
+            cursor_approval: None,
             selection,
             creation_folder,
             files: reader.files,
@@ -639,6 +690,9 @@ impl Conversation {
         let Phase::AwaitingApproval(prepared) = &self.phase else {
             return Err(io::Error::other("The context approval has expired."));
         };
+        if prepared.id != id {
+            return Err(io::Error::other("The context approval has expired."));
+        }
         match prepared.provider {
             Provider::Offline if access.is_none() => {
                 self.approve_with(id, workspace, private, history, &Fixture)
@@ -659,6 +713,17 @@ impl Conversation {
             Provider::Cursor => {
                 let store = cursor_accounts
                     .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
+                let approved = prepared
+                    .cursor_approval
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Review the Cursor session before sending."))?;
+                let validation = history.generation().and_then(|generation| {
+                    approved.revalidate(cursor_place(workspace, history, generation), store)
+                });
+                if let Err(error) = validation {
+                    self.clear_turn();
+                    return Err(error);
+                }
                 self.approve_with_access(
                     id,
                     workspace,
@@ -694,23 +759,6 @@ impl Conversation {
         if !matches!(&self.phase, Phase::AwaitingApproval(prepared) if prepared.id == id) {
             return Err(io::Error::other("The context approval has expired."));
         }
-        let cursor_place = match &self.phase {
-            Phase::AwaitingApproval(prepared) if prepared.provider == Provider::Cursor => {
-                let place = cursor::Place {
-                    root: history.directory().to_owned(),
-                    workspace: workspace.record.id,
-                    chat: history.chat_id(),
-                    generation: history.generation()?,
-                };
-                if cursor::is_retired(&place) {
-                    return Err(io::Error::other(
-                        "This chat’s Cursor session was cleared. Send the message again.",
-                    ));
-                }
-                Some(place)
-            }
-            _ => None,
-        };
         let Phase::AwaitingApproval(prepared) = std::mem::take(&mut self.phase) else {
             unreachable!()
         };
@@ -775,7 +823,7 @@ impl Conversation {
             files: &prepared.files,
             research: self.grant.clone(),
             native: native.clone(),
-            cursor: cursor_place,
+            cursor: prepared.cursor_approval,
         });
         let cursor_worker = adapter.cursor_worker();
         self.phase = Phase::Streaming(Box::new(Running {

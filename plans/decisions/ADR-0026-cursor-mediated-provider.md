@@ -39,7 +39,7 @@ rm -rf ~/.local/share/org.offish.desktop/chat/cursor-home \
   ~/.local/share/org.offish.desktop/chat/cursor-session.json
 ```
 
-The next turn resumes the saved session id and does not also replay Offish's bounded follow-up. The current document is still sent. The first turn, and one retry after a failed resume, includes the bounded follow-up so the CLI session is seeded. The native session fixture remains Codex-only. Cursor account commands refuse while that fixture is enabled.
+The approval records the account, chat generation, and expected session handle in the host. A resume shows the fresh disclosures and explains that Cursor can use retained context. A fresh session lists the bounded follow-up it will receive. Offish checks the approved route again before dispatch while holding the generation lock. When an approved resume fails, Offish clears its local handle and offers a new preview. Sending that preview requires another approval. The native session fixture remains Codex-only. Cursor account commands refuse while that fixture is enabled.
 
 The approved prompt is written to the CLI's stdin and then the pipe is closed. The pinned `2026.12.04-3564be9` CLI uses stdin only when the positional prompt is empty and stdin is not a terminal. Version and model commands do not send a prompt. Document text, chat history, and research excerpts are not process arguments. The stdin write is capped at 4 MiB, which covers the approved document, eight 48 KiB references, the message, follow-up, and research notes after JSON encoding. Credentials are written without following a link and removed after launch failure, cancellation, timeout, and success. Temporary homes used for version checks and model listing are removed as well.
 

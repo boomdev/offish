@@ -41,12 +41,69 @@ const PROMPT_LIMIT: usize = 4 * 1024 * 1024;
 #[cfg(test)]
 pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Place {
     pub root: PathBuf,
     pub workspace: u64,
     pub chat: u32,
     pub generation: u64,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Route {
+    Fresh,
+    Resume,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Approval {
+    place: Place,
+    account: auth::Binding,
+    session: Option<String>,
+}
+
+impl Approval {
+    pub(super) fn prepare(place: Place, store: &auth::AccountStore) -> io::Result<Self> {
+        Self::snapshot(place, store.binding()?)
+    }
+
+    fn snapshot(place: Place, account: auth::Binding) -> io::Result<Self> {
+        if retired(&place) {
+            return Err(cleared_session());
+        }
+        let session = if auth::persistent_identity(&account.subject) {
+            load_session(&place, &account.subject)?
+        } else {
+            None
+        };
+        Ok(Self {
+            place,
+            account,
+            session,
+        })
+    }
+
+    pub(super) fn route(&self) -> Route {
+        if self.session.is_some() {
+            Route::Resume
+        } else {
+            Route::Fresh
+        }
+    }
+
+    pub(super) fn revalidate(&self, place: Place, store: &auth::AccountStore) -> io::Result<()> {
+        self.require_same(Self::prepare(place, store)?)
+    }
+
+    fn require_same(&self, current: Self) -> io::Result<()> {
+        if self != &current {
+            return Err(io::Error::other(
+                "The Cursor account or session changed. Review the context again.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -79,10 +136,6 @@ pub fn tombstone(place: &Place) -> io::Result<()> {
 
 pub fn remove_binding(place: &Place) -> io::Result<()> {
     remove_generation(place)
-}
-
-pub fn is_retired(place: &Place) -> bool {
-    retired(place)
 }
 
 pub fn check_runtime() -> io::Result<()> {
@@ -180,8 +233,12 @@ impl Adapter for Cursor {
                 text: selection.text.clone(),
                 crlf: selection.crlf,
             }),
-            place: context.cursor.clone(),
+            place: context
+                .cursor
+                .as_ref()
+                .map(|approval| approval.place.clone()),
         };
+        let approval = context.cursor;
         let store = self.accounts.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
@@ -197,7 +254,9 @@ impl Adapter for Cursor {
         thread::spawn(move || {
             let _finished = Finished(worker_done);
             let result = (|| {
-                let reply = execute(&store, &input, &worker_stop, &mut |text| {
+                let approved = approval
+                    .ok_or_else(|| io::Error::other("Review the Cursor session before sending."))?;
+                let reply = execute(&store, &input, &approved, &worker_stop, &mut |text| {
                     if !text.is_empty() {
                         let _ = send.send(Event::Text(text.to_owned()));
                     }
@@ -334,6 +393,7 @@ struct RunOutput {
 fn execute(
     store: &auth::AccountStore,
     input: &TurnInput,
+    approved: &Approval,
     stop: &AtomicBool,
     progress: &mut dyn FnMut(&str),
 ) -> io::Result<Reply> {
@@ -346,6 +406,7 @@ fn execute(
         .ok_or_else(|| io::Error::other("Cursor has no private session directory."))?;
     let deadline = Instant::now() + Duration::from_secs(120);
     let _writer = acquire_writer(&place, stop, deadline)?;
+    approved.require_same(Approval::snapshot(place.clone(), material.binding())?)?;
     if !auth::persistent_identity(&material.subject) {
         let home = TemporaryHome(tempfile_home()?);
         return turn(
@@ -353,25 +414,25 @@ fn execute(
         );
     }
     let home = binding_home(&place, &material.subject)?;
-    let resume = load_session(&place, &material.subject)?;
-    let first = turn(
+    let result = turn(
         store,
         &binary,
         &home,
         &material,
         input,
-        resume.clone(),
+        approved.session.clone(),
         stop,
         deadline,
         progress,
     );
-    if first.is_err() && resume.is_some() && !stop.load(Ordering::Acquire) {
+    if result.is_err()
+        && approved.session.is_some()
+        && !stop.load(Ordering::Acquire)
+        && !retired(&place)
+    {
         clear_session(&place, &material.subject)?;
-        return turn(
-            store, &binary, &home, &material, input, None, stop, deadline, progress,
-        );
     }
-    first
+    result
 }
 
 fn turn(
@@ -414,20 +475,18 @@ fn turn(
             input.place.as_ref(),
         )?;
         let _ = store.store_rotation(&material.refresh, &output.access, &output.refresh);
-        if let Some(session) = session_from(&output.lines) {
-            if auth::persistent_identity(&material.subject) {
-                if let Some(place) = &input.place {
-                    save_session(place, &material.subject, &session)?;
-                }
-            }
-            resume = Some(session);
-        }
         if output.code != 0 {
             return Err(io::Error::other(failure_text(
                 &output.stderr,
                 &material.token,
                 "Cursor stopped before it answered.",
             )));
+        }
+        if let Some(session) = session_from(&output.lines) {
+            if resume.as_ref().is_some_and(|expected| expected != &session) {
+                return Err(io::Error::other("Cursor returned a different session."));
+            }
+            resume = Some(session);
         }
         if output
             .lines
@@ -450,6 +509,11 @@ fn turn(
             progress("Searching the approved scope. ");
             notes.push(note);
             continue;
+        }
+        if let (Some(place), Some(session)) = (&input.place, &resume)
+            && auth::persistent_identity(&material.subject)
+        {
+            save_session(place, &material.subject, session)?;
         }
         return Ok(parsed);
     }
@@ -1387,7 +1451,7 @@ fn session_path(place: &Place, subject: &str) -> PathBuf {
     binding_dir(place, subject).join("session.json")
 }
 
-fn retired(place: &Place) -> bool {
+pub(super) fn retired(place: &Place) -> bool {
     fs::symlink_metadata(tombstone_path(place)).is_ok_and(|meta| meta.is_file())
 }
 
@@ -1949,6 +2013,17 @@ fn cancelled() -> io::Error {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    fn execute_fixture(
+        store: &auth::AccountStore,
+        input: &TurnInput,
+        stop: &AtomicBool,
+        progress: &mut dyn FnMut(&str),
+    ) -> io::Result<Reply> {
+        let approved = Approval::prepare(input.place.clone().unwrap(), store)?;
+        execute(store, input, &approved, stop, progress)
+    }
+
     #[test]
     fn model_list_keeps_the_account_default_first() {
         let text = "\u{1b}[2mAvailable models\u{1b}[0m\n\n\u{1b}[36mcomposer-2\u{1b}[0m \u{1b}[2m- Composer\u{1b}[0m\n\u{1b}[36mgrok-4.7\u{1b}[0m \u{1b}[2m- Grok 4.7\u{1b}[0m \u{1b}[2m(default)\u{1b}[0m\n\u{1b}[2mTip: use --model\u{1b}[0m\n";
@@ -2050,12 +2125,29 @@ print(json.dumps({"type": "result", "session_id": "sess-1", "result": json.dumps
         let store = auth::AccountStore::new(home.join("unused-account"));
         let stop = AtomicBool::new(false);
         let prompt = format!("PING CANARY={}", canary.display());
-        let first = execute(&store, &input(&prompt), &stop, &mut |_| {}).unwrap();
+        let first = execute_fixture(&store, &input(&prompt), &stop, &mut |_| {}).unwrap();
         assert_eq!(first.summary, "isolated");
         let first_argv = fs::read_to_string(home.join("work/argv.txt")).unwrap();
         assert!(!first_argv.contains("CANARY="), "{first_argv}");
         assert!(!first_argv.contains("legacy"), "{first_argv}");
-        let second = execute(&store, &input("PING again"), &stop, &mut |_| {}).unwrap();
+        let approved = Approval::prepare(place.clone(), &store).unwrap();
+        save_session(&place, "fixture", "changed-session").unwrap();
+        let error = execute(
+            &store,
+            &input("Stale resume"),
+            &approved,
+            &stop,
+            &mut |_| {},
+        )
+        .err()
+        .expect("a changed session must expire approval");
+        assert!(error.to_string().contains("session changed"));
+        assert_eq!(
+            fs::read_to_string(home.join("work/argv.txt")).unwrap(),
+            first_argv
+        );
+        save_session(&place, "fixture", "sess-1").unwrap();
+        let second = execute_fixture(&store, &input("PING again"), &stop, &mut |_| {}).unwrap();
         assert_eq!(second.summary, "resumed");
         assert!(!auth_file(&home).exists());
         let argv = fs::read_to_string(home.join("work/argv.txt")).unwrap();
@@ -2124,7 +2216,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             place: Some(place.clone()),
         };
         let store = auth::AccountStore::new(root.join("accounts"));
-        let reply = execute(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let reply = execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
         assert_eq!(reply.summary, "payload");
         unsafe {
             env::remove_var("OFFISH_CURSOR_BINARY");
@@ -2156,6 +2248,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
         let before = temps();
         unsafe {
             env::set_var("OFFISH_CURSOR_BINARY", "/no/such/offish-cursor");
+            env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
         }
         let place = Place {
             root: root.clone(),
@@ -2177,7 +2270,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             place: Some(place),
         };
         let store = auth::AccountStore::new(root.join("accounts"));
-        let error = match execute(&store, &input, &AtomicBool::new(false), &mut |_| {}) {
+        let error = match execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}) {
             Err(error) => error,
             Ok(_) => panic!("a missing Cursor binary must fail"),
         };
@@ -2219,7 +2312,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
         };
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let ran = thread::spawn(move || execute(&store, &input, &worker_stop, &mut |_| {}));
+        let ran = thread::spawn(move || execute_fixture(&store, &input, &worker_stop, &mut |_| {}));
         thread::sleep(Duration::from_millis(200));
         stop.store(true, Ordering::Release);
         let cancelled = match ran.join().unwrap() {
@@ -2436,7 +2529,7 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
             place: Some(place.clone()),
         };
         let store = auth::AccountStore::new(root.join("accounts"));
-        let reply = execute(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let reply = execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
         assert_eq!(reply.summary, "fresh");
         assert_eq!(
             load_session(&place, "cursor").unwrap().as_deref(),
@@ -2445,7 +2538,7 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
         unsafe {
             env::set_var("OFFISH_CURSOR_FIXTURE_SUBJECT", "beta");
         }
-        let reply = execute(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let reply = execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
         assert_eq!(reply.summary, "fresh");
         unsafe {
             env::set_var("OFFISH_CURSOR_FIXTURE_SUBJECT", "cursor");
@@ -2456,8 +2549,8 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
             ..input
         };
         thread::scope(|threads| {
-            let worker =
-                threads.spawn(|| execute(&store, &input, &AtomicBool::new(false), &mut |_| {}));
+            let worker = threads
+                .spawn(|| execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}));
             let prefix = format!("offish-cursor-{}-", std::process::id());
             let deadline = Instant::now() + Duration::from_secs(5);
             let home = loop {
