@@ -425,9 +425,8 @@ separate pipe test verifies that a genuinely closed reader reports BrokenPipe.
 Accept, reject, and conflict decisions still project after restart.
 Automatic compaction that finishes the original turn is not qualified.
 Production Codex native sessions stay behind the feature switch. Slice 4
-has not started. See the signed-in Linux Cursor evidence under session
-diagnostics. The Windows AppContainer and desktop UI restart and review
-checks remain open.
+has not started. The signed-in Linux desktop restart check passed.
+The Linux desktop edit review and Windows AppContainer checks remain open.
 Grouped proposals of two to four files already go through changeset review.
 Accept journals the files and can undo them. Reject and conflict leave the
 files unchanged. That path is implemented and covered by the existing
@@ -439,6 +438,14 @@ retention ADRs remain authoritative for shipped behavior pending qualified
 rollout and explicit updates to their affected decisions.
 
 ### Cursor session diagnostics
+
+**Linux desktop restart passed on 2026-12-11.** The maintainer asked
+Cursor a question in Offish, closed and reopened the app, and sent a
+follow-up in the same chat. Cursor answered the follow-up correctly.
+For that turn, the debug log recorded a `launched` event with
+`route: "resume"` and `history_entries: null`, followed by
+`reply_ready` for the same attempt. This confirms native Cursor
+continuity through the desktop UI without Offish replaying the transcript.
 
 The signed-in Linux check passed on 2026-12-11 with Cursor CLI
 `2026.12.04-3564be9`. It used Offish's ordinary workspace send path in
