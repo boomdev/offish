@@ -594,10 +594,35 @@ Linux validation passed the desktop build, 218 headless Rust tests,
 left 13 opt-in or platform-dependent Rust tests ignored. The signed-in
 and pinned App Server checks described above ran separately.
 
-The maintainer chose default enablement with desktop restart, automatic
-compaction and Windows Codex runtime validation still open. The existing
-Windows Cursor job still has the user's filesystem permissions. Cursor
-native restart on Windows needs log evidence.
+The maintainer chose default enablement before desktop restart, automatic
+compaction and Windows Codex runtime validation were complete. The Linux
+desktop results are recorded below. Automatic compaction and Windows
+Codex runtime validation remain open. The existing Windows Cursor job
+still has the user's filesystem permissions. Cursor native restart on
+Windows needs log evidence.
+
+### Linux Codex workspace tools
+
+The maintainer verified that the default Codex chat recalled a fact after
+a desktop restart and a separate chat did not recall it. Workspace search
+and edit then failed. A signed-in synthetic workspace search reproduced
+the failure with Arch Codex CLI 0.177.1. The App Server's tool result in
+the local relay fixture identified the missing `codex-code-mode-host`
+executable in the sandbox.
+
+Offish mounts the installed sibling helper read-only inside the existing
+Linux sandbox. Workspace search, excerpt reads and edit capture still go
+through Offish's turn-scoped research grant. The offline App Server check
+executes the advertised code-mode tool on fresh and resumed turns, checks
+the current on-disk text after resume, checks an independent no-match
+result and validates an edit capture. The signed-in workspace send check
+found and cited the synthetic reference, rejected an edit to a selected
+file and accepted a reviewed edit discovered through workspace search.
+The host regression for a stale discovered-edit proposal also passed.
+Linux frontend build and tests, Rust formatting and tests, and the locked
+desktop build passed. The maintainer retested the fix in the Omarchy
+desktop and confirmed that workspace search worked and that both reject
+and accept worked for proposed edits.
 
 ### Slice 1 acceptance
 

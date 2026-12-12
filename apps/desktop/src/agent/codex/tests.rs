@@ -574,6 +574,24 @@ fn sse(events: &[(&str, Value)]) -> String {
 }
 
 #[cfg(target_os = "linux")]
+fn code_mode_call(call_id: &str, javascript: &str) -> Vec<u8> {
+    let response_id = format!("resp_{call_id}");
+    let item = json!({
+        "type": "custom_tool_call", "id": format!("ctc_{call_id}"), "call_id": call_id,
+        "namespace": "functions", "name": "exec", "input": javascript, "status": "completed"
+    });
+    let mut response =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".to_vec();
+    response.extend(sse(&[
+        ("response.created", json!({"type":"response.created","response":{"id":response_id,"status":"in_progress"}})),
+        ("response.output_item.added", json!({"type":"response.output_item.added","output_index":0,"item":item})),
+        ("response.output_item.done", json!({"type":"response.output_item.done","output_index":0,"item":item})),
+        ("response.completed", json!({"type":"response.completed","response":{"id":response_id,"status":"completed","output":[item]}})),
+    ]).into_bytes());
+    response
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires the pinned static Codex binary and a Linux bubblewrap installation"]
 fn pinned_answer_streams_before_the_final_completion() {
@@ -1034,8 +1052,8 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires the pinned static Codex binary and Linux bubblewrap"]
-fn pinned_app_server_resumes_a_production_session_through_the_local_relay() {
+#[ignore = "requires a static Codex installation with its code-mode host and Linux bubblewrap"]
+fn native_app_server_researches_after_resume_through_the_local_relay() {
     use crate::{
         workspace::research::Grant,
         workspaces::{ActiveWorkspace, SavedWorkspace},
@@ -1053,6 +1071,8 @@ fn pinned_app_server_resumes_a_production_session_through_the_local_relay() {
     crate::platform::create_private_dir(&first, false).unwrap();
     crate::platform::create_private_dir(&other, false).unwrap();
     fs::create_dir(&workspace_root).unwrap();
+    let notes = workspace_root.join("notes.md");
+    fs::write(&notes, "# Notes\nsample before restart\n").unwrap();
     let workspace = ActiveWorkspace::open(
         SavedWorkspace {
             id: 1,
@@ -1066,7 +1086,7 @@ fn pinned_app_server_resumes_a_production_session_through_the_local_relay() {
     let stop = Arc::new(AtomicBool::new(false));
     verify_version(&binary, &stop).unwrap();
     let marker = "remember OFFISH-NATIVE-TRANSPORT-VALIDATION";
-    let run = |state_dir: PathBuf, handle: Option<String>, prompt: &str, remembers: bool| {
+    let run = |state_dir: PathBuf, handle: Option<String>, prompt: &str, mode, evidence| {
         let session = ProductionSession { state_dir, handle };
         let deadline = Instant::now() + Duration::from_secs(8);
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1076,28 +1096,54 @@ fn pinned_app_server_resumes_a_production_session_through_the_local_relay() {
             deadline,
             stop.clone(),
             Arc::new(move |body| {
-                let input = std::str::from_utf8(body).map_err(|_| protocol_error())?;
-                assert!(!input.contains("conversation_history"));
-                assert!(input.contains("declare const tools: { search_text("));
-                assert_eq!(input.contains(marker), remembers);
-                seen.fetch_add(1, Ordering::AcqRel);
-                Ok(scripted_http(
-                    json!({"summary":"Synthetic response", "requires_edit":false}),
-                ))
+                let request: Value = serde_json::from_slice(body).unwrap();
+                let index = seen.fetch_add(1, Ordering::AcqRel);
+                let input = request["input"].to_string();
+                match index {
+                    0 => {
+                        assert!(!input.contains("conversation_history"));
+                        assert!(input.contains("declare const tools: { search_text("));
+                        assert_eq!(input.contains(marker), evidence != "No matches.");
+                        let query = if evidence == "No matches." { "missing" } else { "sample" };
+                        Ok(code_mode_call("search", &format!("text(await tools.search_text({{query: {query:?}}}));")))
+                    }
+                    1 if evidence == "No matches." => {
+                        assert_code_mode_result(&request, "search", evidence);
+                        Ok(scripted_http(json!({"summary":evidence,"requires_edit":false})))
+                    }
+                    1 => {
+                        assert_code_mode_result(&request, "search", evidence);
+                        let end = if mode == Mode::Edit { 1_000_000 } else { 2 };
+                        Ok(code_mode_call("read", &format!(r#"text(await tools.read_excerpt({{path: "root-0/notes.md", start_line: 1, end_line: {end}}}));"#)))
+                    }
+                    2 => {
+                        assert_code_mode_result(&request, "read", evidence);
+                        let answer = if mode == Mode::Edit {
+                            assert_code_mode_result(&request, "read", "capture_id=capture-2");
+                            json!({"summary": evidence,"capture_id":"capture-2","create":null,"replacement":"# Updated\nsample after restart\n"})
+                        } else {
+                            json!({"summary":evidence,"requires_edit":false})
+                        };
+                        Ok(scripted_http(answer))
+                    }
+                    _ => Err(protocol_error()),
+                }
             }),
         )
         .unwrap();
+        let mut grant =
+            Grant::prepare(&workspace, &[], "workspace", None, mode == Mode::Edit).unwrap();
+        grant.explicit_capture = true;
+        let grant = Arc::new(Mutex::new(grant));
         let mut progress = NativeProgress::NotStarted;
         let result = turn_with_relay(
             &binary,
             "synthetic-token",
-            json!({"request":prompt, "task_mode":"ask"}),
-            Mode::Ask,
+            json!({"request":prompt, "task_mode":mode}),
+            mode,
             (MODEL.into(), None, "default".into()),
             &stop,
-            Some(Arc::new(Mutex::new(
-                Grant::prepare(&workspace, &[], "workspace", None, false).unwrap(),
-            ))),
+            Some(grant.clone()),
             |_| {},
             None,
             Some(&session),
@@ -1107,24 +1153,95 @@ fn pinned_app_server_resumes_a_production_session_through_the_local_relay() {
             deadline,
         )
         .unwrap();
-        assert_eq!(result.summary, "Synthetic response");
-        assert_eq!(requests.load(Ordering::Acquire), 1);
+        assert_eq!(result.summary, evidence);
+        let expected_requests = if evidence == "No matches." { 2 } else { 3 };
+        assert_eq!(requests.load(Ordering::Acquire), expected_requests);
+        let grant = grant.lock().unwrap();
+        assert_eq!(
+            grant.sources.len(),
+            if expected_requests == 3 { 2 } else { 0 }
+        );
+        if mode == Mode::Edit {
+            let capture = grant.capture.clone().expect("full edit capture");
+            assert_eq!(capture.path, "root-0/notes.md");
+            assert_eq!(capture.text, "# Notes\nsample after restart\n");
+            assert!(matches!(
+                candidate_event(
+                    mode,
+                    None,
+                    result.replacement,
+                    result.create,
+                    Some(capture),
+                    result.capture_id
+                )
+                .unwrap(),
+                Event::Candidate(_)
+            ));
+        }
         let NativeProgress::Completed(handle) = progress else {
             panic!("missing completed session")
         };
         handle
     };
-    let handle = run(first.clone(), None, marker, true);
+    let handle = run(
+        first.clone(),
+        None,
+        marker,
+        Mode::Ask,
+        "sample before restart",
+    );
+    fs::write(&notes, "# Notes\nsample after restart\n").unwrap();
     assert_eq!(
-        run(first, Some(handle.clone()), "What was the marker?", true),
+        run(
+            first.clone(),
+            Some(handle.clone()),
+            "Search again.",
+            Mode::Ask,
+            "sample after restart"
+        ),
         handle
     );
-    assert_ne!(run(other, None, "What was the marker?", false), handle);
+    assert_eq!(
+        run(
+            first,
+            Some(handle.clone()),
+            "Find the note and update its heading.",
+            Mode::Edit,
+            "sample after restart"
+        ),
+        handle
+    );
+    assert_ne!(
+        run(
+            other,
+            None,
+            "What was the marker?",
+            Mode::Ask,
+            "No matches."
+        ),
+        handle
+    );
+    assert_eq!(
+        fs::read_to_string(notes).unwrap(),
+        "# Notes\nsample after restart\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_code_mode_result(request: &Value, call_id: &str, evidence: &str) {
+    let output = request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|item| item["type"] == "custom_tool_call_output" && item["call_id"] == call_id)
+        .expect("code-mode tool result");
+    assert!(output["output"].to_string().contains(evidence), "{output}");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "uses the signed-in ChatGPT account and sends five synthetic prompts"]
+#[ignore = "uses the signed-in ChatGPT account and sends synthetic prompts"]
 fn signed_in_production_codex_session_resumes() {
     use super::super::{
         Conversation, Request, Staged, Update, accept_chat_hunk, cursor, note_review_decision,
@@ -1152,6 +1269,11 @@ fn signed_in_production_codex_session_resumes() {
     let initial = "# Synthetic draft\n";
     fs::write(workspace_root.join("validation.md"), initial).unwrap();
     fs::write(
+        workspace_root.join("reference.md"),
+        "# Reference\nQUARTZ-SEARCH-92 identifies the synthetic site as Alder.\n",
+    )
+    .unwrap();
+    fs::write(
         todo_root.join("errands.md"),
         "# Todo list\n\n- [ ] Buy tea\n",
     )
@@ -1173,11 +1295,15 @@ fn signed_in_production_codex_session_resumes() {
         ),
         ("Check now.".into(), None),
         (
+            "Search my workspace for QUARTZ-SEARCH-92. What site does it name? Cite the saved file.".into(),
+            None,
+        ),
+        (
             "Replace the selected document with the heading # Rejected draft".into(),
             Some(("Rejected draft", false)),
         ),
         (
-            "Replace the selected document with the heading # Accepted draft".into(),
+            "Find validation.md in my workspace and replace its heading with # Accepted draft".into(),
             Some(("Accepted draft", true)),
         ),
     ];
@@ -1215,7 +1341,7 @@ fn signed_in_production_codex_session_resumes() {
         }
         let (_, document_root, relative) = workspace.route(document).unwrap();
         let mut conversation = Conversation::default();
-        let selection = edit.map(
+        let selection = edit.filter(|(_, accept)| !accept).map(
             |_| json!({"path": document, "base": document_root.read(relative).unwrap().revision}),
         );
         let request: Request = serde_json::from_value(json!({
@@ -1280,9 +1406,20 @@ fn signed_in_production_codex_session_resumes() {
                 reply.sources.len()
             );
         }
+        if index == 4 {
+            assert!(
+                reply.answer.contains("Alder")
+                    && reply
+                        .sources
+                        .iter()
+                        .any(|source| source.path == "root-0/reference.md"),
+                "Codex did not retrieve the synthetic workspace reference: {}",
+                reply.answer
+            );
+        }
         if let Some((heading, accept)) = edit {
             let Some(Staged::Edit { proposal, .. }) = staged else {
-                panic!("Codex did not prepare a reviewable edit");
+                panic!("Codex did not prepare a reviewable edit: {}", reply.answer);
             };
             assert_eq!(
                 document_root.read(relative).unwrap().text.as_deref(),

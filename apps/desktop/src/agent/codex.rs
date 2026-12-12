@@ -617,6 +617,14 @@ fn sandbox_in(
         .arg(binary)
         .arg("/app/codex");
     let executable = if let Some(relay) = relay {
+        // App Server resolves the code-mode runner next to its executable.
+        // Mount the single helper inside the same filesystem and network sandbox.
+        if let Some(host) = native_executable(&binary.with_file_name("codex-code-mode-host")) {
+            command
+                .arg("--ro-bind")
+                .arg(host)
+                .arg("/app/codex-code-mode-host");
+        }
         command
             .args(["--setenv", "OFFISH_RELAY_ACCEPTS"])
             .arg(relay.accepts.to_string())
