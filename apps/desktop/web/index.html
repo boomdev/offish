@@ -67,6 +67,7 @@
     <main id="editor-pane" data-focus-zone="editor" tabindex="-1" aria-label="Document editor">
       <div id="editor-tabs" hidden>
         <div id="tabs" aria-label="Open documents"></div>
+        <button id="pdf-correct-open" type="button" hidden>Correct PDF page…</button>
         <select id="markdown-mode" aria-label="Markdown editing mode" hidden>
           <option value="live">Live preview</option>
           <option value="simple">Simple</option>
@@ -329,6 +330,30 @@
       <div class="entry-buttons">
         <button value="cancel" autofocus>Cancel</button>
         <button id="review-confirm-action" value="confirm"></button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="pdf-correction-dialog" aria-labelledby="pdf-correction-heading">
+    <form id="pdf-correction-form">
+      <h2 id="pdf-correction-heading">Correct PDF page</h2>
+      <p id="pdf-correction-source"></p>
+      <p id="pdf-correction-problem" role="alert" hidden></p>
+      <div class="pdf-correction-controls">
+        <label for="pdf-correction-page">Page</label>
+        <select id="pdf-correction-page"></select>
+      </div>
+      <p id="pdf-correction-page-note" hidden></p>
+      <div class="pdf-page-preview">
+        <p id="pdf-correction-preview-status" role="status"></p>
+        <img id="pdf-correction-preview" alt="Rendered PDF page preview" hidden>
+      </div>
+      <p id="pdf-correction-destination"></p>
+      <label for="pdf-correction-prompt">Instruction</label>
+      <textarea id="pdf-correction-prompt" rows="3" maxlength="2048"></textarea>
+      <p id="pdf-correction-error" role="alert" hidden></p>
+      <div class="entry-buttons">
+        <button id="pdf-correction-cancel" type="button">Cancel</button>
+        <button id="pdf-correction-submit" type="submit">Request correction</button>
       </div>
     </form>
   </dialog>

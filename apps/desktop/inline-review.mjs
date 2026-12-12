@@ -23,20 +23,23 @@ export function reviewHunks(state, source, proposal) {
 }
 
 class ReviewWidget extends WidgetType {
-    constructor(hunk, busy, decide, next) {
+    constructor(hunk, busy, decide, next, reference = null) {
         super();
         this.hunk = hunk;
         this.busy = busy;
         this.decide = decide;
         this.next = next;
+        this.reference = reference;
     }
 
     toDOM() {
         const {id, edit: {expected, replacement}} = this.hunk;
         const block = document.createElement("div");
-        block.className = "inline-review";
+        block.className = this.reference ? "inline-review has-source-reference" : "inline-review";
         block.setAttribute("role", "group");
         block.setAttribute("aria-label", `Proposed change to ${id}`);
+        const diffHost = this.reference ? document.createElement("div") : block;
+        if (this.reference) diffHost.className = "review-diff-panel";
         for (const [name, text] of [["Removal", expected], ["Addition", replacement]]) {
             if (!text) continue;
             const row = document.createElement("div");
@@ -46,7 +49,41 @@ class ReviewWidget extends WidgetType {
             const content = document.createElement(name === "Removal" ? "del" : "ins");
             content.textContent = text;
             row.append(label, content);
-            block.append(row);
+            diffHost.append(row);
+        }
+        if (this.reference) {
+            const compare = document.createElement("div");
+            compare.className = "review-compare";
+            const sourcePanel = document.createElement("div");
+            sourcePanel.className = "review-source-panel";
+            sourcePanel.setAttribute("aria-label", `Source PDF page ${this.reference.page}`);
+            const header = document.createElement("p");
+            header.className = "review-source-header";
+            header.textContent = `Source: ${this.reference.sourceLabel} · Page ${this.reference.page}`;
+            sourcePanel.append(header);
+            if (this.reference.imageUrl) {
+                const wrap = document.createElement("div");
+                wrap.className = "review-source-image-wrap";
+                const image = document.createElement("img");
+                image.className = "review-source-image";
+                image.src = this.reference.imageUrl;
+                image.alt = `Rendered PDF page ${this.reference.page} from ${this.reference.sourceLabel}`;
+                wrap.append(image);
+                sourcePanel.append(wrap);
+            } else if (this.reference.loading) {
+                const status = document.createElement("p");
+                status.className = "review-source-status";
+                status.textContent = "Loading rendered PDF page…";
+                sourcePanel.append(status);
+            } else if (this.reference.error) {
+                const alert = document.createElement("p");
+                alert.className = "review-source-error";
+                alert.setAttribute("role", "alert");
+                alert.textContent = this.reference.error;
+                sourcePanel.append(alert);
+            }
+            compare.append(sourcePanel, diffHost);
+            block.append(compare);
         }
         const actions = document.createElement("div");
         actions.className = "review-actions";
@@ -73,11 +110,11 @@ class ReviewWidget extends WidgetType {
     }
 }
 
-export function inlineReview(hunks, busy, decide, jump) {
+export function inlineReview(hunks, busy, decide, jump, reference = null) {
     const ranges = hunks.flatMap((hunk, index) => {
         const next = hunks.length > 1 ? () => jump((index + 1) % hunks.length) : null;
         const widget = Decoration.widget({
-            widget: new ReviewWidget(hunk, busy, decide, next), block: true, side: 1,
+            widget: new ReviewWidget(hunk, busy, decide, next, reference), block: true, side: 1,
         }).range(hunk.anchor);
         return hunk.from === hunk.to ? [widget] :
             [Decoration.mark({class: "review-source-removal"}).range(hunk.from, hunk.to), widget];

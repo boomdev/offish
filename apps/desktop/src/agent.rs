@@ -9,13 +9,14 @@ use crate::{
                 FollowUp, HistoryStore, Message, Outcome, Provider, RollbackGuard, SessionResume,
             },
         },
-        review::{Hunk, Proposal, changesets},
+        review::{Hunk, Proposal, SourceReference, changesets},
     },
     workspaces::ActiveWorkspace,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
+    collections::HashMap,
     io,
     path::PathBuf,
     sync::{
@@ -289,6 +290,18 @@ pub struct Request {
     inline: Vec<InlineAttachment>,
     #[serde(default)]
     research: Option<ResearchChoice>,
+    #[serde(default)]
+    pdf_correction: Option<PdfCorrectionRequest>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PdfCorrectionRequest {
+    pub path: String,
+    pub base: String,
+    pub page: u32,
+    pub source_path: String,
+    pub source_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -377,6 +390,8 @@ pub struct Prepared {
     research: Option<ResearchView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fixture_access: Option<FixtureAccessStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pdf_source: Option<SourceReference>,
 }
 
 #[derive(Clone, Serialize)]
@@ -419,6 +434,30 @@ struct WorkingNote {
     decisions: Vec<ReviewDecision>,
 }
 
+#[derive(Clone)]
+pub(super) struct PdfPageTurn {
+    pub(super) source_label: String,
+    pub(super) page: u32,
+    pub(super) page_count: u32,
+    pub(super) warning: Option<String>,
+    pub(super) pdf_bytes: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct PdfReviewImage {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone)]
+struct StagedPdfReview {
+    path: String,
+    base_revision: String,
+    reference: SourceReference,
+    image: Option<PdfReviewImage>,
+}
+
 struct ProviderContext<'a> {
     prompt: &'a str,
     followup: &'a [FollowUp],
@@ -435,6 +474,7 @@ struct ProviderContext<'a> {
     cursor: Option<cursor::Approval>,
     codex_session: Option<codex::ProductionSession>,
     research_followup: Vec<String>,
+    pdf_page: Option<PdfPageTurn>,
 }
 
 trait Adapter {
@@ -501,6 +541,11 @@ enum Event {
     Complete,
     Text(String),
     Answer(String),
+    PdfPageImage {
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
     Candidate(SourceEdit),
     Create(creation::Candidate),
     Group(Vec<GroupCandidate>),
@@ -632,6 +677,8 @@ impl Adapter for Fixture {
 struct Running {
     selection: Option<Captured>,
     creation_folder: Option<creation::Folder>,
+    pdf_source: Option<SourceReference>,
+    pdf_image: Option<PdfReviewImage>,
     mode: Mode,
     message: Message,
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
@@ -691,6 +738,7 @@ pub struct Conversation {
     changeset: Option<changesets::Group>,
     receipt: Option<creation::Receipt>,
     grant: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
+    pdf_reviews: HashMap<String, StagedPdfReview>,
 }
 
 #[derive(Default)]
@@ -892,7 +940,9 @@ impl Conversation {
         } else {
             None
         };
-        if matches!(provider, Provider::Codex | Provider::Cursor) {
+        if request.pdf_correction.is_some() {
+            request.research = None;
+        } else if matches!(provider, Provider::Codex | Provider::Cursor) {
             request.research = Some(ResearchChoice {
                 scope: "workspace".into(),
                 folder: None,
@@ -1113,10 +1163,76 @@ impl Conversation {
             ));
         }
         let mut reader = ContextReader::new(private);
-        let selection = request
-            .selection
-            .map(|selection| capture(workspace, &mut reader, selection, request.mode))
-            .transpose()?;
+        let mut pdf_source = None;
+        let selection = if let Some(pdf_request) = request.pdf_correction {
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = pdf_request;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Reviewed PDF page correction is currently enabled on Omarchy (Linux) only.",
+                ));
+            }
+            if request.provider != Provider::Codex {
+                return Err(io::Error::other(
+                    "Reviewed PDF page correction is available only with Codex.",
+                ));
+            }
+            if request.mode != Mode::Edit {
+                return Err(io::Error::other(
+                    "Reviewed PDF page correction requires Edit mode.",
+                ));
+            }
+            if request.selection.is_some()
+                || request.folder.is_some()
+                || !request.mentions.is_empty()
+                || !request.inline.is_empty()
+                || request.research.is_some()
+            {
+                return Err(io::Error::other(
+                    "Reviewed PDF page correction targets one saved PDF derivative page without extra attachments or workspace search.",
+                ));
+            }
+            let resolved = crate::pdf::resolve_pdf_page(
+                workspace,
+                private,
+                &pdf_request.path,
+                Some(&pdf_request.base),
+                pdf_request.page,
+            )?;
+            if resolved.reference.source_path != pdf_request.source_path
+                || resolved.reference.source_sha256 != pdf_request.source_sha256
+            {
+                return Err(io::Error::other(
+                    "The preserved PDF changed since the page preview. Reopen the preview before sending.",
+                ));
+            }
+            let body = resolved.body_text;
+            if body.len() > DOCUMENT_BYTES {
+                return Err(io::Error::other(
+                    "The selected PDF page body exceeds the 48 KiB single-page edit limit.",
+                ));
+            }
+            let crlf = resolved.crlf;
+            let from = resolved.reference.body_from;
+            let to = resolved.reference.body_to;
+            let base = resolved.base_revision;
+            pdf_source = Some(resolved.reference);
+            Some(Captured {
+                path: pdf_request.path,
+                base,
+                from,
+                to,
+                text: body,
+                whole: false,
+                crlf,
+            })
+        } else {
+            request
+                .selection
+                .map(|selection| capture(workspace, &mut reader, selection, request.mode))
+                .transpose()?
+        };
         let mut mentions = request.mentions;
         let mut inline_revisions = Vec::new();
         let (prompt, stored_prompt) = expand_prompt(
@@ -1208,7 +1324,16 @@ impl Conversation {
         let serial = TURN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let (history_revision, followup) = history.map_or_else(
             || (None, Vec::new()),
-            |(revision, turns)| (Some(revision), turns),
+            |(revision, turns)| {
+                (
+                    Some(revision),
+                    if pdf_source.is_some() {
+                        Vec::new()
+                    } else {
+                        turns
+                    },
+                )
+            },
         );
         let prepared = Prepared {
             provider: request.provider,
@@ -1229,6 +1354,7 @@ impl Conversation {
             folders,
             inline_revisions,
             fixture_access: None,
+            pdf_source,
             limited: reader.limited,
             research: grant.as_ref().map(|grant| {
                 let grant = grant.lock().expect("research grant");
@@ -1373,8 +1499,33 @@ impl Conversation {
         let Phase::AwaitingApproval(prepared) = std::mem::take(&mut self.phase) else {
             unreachable!()
         };
+        let mut pdf_page_turn = None;
         if let Err(error) = (|| {
-            if let Some(selection) = &prepared.selection {
+            if let Some(pdf_source) = &prepared.pdf_source {
+                let selection = prepared
+                    .selection
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("The PDF page selection is missing."))?;
+                let resolved = crate::pdf::resolve_pdf_page(
+                    workspace,
+                    private,
+                    &selection.path,
+                    Some(&selection.base),
+                    pdf_source.page,
+                )?;
+                if resolved.reference != *pdf_source {
+                    return Err(io::Error::other(
+                        "The preserved PDF source or page boundaries changed before sending. Try again.",
+                    ));
+                }
+                pdf_page_turn = Some(PdfPageTurn {
+                    source_label: resolved.reference.source_label,
+                    page: resolved.reference.page,
+                    page_count: resolved.report_page_count,
+                    warning: resolved.page_warning,
+                    pdf_bytes: resolved.pdf_bytes,
+                });
+            } else if let Some(selection) = &prepared.selection {
                 selection.current_source(workspace, private)?;
             }
             let mut reader = ContextReader::new(private);
@@ -1393,27 +1544,33 @@ impl Conversation {
             self.grant = None;
             return Err(error);
         }
-        let native = native::begin(
-            workspace,
-            history,
-            prepared.provider,
-            prepared.mode,
-            self.grant.is_some(),
-            prepared.history_revision.is_some(),
-            &prepared.id,
-            prepared.selection.as_ref(),
-            !prepared.files.is_empty()
-                || !prepared.inline_revisions.is_empty()
-                || prepared.creation_folder.is_some(),
-            access,
-        )?;
+        let native = if prepared.pdf_source.is_some() {
+            None
+        } else {
+            native::begin(
+                workspace,
+                history,
+                prepared.provider,
+                prepared.mode,
+                self.grant.is_some(),
+                prepared.history_revision.is_some(),
+                &prepared.id,
+                prepared.selection.as_ref(),
+                !prepared.files.is_empty()
+                    || !prepared.inline_revisions.is_empty()
+                    || prepared.creation_folder.is_some(),
+                access,
+            )?
+        };
         let message = Message {
             provider: prepared.provider,
             id: prepared.id,
             prompt: prepared.stored_prompt,
             answer: String::new(),
             references: prepared.files.len(),
-            shareable: native.is_none() && prepared.codex_session_account.is_none(),
+            shareable: native.is_none()
+                && prepared.codex_session_account.is_none()
+                && prepared.pdf_source.is_none(),
             outcome: Outcome::Interrupted,
             sources: Vec::new(),
         };
@@ -1424,12 +1581,22 @@ impl Conversation {
             .or(prepared.codex_session_account.as_deref())
             .unwrap_or("")
             .to_owned();
-        let session_lease = match history.dispatch_turn(
-            prepared.provider,
-            &session_account,
-            &message.id,
-            prepared.history_revision,
-        ) {
+        let dispatch = if prepared.pdf_source.is_some() {
+            history.dispatch_ephemeral_turn(
+                prepared.provider,
+                &session_account,
+                &message.id,
+                prepared.history_revision,
+            )
+        } else {
+            history.dispatch_turn(
+                prepared.provider,
+                &session_account,
+                &message.id,
+                prepared.history_revision,
+            )
+        };
+        let session_lease = match dispatch {
             Ok(lease) => lease,
             Err(error) => {
                 if let Some(turn) = &native {
@@ -1463,7 +1630,9 @@ impl Conversation {
             return Err(error);
         }
         let mut research_followup = Vec::new();
-        let codex_session = if let Some(account) = prepared.codex_session_account.as_deref() {
+        let codex_session = if prepared.pdf_source.is_some() {
+            None
+        } else if let Some(account) = prepared.codex_session_account.as_deref() {
             let generation = prepared
                 .history_revision
                 .ok_or_else(|| io::Error::other("Codex sessions require a saved chat."))?;
@@ -1495,7 +1664,9 @@ impl Conversation {
             .as_ref()
             .map(|session| session.state_dir.clone());
         let decisions = history.review_decisions()?;
-        let working = if decisions.is_empty() && prepared.selection.is_none() {
+        let working = if prepared.pdf_source.is_some()
+            || (decisions.is_empty() && prepared.selection.is_none())
+        {
             None
         } else {
             Some(WorkingNote {
@@ -1534,12 +1705,15 @@ impl Conversation {
             cursor: prepared.cursor_approval,
             codex_session,
             research_followup,
+            pdf_page: pdf_page_turn,
         });
         let cursor_worker = adapter.cursor_worker();
         let worker = take_published_worker();
         self.phase = Phase::Streaming(Box::new(Running {
             selection: prepared.selection,
             creation_folder: prepared.creation_folder,
+            pdf_source: prepared.pdf_source,
+            pdf_image: None,
             mode: prepared.mode,
             message: message.clone(),
             research: self.grant.clone(),
@@ -1616,6 +1790,18 @@ impl Conversation {
                     }
                     continue;
                 }
+                Event::PdfPageImage {
+                    bytes,
+                    width,
+                    height,
+                } => {
+                    turn.pdf_image = Some(PdfReviewImage {
+                        bytes,
+                        width,
+                        height,
+                    });
+                    continue;
+                }
                 Event::Text(text) => {
                     let room = 4096usize.saturating_sub(preview.len());
                     if room == 0 {
@@ -1665,11 +1851,14 @@ impl Conversation {
         if let Some(Event::Failed(error)) = event {
             return self.fail(history, error);
         }
-        let answered = matches!(event, Some(Event::Complete)) && turn.mode == Mode::Ask;
+        let mut answered = matches!(event, Some(Event::Complete))
+            && (turn.mode == Mode::Ask || turn.pdf_source.is_some());
         let approved_file = turn.selection.is_some();
         let approved_folder = turn.creation_folder.is_some();
+        let pdf_source = turn.pdf_source.clone();
+        let pdf_image = turn.pdf_image.clone();
         let mut staged = match event {
-            Some(Event::Group(candidates)) if turn.mode == Mode::Edit => {
+            Some(Event::Group(candidates)) if turn.mode == Mode::Edit && pdf_source.is_none() => {
                 match stage_changeset(turn, candidates, workspace, private, id) {
                     Ok(group) => {
                         let update = self.finish(
@@ -1688,33 +1877,51 @@ impl Conversation {
                 }
             }
             Some(Event::Candidate(edit)) if turn.mode == Mode::Edit => {
-                if turn.selection.is_none() {
-                    if let Some(capture) = turn
-                        .research
-                        .as_ref()
-                        .and_then(|grant| grant.lock().ok())
-                        .and_then(|grant| grant.capture.clone())
-                    {
-                        turn.selection = Some(Captured {
-                            path: capture.path,
-                            base: capture.revision,
-                            from: capture.from,
-                            to: capture.to,
-                            whole: true,
-                            crlf: capture.crlf,
-                            text: capture.text,
-                        });
+                if let Some(reference) = pdf_source.as_ref() {
+                    let Some(selection) = turn.selection.as_ref() else {
+                        return self.fail(
+                            history,
+                            "The provider proposed a PDF correction without an approved page."
+                                .into(),
+                        );
+                    };
+                    match selection.stage_pdf_page(id, edit, reference, workspace, private) {
+                        Ok(Some(staged)) => Some(staged),
+                        Ok(None) => {
+                            answered = true;
+                            None
+                        }
+                        Err(error) => return self.fail(history, error.to_string()),
                     }
+                } else {
+                    if turn.selection.is_none() {
+                        if let Some(capture) = turn
+                            .research
+                            .as_ref()
+                            .and_then(|grant| grant.lock().ok())
+                            .and_then(|grant| grant.capture.clone())
+                        {
+                            turn.selection = Some(Captured {
+                                path: capture.path,
+                                base: capture.revision,
+                                from: capture.from,
+                                to: capture.to,
+                                whole: true,
+                                crlf: capture.crlf,
+                                text: capture.text,
+                            });
+                        }
+                    }
+                    if turn.selection.is_none() {
+                        return self.fail(
+                            history,
+                            "The provider proposed an edit without an approved document.".into(),
+                        );
+                    }
+                    turn.selection
+                        .as_ref()
+                        .and_then(|selection| selection.stage(id, edit, workspace, private).ok())
                 }
-                if turn.selection.is_none() {
-                    return self.fail(
-                        history,
-                        "The provider proposed an edit without an approved document.".into(),
-                    );
-                }
-                turn.selection
-                    .as_ref()
-                    .and_then(|selection| selection.stage(id, edit, workspace, private).ok())
             }
             Some(Event::Create(_)) if turn.mode == Mode::Edit && approved_file => {
                 return self.fail(
@@ -1768,7 +1975,28 @@ impl Conversation {
             }
             *fixture_chat = Some(native.chat_id);
         }
-        self.finish(history, staged, answered)
+        let record_pdf = match (&staged, &pdf_source) {
+            (Some(Staged::Edit { path, proposal, .. }), Some(reference)) => Some((
+                proposal.operation_id.clone(),
+                StagedPdfReview {
+                    path: path.clone(),
+                    base_revision: proposal.base_revision.clone(),
+                    reference: reference.clone(),
+                    image: pdf_image,
+                },
+            )),
+            _ => None,
+        };
+        let update = self.finish(history, staged, answered)?;
+        if matches!(update, Update::Done { .. })
+            && let Some((operation_id, review)) = record_pdf
+        {
+            if self.pdf_reviews.len() >= 16 {
+                self.pdf_reviews.clear();
+            }
+            self.pdf_reviews.insert(operation_id, review);
+        }
+        Ok(update)
     }
 
     fn finish(
@@ -1846,6 +2074,7 @@ impl Conversation {
         if self.changeset.as_ref().is_some_and(|group| group.id == id) {
             self.changeset = None;
         }
+        self.pdf_reviews.remove(id);
         if matches!(&self.phase, Phase::AwaitingApproval(prepared) if prepared.id == id) {
             self.phase = Phase::Idle;
             self.grant = None;
@@ -1921,6 +2150,54 @@ impl Conversation {
         self.creation = None;
         self.changeset = None;
         self.grant = None;
+        self.pdf_reviews.clear();
+    }
+
+    pub fn verify_pdf_acceptance(
+        &self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        path: &str,
+        proposal: &Proposal,
+    ) -> io::Result<Option<crate::pdf::ProvenanceCheck>> {
+        if let Some(recorded) = self.pdf_reviews.get(&proposal.operation_id) {
+            if recorded.path != path || recorded.base_revision != proposal.base_revision {
+                return Err(io::Error::other(
+                    "PDF correction provenance does not match this file or revision. Request a new correction.",
+                ));
+            }
+            return crate::pdf::verify_proposal_provenance(
+                workspace,
+                private,
+                path,
+                proposal,
+                &recorded.reference,
+            )
+            .map(Some);
+        }
+        if proposal.source_reference.is_some() {
+            return Err(io::Error::other(
+                "PDF correction provenance has expired or was not issued by this chat. Request a new correction.",
+            ));
+        }
+        Ok(None)
+    }
+
+    pub fn clear_pdf_review(&mut self, operation_id: &str) {
+        self.pdf_reviews.remove(operation_id);
+    }
+
+    pub fn staged_pdf_review(
+        &self,
+        operation_id: &str,
+    ) -> Option<(String, String, SourceReference, Option<PdfReviewImage>)> {
+        let review = self.pdf_reviews.get(operation_id)?;
+        Some((
+            review.path.clone(),
+            review.base_revision.clone(),
+            review.reference.clone(),
+            review.image.clone(),
+        ))
     }
 
     /// Tombstone this chat’s Cursor binding and detach its worker. The caller
@@ -2235,8 +2512,69 @@ impl Captured {
                     id: if self.whole { "document" } else { "selection" }.into(),
                     edit,
                 }],
+                source_reference: None,
             },
         })
+    }
+
+    fn stage_pdf_page(
+        &self,
+        id: &str,
+        edit: SourceEdit,
+        expected_reference: &SourceReference,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+    ) -> io::Result<Option<Staged>> {
+        if edit.from != self.from
+            || edit.to != self.to
+            || edit.expected != self.text
+            || edit.replacement.len() > REPLACEMENT_BYTES
+        {
+            return Err(io::Error::other(
+                "The proposed PDF page replacement falls outside the approved page body.",
+            ));
+        }
+        let resolved = crate::pdf::resolve_pdf_page(
+            workspace,
+            private,
+            &self.path,
+            Some(&self.base),
+            expected_reference.page,
+        )?;
+        if resolved.reference != *expected_reference {
+            return Err(io::Error::other(
+                "The preserved PDF source or page boundaries changed before review. Request a new correction.",
+            ));
+        }
+        let Some(validated) =
+            crate::pdf::validate_page_replacement(&resolved, &edit.replacement, REPLACEMENT_BYTES)?
+        else {
+            return Ok(None);
+        };
+        let trimmed = trim_edit(validated);
+        crate::pdf::verify_edit_within_page(&resolved, &trimmed)?;
+        let (_, _, relative) = workspace.route(&self.path)?;
+        let batch = SourceEdits {
+            profile: PROFILE_VERSION,
+            edits: vec![trimmed],
+        };
+        batch.apply(&resolved.source_markdown, 16 * 1024 * 1024)?;
+        let [edit] = batch.edits.try_into().expect("one pdf page edit");
+        Ok(Some(Staged::Edit {
+            path: self.path.clone(),
+            fixture_chat: None,
+            proposal: Proposal {
+                operation_id: id.into(),
+                path: relative.into(),
+                base_revision: self.base.clone(),
+                profile: PROFILE_VERSION,
+                hunks: vec![Hunk {
+                    id: format!("pdf-page-{}", expected_reference.page),
+                    edit,
+                }],
+                source_reference: Some(expected_reference.clone()),
+            },
+        }))
     }
 }
 

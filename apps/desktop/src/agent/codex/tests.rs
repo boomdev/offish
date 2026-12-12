@@ -849,6 +849,8 @@ fn model_options_combine_account_visibility_with_runtime_capabilities() {
     assert_eq!(choices(None, &runtime).len(), 2);
     assert!(models[0].fast);
     assert!(!models[1].fast);
+    assert!(!models[0].image_input);
+    assert!(!models[1].image_input);
     let mut settings = Settings {
         model: Some("first".into()),
         effort: Some("high".into()),
@@ -864,6 +866,336 @@ fn model_options_combine_account_visibility_with_runtime_capabilities() {
     assert!(turn_settings(&settings, &models).is_err());
     settings.fast = false;
     assert_eq!(turn_settings(&settings, &models).unwrap().2, "default");
+}
+
+#[test]
+fn model_options_track_image_input_and_reject_non_image_model_for_pdf_turn() {
+    let account = json!({"models":[
+        {"slug":"vision-model","visibility":"list","display_name":"Vision","input_modalities":["text","image"]},
+        {"slug":"text-only","visibility":"list","display_name":"Text Only","input_modalities":["text"]},
+        {"slug":"account-blocked","visibility":"list","display_name":"Blocked","input_modalities":["text"]}
+    ]});
+    let runtime = json!({"data":[
+        {"model":"vision-model","hidden":false,"inputModalities":["text","image"],"supportedReasoningEfforts":[{"reasoningEffort":"medium"}]},
+        {"model":"text-only","hidden":false,"inputModalities":["text"],"supportedReasoningEfforts":[{"reasoningEffort":"low"}]},
+        {"model":"account-blocked","hidden":false,"inputModalities":["text","image"],"supportedReasoningEfforts":[]}
+    ]});
+    let models = choices(Some(&account), &runtime);
+    assert_eq!(models.len(), 3);
+    assert!(models[0].image_input);
+    assert!(!models[1].image_input);
+    assert!(!models[2].image_input);
+
+    let ok = Settings {
+        model: Some("vision-model".into()),
+        effort: Some("medium".into()),
+        fast: false,
+    };
+    assert_eq!(
+        turn_settings_for_image(&ok, &models, true).unwrap().0,
+        "vision-model"
+    );
+
+    let text_only = Settings {
+        model: Some("text-only".into()),
+        effort: None,
+        fast: false,
+    };
+    let error = turn_settings_for_image(&text_only, &models, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("image input"), "unexpected error: {error}");
+
+    let blocked = Settings {
+        model: Some("account-blocked".into()),
+        effort: None,
+        fast: false,
+    };
+    assert!(turn_settings_for_image(&blocked, &models, true).is_err());
+
+    let missing_default = Settings::default();
+    assert!(turn_settings_for_image(&missing_default, &models, true).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pdf_correction_synthetic_upstream_sends_single_page_image_and_body_only() {
+    let Ok(binary) = binary() else {
+        return;
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    if verify_version(&binary, &stop).is_err() {
+        return;
+    }
+
+    // Build a 2-page PDF where Page 1 has a secret that must NOT be sent when correcting Page 2.
+    let mut page1_stream =
+        String::from("BT\n/F1 12 Tf\n1 0 0 1 72 720 Tm\n(PAGE-ONE-SECRET) Tj\nET\n");
+    let mut page2_stream =
+        String::from("BT\n/F1 12 Tf\n1 0 0 1 72 720 Tm\n(PAGE-TWO-VISIBLE) Tj\nET\n");
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{}endstream", page1_stream.len(), page1_stream),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{}endstream", page2_stream.len(), page2_stream),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (i, obj) in objs.iter().enumerate() {
+        offsets.push(pdf_bytes.len());
+        pdf_bytes.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf_bytes.len();
+    pdf_bytes
+        .extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for offset in offsets.iter().skip(1) {
+        pdf_bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf_bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    let _ = (&mut page1_stream, &mut page2_stream);
+
+    let max_png = crate::pdf::max_image_bytes_for_relay(
+        relay::MAX_BODY,
+        PDF_REQUEST_ENVELOPE_OVERHEAD + 16 * 1024,
+    )
+    .unwrap();
+    let rendered = crate::pdf::render_pdf_page_isolated(
+        &pdf_bytes,
+        2,
+        2,
+        max_png,
+        &crate::converter::ImportControl::labelled("PDF test render"),
+    )
+    .unwrap();
+    let expected_b64 =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &rendered.bytes);
+    let data_url = format!("data:image/png;base64,{expected_b64}");
+
+    let captured_body = Arc::new(Mutex::new(Vec::new()));
+    let body_sink = Arc::clone(&captured_body);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let relay = relay::Relay::start_fixture(
+        relay::Policy::Ordinary,
+        deadline,
+        Arc::clone(&stop),
+        Arc::new(move |body| {
+            assert!(body.len() <= relay::MAX_BODY);
+            *body_sink.lock().unwrap() = body.to_vec();
+            Ok(scripted_http(json!({
+                "summary": "Corrected page 2 from the rendered image.",
+                "replacement": "PAGE-TWO-VISIBLE corrected.\n",
+                "create": null
+            })))
+        }),
+    )
+    .unwrap();
+
+    let input = json!({
+        "request": "Fix extraction on page 2.",
+        "document": "PAGE-TWO-EXTRACT\n",
+        "document_scope": "pdf page body",
+        "creation_folder": null,
+        "references": [],
+        "folder_references": [],
+        "pdf_page": {
+            "source_label": "bundle/source/source.pdf",
+            "page": 2,
+            "page_count": 2,
+            "extraction_warning": null
+        }
+    });
+    let mut progress = NativeProgress::NotStarted;
+    let reply = turn_with_relay_image(
+        &binary,
+        "synthetic-token",
+        input,
+        Some(data_url.clone()),
+        Mode::Edit,
+        (MODEL.into(), None, "default".into()),
+        &stop,
+        None,
+        |_| {},
+        None,
+        None,
+        &mut progress,
+        &mut |_| {},
+        &relay,
+        deadline,
+    )
+    .unwrap();
+    assert_eq!(
+        reply.replacement.as_deref(),
+        Some("PAGE-TWO-VISIBLE corrected.\n")
+    );
+    assert!(reply.create.is_none());
+
+    let sent: Value = serde_json::from_slice(&captured_body.lock().unwrap()).unwrap();
+    let raw = sent.to_string();
+    assert!(raw.contains("PAGE-TWO-EXTRACT"));
+    assert!(!raw.contains("PAGE-ONE-SECRET"));
+    assert!(!raw.contains("%PDF-1.4"));
+    let has_image = sent["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|item| item["content"].as_array().into_iter().flatten())
+        .any(|part| {
+            part["type"] == "input_image" && part["image_url"].as_str() == Some(data_url.as_str())
+        });
+    assert!(
+        has_image,
+        "expected input_image with exact rendered PNG data URL"
+    );
+
+    // Verify unreadable / unable-to-correct reply leaves replacement null and emits Event::Complete
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let deadline2 = Instant::now() + Duration::from_secs(60);
+    let relay2 = relay::Relay::start_fixture(
+        relay::Policy::Ordinary,
+        deadline2,
+        Arc::clone(&stop2),
+        Arc::new(move |_| {
+            Ok(scripted_http(json!({
+                "summary": "The scanned passage is too blurred to read reliably.",
+                "replacement": null,
+                "create": null
+            })))
+        }),
+    )
+    .unwrap();
+    let mut progress2 = NativeProgress::NotStarted;
+    let reply2 = turn_with_relay_image(
+        &binary,
+        "synthetic-token",
+        json!({"request":"Fix unreadable scan.","document":"[unreadable]\n","document_scope":"pdf page body","creation_folder":null,"references":[],"folder_references":[]}),
+        Some(data_url),
+        Mode::Edit,
+        (MODEL.into(), None, "default".into()),
+        &stop2,
+        None,
+        |_| {},
+        None,
+        None,
+        &mut progress2,
+        &mut |_| {},
+        &relay2,
+        deadline2,
+    )
+    .unwrap();
+    assert!(reply2.replacement.is_none());
+    assert!(reply2.summary.contains("blurred"));
+    assert!(matches!(
+        candidate_event(
+            Mode::Edit,
+            None,
+            reply2.replacement,
+            reply2.create,
+            None,
+            None
+        )
+        .unwrap(),
+        Event::Complete
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires signed-in ChatGPT account and network access"]
+fn signed_in_pdf_correction_image_turn_check() {
+    let data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::home_dir().unwrap().join(".local/share"));
+    let accounts = auth::AccountStore::new(data.join("org.offish.desktop/siwc"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let binary = binary().unwrap();
+    verify_version(&binary, &stop).unwrap();
+    let token = accounts.access_token().unwrap();
+    let catalog = available_models(&binary, &token, &stop).unwrap();
+    let choice = catalog
+        .models
+        .iter()
+        .find(|entry| entry.image_input)
+        .expect("signed-in account should have an image-capable Codex model");
+    let stream = "BT\n/F1 18 Tf\n1 0 0 1 72 720 Tm\n(OFFISH-PDF-CHECK-42) Tj\nET\n";
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (i, obj) in objs.iter().enumerate() {
+        offsets.push(pdf_bytes.len());
+        pdf_bytes.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf_bytes.len();
+    pdf_bytes
+        .extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for offset in offsets.iter().skip(1) {
+        pdf_bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf_bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    let rendered = crate::pdf::render_pdf_page_isolated(
+        &pdf_bytes,
+        1,
+        1,
+        crate::pdf::MAX_PAGE_IMAGE_BYTES,
+        &crate::converter::ImportControl::labelled("PDF signed-in check"),
+    )
+    .unwrap();
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &rendered.bytes)
+    );
+    let mut progress = NativeProgress::NotStarted;
+    let reply = turn_with_image(
+        &binary,
+        &token,
+        json!({
+            "request": "Replace the garbled token with the exact text visible in the page image.",
+            "document": "OFFISH-PDF-GARBLED\n",
+            "document_scope": "pdf page body",
+            "creation_folder": null,
+            "references": [],
+            "folder_references": []
+        }),
+        Some(data_url),
+        Mode::Edit,
+        (choice.model.clone(), None, "default".into()),
+        &stop,
+        None,
+        |_| {},
+        None,
+        None,
+        &mut progress,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(
+        reply
+            .replacement
+            .as_deref()
+            .is_some_and(|text| text.contains("OFFISH-PDF-CHECK-42")),
+        "expected corrected text from image, got: {:?}",
+        reply.replacement
+    );
 }
 
 #[test]
@@ -961,6 +1293,7 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         research_followup: Vec::new(),
         cursor: None,
         working: None,
+        pdf_page: None,
     };
     let replay = provider_input(&ephemeral);
     assert!(

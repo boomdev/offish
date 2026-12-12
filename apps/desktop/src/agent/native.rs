@@ -656,6 +656,7 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
             mentions: Vec::new(),
             inline: Vec::new(),
             research: None,
+            pdf_correction: None,
         },
         &history,
     )?;

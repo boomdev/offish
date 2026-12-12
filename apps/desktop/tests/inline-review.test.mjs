@@ -64,3 +64,46 @@ test("inline review keeps source intact and exposes labelled native controls", t
     assert.equal(review.readOnly, true);
     assert.equal(review.doc.toString(), state.doc.toString());
 });
+
+test("inline review shows host-validated PDF page image alongside proposed edits", t => {
+    const {source, state, proposal} = capturedProposal();
+    const hunks = reviewHunks(state, source, proposal);
+    const decide = t.mock.fn();
+    const old = globalThis.document;
+    globalThis.document = {createElement: tag => ({
+        tag,
+        dataset: {},
+        children: [],
+        attributes: {},
+        setAttribute(name, value) { this.attributes[name] = value; },
+        append(...nodes) { this.children.push(...nodes); },
+    })};
+    t.after(() => { globalThis.document = old; });
+
+    const review = EditorState.create({
+        doc: state.doc,
+        extensions: inlineReview(hunks, false, decide, null, {
+            sourceLabel: "report/source/source.pdf",
+            page: 2,
+            imageUrl: "blob:offish-page-2",
+            loading: false,
+            error: "",
+        }),
+    });
+    const [ranges] = review.facet(EditorView.decorations);
+    const cursor = ranges.iter();
+    cursor.next();
+    const group = cursor.value.spec.widget.toDOM();
+    assert.equal(group.className, "inline-review has-source-reference");
+    const [compare, actions] = group.children;
+    const [sourcePanel, diffPanel] = compare.children;
+    assert.equal(sourcePanel.attributes["aria-label"], "Source PDF page 2");
+    assert.equal(sourcePanel.children[0].textContent, "Source: report/source/source.pdf · Page 2");
+    const img = sourcePanel.children[1].children[0];
+    assert.equal(img.tag, "img");
+    assert.equal(img.src, "blob:offish-page-2");
+    assert.equal(diffPanel.children[0].children[1].textContent, "Budget");
+    assert.equal(diffPanel.children[1].children[1].textContent, "<pilot>");
+    assert.deepEqual(actions.children.map(node => node.attributes["aria-label"]),
+        ["Accept budget change", "Reject budget change"]);
+});

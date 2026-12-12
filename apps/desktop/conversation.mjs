@@ -1220,7 +1220,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         }
     });
 
-    return async function reset(enabled, workspaceId) {
+    async function reset(enabled, workspaceId) {
         const current = ++generation;
         listing++;
         scope = undefined;
@@ -1256,5 +1256,85 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                 render();
             }
         }
+    }
+
+    reset.getPdfCorrectionState = () => {
+        const selectedId = model.value || PROVIDERS.codex.preferredModel;
+        const choice = models.find(entry => entry.model === selectedId) ?? null;
+        return {
+            provider: provider.value,
+            connected,
+            fixture: fixtureStatus !== null,
+            activeChat: chat.id !== null,
+            busy: Boolean(busy || pending || chat.running || accountBusy),
+            modelId: model.value || null,
+            modelName: choice?.name || model.value || PROVIDERS.codex.fallback,
+            destination: PROVIDERS.codex.destination,
+            modelsLoaded: models.length > 0,
+            imageSupported: Boolean(choice?.image_input),
+        };
     };
+
+    reset.ensureCodexModels = async () => {
+        if (provider.value !== "codex" || !connected || fixtureStatus !== null || models.length > 0 || accountBusy) {
+            return;
+        }
+        await loadModels();
+        render();
+    };
+
+    reset.requestPdfCorrection = async ({path, base, page, sourcePath, sourceSha256, prompt: instruction}) => {
+        const text = String(instruction ?? "").trim();
+        if (!text) throw new Error("Enter a correction instruction.");
+        if (!path || !base || !Number.isInteger(page) || page < 1 || !sourcePath ||
+            !/^[0-9a-f]{64}$/.test(sourceSha256 ?? "")) throw new Error("Render the selected PDF page before sending.");
+        if (chat.id === null || scope === undefined) throw new Error("Open a chat first.");
+        if (busy || pending || chat.running || accountBusy) {
+            throw new Error("Finish or cancel the active turn first.");
+        }
+        if (provider.value !== "codex") {
+            throw new Error("Select Codex in the chat pane to request a PDF page correction.");
+        }
+        if (fixtureStatus !== null) {
+            throw new Error("Reviewed PDF page correction is unavailable in synthetic fixture mode.");
+        }
+        if (!connected) {
+            throw new Error("Connect your ChatGPT account in the chat pane first.");
+        }
+        const current = generation;
+        busy = true;
+        status("Rendering PDF page and contacting Codex…");
+        render();
+        try {
+            const request = {
+                provider: "codex",
+                mode: "edit",
+                prompt: text,
+                selection: null,
+                folder: null,
+                mentions: [],
+                inline: [],
+                settings: {
+                    model: model.value || null,
+                    effort: effort.value || null,
+                    fast: fast.checked,
+                },
+                pdf_correction: {path, base, page, source_path: sourcePath, source_sha256: sourceSha256},
+            };
+            const message = await invoke("send_workspace_turn", {scope, chatId: chat.id, request});
+            if (current !== generation) return;
+            startMessage(message, path);
+        } catch (error) {
+            if (current === generation) status(String(error));
+            throw error;
+        } finally {
+            if (current === generation) {
+                busy = false;
+                render();
+                if (chat.running) $("conversation-cancel").focus();
+            }
+        }
+    };
+
+    return reset;
 }

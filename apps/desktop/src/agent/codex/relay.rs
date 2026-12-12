@@ -25,7 +25,7 @@ type Listener = PipeServer;
 type Stream = PipeStream;
 
 const URL: &str = "https://api.openai.com/v1/responses";
-const MAX_BODY: usize = 1024 * 1024;
+pub(super) const MAX_BODY: usize = 1024 * 1024;
 const AGGREGATE: usize = 3 * 1024 * 1024;
 const HEADER_LIMIT: usize = 16 * 1024;
 const STALL: Duration = Duration::from_secs(2);

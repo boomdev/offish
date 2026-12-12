@@ -201,6 +201,42 @@ h2 { font-size: .9rem; }
 .cm-scroller { overflow: auto; overscroll-behavior-y: contain; }
 .review-source-removal { text-decoration: line-through; text-decoration-color: light-dark(#a33442, #e48d91); }
 .inline-review { margin: .35rem .7rem .65rem; border: 1px solid var(--line); border-radius: .35rem; }
+.inline-review.has-source-reference .review-compare {
+  display: grid;
+  grid-template-columns: minmax(14rem, 1fr) minmax(16rem, 1fr);
+  gap: .65rem;
+  align-items: start;
+}
+@media (max-width: 720px) {
+  .inline-review.has-source-reference .review-compare { grid-template-columns: 1fr; }
+}
+.inline-review .review-source-panel {
+  border-inline-end: 1px solid var(--line);
+  padding: .45rem .6rem;
+}
+.inline-review .review-source-header {
+  margin: 0 0 .35rem;
+  font-size: .82rem;
+  color: var(--muted);
+}
+.inline-review .review-source-image-wrap {
+  max-height: 26rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: .25rem;
+  background: var(--bg);
+}
+.inline-review .review-source-image {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.inline-review .review-source-status,
+.inline-review .review-source-error {
+  margin: .25rem 0;
+  font-size: .85rem;
+}
+.inline-review .review-diff-panel { min-width: 0; }
 .inline-review .review-removal, .inline-review .review-addition { padding: .4rem .6rem; }
 .review-removal { background: light-dark(#f9e4e7, #44282e); color: light-dark(#6e2630, #ffd8d9); }
 .review-addition { background: light-dark(#e0f2e6, #203b31); color: light-dark(#164f31, #cff6db); }
@@ -463,6 +499,37 @@ dialog::backdrop { background: #0006; }
 #changeset-preview ins { background: light-dark(#dff4e7, #244c3a); }
 #changeset-status:empty, #changeset-error:empty { display: none; }
 #workspace-ai-notice, #workspace-ai-settings { width: min(32rem, calc(100vw - 3rem)); }
+#pdf-correct-open { flex: none; align-self: center; margin-inline-end: .35rem; }
+#pdf-correction-dialog { width: min(44rem, calc(100vw - 2rem)); max-height: 88vh; overflow: auto; }
+#pdf-correction-form { display: grid; gap: .45rem; }
+#pdf-correction-source, #pdf-correction-destination, #pdf-correction-page-note, #pdf-correction-preview-status {
+  margin: 0;
+  font-size: .85rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+#pdf-correction-problem, #pdf-correction-error {
+  margin: 0;
+  font-size: .85rem;
+  color: light-dark(#9e2230, #f3a1a8);
+}
+.pdf-correction-controls { display: flex; align-items: center; gap: .5rem; }
+.pdf-page-preview {
+  border: 1px solid var(--line);
+  border-radius: .3rem;
+  padding: .4rem;
+  max-height: 30vh;
+  overflow: auto;
+  background: var(--bg);
+}
+#pdf-correction-preview {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: .25rem auto 0;
+}
+#pdf-correction-preview[hidden] { display: none; }
+#pdf-correction-prompt { width: 100%; font: inherit; resize: vertical; }
 #entry-dialog input, #import-dialog input { display: block; margin: .3rem 0 .8rem; font: inherit; }
 #import-dialog { width: min(36rem, calc(100% - 2rem)); }
 #import-losses { margin: .2rem 0 .6rem; padding-left: 1.2rem; }

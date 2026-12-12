@@ -26,6 +26,17 @@ const PILOT_HUNKS: [(&str, &str, &str); 2] = [
     ),
 ];
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SourceReference {
+    pub source_path: String,
+    pub source_label: String,
+    pub source_sha256: String,
+    pub page: u32,
+    pub body_from: usize,
+    pub body_to: usize,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proposal {
@@ -34,6 +45,8 @@ pub struct Proposal {
     pub base_revision: String,
     pub profile: u32,
     pub hunks: Vec<Hunk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_reference: Option<SourceReference>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -487,6 +500,7 @@ impl Workspace {
             base_revision: captured.revision,
             profile: crate::markdown::PROFILE_VERSION,
             hunks,
+            source_reference: None,
         };
         proposal.select(
             source,
@@ -571,6 +585,7 @@ impl Workspace {
                     base_revision: revision.clone(),
                     profile: proposal.profile,
                     hunks: remaining,
+                    source_reference: proposal.source_reference.clone(),
                 }),
                 revision,
             }),
@@ -666,6 +681,7 @@ impl Workspace {
                 base_revision: revision,
                 profile: proposal.profile,
                 hunks: remaining,
+                source_reference: proposal.source_reference.clone(),
             }),
         }))
     }

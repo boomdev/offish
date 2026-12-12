@@ -1,12 +1,20 @@
 //! PDF import: per-page Poppler text, geometry, offline OCR, and one published folder.
 
 use crate::converter::{self, ImportControl};
+use crate::markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, front_matter_range};
 use crate::workspace::Workspace;
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use crate::workspace::context::ContextReader;
+use crate::workspace::review::{Proposal, SourceReference};
+use crate::workspaces::ActiveWorkspace;
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use quick_xml::{events::Event as XmlEvent, reader::Reader};
-use std::{collections::BTreeMap, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+};
 #[cfg(target_os = "linux")]
-use std::{env, fs};
+use std::{env, fs, time::Duration};
 
 const LABEL: &str = "PDF import";
 const PAGE_LIMIT: u32 = 10_000;
@@ -1397,10 +1405,1141 @@ fn failure_error(token: &str) -> io::Error {
             converter::missing_prerequisite(LABEL, "tesseract", TESSERACT_PACKAGE),
         ),
         "prerequisite:eng" => converter::invalid(ENGLISH_DATA),
+        "out_of_range" => {
+            converter::invalid("The selected page number is outside the preserved PDF page range.")
+        }
+        "render_failed" => converter::invalid("Poppler could not render the selected PDF page."),
+        "image_limit" => {
+            converter::invalid("The rendered PDF page exceeds the bounded request size budget.")
+        }
         _ => {
             converter::invalid("The converter returned an unusable result. Nothing was published.")
         }
     }
+}
+
+pub const MAX_PAGE_IMAGE_BYTES: usize = 512 * 1024;
+pub const MAX_PAGE_IMAGE_DIMENSION: u32 = 2048;
+const MIN_PAGE_IMAGE_BUDGET: usize = 16 * 1024;
+const DATA_URL_PREFIX_LEN: usize = "data:image/png;base64,".len();
+#[cfg(target_os = "linux")]
+const RENDER_LABEL: &str = "PDF page render";
+#[cfg(target_os = "linux")]
+const RENDER_TAR_LIMIT: usize = 8 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const RENDER_BUDGET: Duration = Duration::from_secs(30);
+
+#[cfg(target_os = "linux")]
+const RENDER_PAGE_SCRIPT: &str = r#"set -eu
+fail() {
+  printf '%s\n' "$1" > /output/failure
+  tar -C /output -cf - failure
+  exit 0
+}
+if ! pdfinfo /input/source.pdf > /tmp/scratch/info.txt 2>/tmp/scratch/info.err; then
+  encrypted=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    lower=${line,,}
+    case "$lower" in
+      *encrypt*) encrypted=1 ;;
+    esac
+  done < /tmp/scratch/info.err
+  if [ "$encrypted" -eq 1 ]; then
+    fail encrypted
+  else
+    fail malformed
+  fi
+fi
+encrypted_line=
+pages=
+while IFS= read -r line || [ -n "$line" ]; do
+  lower=${line,,}
+  case "$lower" in
+    encrypted:*)
+      encrypted_line=${lower#encrypted:}
+      encrypted_line=${encrypted_line#"${encrypted_line%%[![:space:]]*}"}
+      encrypted_line=${encrypted_line%"${encrypted_line##*[![:space:]]}"}
+      ;;
+    pages:*)
+      pages=${lower#pages:}
+      pages=${pages#"${pages%%[![:space:]]*}"}
+      pages=${pages%%[[:space:]]*}
+      ;;
+  esac
+done < /tmp/scratch/info.txt
+case "$encrypted_line" in
+  ""|no) ;;
+  *) fail encrypted ;;
+esac
+case "$pages" in
+  ''|*[!0-9]*) fail malformed ;;
+esac
+pages=$((10#$pages))
+if [ "$pages" -lt 1 ]; then
+  fail malformed
+fi
+if [ "$pages" -gt 10000 ]; then
+  fail limit
+fi
+if [ "$target_page" -lt 1 ] || [ "$target_page" -gt "$pages" ]; then
+  fail out_of_range
+fi
+printf '%s\n' "$pages" > /output/page-count.txt
+rendered=0
+for spec in "1600:" "1200:" "960:-gray" "768:-gray"; do
+  scale=${spec%%:*}
+  mode=${spec#*:}
+  if [ -n "$mode" ]; then
+    if ! pdftoppm -png "$mode" -scale-to "$scale" -f "$target_page" -l "$target_page" -singlefile /input/source.pdf /output/page 2>/tmp/scratch/render.err; then
+      fail render_failed
+    fi
+  else
+    if ! pdftoppm -png -scale-to "$scale" -f "$target_page" -l "$target_page" -singlefile /input/source.pdf /output/page 2>/tmp/scratch/render.err; then
+      fail render_failed
+    fi
+  fi
+  if [ ! -f /output/page.png ]; then
+    fail render_failed
+  fi
+  size=$(wc -c < /output/page.png)
+  size=${size//[[:space:]]/}
+  case "$size" in
+    ''|*[!0-9]*) fail render_failed ;;
+  esac
+  if [ "$size" -gt 0 ] && [ "$size" -le "$max_bytes" ]; then
+    rendered=1
+    break
+  fi
+done
+if [ "$rendered" -ne 1 ]; then
+  fail image_limit
+fi
+tar -C /output -cf - page-count.txt page.png
+"#;
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DerivativePageInfo {
+    pub page: u32,
+    pub outcome: String,
+    pub warning: Option<String>,
+    pub flagged: bool,
+    pub unreadable: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DerivativeInspection {
+    pub recognized: bool,
+    pub valid: bool,
+    pub error: Option<String>,
+    pub source_path: Option<String>,
+    pub source_label: Option<String>,
+    pub source_sha256: Option<String>,
+    pub base_revision: Option<String>,
+    pub pages: Vec<DerivativePageInfo>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RenderedPageImage {
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub page: u32,
+    pub source_path: String,
+    pub source_label: String,
+    pub source_sha256: String,
+    pub base_revision: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ValidatedPng {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub pdf_page_count: u32,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedReport {
+    source_sha256: String,
+    pages: Vec<DerivativePageInfo>,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedPageSpan {
+    page: u32,
+    heading_start: usize,
+    structural_end: usize,
+    body_from: usize,
+    body_to: usize,
+    section_end: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedPdfPage {
+    pub reference: SourceReference,
+    pub base_revision: String,
+    pub source_markdown: String,
+    pub body_text: String,
+    pub crlf: bool,
+    pub pdf_bytes: Vec<u8>,
+    pub report_page_count: u32,
+    pub page_warning: Option<String>,
+    pub unreadable: bool,
+    report: ParsedReport,
+    spans: Vec<ParsedPageSpan>,
+}
+
+pub fn max_image_bytes_for_relay(
+    relay_max_body: usize,
+    request_overhead: usize,
+) -> io::Result<usize> {
+    let available = relay_max_body
+        .checked_sub(request_overhead)
+        .and_then(|value| value.checked_sub(DATA_URL_PREFIX_LEN))
+        .ok_or_else(|| {
+            converter::invalid(
+                "The page body and request metadata leave no room for the rendered PDF page within the relay budget.",
+            )
+        })?;
+    let max_raw = ((available / 4) * 3).min(MAX_PAGE_IMAGE_BYTES);
+    if max_raw < MIN_PAGE_IMAGE_BUDGET {
+        return Err(converter::invalid(
+            "The page body and request metadata leave too little room for the rendered PDF page within the relay budget.",
+        ));
+    }
+    Ok(max_raw)
+}
+
+pub fn validate_png_bytes(bytes: &[u8], max_bytes: usize) -> io::Result<(u32, u32)> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const IEND_CHUNK: &[u8; 12] = &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Err(converter::invalid(
+            "The rendered PDF page exceeds the bounded image byte limit.",
+        ));
+    }
+    if bytes.len() < 33 || !bytes.starts_with(PNG_SIGNATURE) {
+        return Err(converter::invalid(
+            "The rendered PDF page is not a valid PNG image.",
+        ));
+    }
+    if &bytes[8..16] != b"\x00\x00\x00\x0dIHDR" {
+        return Err(converter::invalid(
+            "The rendered PDF page is missing a valid PNG header.",
+        ));
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0
+        || height == 0
+        || width > MAX_PAGE_IMAGE_DIMENSION
+        || height > MAX_PAGE_IMAGE_DIMENSION
+        || (u64::from(width) * u64::from(height))
+            > u64::from(MAX_PAGE_IMAGE_DIMENSION) * u64::from(MAX_PAGE_IMAGE_DIMENSION)
+    {
+        return Err(converter::invalid(
+            "The rendered PDF page exceeds the maximum image dimensions.",
+        ));
+    }
+    if !bytes.ends_with(IEND_CHUNK) {
+        return Err(converter::invalid(
+            "The rendered PDF page PNG stream is truncated or malformed.",
+        ));
+    }
+    Ok((width, height))
+}
+
+fn bundle_paths(relative_markdown: &str) -> (&str, String, String) {
+    let (bundle_dir, _) = relative_markdown
+        .rsplit_once('/')
+        .unwrap_or(("", relative_markdown));
+    let join = |child: &str| {
+        if bundle_dir.is_empty() {
+            child.to_string()
+        } else {
+            format!("{bundle_dir}/{child}")
+        }
+    };
+    (
+        bundle_dir,
+        join("source/source.pdf"),
+        join("source/import-report.md"),
+    )
+}
+
+fn is_pdf_import_report_marker(text: &str) -> bool {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.trim() == "# Import report")
+        && text.contains("`source.pdf`")
+}
+
+fn parse_positive_page(token: &str) -> Option<u32> {
+    if token.is_empty()
+        || token.starts_with('0')
+        || !token.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let page: u32 = token.parse().ok()?;
+    (1..=PAGE_LIMIT).contains(&page).then_some(page)
+}
+
+fn parse_import_report(text: &str) -> io::Result<ParsedReport> {
+    let first = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    if first != "# Import report" || !text.contains("`source.pdf`") {
+        return Err(converter::invalid(
+            "The sibling import report is not a valid PDF import report.",
+        ));
+    }
+    let mut sha: Option<String> = None;
+    let mut in_pages = false;
+    let mut seen_pages_section = false;
+    let mut pages = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("Source SHA-256: `") {
+            let Some(hash) = rest.strip_suffix('`') else {
+                return Err(converter::invalid(
+                    "The PDF import report has a malformed source SHA-256 line.",
+                ));
+            };
+            if hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                || sha.is_some()
+            {
+                return Err(converter::invalid(
+                    "The PDF import report has an invalid or duplicate source SHA-256.",
+                ));
+            }
+            sha = Some(hash.to_string());
+            continue;
+        }
+        if line == "## Pages" {
+            if seen_pages_section {
+                return Err(converter::invalid(
+                    "The PDF import report has duplicate Pages sections.",
+                ));
+            }
+            seen_pages_section = true;
+            in_pages = true;
+            continue;
+        }
+        if in_pages && line.starts_with("## ") {
+            in_pages = false;
+            continue;
+        }
+        if in_pages && !line.is_empty() {
+            let Some(rest) = line.strip_prefix("- Page ") else {
+                return Err(converter::invalid(
+                    "The PDF import report has a malformed page entry.",
+                ));
+            };
+            let Some((number_token, outcome_raw)) = rest.split_once(": ") else {
+                return Err(converter::invalid(
+                    "The PDF import report has a malformed page entry.",
+                ));
+            };
+            let page = parse_positive_page(number_token).ok_or_else(|| {
+                converter::invalid("The PDF import report contains an invalid page number.")
+            })?;
+            let expected_page = (pages.len() + 1) as u32;
+            if page != expected_page {
+                return Err(converter::invalid(
+                    "The PDF import report pages are missing, duplicated, or out of order.",
+                ));
+            }
+            let outcome = outcome_raw.trim().trim_end_matches('.').to_string();
+            if outcome.is_empty() {
+                return Err(converter::invalid(
+                    "The PDF import report has an empty page outcome.",
+                ));
+            }
+            let unreadable = outcome.starts_with("unreadable:");
+            let warning = if unreadable {
+                let reason = outcome.trim_start_matches("unreadable:").trim();
+                Some(format!("Page {page} is unreadable: {reason}."))
+            } else if let Some((_, detail)) = outcome.split_once("Reading order on page ") {
+                Some(format!("Reading order on page {detail}."))
+            } else {
+                None
+            };
+            let flagged = unreadable || outcome.contains("uncertain");
+            pages.push(DerivativePageInfo {
+                page,
+                outcome,
+                warning,
+                flagged,
+                unreadable,
+            });
+        }
+    }
+    let source_sha256 = sha.ok_or_else(|| {
+        converter::invalid("The PDF import report is missing its source SHA-256 hash.")
+    })?;
+    if !seen_pages_section || pages.is_empty() {
+        return Err(converter::invalid(
+            "The PDF import report has no valid page inventory.",
+        ));
+    }
+    Ok(ParsedReport {
+        source_sha256,
+        pages,
+    })
+}
+
+fn line_end_after(source: &str, mut index: usize) -> usize {
+    let bytes = source.as_bytes();
+    while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
+        index += 1;
+    }
+    if index < bytes.len() && bytes[index] == b'\r' {
+        index += 1;
+        if index < bytes.len() && bytes[index] == b'\n' {
+            index += 1;
+        }
+    } else if index < bytes.len() && bytes[index] == b'\n' {
+        index += 1;
+    }
+    index
+}
+
+fn skip_one_blank_line(source: &str, index: usize, limit: usize) -> usize {
+    let rest = &source[index..limit];
+    if rest.starts_with("\r\n") {
+        index + 2
+    } else if rest.starts_with('\n') {
+        index + 1
+    } else {
+        index
+    }
+}
+
+fn parse_derivative_pages(source: &str, report: &ParsedReport) -> io::Result<Vec<ParsedPageSpan>> {
+    if source.contains('\0') {
+        return Err(converter::invalid(
+            "The PDF derivative contains invalid NUL bytes.",
+        ));
+    }
+    let parse_offset = front_matter_range(source)
+        .map(|range| range.end)
+        .unwrap_or_else(|| if source.starts_with('\u{feff}') { 3 } else { 0 });
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+
+    struct HeadingEvent {
+        depth: usize,
+        level: HeadingLevel,
+        start: usize,
+        end: usize,
+        text: String,
+    }
+    struct QuoteEvent {
+        start: usize,
+        end: usize,
+        text: String,
+    }
+
+    let mut depth = 0usize;
+    let mut headings: Vec<HeadingEvent> = Vec::new();
+    let mut quotes: Vec<QuoteEvent> = Vec::new();
+    let mut active_heading: Option<HeadingEvent> = None;
+    let mut active_quote: Option<QuoteEvent> = None;
+
+    for (event, range) in Parser::new_ext(&source[parse_offset..], options).into_offset_iter() {
+        let abs_start = parse_offset + range.start;
+        let abs_end = parse_offset + range.end;
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                active_heading = Some(HeadingEvent {
+                    depth,
+                    level,
+                    start: abs_start,
+                    end: abs_end,
+                    text: String::new(),
+                });
+                depth += 1;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                depth = depth.saturating_sub(1);
+                if let Some(mut heading) = active_heading.take() {
+                    heading.end = abs_end;
+                    headings.push(heading);
+                }
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                if depth == 0 {
+                    active_quote = Some(QuoteEvent {
+                        start: abs_start,
+                        end: abs_end,
+                        text: String::new(),
+                    });
+                }
+                depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(mut quote) = active_quote.take() {
+                        quote.end = abs_end;
+                        quotes.push(quote);
+                    }
+                }
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Text(value) | Event::Code(value) => {
+                if let Some(heading) = active_heading.as_mut() {
+                    heading.text.push_str(&value);
+                }
+                if let Some(quote) = active_quote.as_mut() {
+                    quote.text.push_str(&value);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(heading) = active_heading.as_mut() {
+                    heading.text.push(' ');
+                }
+                if let Some(quote) = active_quote.as_mut() {
+                    quote.text.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut page_headings: Vec<(u32, usize, usize)> = Vec::new();
+    for heading in headings {
+        let trimmed = heading.text.trim();
+        let looks_like_page = trimmed == "Page" || trimmed.starts_with("Page ");
+        if heading.depth > 0 && looks_like_page {
+            return Err(converter::invalid(
+                "The derivative contains a nested Page heading, making page boundaries ambiguous.",
+            ));
+        }
+        if heading.depth == 0 && heading.level == HeadingLevel::H1 {
+            let raw = source[heading.start..heading.end].trim_end_matches(['\r', '\n']);
+            if looks_like_page || raw.starts_with("# Page") {
+                if heading.start > parse_offset
+                    && !matches!(source.as_bytes()[heading.start - 1], b'\n' | b'\r')
+                {
+                    return Err(converter::invalid(
+                        "A Page heading is not aligned on a line boundary.",
+                    ));
+                }
+                let Some(token) = raw.strip_prefix("# Page ") else {
+                    return Err(converter::invalid(
+                        "The derivative contains a malformed `# Page` heading.",
+                    ));
+                };
+                let page = parse_positive_page(token).ok_or_else(|| {
+                    converter::invalid(
+                        "The derivative contains an invalid `# Page` heading number.",
+                    )
+                })?;
+                page_headings.push((page, heading.start, line_end_after(source, heading.start)));
+            }
+        }
+    }
+
+    let expected_count = report.pages.len();
+    if page_headings.len() != expected_count {
+        return Err(converter::invalid(
+            "The derivative page headings do not match the import report page inventory.",
+        ));
+    }
+    for (index, (page, _, _)) in page_headings.iter().enumerate() {
+        if *page != (index + 1) as u32 {
+            return Err(converter::invalid(
+                "The derivative has duplicate, missing, or out-of-order `# Page` headings.",
+            ));
+        }
+    }
+
+    let mut spans = Vec::with_capacity(expected_count);
+    for (index, &(page, heading_start, heading_end)) in page_headings.iter().enumerate() {
+        let section_end = page_headings
+            .get(index + 1)
+            .map_or(source.len(), |&(_, next_start, _)| next_start);
+        let mut structural_end = heading_end;
+        let uncertain_prefix = format!("Reading order on page {page} is uncertain:");
+        let unreadable_prefix = format!("Page {page} is unreadable:");
+        if let Some(quote) = quotes
+            .iter()
+            .find(|quote| quote.start >= heading_end && quote.end <= section_end)
+        {
+            if source[heading_end..quote.start].trim().is_empty() {
+                let text = quote.text.trim();
+                if text.starts_with(&uncertain_prefix) || text.starts_with(&unreadable_prefix) {
+                    structural_end = if quote.end > 0
+                        && matches!(source.as_bytes()[quote.end - 1], b'\n' | b'\r')
+                    {
+                        quote.end
+                    } else {
+                        line_end_after(source, quote.end)
+                    }
+                    .min(section_end);
+                }
+            }
+        }
+        let tail = &source[structural_end..section_end];
+        let (body_from, body_to) = if tail.trim().is_empty() {
+            (structural_end, structural_end)
+        } else {
+            let from = skip_one_blank_line(source, structural_end, section_end);
+            let to = if index + 1 < expected_count {
+                let slice = &source[from..section_end];
+                if slice.ends_with("\r\n\r\n") {
+                    section_end - 2
+                } else if slice.ends_with("\n\n") {
+                    section_end - 1
+                } else {
+                    section_end
+                }
+            } else {
+                section_end
+            };
+            (from, to)
+        };
+        if body_from > body_to
+            || body_from < structural_end
+            || body_to > section_end
+            || !source.is_char_boundary(body_from)
+            || !source.is_char_boundary(body_to)
+        {
+            return Err(converter::invalid(
+                "Could not establish safe editable boundaries for this PDF page.",
+            ));
+        }
+        spans.push(ParsedPageSpan {
+            page,
+            heading_start,
+            structural_end,
+            body_from,
+            body_to,
+            section_end,
+        });
+    }
+    Ok(spans)
+}
+
+pub fn inspect_derivative(
+    workspace: &ActiveWorkspace,
+    private: &[PathBuf],
+    routed_path: &str,
+) -> DerivativeInspection {
+    let not_derivative = || DerivativeInspection {
+        recognized: false,
+        valid: false,
+        error: None,
+        source_path: None,
+        source_label: None,
+        source_sha256: None,
+        base_revision: None,
+        pages: Vec::new(),
+    };
+    let invalid_derivative =
+        |error: String, source_path: Option<String>, source_label: Option<String>| {
+            DerivativeInspection {
+                recognized: true,
+                valid: false,
+                error: Some(error),
+                source_path,
+                source_label,
+                source_sha256: None,
+                base_revision: None,
+                pages: Vec::new(),
+            }
+        };
+
+    let Ok((root_index, root, relative)) = workspace.route(routed_path) else {
+        return not_derivative();
+    };
+    if !Path::new(relative)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+    {
+        return not_derivative();
+    }
+    let (_, pdf_relative, report_relative) = bundle_paths(relative);
+    let pdf_routed = format!("root-{root_index}/{pdf_relative}");
+    let pdf_label = workspace.reference_label(&pdf_routed).ok();
+    let reader = ContextReader::new(private);
+
+    let pdf_probe = reader.open_confined(root, &pdf_relative, false);
+    let report_probe =
+        reader.read_bounded_text(root, &report_relative, converter::MARKDOWN_LIMIT as u64);
+
+    let pdf_missing = matches!(&pdf_probe, Err(error) if error.kind() == io::ErrorKind::NotFound);
+    let report_missing =
+        matches!(&report_probe, Err(error) if error.kind() == io::ErrorKind::NotFound);
+
+    if pdf_missing {
+        match &report_probe {
+            Ok(report_text) if is_pdf_import_report_marker(report_text) => {
+                return invalid_derivative(
+                    "The preserved PDF copy (source/source.pdf) is missing.".into(),
+                    Some(pdf_routed),
+                    pdf_label,
+                );
+            }
+            _ => return not_derivative(),
+        }
+    }
+    if report_missing && pdf_probe.is_err() {
+        return not_derivative();
+    }
+
+    match resolve_bundle(workspace, private, routed_path, None) {
+        Ok(bundle) => DerivativeInspection {
+            recognized: true,
+            valid: true,
+            error: None,
+            source_path: Some(bundle.pdf_routed),
+            source_label: Some(bundle.pdf_label),
+            source_sha256: Some(bundle.report.source_sha256),
+            base_revision: Some(bundle.base_revision),
+            pages: bundle.report.pages,
+        },
+        Err(error) => invalid_derivative(error.to_string(), Some(pdf_routed), pdf_label),
+    }
+}
+
+struct ResolvedBundle {
+    pdf_routed: String,
+    pdf_label: String,
+    base_revision: String,
+    source_markdown: String,
+    pdf_bytes: Vec<u8>,
+    report: ParsedReport,
+    spans: Vec<ParsedPageSpan>,
+}
+
+fn resolve_bundle(
+    workspace: &ActiveWorkspace,
+    private: &[PathBuf],
+    routed_path: &str,
+    expected_base: Option<&str>,
+) -> io::Result<ResolvedBundle> {
+    let (root_index, root, relative) = workspace.route(routed_path)?;
+    if !Path::new(relative)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+    {
+        return Err(converter::invalid(
+            "Choose a saved imported PDF Markdown derivative.",
+        ));
+    }
+    let mut reader = ContextReader::new(private);
+    let document = reader.selection_document(root, relative)?;
+    if let Some(expected) = expected_base {
+        if document.revision != expected {
+            return Err(io::Error::other(
+                "The PDF derivative changed on disk. Reload it and try again.",
+            ));
+        }
+    }
+    let source_markdown = document
+        .text
+        .ok_or_else(|| converter::invalid("Choose a saved UTF-8 Markdown derivative."))?;
+    let (bundle_dir, pdf_relative, report_relative) = bundle_paths(relative);
+    let siblings = reader.list_markdown_siblings(root, bundle_dir)?;
+    if siblings.len() != 1 {
+        return Err(converter::invalid(
+            "Multiple Markdown files share this PDF import folder, so the derivative association is ambiguous.",
+        ));
+    }
+    let report_text = reader
+        .read_bounded_text(root, &report_relative, converter::MARKDOWN_LIMIT as u64)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                converter::invalid("The PDF import report (source/import-report.md) is missing.")
+            } else {
+                error
+            }
+        })?;
+    let report = parse_import_report(&report_text)?;
+    let pdf_bytes = reader
+        .read_bounded_bytes(root, &pdf_relative, converter::SOURCE_LIMIT)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                converter::invalid("The preserved PDF copy (source/source.pdf) is missing.")
+            } else {
+                error
+            }
+        })?;
+    let actual_sha = converter::sha256(&pdf_bytes);
+    if actual_sha != report.source_sha256 {
+        return Err(converter::invalid(
+            "The preserved PDF copy does not match the SHA-256 recorded in source/import-report.md.",
+        ));
+    }
+    let spans = parse_derivative_pages(&source_markdown, &report)?;
+    let pdf_routed = format!("root-{root_index}/{pdf_relative}");
+    let pdf_label = workspace.reference_label(&pdf_routed)?;
+    Ok(ResolvedBundle {
+        pdf_routed,
+        pdf_label,
+        base_revision: document.revision,
+        source_markdown,
+        pdf_bytes,
+        report,
+        spans,
+    })
+}
+
+pub fn resolve_pdf_page(
+    workspace: &ActiveWorkspace,
+    private: &[PathBuf],
+    routed_path: &str,
+    expected_base: Option<&str>,
+    page: u32,
+) -> io::Result<ResolvedPdfPage> {
+    if page == 0 || page > PAGE_LIMIT {
+        return Err(converter::invalid(
+            "Choose a valid 1-based page number from the imported PDF.",
+        ));
+    }
+    let bundle = resolve_bundle(workspace, private, routed_path, expected_base)?;
+    let index = (page - 1) as usize;
+    let span = bundle.spans.get(index).cloned().ok_or_else(|| {
+        converter::invalid("The selected page number is outside the imported PDF page range.")
+    })?;
+    let info = bundle.report.pages.get(index).cloned().ok_or_else(|| {
+        converter::invalid("The selected page number is outside the import report page range.")
+    })?;
+    let body_text = bundle.source_markdown[span.body_from..span.body_to].to_string();
+    let crlf = bundle.source_markdown.contains("\r\n");
+    let reference = SourceReference {
+        source_path: bundle.pdf_routed,
+        source_label: bundle.pdf_label,
+        source_sha256: bundle.report.source_sha256.clone(),
+        page,
+        body_from: span.body_from,
+        body_to: span.body_to,
+    };
+    Ok(ResolvedPdfPage {
+        reference,
+        base_revision: bundle.base_revision,
+        source_markdown: bundle.source_markdown,
+        body_text,
+        crlf,
+        pdf_bytes: bundle.pdf_bytes,
+        report_page_count: bundle.report.pages.len() as u32,
+        page_warning: info.warning,
+        unreadable: info.unreadable,
+        report: bundle.report,
+        spans: bundle.spans,
+    })
+}
+
+pub fn validate_page_replacement(
+    resolved: &ResolvedPdfPage,
+    raw_replacement: &str,
+    max_replacement_bytes: usize,
+) -> io::Result<Option<SourceEdit>> {
+    if raw_replacement.contains('\0') {
+        return Err(converter::invalid(
+            "The proposed PDF page replacement contains invalid NUL bytes.",
+        ));
+    }
+    let nl = if resolved.crlf { "\r\n" } else { "\n" };
+    let mut replacement = raw_replacement.replace("\r\n", "\n");
+    if resolved.crlf {
+        replacement = replacement.replace('\n', "\r\n");
+    }
+    let body_from = resolved.reference.body_from;
+    let body_to = resolved.reference.body_to;
+    if body_from == body_to {
+        let trimmed = replacement.trim_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        replacement = format!("{nl}{trimmed}{nl}");
+    } else if (resolved.body_text.ends_with(nl)
+        || resolved.reference.page < resolved.report_page_count)
+        && !replacement.is_empty()
+        && !replacement.ends_with(nl)
+    {
+        replacement.push_str(nl);
+    }
+    if replacement == resolved.body_text {
+        return Ok(None);
+    }
+    if replacement.len() > max_replacement_bytes {
+        return Err(converter::invalid(
+            "The proposed PDF page replacement exceeds the maximum edit size.",
+        ));
+    }
+    let edit = SourceEdit {
+        from: body_from,
+        to: body_to,
+        expected: resolved.body_text.clone(),
+        replacement,
+    };
+    verify_edit_within_page(resolved, &edit)?;
+    Ok(Some(edit))
+}
+
+pub fn verify_edit_within_page(resolved: &ResolvedPdfPage, edit: &SourceEdit) -> io::Result<()> {
+    let body_from = resolved.reference.body_from;
+    let body_to = resolved.reference.body_to;
+    if edit.from < body_from
+        || edit.to > body_to
+        || edit.from > edit.to
+        || resolved.source_markdown.get(edit.from..edit.to) != Some(edit.expected.as_str())
+    {
+        return Err(converter::invalid(
+            "The proposed PDF correction escapes the approved page body range.",
+        ));
+    }
+    let batch = SourceEdits {
+        profile: PROFILE_VERSION,
+        edits: vec![edit.clone()],
+    };
+    let after = batch.apply(&resolved.source_markdown, converter::MARKDOWN_LIMIT)?;
+    let prefix_ok = after.starts_with(&resolved.source_markdown[..body_from]);
+    let suffix = &resolved.source_markdown[body_to..];
+    let suffix_ok = after.ends_with(suffix) && after.len() >= body_from + suffix.len();
+    if !prefix_ok || !suffix_ok {
+        return Err(converter::invalid(
+            "The proposed PDF correction modified bytes outside the approved page body.",
+        ));
+    }
+    let after_spans = parse_derivative_pages(&after, &resolved.report).map_err(|_| {
+        converter::invalid(
+            "The proposed PDF correction altered structural `# Page` headings or page boundaries.",
+        )
+    })?;
+    if after_spans.len() != resolved.spans.len() {
+        return Err(converter::invalid(
+            "The proposed PDF correction altered the derivative page count.",
+        ));
+    }
+    for (before, updated) in resolved.spans.iter().zip(after_spans.iter()) {
+        if before.page != updated.page {
+            return Err(converter::invalid(
+                "The proposed PDF correction altered page ordering.",
+            ));
+        }
+        if before.page == resolved.reference.page {
+            if resolved.source_markdown[before.heading_start..before.structural_end]
+                != after[updated.heading_start..updated.structural_end]
+            {
+                return Err(converter::invalid(
+                    "The proposed PDF correction altered the page heading or extraction warning.",
+                ));
+            }
+        } else if resolved.source_markdown[before.heading_start..before.section_end]
+            != after[updated.heading_start..updated.section_end]
+        {
+            return Err(converter::invalid(
+                "The proposed PDF correction modified a neighbouring page.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProvenanceCheck {
+    Valid,
+    StaleDerivative(String),
+}
+
+pub fn verify_proposal_provenance(
+    workspace: &ActiveWorkspace,
+    private: &[PathBuf],
+    routed_path: &str,
+    proposal: &Proposal,
+    expected_reference: &SourceReference,
+) -> io::Result<ProvenanceCheck> {
+    let source_ref = proposal.source_reference.as_ref().ok_or_else(|| {
+        converter::invalid("This proposal is missing its host-validated PDF page reference.")
+    })?;
+    if source_ref != expected_reference {
+        return Err(converter::invalid(
+            "PDF correction provenance does not match the approved page.",
+        ));
+    }
+    let resolved = resolve_pdf_page(workspace, private, routed_path, None, source_ref.page)?;
+    if resolved.reference.source_path != source_ref.source_path
+        || resolved.reference.source_sha256 != source_ref.source_sha256
+        || resolved.reference.page != source_ref.page
+    {
+        return Err(converter::invalid(
+            "The preserved PDF source changed since this proposal was prepared. Request a new correction.",
+        ));
+    }
+    if resolved.base_revision != proposal.base_revision {
+        return Ok(ProvenanceCheck::StaleDerivative(resolved.base_revision));
+    }
+    if resolved.reference != *source_ref {
+        return Err(converter::invalid(
+            "The preserved PDF source or page boundaries no longer match this proposal. Request a new correction.",
+        ));
+    }
+    if proposal.hunks.is_empty() {
+        return Err(converter::invalid(
+            "The PDF correction proposal has no hunks.",
+        ));
+    }
+    for hunk in &proposal.hunks {
+        verify_edit_within_page(&resolved, &hunk.edit)?;
+    }
+    Ok(ProvenanceCheck::Valid)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn render_pdf_page_isolated(
+    _pdf_bytes: &[u8],
+    _page: u32,
+    _expected_pages: u32,
+    _max_image_bytes: usize,
+    _control: &ImportControl,
+) -> io::Result<ValidatedPng> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Reviewed PDF page correction is currently enabled on Omarchy (Linux) only.",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn render_pdf_page_isolated(
+    pdf_bytes: &[u8],
+    page: u32,
+    expected_pages: u32,
+    max_image_bytes: usize,
+    control: &ImportControl,
+) -> io::Result<ValidatedPng> {
+    control.check()?;
+    if page == 0 || page > PAGE_LIMIT || expected_pages == 0 || page > expected_pages {
+        return Err(converter::invalid(
+            "The selected page number is outside the imported PDF page range.",
+        ));
+    }
+    let max_bytes = max_image_bytes.min(MAX_PAGE_IMAGE_BYTES);
+    if max_bytes < MIN_PAGE_IMAGE_BUDGET {
+        return Err(converter::invalid(
+            "The bounded image byte budget is too small to render a PDF page.",
+        ));
+    }
+    let pdfinfo = converter::tool_on_path("pdfinfo", "poppler", RENDER_LABEL)?;
+    let pdftoppm = converter::tool_on_path("pdftoppm", "poppler", RENDER_LABEL)?;
+    let bwrap = converter::tool_on_path("bwrap", "bubblewrap", RENDER_LABEL)?;
+    let bash = converter::tool_on_path("bash", "bash", RENDER_LABEL)?;
+    let tar_bin = converter::tool_on_path("tar", "tar", RENDER_LABEL)?;
+    let wc_bin = converter::tool_on_path("wc", "coreutils", RENDER_LABEL)?;
+    let script = format!("target_page={page}\nmax_bytes={max_bytes}\n{RENDER_PAGE_SCRIPT}");
+    let job = converter::IsolatedJob {
+        label: RENDER_LABEL,
+        unit_prefix: "offish-pdf-page",
+        input_name: "source.pdf",
+        guest_input: "/input/source.pdf",
+        budget: RENDER_BUDGET,
+        script,
+        binaries: vec![
+            (pdfinfo, "/usr/bin/pdfinfo".into()),
+            (pdftoppm, "/usr/bin/pdftoppm".into()),
+            (bash, "/usr/bin/bash".into()),
+            (tar_bin, "/usr/bin/tar".into()),
+            (wc_bin, "/usr/bin/wc".into()),
+        ],
+        symlinks: vec![("bash", "/usr/bin/sh")],
+        optional_dirs: vec![
+            ("/etc/fonts".into(), "/etc/fonts".into()),
+            ("/usr/share/fonts".into(), "/usr/share/fonts".into()),
+        ],
+        extra_env: Vec::new(),
+    };
+    let (status, stdout, stderr) =
+        converter::run_isolated_with_limit(pdf_bytes, control, &bwrap, &job, RENDER_TAR_LIMIT)?;
+    control.check()?;
+    if !status.success() {
+        return Err(converter::invalid(&format!(
+            "Poppler could not render the selected PDF page. {}",
+            converter::diagnostic_text(&stderr, &[])
+        )));
+    }
+    let mut files = converter::read_result_tar_with_limit(&stdout, RENDER_TAR_LIMIT, 4)?;
+    if let Some(failure) = files.get("failure") {
+        return Err(failure_error(std::str::from_utf8(failure).unwrap_or("")));
+    }
+    for name in files.keys() {
+        if !matches!(name.as_str(), "page-count.txt" | "page.png") {
+            return Err(converter::invalid(
+                "The page renderer returned an unexpected file.",
+            ));
+        }
+    }
+    let count_bytes = files.remove("page-count.txt").ok_or_else(|| {
+        converter::invalid("The page renderer did not return the PDF page count.")
+    })?;
+    let pdf_page_count = page_count(&count_bytes)?;
+    if pdf_page_count != expected_pages {
+        return Err(converter::invalid(
+            "The preserved PDF page count does not match source/import-report.md.",
+        ));
+    }
+    if page > pdf_page_count {
+        return Err(converter::invalid(
+            "The selected page number is outside the preserved PDF page range.",
+        ));
+    }
+    let png_bytes = files
+        .remove("page.png")
+        .ok_or_else(|| converter::invalid("The page renderer did not return a PNG image."))?;
+    let (width, height) = validate_png_bytes(&png_bytes, max_bytes)?;
+    Ok(ValidatedPng {
+        bytes: png_bytes,
+        width,
+        height,
+        pdf_page_count,
+    })
+}
+
+pub fn render_page_preview(
+    workspace: &ActiveWorkspace,
+    private: &[PathBuf],
+    routed_path: &str,
+    expected_base: Option<&str>,
+    page: u32,
+    control: &ImportControl,
+) -> io::Result<RenderedPageImage> {
+    let resolved = resolve_pdf_page(workspace, private, routed_path, expected_base, page)?;
+    let rendered = render_pdf_page_isolated(
+        &resolved.pdf_bytes,
+        page,
+        resolved.report_page_count,
+        MAX_PAGE_IMAGE_BYTES,
+        control,
+    )?;
+    Ok(RenderedPageImage {
+        mime: "image/png",
+        bytes: rendered.bytes,
+        width: rendered.width,
+        height: rendered.height,
+        page,
+        source_path: resolved.reference.source_path,
+        source_label: resolved.reference.source_label,
+        source_sha256: resolved.reference.source_sha256,
+        base_revision: resolved.base_revision,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn mixed_fixture_for_test() -> io::Result<Vec<u8>> {
+    tests::mixed_fixture_for_test()
 }
 
 #[cfg(test)]
@@ -2436,6 +3575,11 @@ Fish & chips
         out
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mixed_fixture_for_test() -> io::Result<Vec<u8>> {
+        mixed_fixture()
+    }
+
     fn mixed_fixture() -> io::Result<Vec<u8>> {
         if let Ok(path) = env::var("OFFISH_PDF_FIXTURE") {
             return fs::read(path);
@@ -2681,5 +3825,331 @@ sys.stdout.buffer.write(image.tobytes())
 
     fn bytes(text: &[u8]) -> Vec<u8> {
         text.to_vec()
+    }
+
+    fn multipage_text_pdf(pages: &[&[(&str, f64, f64)]]) -> Vec<u8> {
+        let font_obj = 3 + pages.len() * 2;
+        let kids = (0..pages.len())
+            .map(|i| format!("{} 0 R", 3 + i * 2))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Count {} /Kids [{kids}] >>", pages.len()).into_bytes(),
+        ];
+        for (i, lines) in pages.iter().enumerate() {
+            let content_id = 4 + i * 2;
+            objects.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content_id} 0 R /Resources << /Font << /F1 {font_obj} 0 R >> >> >>"
+                )
+                .into_bytes(),
+            );
+            let mut stream = String::from("BT\n/F1 12 Tf\n");
+            for (text, x, y) in *lines {
+                stream.push_str(&format!("1 0 0 1 {x} {y} Tm\n{} Tj\n", pdf_literal(text)));
+            }
+            stream.push_str("ET\n");
+            objects.push(content_object(stream.as_bytes()));
+        }
+        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+        pdf_file(&objects)
+    }
+
+    fn active_workspace_for(root: &Path, recovery: &Path) -> ActiveWorkspace {
+        let record = crate::workspaces::SavedWorkspace {
+            id: 1,
+            custom_name: None,
+            roots: vec![crate::platform::canonicalize(root).unwrap()],
+            retired_root_ids: std::collections::BTreeSet::new(),
+        };
+        ActiveWorkspace::open(record, recovery)
+    }
+
+    fn p3_07_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "offish-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_valid_bundle(
+        root: &Path,
+        folder: &str,
+        md_name: &str,
+        markdown: &str,
+        pdf_bytes: &[u8],
+    ) {
+        let dir = root.join(folder);
+        let source_dir = dir.join("source");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(dir.join(md_name), markdown).unwrap();
+        fs::write(source_dir.join("source.pdf"), pdf_bytes).unwrap();
+        let digest = converter::sha256(pdf_bytes);
+        let report = format!(
+            "# Import report\n\nSource SHA-256: `{digest}`\n\nConverter: Poppler\n\nThe original PDF was left in place. This folder contains a byte copy at `source.pdf`.\n\n## Pages\n\n- Page 1: embedded text.\n- Page 2: embedded text. Reading order on page 2 is uncertain: {GAP_REASON}\n"
+        );
+        fs::write(source_dir.join("import-report.md"), report).unwrap();
+    }
+
+    #[test]
+    fn inspect_and_resolve_pdf_derivative_distinguishes_pdf_docx_and_ordinary_markdown() {
+        let dir = p3_07_temp_dir("p3-07-inspect");
+        let root = dir.join("ws");
+        let recovery = dir.join("recovery");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("plain.md"), "# Plain\n\nJust markdown.\n").unwrap();
+
+        let docx_dir = root.join("docx-bundle");
+        fs::create_dir_all(docx_dir.join("source")).unwrap();
+        fs::write(docx_dir.join("notes.md"), "# Page 1\n\nFrom docx.\n").unwrap();
+        fs::write(docx_dir.join("source/source.docx"), b"PK\x03\x04dummy").unwrap();
+        fs::write(
+            docx_dir.join("source/import-report.md"),
+            "# Import report\n\n- Source: `source.docx`\n",
+        )
+        .unwrap();
+
+        let pdf_bytes = multipage_text_pdf(&[
+            &[("First page line", 72.0, 720.0)],
+            &[("Second page line", 72.0, 720.0)],
+        ]);
+        let markdown = format!(
+            "# Page 1\n\nFirst page line\n\n# Page 2\n\n> Reading order on page 2 is uncertain: {GAP_REASON}\n\nSecond page line\n"
+        );
+        write_valid_bundle(&root, "report", "report.md", &markdown, &pdf_bytes);
+
+        let workspace = active_workspace_for(&root, &recovery);
+        assert!(!inspect_derivative(&workspace, &[], "root-0/plain.md").recognized);
+        assert!(!inspect_derivative(&workspace, &[], "root-0/docx-bundle/notes.md").recognized);
+
+        let inspected = inspect_derivative(&workspace, &[], "root-0/report/report.md");
+        assert!(inspected.recognized);
+        assert!(inspected.valid, "unexpected error: {:?}", inspected.error);
+        assert_eq!(inspected.pages.len(), 2);
+        assert!(!inspected.pages[0].flagged);
+        assert!(inspected.pages[1].flagged);
+
+        let page2 = resolve_pdf_page(&workspace, &[], "root-0/report/report.md", None, 2).unwrap();
+        assert_eq!(page2.reference.page, 2);
+        assert_eq!(page2.body_text, "Second page line\n");
+        assert!(!page2.body_text.contains("# Page 2"));
+        assert!(!page2.body_text.contains("Extraction warning"));
+        assert_eq!(
+            &page2.source_markdown[page2.reference.body_from..page2.reference.body_to],
+            "Second page line\n"
+        );
+    }
+
+    #[test]
+    fn pdf_derivative_rejects_duplicate_pages_ambiguous_siblings_missing_tampered_and_symlinks() {
+        let dir = p3_07_temp_dir("p3-07-reject");
+        let root = dir.join("ws");
+        let recovery = dir.join("recovery");
+        fs::create_dir_all(&root).unwrap();
+        let pdf_bytes = multipage_text_pdf(&[&[("One", 72.0, 720.0)], &[("Two", 72.0, 720.0)]]);
+
+        write_valid_bundle(
+            &root,
+            "dup",
+            "dup.md",
+            "# Page 1\n\nOne\n\n# Page 1\n\nTwo\n",
+            &pdf_bytes,
+        );
+        write_valid_bundle(
+            &root,
+            "ambig",
+            "a.md",
+            "# Page 1\n\nOne\n\n# Page 2\n\nTwo\n",
+            &pdf_bytes,
+        );
+        fs::write(root.join("ambig/b.md"), "# Page 1\n\nOther\n").unwrap();
+        write_valid_bundle(
+            &root,
+            "tampered",
+            "t.md",
+            "# Page 1\n\nOne\n\n# Page 2\n\nTwo\n",
+            &pdf_bytes,
+        );
+        fs::write(
+            root.join("tampered/source/source.pdf"),
+            b"%PDF-1.4\ntampered\n%%EOF\n",
+        )
+        .unwrap();
+        write_valid_bundle(
+            &root,
+            "missing",
+            "m.md",
+            "# Page 1\n\nOne\n\n# Page 2\n\nTwo\n",
+            &pdf_bytes,
+        );
+        fs::remove_file(root.join("missing/source/source.pdf")).unwrap();
+
+        let workspace = active_workspace_for(&root, &recovery);
+        for (path, label) in [
+            ("root-0/dup/dup.md", "duplicate page"),
+            ("root-0/ambig/a.md", "ambiguous siblings"),
+            ("root-0/tampered/t.md", "tampered pdf"),
+            ("root-0/missing/m.md", "missing pdf"),
+        ] {
+            let inspection = inspect_derivative(&workspace, &[], path);
+            assert!(inspection.recognized, "{label} should be recognized");
+            assert!(!inspection.valid, "{label} must fail closed");
+            assert!(resolve_pdf_page(&workspace, &[], path, None, 1).is_err());
+        }
+
+        let private = vec![crate::platform::canonicalize(&root.join("dup")).unwrap()];
+        assert!(resolve_pdf_page(&workspace, &private, "root-0/dup/dup.md", None, 1).is_err());
+
+        #[cfg(unix)]
+        {
+            write_valid_bundle(
+                &root,
+                "symlinked",
+                "s.md",
+                "# Page 1\n\nOne\n\n# Page 2\n\nTwo\n",
+                &pdf_bytes,
+            );
+            let outside = dir.join("outside.pdf");
+            fs::write(&outside, &pdf_bytes).unwrap();
+            fs::remove_file(root.join("symlinked/source/source.pdf")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("symlinked/source/source.pdf")).unwrap();
+            assert!(resolve_pdf_page(&workspace, &[], "root-0/symlinked/s.md", None, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn validate_page_replacement_enforces_page_bounds_preserves_warnings_and_handles_noop() {
+        let dir = p3_07_temp_dir("p3-07-bounds");
+        let root = dir.join("ws");
+        let recovery = dir.join("recovery");
+        fs::create_dir_all(&root).unwrap();
+        let pdf_bytes = multipage_text_pdf(&[&[("Alpha", 72.0, 720.0)], &[("Beta", 72.0, 720.0)]]);
+        let markdown = format!(
+            "# Page 1\n\nAlpha body.\n\n# Page 2\n\n> Reading order on page 2 is uncertain: {GAP_REASON}\n\nBroken order.\n"
+        );
+        write_valid_bundle(&root, "doc", "doc.md", &markdown, &pdf_bytes);
+        let workspace = active_workspace_for(&root, &recovery);
+        let resolved = resolve_pdf_page(&workspace, &[], "root-0/doc/doc.md", None, 2).unwrap();
+
+        assert!(
+            validate_page_replacement(&resolved, "Broken order.\n", 64 * 1024)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            validate_page_replacement(&resolved, "# Page 9\n\nInjected.\n", 64 * 1024).is_err()
+        );
+
+        let edit = validate_page_replacement(&resolved, "Fixed reading order.\n", 64 * 1024)
+            .unwrap()
+            .expect("effective edit");
+        assert_eq!(edit.from, resolved.reference.body_from);
+        assert_eq!(edit.to, resolved.reference.body_to);
+        verify_edit_within_page(&resolved, &edit).unwrap();
+        let updated = SourceEdits {
+            profile: PROFILE_VERSION,
+            edits: vec![edit],
+        }
+        .apply(&resolved.source_markdown, 16 * 1024 * 1024)
+        .unwrap();
+        assert_eq!(
+            updated,
+            format!(
+                "# Page 1\n\nAlpha body.\n\n# Page 2\n\n> Reading order on page 2 is uncertain: {GAP_REASON}\n\nFixed reading order.\n"
+            )
+        );
+
+        let bad = SourceEdit {
+            from: resolved.reference.body_from - 5,
+            to: resolved.reference.body_to,
+            expected: resolved.source_markdown
+                [resolved.reference.body_from - 5..resolved.reference.body_to]
+                .into(),
+            replacement: "x".into(),
+        };
+        assert!(verify_edit_within_page(&resolved, &bad).is_err());
+
+        let unicode_markdown = markdown.replace("Broken order.", "Café order.");
+        fs::write(root.join("doc/doc.md"), unicode_markdown).unwrap();
+        let unicode = resolve_pdf_page(&workspace, &[], "root-0/doc/doc.md", None, 2).unwrap();
+        let from = unicode.source_markdown.find('é').unwrap();
+        let valid = SourceEdit {
+            from,
+            to: from + 'é'.len_utf8(),
+            expected: "é".into(),
+            replacement: "e".into(),
+        };
+        verify_edit_within_page(&unicode, &valid).unwrap();
+        let invalid = SourceEdit {
+            from: from + 1,
+            ..valid
+        };
+        assert!(verify_edit_within_page(&unicode, &invalid).is_err());
+    }
+
+    #[test]
+    fn validate_png_bytes_and_relay_budget_enforce_bounds() {
+        assert!(validate_png_bytes(b"not a png", MAX_PAGE_IMAGE_BYTES).is_err());
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&100u32.to_be_bytes());
+        png.extend_from_slice(&200u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.push(0);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"\x00\x00\x00\x00IEND\xaeB`\x82");
+        let valid = validate_png_bytes(&png, MAX_PAGE_IMAGE_BYTES).unwrap();
+        assert_eq!(valid, (100, 200));
+        assert!(validate_png_bytes(&png, png.len() - 1).is_err());
+
+        let mut huge = png.clone();
+        huge[16..20].copy_from_slice(&3000u32.to_be_bytes());
+        assert!(validate_png_bytes(&huge, MAX_PAGE_IMAGE_BYTES).is_err());
+
+        let budget = max_image_bytes_for_relay(1024 * 1024, 100 * 1024).unwrap();
+        assert!(budget <= MAX_PAGE_IMAGE_BYTES && budget >= MIN_PAGE_IMAGE_BUDGET);
+        assert!(max_image_bytes_for_relay(1024 * 1024, 1024 * 1024 - 100).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn render_pdf_page_isolated_renders_only_selected_page_and_honors_cancellation() {
+        let pdf_bytes = multipage_text_pdf(&[
+            &[("PAGE ONE ONLY", 72.0, 720.0)],
+            &[("PAGE TWO ONLY", 72.0, 720.0)],
+        ]);
+        let control = ImportControl::labelled("PDF page render test");
+        let rendered =
+            render_pdf_page_isolated(&pdf_bytes, 2, 2, MAX_PAGE_IMAGE_BYTES, &control).unwrap();
+        assert_eq!(rendered.pdf_page_count, 2);
+        assert!(rendered.width > 0 && rendered.width <= MAX_PAGE_IMAGE_DIMENSION);
+        assert!(rendered.height > 0 && rendered.height <= MAX_PAGE_IMAGE_DIMENSION);
+        assert!(rendered.bytes.len() <= MAX_PAGE_IMAGE_BYTES);
+        assert!(rendered.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        assert!(
+            render_pdf_page_isolated(&pdf_bytes, 0, 2, MAX_PAGE_IMAGE_BYTES, &control).is_err()
+        );
+        assert!(
+            render_pdf_page_isolated(&pdf_bytes, 3, 2, MAX_PAGE_IMAGE_BYTES, &control).is_err()
+        );
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancelled = ImportControl::with_stop("PDF page render test", stop);
+        assert!(
+            render_pdf_page_isolated(&pdf_bytes, 1, 2, MAX_PAGE_IMAGE_BYTES, &cancelled).is_err()
+        );
     }
 }

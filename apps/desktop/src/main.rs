@@ -1921,6 +1921,156 @@ mod desktop {
     }
 
     #[tauri::command]
+    fn inspect_pdf_derivative(
+        state: State<'_, Current>,
+        path: String,
+    ) -> Response<offish::pdf::DerivativeInspection> {
+        let current = state
+            .lock()
+            .map_err(|_| "Workspace state is unavailable.")?;
+        let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+        Ok(pdf::inspect_derivative(
+            workspace,
+            &current.private_paths,
+            &path,
+        ))
+    }
+
+    #[tauri::command]
+    async fn render_pdf_page_preview(
+        state: State<'_, Current>,
+        path: String,
+        base: Option<String>,
+        page: u32,
+    ) -> Response<offish::pdf::RenderedPageImage> {
+        let resolved = {
+            let current = state
+                .lock()
+                .map_err(|_| "Workspace state is unavailable.")?;
+            let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+            pdf::resolve_pdf_page(
+                workspace,
+                &current.private_paths,
+                &path,
+                base.as_deref(),
+                page,
+            )
+            .map_err(|error| error.to_string())?
+        };
+        let control = ImportControl::labelled("PDF page preview");
+        tauri::async_runtime::spawn_blocking(move || {
+            let rendered = pdf::render_pdf_page_isolated(
+                &resolved.pdf_bytes,
+                resolved.reference.page,
+                resolved.report_page_count,
+                pdf::MAX_PAGE_IMAGE_BYTES,
+                &control,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(pdf::RenderedPageImage {
+                mime: "image/png".into(),
+                bytes: rendered.bytes,
+                width: rendered.width,
+                height: rendered.height,
+                page: resolved.reference.page,
+                source_path: resolved.reference.source_path,
+                source_label: resolved.reference.source_label,
+                source_sha256: resolved.reference.source_sha256,
+                base_revision: resolved.base_revision,
+            })
+        })
+        .await
+        .map_err(|error| format!("The PDF page preview worker failed: {error}"))?
+    }
+
+    #[tauri::command]
+    async fn read_pdf_review_page(
+        state: State<'_, Current>,
+        chat_id: u32,
+        operation_id: String,
+        path: String,
+        base_revision: String,
+    ) -> Response<offish::pdf::RenderedPageImage> {
+        let (reference, cached, pdf_bytes, page_count) = {
+            let current = state
+                .lock()
+                .map_err(|_| "Workspace state is unavailable.")?;
+            let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+            let Some((recorded_path, recorded_base, reference, cached)) = current
+                .conversations
+                .get(&chat_id)
+                .and_then(|conversation| conversation.staged_pdf_review(&operation_id))
+            else {
+                return Err(
+                    "The PDF review evidence has expired or does not belong to this chat.".into(),
+                );
+            };
+            if recorded_path != path || recorded_base != base_revision {
+                return Err(
+                    "The PDF review evidence does not match this document or revision.".into(),
+                );
+            }
+            let resolved = pdf::resolve_pdf_page(
+                workspace,
+                &current.private_paths,
+                &path,
+                Some(&base_revision),
+                reference.page,
+            )
+            .map_err(|error| error.to_string())?;
+            if resolved.reference != reference {
+                return Err(
+                    "The preserved PDF source or page boundaries changed since this correction was prepared."
+                        .into(),
+                );
+            }
+            (
+                reference,
+                cached,
+                resolved.pdf_bytes,
+                resolved.report_page_count,
+            )
+        };
+        if let Some(image) = cached {
+            return Ok(pdf::RenderedPageImage {
+                mime: "image/png".into(),
+                bytes: image.bytes,
+                width: image.width,
+                height: image.height,
+                page: reference.page,
+                source_path: reference.source_path,
+                source_label: reference.source_label,
+                source_sha256: reference.source_sha256,
+                base_revision,
+            });
+        }
+        let control = ImportControl::labelled("PDF review page");
+        tauri::async_runtime::spawn_blocking(move || {
+            let rendered = pdf::render_pdf_page_isolated(
+                &pdf_bytes,
+                reference.page,
+                page_count,
+                pdf::MAX_PAGE_IMAGE_BYTES,
+                &control,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(pdf::RenderedPageImage {
+                mime: "image/png".into(),
+                bytes: rendered.bytes,
+                width: rendered.width,
+                height: rendered.height,
+                page: reference.page,
+                source_path: reference.source_path,
+                source_label: reference.source_label,
+                source_sha256: reference.source_sha256,
+                base_revision,
+            })
+        })
+        .await
+        .map_err(|error| format!("The PDF review render worker failed: {error}"))?
+    }
+
+    #[tauri::command]
     fn accept_review_hunk(
         state: State<'_, Current>,
         path: String,
@@ -1929,7 +2079,7 @@ mod desktop {
         chat_id: Option<u32>,
         fixture_chat: Option<u32>,
     ) -> Response<Acceptance> {
-        let current = state
+        let mut current = state
             .lock()
             .map_err(|_| "Workspace state is unavailable.")?;
         let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
@@ -1977,8 +2127,26 @@ mod desktop {
         if proposal.path != relative {
             return Err("The proposal targets another document.".into());
         }
-        offish::agent::accept_chat_hunk(&history, root, &proposal, &hunk_id, &path)
-            .map_err(|error| error.to_string())
+        let pdf_checked = if let Some(conversation) = current.conversations.get(&chat_id) {
+            conversation
+                .verify_pdf_acceptance(workspace, &current.private_paths, &path, &proposal)
+                .map_err(|error| error.to_string())?
+        } else if proposal.source_reference.is_some() {
+            return Err(
+                "PDF correction provenance has expired or was not issued by this chat. Request a new correction."
+                    .into(),
+            );
+        } else {
+            None
+        };
+        let result = offish::agent::accept_chat_hunk(&history, root, &proposal, &hunk_id, &path)
+            .map_err(|error| error.to_string())?;
+        if pdf_checked.is_some()
+            && let Some(conversation) = current.conversations.get_mut(&chat_id)
+        {
+            conversation.clear_pdf_review(&proposal.operation_id);
+        }
+        Ok(result)
     }
 
     #[tauri::command]
@@ -1993,7 +2161,7 @@ mod desktop {
         if !matches!(state_name.as_str(), "accepted" | "rejected" | "conflict") {
             return Err("The review decision is not valid.".into());
         }
-        let current = state
+        let mut current = state
             .lock()
             .map_err(|_| "Workspace state is unavailable.")?;
         let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
@@ -2008,7 +2176,11 @@ mod desktop {
             hunk_ids.as_deref().unwrap_or(&[]),
             "",
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        if let Some(conversation) = current.conversations.get_mut(&chat_id) {
+            conversation.clear_pdf_review(&id);
+        }
+        Ok(())
     }
 
     #[tauri::command]
@@ -2295,6 +2467,9 @@ mod desktop {
                 discard_pdf_selection,
                 import_pdf,
                 cancel_pdf_import,
+                inspect_pdf_derivative,
+                render_pdf_page_preview,
+                read_pdf_review_page,
                 copy_text,
                 clipboard_text,
                 workspace_state,

@@ -955,3 +955,104 @@ test("switching and closing chats isolate drafts and late replies", async t => {
     assert.equal(historyButton.hidden, false);
     assert.equal($("chat-empty").children.length, 0);
 });
+
+test("PDF correction checks image capability and sends single-page turn through active Codex chat", async t => {
+    const $ = fixtureDOM(t);
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const reviewed = [];
+    const sent = [];
+    let polled = false;
+    const reset = setupChatConversation({
+        reviewProposal(value) { reviewed.push(value); },
+        onEditApproved() {},
+        invoke(command, args) {
+            switch (command) {
+                case "list_chats": return {scope: 4, active: 1, chats: [{id: 1, title: "Chat 1", open: true}]};
+                case "conversation_history": return [];
+                case "native_fixture_status": return null;
+                case "chatgpt_connected": return true;
+                case "codex_models": return {
+                    account_specific: true,
+                    models: [
+                        {model: "text-only", name: "Text Only", efforts: [], default_effort: null, fast: false, image_input: false},
+                        {model: "vision-1", name: "Vision 1", efforts: ["medium"], default_effort: "medium", fast: false, image_input: true},
+                    ],
+                };
+                case "send_workspace_turn":
+                    sent.push(args);
+                    return {id: "pdf-turn-1", prompt: args.request.prompt, answer: "", outcome: "interrupted"};
+                case "poll_agent_turn":
+                    polled = true;
+                    return {
+                        type: "done",
+                        message: {id: "pdf-turn-1", prompt: "Fix page 2", answer: "Corrected page 2.", outcome: "complete"},
+                        staged: {
+                            kind: "edit",
+                            path: "root-0/report/report.md",
+                            proposal: {
+                                operation_id: "pdf-turn-1",
+                                path: "report/report.md",
+                                base_revision: "rev-1",
+                                profile: 1,
+                                hunks: [{id: "pdf-page-2", edit: {from: 20, to: 30, expected: "Old", replacement: "New"}}],
+                                source_reference: {
+                                    source_path: "root-0/report/source/source.pdf",
+                                    source_label: "report/source/source.pdf",
+                                    source_sha256: "a".repeat(64),
+                                    page: 2,
+                                    body_from: 20,
+                                    body_to: 30,
+                                },
+                            },
+                        },
+                    };
+                default: assert.fail(command);
+            }
+        },
+    });
+    await reset(true, "ws-pdf");
+    $("conversation-provider").value = "codex";
+    await $("conversation-provider").onchange();
+
+    assert.equal(reset.getPdfCorrectionState().imageSupported, false);
+
+    $("conversation-model").value = "vision-1";
+    $("conversation-model").onchange();
+    const state = reset.getPdfCorrectionState();
+    assert.equal(state.provider, "codex");
+    assert.equal(state.connected, true);
+    assert.equal(state.imageSupported, true);
+    assert.equal(state.modelName, "Vision 1");
+
+    const request = {
+        path: "root-0/report/report.md",
+        base: "rev-1",
+        page: 2,
+        prompt: "Fix page 2",
+    };
+    await assert.rejects(reset.requestPdfCorrection(request), /Render the selected PDF page/);
+    assert.equal(sent.length, 0);
+    const sourcePath = "root-0/report/source/source.pdf";
+    const sourceSha256 = "a".repeat(64);
+    await reset.requestPdfCorrection({...request, sourcePath, sourceSha256});
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0].request.pdf_correction, {
+        path: "root-0/report/report.md",
+        base: "rev-1",
+        page: 2,
+        source_path: sourcePath,
+        source_sha256: sourceSha256,
+    });
+    assert.equal(sent[0].request.selection, null);
+    assert.equal(sent[0].request.mode, "edit");
+    assert.equal(sent[0].request.provider, "codex");
+
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(polled, true);
+    assert.equal(reviewed.length, 1);
+    assert.equal(reviewed[0].chatId, 1);
+    assert.equal(reviewed[0].proposal.source_reference.page, 2);
+});

@@ -44,6 +44,7 @@ pub(crate) static JOBS: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 pub struct ImportControl {
     state: Arc<Mutex<ImportState>>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     label: &'static str,
 }
 
@@ -63,6 +64,15 @@ impl ImportControl {
     pub fn labelled(label: &'static str) -> Self {
         Self {
             state: Arc::new(Mutex::new(ImportState::Running)),
+            stop: None,
+            label,
+        }
+    }
+
+    pub(crate) fn with_stop(label: &'static str, stop: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ImportState::Running)),
+            stop: Some(stop),
             label,
         }
     }
@@ -81,7 +91,12 @@ impl ImportControl {
     }
 
     pub(crate) fn check(&self) -> io::Result<()> {
-        if *self.state.lock().unwrap_or_else(|error| error.into_inner()) == ImportState::Cancelled {
+        if *self.state.lock().unwrap_or_else(|error| error.into_inner()) == ImportState::Cancelled
+            || self
+                .stop
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
             return Err(cancelled(self.label));
         }
         Ok(())
@@ -170,6 +185,17 @@ pub(crate) fn run_isolated(
     bwrap: &Path,
     job: &IsolatedJob,
 ) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    run_isolated_with_limit(bytes, control, bwrap, job, RESULT_LIMIT)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_isolated_with_limit(
+    bytes: &[u8],
+    control: &ImportControl,
+    bwrap: &Path,
+    job: &IsolatedJob,
+    output_limit: usize,
+) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     control.check()?;
     systemd_user_ready(job.label)?;
     let staging = PrivateInput::create(job.unit_prefix, job.input_name, bytes, &job.script)?;
@@ -214,7 +240,7 @@ pub(crate) fn run_isolated(
             job.label
         ))
     })?;
-    let result = collect_output(&mut child, deadline, RESULT_LIMIT, job.label, Some(control));
+    let result = collect_output(&mut child, deadline, output_limit, job.label, Some(control));
     let cleanup = if result.is_err() {
         stop_unit(job.label, &unit, &mut child)
     } else {
@@ -491,6 +517,15 @@ fn consume_pipe(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn read_result_tar(bytes: &[u8]) -> io::Result<BTreeMap<String, Vec<u8>>> {
+    read_result_tar_with_limit(bytes, RESULT_LIMIT, RESULT_ENTRIES)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_result_tar_with_limit(
+    bytes: &[u8],
+    result_limit: usize,
+    entry_limit: usize,
+) -> io::Result<BTreeMap<String, Vec<u8>>> {
     let mut archive = Archive::new(io::Cursor::new(bytes));
     archive.set_preserve_permissions(false);
     archive.set_unpack_xattrs(false);
@@ -524,12 +559,12 @@ pub(crate) fn read_result_tar(bytes: &[u8]) -> io::Result<BTreeMap<String, Vec<u
         let mut body = Vec::new();
         entry
             .by_ref()
-            .take((RESULT_LIMIT + 1) as u64)
+            .take((result_limit + 1) as u64)
             .read_to_end(&mut body)
             .map_err(|_| invalid("The converter returned an unusable result."))?;
         count += 1;
         total = total.saturating_add(body.len());
-        if count > RESULT_ENTRIES || total > RESULT_LIMIT {
+        if count > entry_limit || total > result_limit {
             return Err(invalid(
                 "The converter exceeded the result entry or size limit. Nothing was published.",
             ));

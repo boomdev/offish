@@ -76,6 +76,7 @@ fn proposal(workspace: &Workspace) -> Proposal {
             hunk(ORIGINAL, "seats", "5", "50 confirmed"),
             hunk(ORIGINAL, "marker", "😀", "日本語"),
         ],
+        source_reference: None,
     }
 }
 
@@ -298,6 +299,7 @@ fn keeps_latest_twenty_and_deletion_preserves_checkpoint_continuity() {
                 id: "append".into(),
                 edit,
             }],
+            source_reference: None,
         };
         checkpoints.push(commit(&workspace, &proposal, "append").1);
     }

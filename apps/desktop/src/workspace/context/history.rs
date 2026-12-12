@@ -699,6 +699,28 @@ impl HistoryStore {
         turn: &str,
         generation: Option<u64>,
     ) -> io::Result<TurnLease> {
+        self.dispatch(provider, account, turn, generation, false)
+    }
+
+    pub(crate) fn dispatch_ephemeral_turn(
+        &self,
+        provider: Provider,
+        account: &str,
+        turn: &str,
+        generation: Option<u64>,
+    ) -> io::Result<TurnLease> {
+        // Record the turn and hold the chat lease without borrowing its resume handle.
+        self.dispatch(provider, account, turn, generation, true)
+    }
+
+    fn dispatch(
+        &self,
+        provider: Provider,
+        account: &str,
+        turn: &str,
+        generation: Option<u64>,
+        ephemeral: bool,
+    ) -> io::Result<TurnLease> {
         if !valid_turn(turn) {
             return Err(io::Error::other("This turn was already sent."));
         }
@@ -724,23 +746,25 @@ impl HistoryStore {
             }
             // The lease is held, so any dispatched intent in this chat belongs to a dead worker.
             interrupt_open_turns(catalog, sessions, self.chat_id)?;
-            retire_mismatched(sessions, self.chat_id, revision, provider, &account, &roots);
-            if sessions.bindings.iter().any(|binding| {
-                binding_identity(binding, self.chat_id, revision, provider, &account, &roots)
-                    && binding.retired
-            }) {
-                return Err(io::Error::other(
-                    "This chat’s provider session was retired.",
-                ));
+            if !ephemeral {
+                retire_mismatched(sessions, self.chat_id, revision, provider, &account, &roots);
+                if sessions.bindings.iter().any(|binding| {
+                    binding_identity(binding, self.chat_id, revision, provider, &account, &roots)
+                        && binding.retired
+                }) {
+                    return Err(io::Error::other(
+                        "This chat’s provider session was retired.",
+                    ));
+                }
+                activate_binding(
+                    sessions,
+                    self.chat_id,
+                    revision,
+                    provider,
+                    account.clone(),
+                    roots.clone(),
+                )?;
             }
-            activate_binding(
-                sessions,
-                self.chat_id,
-                revision,
-                provider,
-                account.clone(),
-                roots.clone(),
-            )?;
             if sessions
                 .intents
                 .iter()
@@ -758,6 +782,7 @@ impl HistoryStore {
                 account,
                 roots,
                 handle: None,
+                ephemeral,
                 phase: IntentPhase::Dispatched,
             });
             Ok(())
@@ -795,7 +820,8 @@ impl HistoryStore {
                         && intent.phase == IntentPhase::Dispatched
                 })
                 .ok_or_else(|| io::Error::other("The provider session did not match this chat."))?;
-            if intent.generation != generation
+            if intent.ephemeral
+                || intent.generation != generation
                 || intent.provider != provider
                 || intent.account != account
             {
@@ -930,6 +956,7 @@ impl HistoryStore {
                     intent.chat == self.chat_id
                         && intent.turn == turn
                         && intent.phase == IntentPhase::Dispatched
+                        && !intent.ephemeral
                         && intent.generation == generation
                         && intent.provider == provider
                         && intent.account == account
@@ -1515,6 +1542,8 @@ struct SessionIntent {
     roots: String,
     #[serde(default)]
     handle: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ephemeral: bool,
     phase: IntentPhase,
 }
 
@@ -1524,6 +1553,7 @@ impl SessionIntent {
             && valid_turn(&self.turn)
             && valid_key(&self.account)
             && valid_key(&self.roots)
+            && (!self.ephemeral || self.handle.is_none())
             && self
                 .handle
                 .as_ref()
@@ -1658,7 +1688,9 @@ fn interrupt_open_turns(
         if intent.chat == chat && intent.phase == IntentPhase::Dispatched {
             intent.phase = IntentPhase::Ambiguous;
             intent.handle = None;
-            interrupted.push((intent.provider, intent.account.clone(), intent.generation));
+            if !intent.ephemeral {
+                interrupted.push((intent.provider, intent.account.clone(), intent.generation));
+            }
         }
     }
     for binding in &mut sessions.bindings {

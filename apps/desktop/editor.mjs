@@ -142,6 +142,9 @@ anchorPanePopover($("conversation-settings"), $("conversation-toolbar"));
 
 function renderTabs() {
     $("editor-tabs").hidden = documents.size === 0;
+    const pdfDerivative = Boolean(active && canPreview(active) && active.pdfInspection?.recognized);
+    $("pdf-correct-open").hidden = !pdfDerivative;
+    $("pdf-correct-open").disabled = Boolean(!pdfDerivative || active?.review || active?.reviewBusy || active?.saving);
     $("markdown-mode").hidden = !canPreview(active);
     $("markdown-mode").disabled = Boolean(active?.review || active?.reviewBusy);
     $("markdown-mode").value = active?.markdownMode ?? "live";
@@ -171,6 +174,7 @@ function closeTab(item) {
     if (item.saving) return status("Wait for the save to finish.");
     if (hasChanges(item) && !window.confirm(`Discard unsaved changes to ${filename(item.path)}?`)) return;
     item.cellDraft = null;
+    clearPdfReviewSource(item);
     const tabs = [...documents.values()];
     const index = tabs.indexOf(item);
     const neighbor = tabs[index + 1] ?? tabs[index - 1];
@@ -398,11 +402,97 @@ function previewFor(item) {
     }), {simple, actions: simple ? tableActions(item) : undefined}) : [];
 }
 
+function bytesToBlobUrl(bytes, mime = "image/png") {
+    return URL.createObjectURL(new Blob([new Uint8Array(bytes)], {type: mime}));
+}
+
+function clearPdfReviewSource(item) {
+    if (!item) return;
+    item.reviewSourceRequest = null;
+    if (item.reviewSource?.imageUrl) URL.revokeObjectURL(item.reviewSource.imageUrl);
+    item.reviewSource = null;
+}
+
+async function loadPdfInspection(item) {
+    if (!item || !canPreview(item)) {
+        if (item) item.pdfInspection = null;
+        return null;
+    }
+    const {path, base} = item;
+    const request = item.pdfInspectionRequest = {};
+    try {
+        const inspection = await invoke("inspect_pdf_derivative", {path});
+        if (documents.get(path) !== item || item.base !== base || item.pdfInspectionRequest !== request) return null;
+        item.pdfInspection = inspection;
+        if (active === item) renderTabs();
+        return inspection;
+    } catch {
+        if (documents.get(path) === item && item.pdfInspectionRequest === request) {
+            item.pdfInspection = null;
+            if (active === item) renderTabs();
+        }
+        return null;
+    }
+}
+
+async function loadPdfReviewPage(item, chatId, proposal) {
+    const ref = proposal?.source_reference;
+    if (!ref || chatId == null) return;
+    clearPdfReviewSource(item);
+    const request = item.reviewSourceRequest = {};
+    item.reviewSource = {
+        sourceLabel: ref.source_label,
+        page: ref.page,
+        imageUrl: null,
+        loading: true,
+        error: "",
+    };
+    updateReviewEditor(item);
+    try {
+        const rendered = await invoke("read_pdf_review_page", {
+            chatId,
+            operationId: proposal.operation_id,
+            path: item.path,
+            baseRevision: proposal.base_revision,
+        });
+        const imageUrl = bytesToBlobUrl(rendered.bytes, rendered.mime || "image/png");
+        if (documents.get(item.path) !== item || item.review !== proposal || item.reviewSourceRequest !== request) {
+            URL.revokeObjectURL(imageUrl);
+            return;
+        }
+        item.reviewSource = {
+            sourceLabel: rendered.source_label || ref.source_label,
+            page: rendered.page || ref.page,
+            imageUrl,
+            loading: false,
+            error: "",
+        };
+        updateReviewEditor(item);
+    } catch (error) {
+        if (documents.get(item.path) !== item || item.review !== proposal || item.reviewSourceRequest !== request) return;
+        item.reviewSource = {
+            sourceLabel: ref.source_label,
+            page: ref.page,
+            imageUrl: null,
+            loading: false,
+            error: String(error),
+        };
+        updateReviewEditor(item);
+    }
+}
+
 function reviewFor(item, state) {
     if (!item.review) return item.reviewBusy ? inlineReview([], true) : [];
+    const reference = item.review.source_reference ? (item.reviewSource ?? {
+        sourceLabel: item.review.source_reference.source_label,
+        page: item.review.source_reference.page,
+        imageUrl: null,
+        loading: true,
+        error: "",
+    }) : null;
     return inlineReview(reviewHunks(state, item.text, item.review), item.reviewBusy,
         (accept, hunk) => decideReview(item, accept, hunk).catch(report),
-        index => focusReviewHunk(item, index));
+        index => focusReviewHunk(item, index), reference);
 }
 
 function updateReviewEditor(item) {
@@ -522,10 +612,12 @@ async function reviewOperation(item, operation, action) {
 
 function installReviewVersion(item, base, remaining = null) {
     setBase(item, base);
+    if (!remaining) clearPdfReviewSource(item);
     item.review = remaining;
     item.conflict = null;
     item.reviewHistory = null;
     if (active === item) display(item, false);
+    loadPdfInspection(item).catch(() => {});
 }
 
 async function confirmCheckpoint(action, id, message) {
@@ -552,6 +644,7 @@ async function decideReview(item, accept, hunk) {
         const reject = () => {
             const hunks = proposal.hunks.filter(({id}) => id !== hunk.id);
             item.review = hunks.length ? {...proposal, hunks} : null;
+            if (!item.review) clearPdfReviewSource(item);
             updateReviewEditor(item);
             renderTabs();
             renderDetails();
@@ -606,6 +699,18 @@ async function decideReview(item, accept, hunk) {
 
 $("review-jump").onclick = () => focusReviewHunk(active);
 $("review-close").onclick = () => {
+    const item = active;
+    const proposal = item?.review;
+    if (proposal?.source_reference && item.reviewChat != null) {
+        invoke("note_review_decision", {
+            chatId: item.reviewChat,
+            id: proposal.operation_id,
+            revision: proposal.base_revision,
+            stateName: "rejected",
+            hunkIds: proposal.hunks.map(({id}) => id),
+        }).catch(() => {});
+    }
+    clearPdfReviewSource(active);
     active.review = null;
     updateReviewEditor(active);
     renderTabs();
@@ -817,6 +922,7 @@ async function open(path, kind) {
         if (choosing || mutating || epoch !== viewEpoch) return;
         documents.set(path, item);
         loadReviewHistory(item).catch(report);
+        loadPdfInspection(item).catch(() => {});
     }
     display(item);
     return item;
@@ -1086,6 +1192,7 @@ async function save(base = active?.base) {
             item.recovered = null;
             status("Saved");
             await loadReviewHistory(item).catch(report);
+            loadPdfInspection(item).catch(() => {});
             await reloadTree().catch(report);
         }
     } catch (error) {
@@ -1119,6 +1226,7 @@ async function refresh() {
                 const reviewing = item.review;
                 const focused = editor?.hasFocus || $("editor").contains(document.activeElement);
                 setBase(item, disk);
+                clearPdfReviewSource(item);
                 item.conflict = null;
                 item.reviewHistory = null;
                 if (item === active) {
@@ -1126,6 +1234,7 @@ async function refresh() {
                     if (reviewing) status("The file changed on disk. The proposal was dismissed.");
                 }
                 await loadReviewHistory(item).catch(report);
+                loadPdfInspection(item).catch(() => {});
             }
         } catch (error) {
             if (epoch !== viewEpoch || mutating) return;
@@ -1218,11 +1327,13 @@ async function changeEntry(action, name) {
     documents.clear();
     for (const [newPath, item] of entries) {
         if (item.path !== newPath && item.review) {
+            clearPdfReviewSource(item);
             item.review = null;
             updateReviewEditor(item);
         }
         item.path = newPath;
         documents.set(newPath, item);
+        loadPdfInspection(item).catch(() => {});
     }
     if (editor) editor.dispatch({effects: [
         editorLabel.reconfigure(labelFor(active)),
@@ -1844,7 +1955,9 @@ function setWorkspace(name, id = "") {
     treeFocusPath = null;
     expanded.clear();
     branches.clear();
+    for (const item of documents.values()) clearPdfReviewSource(item);
     documents.clear();
+    closePdfCorrectionDialog();
     active = null;
     $("search-query").value = "";
     $("search-results").replaceChildren();
@@ -2597,15 +2710,235 @@ const resetConversation = setupConversation({
             throw new Error("Open the saved revision before reviewing this proposal.");
         }
         display(item, false);
+        clearPdfReviewSource(item);
         item.fixtureReview = fixture_chat === undefined ? null : {operation: proposal.operation_id, chat: fixture_chat};
         item.reviewChat = chatId;
         item.review = proposal;
-        updateReviewEditor(item);
+        if (proposal.source_reference) {
+            loadPdfReviewPage(item, chatId, proposal);
+        } else {
+            updateReviewEditor(item);
+        }
         renderTabs();
         renderDetails();
         focusReviewHunk(item);
     },
 });
+
+const DEFAULT_PDF_CORRECTION_PROMPT =
+    "Correct extraction errors and reading order on this page using the page image. Leave unreadable text unresolved without guessing.";
+const pdfCorrectionDialog = $("pdf-correction-dialog");
+let pdfDialogState = {item: null, inspection: null, preview: null, previewUrl: null, previewRequest: null, submitting: false};
+
+function clearPdfDialogPreview() {
+    pdfDialogState.previewRequest = null;
+    pdfDialogState.preview = null;
+    if (pdfDialogState.previewUrl) {
+        URL.revokeObjectURL(pdfDialogState.previewUrl);
+        pdfDialogState.previewUrl = null;
+    }
+    const image = $("pdf-correction-preview");
+    image.removeAttribute("src");
+    image.hidden = true;
+}
+
+function closePdfCorrectionDialog() {
+    clearPdfDialogPreview();
+    pdfDialogState.item = null;
+    pdfDialogState.inspection = null;
+    pdfDialogState.submitting = false;
+    if (pdfCorrectionDialog?.open) pdfCorrectionDialog.close();
+}
+
+function pdfCorrectionProblem(item, inspection, state) {
+    if (!inspection?.valid) {
+        return inspection?.error || "This PDF derivative bundle is incomplete or cannot be verified.";
+    }
+    if (!item || hasChanges(item) || item.cellDraft || item.conflict || item.recovered != null) {
+        return "Save or resolve changes to this document before requesting a PDF page correction.";
+    }
+    if (item.review || item.reviewBusy) {
+        return "Finish or dismiss the open proposal before requesting a PDF page correction.";
+    }
+    if (state.provider !== "codex") {
+        return "Select Codex in the chat pane to request a PDF page correction.";
+    }
+    if (state.fixture) {
+        return "Reviewed PDF page correction is unavailable in synthetic fixture mode.";
+    }
+    if (!state.connected) {
+        return "Connect your ChatGPT account in the chat pane before requesting a PDF page correction.";
+    }
+    if (!state.activeChat) {
+        return "Open a chat in the Details pane before requesting a PDF page correction.";
+    }
+    if (state.busy) {
+        return "Finish or cancel the active chat turn first.";
+    }
+    if (!state.imageSupported) {
+        return "The selected Codex model does not support image input. Choose an image-capable Codex model in Model settings and try again.";
+    }
+    return "";
+}
+
+function updatePdfPageNote() {
+    const pageNumber = Number($("pdf-correction-page").value);
+    const info = pdfDialogState.inspection?.pages?.find(entry => entry.page === pageNumber);
+    const note = $("pdf-correction-page-note");
+    if (info?.warning) {
+        note.textContent = info.warning;
+        note.hidden = false;
+    } else if (info?.unreadable) {
+        note.textContent = "This page was flagged as unreadable during offline extraction.";
+        note.hidden = false;
+    } else {
+        note.textContent = "";
+        note.hidden = true;
+    }
+}
+
+async function renderPdfDialogPreview() {
+    clearPdfDialogPreview();
+    renderPdfDialogControls();
+    const {item, inspection} = pdfDialogState;
+    const statusNode = $("pdf-correction-preview-status");
+    const page = Number($("pdf-correction-page").value);
+    if (!item || !inspection?.valid || !Number.isInteger(page) || page < 1) {
+        statusNode.textContent = "";
+        return;
+    }
+    const request = pdfDialogState.previewRequest = {path: item.path, base: item.base.revision, page};
+    statusNode.textContent = `Rendering page ${page}…`;
+    try {
+        const rendered = await invoke("render_pdf_page_preview", request);
+        if (pdfDialogState.previewRequest !== request || !pdfCorrectionDialog.open) return;
+        if (rendered.base_revision !== request.base || rendered.page !== request.page ||
+            rendered.source_path !== inspection.source_path || rendered.source_sha256 !== inspection.source_sha256) {
+            throw new Error("The PDF source changed. Reopen the correction dialog to refresh the preview.");
+        }
+        const url = bytesToBlobUrl(rendered.bytes, rendered.mime || "image/png");
+        pdfDialogState.previewUrl = url;
+        const image = $("pdf-correction-preview");
+        image.src = url;
+        image.alt = `Rendered PDF page ${rendered.page} from ${rendered.source_label}`;
+        await image.decode();
+        if (pdfDialogState.previewRequest !== request || !pdfCorrectionDialog.open) return;
+        image.hidden = false;
+        pdfDialogState.preview = {...request, sourcePath: rendered.source_path, sourceSha256: rendered.source_sha256};
+        statusNode.textContent = `Page ${rendered.page} (${rendered.width} × ${rendered.height} px)`;
+    } catch (error) {
+        if (pdfDialogState.previewRequest !== request) return;
+        clearPdfDialogPreview();
+        statusNode.textContent = `Could not render page preview: ${error}`;
+    } finally {
+        if (pdfCorrectionDialog.open) renderPdfDialogControls();
+    }
+}
+
+function currentPdfPreview() {
+    const {item, preview} = pdfDialogState;
+    if (item && preview && active === item && documents.get(preview.path) === item &&
+        item.path === preview.path && item.base.revision === preview.base &&
+        Number($("pdf-correction-page").value) === preview.page) return preview;
+    return null;
+}
+
+function renderPdfDialogControls() {
+    const {item, inspection, submitting} = pdfDialogState;
+    const conv = resetConversation.getPdfCorrectionState();
+    const problem = pdfCorrectionProblem(item, inspection, conv);
+    const problemNode = $("pdf-correction-problem");
+    problemNode.textContent = problem;
+    problemNode.hidden = !problem;
+    const sourceNode = $("pdf-correction-source");
+    sourceNode.textContent = inspection?.source_label
+        ? `Preserved PDF: ${inspection.source_label} · Derivative: ${shownPath(item.path)}`
+        : `Derivative: ${item ? shownPath(item.path) : ""}`;
+    $("pdf-correction-destination").textContent =
+        `Only the selected page image and its extracted Markdown body will be sent to ${conv.destination} (Codex · ${conv.modelName}). No other pages or workspace files are included.`;
+    $("pdf-correction-page").disabled = !inspection?.valid || submitting;
+    $("pdf-correction-prompt").disabled = Boolean(problem) || submitting;
+    $("pdf-correction-submit").disabled = Boolean(problem) || submitting || !currentPdfPreview();
+    updatePdfPageNote();
+}
+
+async function openPdfCorrectionDialog() {
+    const item = active;
+    if (choosing || mutating || !item || !canPreview(item) || document.querySelector("dialog[open]")) return;
+    const inspection = (await loadPdfInspection(item)) ?? item.pdfInspection;
+    if (!inspection?.recognized) {
+        status("This document is not linked to a preserved PDF import bundle.");
+        return;
+    }
+    await resetConversation.ensureCodexModels().catch(() => {});
+    if (active !== item) return;
+    pdfDialogState.item = item;
+    pdfDialogState.inspection = inspection;
+    pdfDialogState.submitting = false;
+    $("pdf-correction-error").textContent = "";
+    $("pdf-correction-error").hidden = true;
+    const select = $("pdf-correction-page");
+    const pages = inspection.pages ?? [];
+    select.replaceChildren(...pages.map(entry => {
+        const option = document.createElement("option");
+        option.value = String(entry.page);
+        const flag = entry.unreadable ? " · Unreadable" : entry.flagged ? " · Flagged" : "";
+        option.textContent = `Page ${entry.page}${flag}`;
+        return option;
+    }));
+    const preferred = pages.find(entry => entry.flagged || entry.unreadable) ?? pages[0];
+    if (preferred) select.value = String(preferred.page);
+    if (!$("pdf-correction-prompt").value.trim()) {
+        $("pdf-correction-prompt").value = DEFAULT_PDF_CORRECTION_PROMPT;
+    }
+    renderPdfDialogControls();
+    pdfCorrectionDialog.showModal();
+    if (inspection.valid && preferred) {
+        renderPdfDialogPreview().catch(() => {});
+    } else {
+        $("pdf-correction-preview-status").textContent = "";
+    }
+}
+
+$("pdf-correct-open").onclick = () => { openPdfCorrectionDialog().catch(report); };
+$("pdf-correction-page").onchange = () => {
+    updatePdfPageNote();
+    renderPdfDialogPreview().catch(() => {});
+};
+$("pdf-correction-cancel").onclick = () => { closePdfCorrectionDialog(); };
+pdfCorrectionDialog.addEventListener("close", () => { clearPdfDialogPreview(); });
+$("pdf-correction-form").onsubmit = async event => {
+    event.preventDefault();
+    const {item, inspection, submitting} = pdfDialogState;
+    if (submitting || !item || !inspection?.valid) return;
+    const conv = resetConversation.getPdfCorrectionState();
+    const problem = pdfCorrectionProblem(item, inspection, conv);
+    if (problem) {
+        renderPdfDialogControls();
+        return;
+    }
+    const preview = currentPdfPreview();
+    if (!preview) {
+        renderPdfDialogControls();
+        return;
+    }
+    const prompt = $("pdf-correction-prompt").value.trim();
+    if (!prompt) {
+        $("pdf-correction-error").textContent = "Enter an instruction for this page.";
+        $("pdf-correction-error").hidden = false;
+        return;
+    }
+    $("pdf-correction-error").textContent = "";
+    $("pdf-correction-error").hidden = true;
+    pdfDialogState.submitting = true;
+    renderPdfDialogControls();
+    try {
+        closePdfCorrectionDialog();
+        await resetConversation.requestPdfCorrection({...preview, prompt});
+    } catch (error) {
+        status(String(error));
+    }
+};
 setupPanes();
 await loadWorkspaceState().catch(report);
 async function watch() {

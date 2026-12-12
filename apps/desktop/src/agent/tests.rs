@@ -203,6 +203,7 @@ impl Project {
                 })
                 .collect(),
             research: None,
+            pdf_correction: None,
         }
     }
 
@@ -809,6 +810,7 @@ fn explicit_context_is_the_only_material_the_provider_receives() {
             directory: false,
         }],
         research: None,
+        pdf_correction: None,
     };
     let prepared = conversation
         .prepare(&project.workspace, &project.private, ask)
@@ -1332,7 +1334,9 @@ impl Clone for Event {
                 replacement: edit.replacement.clone(),
             }),
             Event::Bound(handle) => Event::Bound(handle.clone()),
-            Event::Create(_) | Event::Group(_) | Event::Failed(_) => Event::Pending,
+            Event::PdfPageImage { .. } | Event::Create(_) | Event::Group(_) | Event::Failed(_) => {
+                Event::Pending
+            }
         }
     }
 }
@@ -1692,6 +1696,7 @@ fn native_request(prompt: &str) -> Request {
         mentions: Vec::new(),
         inline: Vec::new(),
         research: None,
+        pdf_correction: None,
     }
 }
 
@@ -3069,6 +3074,7 @@ fn project_cursor_request() -> Request {
         selection: None,
         mentions: Vec::new(),
         research: None,
+        pdf_correction: None,
     }
 }
 
@@ -4224,6 +4230,7 @@ fn plain_request(prompt: &str) -> Request {
         selection: None,
         mentions: Vec::new(),
         research: None,
+        pdf_correction: None,
     }
 }
 
@@ -4847,6 +4854,7 @@ fn review_decisions_stay_with_the_originating_chat_and_retries_do_not_reapply() 
                 replacement: "revised schedule".into(),
             },
         }],
+        source_reference: None,
     };
     let accepted = root.accept_proposal(&proposal, &["hunk-1".into()]).unwrap();
     let Acceptance::Accepted { revision, .. } = &accepted else {
@@ -5091,6 +5099,7 @@ fn hunk_decisions_recover_exactly_and_survive_restart() {
                 },
             },
         ],
+        source_reference: None,
     };
     let apply = |proposal: &Proposal, hunk: &str| {
         let selected = [hunk.to_owned()];
@@ -5182,6 +5191,7 @@ fn hunk_decisions_recover_exactly_and_survive_restart() {
                 replacement: "Beta".into(),
             },
         }],
+        source_reference: None,
     };
     let saved = if let Some(recovered) = extra_root
         .recover_selected_hunks(&extra_proposal, &["alpha".into()])
@@ -5537,6 +5547,7 @@ fn review_recovery_stays_in_its_workspace_and_follows_the_commit() {
                 replacement: "status: review".into(),
             },
         }],
+        source_reference: None,
     };
     let left = history_a.clone();
     let right = history_b.clone();
@@ -5618,6 +5629,7 @@ fn review_recovery_stays_in_its_workspace_and_follows_the_commit() {
                 },
             },
         ],
+        source_reference: None,
     };
     let before_fault = fs::read(project.root().join("brief.md")).unwrap();
     crate::workspace::context::history::fail_next_recovery_write();
@@ -6706,6 +6718,91 @@ fn production_codex_binding_reopens_retires_and_resets() {
 }
 
 #[test]
+fn ephemeral_pdf_dispatch_preserves_the_ordinary_codex_thread() {
+    let project = Project::new();
+    let history = project.history();
+    let account = "native:fixture-account";
+    let (generation, _) = history
+        .workspace_followup(Provider::Codex, Some(account))
+        .unwrap();
+    let generation = Some(generation);
+    let lease = history
+        .dispatch_turn(Provider::Codex, account, "ordinary", generation)
+        .unwrap();
+    let mut ordinary = owned_message("ordinary");
+    ordinary.provider = Provider::Codex;
+    history.append(ordinary.clone(), generation).unwrap();
+    history
+        .note_provider_handle(
+            Provider::Codex,
+            account,
+            generation.unwrap(),
+            "ordinary",
+            "saved-thread",
+        )
+        .unwrap();
+    ordinary.outcome = Outcome::Complete;
+    history.finish_turn(&ordinary, false).unwrap();
+    drop(lease);
+
+    for (id, outcome) in [
+        ("pdf-completed", Some(Outcome::Complete)),
+        ("pdf-cancelled", Some(Outcome::Cancelled)),
+        ("pdf-interrupted", None),
+    ] {
+        let lease = history
+            .dispatch_ephemeral_turn(Provider::Codex, account, id, generation)
+            .unwrap();
+        let mut message = owned_message(id);
+        message.provider = Provider::Codex;
+        message.shareable = false;
+        message.outcome = Outcome::Interrupted;
+        message.answer = "PRIVATE-PDF-ANSWER".into();
+        history.append(message.clone(), generation).unwrap();
+        assert!(
+            history
+                .dispatched_session_handle(Provider::Codex, account, id, generation.unwrap())
+                .is_err()
+        );
+        if let Some(outcome) = outcome {
+            message.outcome = outcome;
+            history.finish_turn(&message, false).unwrap();
+        }
+        drop(lease);
+    }
+
+    let reopened = project.history();
+    reopened.reconcile_interrupted().unwrap();
+    let (actual_generation, followup) = reopened
+        .workspace_followup(Provider::Codex, Some(account))
+        .unwrap();
+    assert_eq!(Some(actual_generation), generation);
+    assert!(
+        followup
+            .iter()
+            .all(|turn| !turn.answer.contains("PRIVATE-PDF-ANSWER"))
+    );
+    let _lease = reopened
+        .dispatch_turn(Provider::Codex, account, "followup", generation)
+        .unwrap();
+    assert_eq!(
+        reopened
+            .dispatched_session_handle(Provider::Codex, account, "followup", actual_generation)
+            .unwrap()
+            .as_deref(),
+        Some("saved-thread")
+    );
+    assert!(
+        reopened
+            .load()
+            .unwrap()
+            .iter()
+            .any(|message| message.id == "pdf-interrupted"
+                && matches!(message.outcome, Outcome::Interrupted))
+    );
+}
+
+#[test]
 fn cursor_rollout_preserves_eligible_legacy_binding_then_enforces_account_switch() {
     let project = Project::new();
     let history = project.history();
@@ -6750,4 +6847,685 @@ fn cursor_rollout_preserves_eligible_legacy_binding_then_enforces_account_switch
         history.session_resume(Provider::Cursor, "alpha").unwrap(),
         crate::workspace::context::history::SessionResume::Fresh
     ));
+}
+
+#[cfg(target_os = "linux")]
+fn write_pdf_bundle_in_project(project: &Project, folder: &str) -> (String, Vec<u8>) {
+    let stream1 = "BT\n/F1 12 Tf\n1 0 0 1 72 720 Tm\n(Page one text) Tj\nET\n";
+    let stream2 = "BT\n/F1 12 Tf\n1 0 0 1 72 720 Tm\n(Page two text) Tj\nET\n";
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{stream1}endstream", stream1.len()),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{stream2}endstream", stream2.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (i, obj) in objs.iter().enumerate() {
+        offsets.push(pdf_bytes.len());
+        pdf_bytes.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf_bytes.len();
+    pdf_bytes
+        .extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for offset in offsets.iter().skip(1) {
+        pdf_bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf_bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let bundle = project.root().join(folder);
+    fs::create_dir_all(bundle.join("source")).unwrap();
+    let md_path = bundle.join(format!("{folder}.md"));
+    fs::write(
+        &md_path,
+        "# Page 1\n\nPage one untouched.\n\n# Page 2\n\n> Reading order on page 2 is uncertain: Inter-word gaps overlap.\n\nGarbled page two.\n",
+    )
+    .unwrap();
+    fs::write(bundle.join("source/source.pdf"), &pdf_bytes).unwrap();
+    let digest = crate::converter::sha256(&pdf_bytes);
+    fs::write(
+        bundle.join("source/import-report.md"),
+        format!(
+            "# Import report\n\nSource SHA-256: `{digest}`\n\nConverter: Poppler\n\nThe original PDF was left in place. This folder contains a byte copy at `source.pdf`.\n\n## Pages\n\n- Page 1: embedded text.\n- Page 2: embedded text. Reading order on page 2 is uncertain: Inter-word gaps overlap.\n"
+        ),
+    )
+    .unwrap();
+    (format!("root-0/{folder}/{folder}.md"), pdf_bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn pdf_request_from_preview(project: &Project, path: &str, page: u32) -> PdfCorrectionRequest {
+    let resolved =
+        crate::pdf::resolve_pdf_page(&project.workspace, &project.private, path, None, page)
+            .unwrap();
+    PdfCorrectionRequest {
+        path: path.into(),
+        base: resolved.base_revision,
+        page,
+        source_path: resolved.reference.source_path,
+        source_sha256: resolved.reference.source_sha256,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pdf_correction_end_to_end_stages_host_provenance_accepts_checkpoint_and_restores() {
+    struct PdfStubAdapter {
+        replacement: Option<String>,
+        out_of_range: bool,
+        saw_page_only: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Adapter for PdfStubAdapter {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            let selection = context.selection.expect("pdf page selection");
+            let pdf_page = context.pdf_page.as_ref().expect("pdf page turn");
+            assert_eq!(pdf_page.page, 2);
+            assert_eq!(pdf_page.page_count, 2);
+            assert!(context.research.is_none());
+            assert!(context.followup.is_empty());
+            assert!(context.files.is_empty());
+            assert_eq!(selection.text, "Garbled page two.\n");
+            assert!(!selection.text.contains("Page one untouched"));
+            self.saw_page_only.store(true, Ordering::Release);
+
+            let mut events = vec![
+                Event::PdfPageImage {
+                    bytes: b"\x89PNG\r\n\x1a\nfake".to_vec(),
+                    width: 400,
+                    height: 600,
+                },
+                Event::Answer("Corrected page 2.".into()),
+            ];
+            if let Some(replacement) = &self.replacement {
+                let from = if self.out_of_range {
+                    selection.from.saturating_sub(4)
+                } else {
+                    selection.from
+                };
+                events.push(Event::Candidate(SourceEdit {
+                    from,
+                    to: selection.to,
+                    expected: selection.text.clone(),
+                    replacement: replacement.clone(),
+                }));
+            } else {
+                events.push(Event::Complete);
+            }
+            Box::new(events.into_iter())
+        }
+    }
+
+    let project = Project::new();
+    let history = project.history();
+    let (routed, pdf_bytes) = write_pdf_bundle_in_project(&project, "pdfdoc");
+    let (_, root, relative) = project.workspace.route(&routed).unwrap();
+    let original_doc = root.read(relative).unwrap();
+    let mut conversation = Conversation::default();
+
+    let saw = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let request = Request {
+        provider: Provider::Codex,
+        prompt: "Fix page 2 reading order.".into(),
+        selection: None,
+        folder: None,
+        mode: Mode::Edit,
+        settings: codex::Settings::default(),
+        mentions: Vec::new(),
+        inline: Vec::new(),
+        research: None,
+        pdf_correction: Some(pdf_request_from_preview(&project, &routed, 2)),
+    };
+    let prepared = conversation
+        .prepare_in_chat(&project.workspace, &project.private, request, &history)
+        .unwrap();
+    assert!(prepared.pdf_source.is_some());
+    assert!(prepared.followup.is_empty());
+
+    let adapter = PdfStubAdapter {
+        replacement: Some("Corrected page two.\n".into()),
+        out_of_range: false,
+        saw_page_only: Arc::clone(&saw),
+    };
+    let message = conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &adapter,
+        )
+        .unwrap();
+    assert!(saw.load(Ordering::Acquire));
+
+    let proposal = loop {
+        match conversation
+            .poll(&message.id, &project.workspace, &project.private, &history)
+            .unwrap()
+        {
+            Update::Waiting | Update::Delta { .. } => continue,
+            Update::Done {
+                staged: Some(Staged::Edit { proposal, .. }),
+                ..
+            } => break proposal,
+            _ => panic!("expected staged PDF edit"),
+        }
+    };
+    let source_ref = proposal.source_reference.clone().expect("host provenance");
+    assert_eq!(source_ref.page, 2);
+    assert_eq!(proposal.hunks.len(), 1);
+    assert!(
+        conversation
+            .staged_pdf_review(&proposal.operation_id)
+            .is_some()
+    );
+
+    // Stripped or forged provenance must be rejected
+    let mut stripped = Proposal {
+        operation_id: proposal.operation_id.clone(),
+        path: proposal.path.clone(),
+        base_revision: proposal.base_revision.clone(),
+        profile: proposal.profile,
+        hunks: vec![Hunk {
+            id: proposal.hunks[0].id.clone(),
+            edit: proposal.hunks[0].edit.clone(),
+        }],
+        source_reference: None,
+    };
+    assert!(
+        conversation
+            .verify_pdf_acceptance(&project.workspace, &project.private, &routed, &stripped)
+            .is_err()
+    );
+    stripped.source_reference = Some(SourceReference {
+        page: 1,
+        ..source_ref.clone()
+    });
+    assert!(
+        conversation
+            .verify_pdf_acceptance(&project.workspace, &project.private, &routed, &stripped)
+            .is_err()
+    );
+
+    // Valid provenance passes and accepts through existing checkpoint flow
+    assert_eq!(
+        conversation
+            .verify_pdf_acceptance(&project.workspace, &project.private, &routed, &proposal)
+            .unwrap(),
+        Some(crate::pdf::ProvenanceCheck::Valid)
+    );
+    let accepted =
+        accept_chat_hunk(&history, root, &proposal, &proposal.hunks[0].id, &routed).unwrap();
+    let crate::workspace::review::Acceptance::Accepted {
+        revision,
+        checkpoint_id,
+        ..
+    } = accepted
+    else {
+        panic!("expected accepted PDF correction");
+    };
+    let updated = root.read(relative).unwrap().text.unwrap();
+    assert_eq!(
+        updated,
+        "# Page 1\n\nPage one untouched.\n\n# Page 2\n\n> Reading order on page 2 is uncertain: Inter-word gaps overlap.\n\nCorrected page two.\n"
+    );
+    assert_eq!(
+        fs::read(project.root().join("pdfdoc/source/source.pdf")).unwrap(),
+        pdf_bytes
+    );
+
+    // Checkpoint restore brings back the exact pre-correction Markdown
+    let restored = root
+        .restore_checkpoint(relative, &revision, checkpoint_id)
+        .unwrap();
+    assert!(matches!(restored, crate::workspace::Save::Saved { .. }));
+    assert_eq!(root.read(relative).unwrap().text, original_doc.text);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pdf_correction_rejects_out_of_range_structural_tampered_and_keeps_noop_unstaged() {
+    struct FixedAdapter(Option<(bool, String)>);
+    impl Adapter for FixedAdapter {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            let selection = context.selection.unwrap();
+            let mut events = vec![Event::Answer("Checked page 2.".into())];
+            match &self.0 {
+                Some((out_of_range, replacement)) => {
+                    let from = if *out_of_range {
+                        selection.from.saturating_sub(3)
+                    } else {
+                        selection.from
+                    };
+                    events.push(Event::Candidate(SourceEdit {
+                        from,
+                        to: selection.to,
+                        expected: selection.text.clone(),
+                        replacement: replacement.clone(),
+                    }));
+                }
+                None => events.push(Event::Complete),
+            }
+            Box::new(events.into_iter())
+        }
+    }
+
+    let project = Project::new();
+    let history = project.history();
+    let (routed, pdf_bytes) = write_pdf_bundle_in_project(&project, "pdfguard");
+    let (_, root, relative) = project.workspace.route(&routed).unwrap();
+    let original = root.read(relative).unwrap();
+    let mut conversation = Conversation::default();
+
+    // Reject non-Codex provider and Ask mode
+    let non_codex = Request {
+        provider: Provider::Offline,
+        prompt: "Fix".into(),
+        selection: None,
+        folder: None,
+        mode: Mode::Edit,
+        settings: codex::Settings::default(),
+        mentions: Vec::new(),
+        inline: Vec::new(),
+        research: None,
+        pdf_correction: Some(pdf_request_from_preview(&project, &routed, 2)),
+    };
+    assert!(
+        conversation
+            .prepare_in_chat(&project.workspace, &project.private, non_codex, &history)
+            .is_err()
+    );
+
+    let mk_req = || Request {
+        provider: Provider::Codex,
+        prompt: "Fix page 2.".into(),
+        selection: None,
+        folder: None,
+        mode: Mode::Edit,
+        settings: codex::Settings::default(),
+        mentions: Vec::new(),
+        inline: Vec::new(),
+        research: None,
+        pdf_correction: Some(pdf_request_from_preview(&project, &routed, 2)),
+    };
+
+    // Out-of-range edit fails cleanly
+    let prep = conversation
+        .prepare_in_chat(&project.workspace, &project.private, mk_req(), &history)
+        .unwrap();
+    let msg = conversation
+        .approve_with(
+            &prep.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &FixedAdapter(Some((true, "Fixed.\n".into()))),
+        )
+        .unwrap();
+    assert!(matches!(
+        conversation
+            .poll(&msg.id, &project.workspace, &project.private, &history)
+            .unwrap(),
+        Update::Failed { .. }
+    ));
+
+    // Structural # Page injection fails cleanly
+    let prep = conversation
+        .prepare_in_chat(&project.workspace, &project.private, mk_req(), &history)
+        .unwrap();
+    let msg = conversation
+        .approve_with(
+            &prep.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &FixedAdapter(Some((false, "# Page 9\n\nInjected.\n".into()))),
+        )
+        .unwrap();
+    assert!(matches!(
+        conversation
+            .poll(&msg.id, &project.workspace, &project.private, &history)
+            .unwrap(),
+        Update::Failed { .. }
+    ));
+
+    // No-op / unchanged body completes with no staged edit
+    let prep = conversation
+        .prepare_in_chat(&project.workspace, &project.private, mk_req(), &history)
+        .unwrap();
+    let msg = conversation
+        .approve_with(
+            &prep.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &FixedAdapter(Some((false, "Garbled page two.\n".into()))),
+        )
+        .unwrap();
+    assert!(matches!(
+        conversation
+            .poll(&msg.id, &project.workspace, &project.private, &history)
+            .unwrap(),
+        Update::Done {
+            staged: None,
+            message: Message {
+                outcome: Outcome::Complete,
+                ..
+            }
+        }
+    ));
+
+    // Unreadable / unable-to-correct completes with no staged edit
+    let prep = conversation
+        .prepare_in_chat(&project.workspace, &project.private, mk_req(), &history)
+        .unwrap();
+    let msg = conversation
+        .approve_with(
+            &prep.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &FixedAdapter(None),
+        )
+        .unwrap();
+    assert!(matches!(
+        conversation
+            .poll(&msg.id, &project.workspace, &project.private, &history)
+            .unwrap(),
+        Update::Done {
+            staged: None,
+            message: Message {
+                outcome: Outcome::Complete,
+                ..
+            }
+        }
+    ));
+
+    // Tampered PDF after staging fails provenance verification
+    let prep = conversation
+        .prepare_in_chat(&project.workspace, &project.private, mk_req(), &history)
+        .unwrap();
+    let msg = conversation
+        .approve_with(
+            &prep.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &FixedAdapter(Some((false, "Clean page two.\n".into()))),
+        )
+        .unwrap();
+    let Update::Done {
+        staged: Some(Staged::Edit { proposal, .. }),
+        ..
+    } = conversation
+        .poll(&msg.id, &project.workspace, &project.private, &history)
+        .unwrap()
+    else {
+        panic!("expected staged edit");
+    };
+    let request_from_old_preview = mk_req();
+    let source_dir = project.root().join("pdfguard/source");
+    let mut replacement_pdf = pdf_bytes.clone();
+    replacement_pdf.push(b'\n');
+    fs::write(source_dir.join("source.pdf"), &replacement_pdf).unwrap();
+    assert!(
+        conversation
+            .verify_pdf_acceptance(&project.workspace, &project.private, &routed, &proposal)
+            .is_err()
+    );
+    assert_eq!(root.read(relative).unwrap().text, original.text);
+    let report_path = source_dir.join("import-report.md");
+    let report = fs::read_to_string(&report_path).unwrap().replace(
+        &crate::converter::sha256(&pdf_bytes),
+        &crate::converter::sha256(&replacement_pdf),
+    );
+    fs::write(report_path, report).unwrap();
+    assert_eq!(root.read(relative).unwrap().revision, original.revision);
+    let Err(err) = conversation.prepare_in_chat(
+        &project.workspace,
+        &project.private,
+        request_from_old_preview,
+        &history,
+    ) else {
+        panic!("a replaced PDF was accepted using the old preview");
+    };
+    assert!(
+        err.to_string().contains("changed since the page preview"),
+        "{err}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "P3-T05 signed-in end-to-end mixed PDF correction case on Omarchy"]
+fn p3_t05_signed_in_mixed_pdf_correction_reject_accept_restore() {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap().join(".local/share"));
+    let codex_accounts = codex::auth::AccountStore::new(data.join("org.offish.desktop/siwc"));
+    let cursor_accounts = cursor::auth::AccountStore::new(data.join("org.offish.desktop/cursor"));
+    let catalog = serde_json::to_value(codex::models(&codex_accounts).unwrap()).unwrap();
+    let model = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["image_input"] == serde_json::Value::Bool(true))
+        .map(|entry| entry["model"].as_str().unwrap().to_owned())
+        .expect("signed-in account should expose an image-capable Codex model");
+
+    let pdf_bytes = crate::pdf::mixed_fixture_for_test().unwrap();
+    let project = Project::new();
+    let source_path = project.root().join("mixed.pdf");
+    fs::write(&source_path, &pdf_bytes).unwrap();
+    let (_, root, _) = project.workspace.route("root-0/brief.md").unwrap();
+    let imported = crate::pdf::import_pdf_between(
+        root,
+        "mixed.pdf",
+        root,
+        "",
+        "mixed",
+        &crate::converter::ImportControl::labelled("PDF import"),
+    )
+    .unwrap();
+    let routed = format!("root-0/{}", imported.markdown_path);
+    let (_, _, relative) = project.workspace.route(&routed).unwrap();
+    let original_md = fs::read(project.root().join(&imported.markdown_path)).unwrap();
+    let original_copy = fs::read(project.root().join("mixed/source/source.pdf")).unwrap();
+    let original_report = fs::read(project.root().join("mixed/source/import-report.md")).unwrap();
+    assert_eq!(original_copy, pdf_bytes);
+
+    let inspection = crate::pdf::inspect_derivative(&project.workspace, &project.private, &routed);
+    assert!(inspection.recognized && inspection.valid, "{inspection:?}");
+    assert_eq!(inspection.pages.len(), 4);
+    assert!(
+        inspection.pages[2].flagged,
+        "page 3 should be flagged two-column"
+    );
+    assert!(
+        !inspection.pages[3].flagged,
+        "page 4 single-column control unflagged"
+    );
+
+    let history = project.history();
+    let mut conversation = Conversation::default();
+    let run_turn = |conversation: &mut Conversation, decision: &str| {
+        let request = Request {
+            provider: Provider::Codex,
+            prompt: "Restore the two-column reading order on page 3 using the page image: put the entire left column first, then the entire right column.".into(),
+            selection: None,
+            folder: None,
+            mode: Mode::Edit,
+            settings: codex::Settings {
+                model: Some(model.clone()),
+                effort: None,
+                fast: false,
+            },
+            mentions: Vec::new(),
+            inline: Vec::new(),
+            research: None,
+            pdf_correction: Some(pdf_request_from_preview(&project, &routed, 3)),
+        };
+        let message = conversation
+            .send_workspace_turn(
+                &project.workspace,
+                &project.private,
+                request,
+                &history,
+                &codex_accounts,
+                &cursor_accounts,
+            )
+            .unwrap();
+        loop {
+            match conversation
+                .poll(&message.id, &project.workspace, &project.private, &history)
+                .unwrap()
+            {
+                Update::Waiting | Update::Delta { .. } => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Update::Done {
+                    staged: Some(Staged::Edit { proposal, .. }),
+                    message,
+                } => break (message, proposal),
+                Update::Failed { error, .. } => {
+                    panic!("P3-T05 {decision} proposal failed with {model}: {error}")
+                }
+                Update::Done {
+                    staged: None,
+                    message,
+                } => {
+                    panic!("P3-T05 turn produced no proposal: {}", message.answer);
+                }
+                _ => panic!("unexpected update"),
+            }
+        }
+    };
+
+    // Pass 1: inspect staged proposal, verify disk untouched, then REJECT.
+    let (_msg1, proposal1) = run_turn(&mut conversation, "reject");
+    let ref1 = proposal1
+        .source_reference
+        .as_ref()
+        .expect("source reference");
+    assert_eq!(ref1.page, 3);
+    assert_eq!(ref1.source_sha256, imported.source_sha256);
+    assert!(
+        conversation
+            .staged_pdf_review(&proposal1.operation_id)
+            .is_some()
+    );
+    assert_eq!(fs::read(&source_path).unwrap(), pdf_bytes);
+    assert_eq!(
+        fs::read(project.root().join("mixed/source/source.pdf")).unwrap(),
+        original_copy
+    );
+    assert_eq!(
+        fs::read(project.root().join("mixed/source/import-report.md")).unwrap(),
+        original_report
+    );
+    assert_eq!(
+        fs::read(project.root().join(&imported.markdown_path)).unwrap(),
+        original_md
+    );
+
+    let preview_applied = SourceEdits {
+        profile: PROFILE_VERSION,
+        edits: vec![proposal1.hunks[0].edit.clone()],
+    }
+    .apply(std::str::from_utf8(&original_md).unwrap(), 16 * 1024 * 1024)
+    .unwrap();
+    let page3_section = preview_applied
+        .split("# Page 3")
+        .nth(1)
+        .unwrap()
+        .split("# Page 4")
+        .next()
+        .unwrap();
+    let left1 = page3_section.find("Left column first.").expect("left1");
+    let left2 = page3_section.find("Left column second.").expect("left2");
+    let right1 = page3_section.find("Right column first.").expect("right1");
+    let right2 = page3_section.find("Right column second.").expect("right2");
+    assert!(
+        left1 < left2 && left2 < right1 && right1 < right2,
+        "expected column order in page 3: {page3_section:?}"
+    );
+    assert!(
+        proposal1.hunks[0].edit.from >= ref1.body_from
+            && proposal1.hunks[0].edit.to <= ref1.body_to
+    );
+
+    note_review_decision(
+        &history,
+        &proposal1.operation_id,
+        &proposal1.base_revision,
+        "rejected",
+        &[proposal1.hunks[0].id.clone()],
+        "",
+    )
+    .unwrap();
+    conversation.clear_pdf_review(&proposal1.operation_id);
+    assert_eq!(
+        fs::read(project.root().join(&imported.markdown_path)).unwrap(),
+        original_md
+    );
+    assert!(
+        root.review_history(relative)
+            .unwrap()
+            .checkpoints
+            .is_empty()
+    );
+
+    // Pass 2: request again, verify provenance, ACCEPT, verify checkpoint, then RESTORE.
+    let (_msg2, proposal2) = run_turn(&mut conversation, "accept");
+    assert_eq!(
+        conversation
+            .verify_pdf_acceptance(&project.workspace, &project.private, &routed, &proposal2)
+            .unwrap(),
+        Some(crate::pdf::ProvenanceCheck::Valid)
+    );
+    let accepted =
+        accept_chat_hunk(&history, root, &proposal2, &proposal2.hunks[0].id, &routed).unwrap();
+    let crate::workspace::review::Acceptance::Accepted {
+        revision,
+        checkpoint_id,
+        ..
+    } = accepted
+    else {
+        panic!("expected acceptance");
+    };
+    conversation.clear_pdf_review(&proposal2.operation_id);
+
+    let updated = root.read(relative).unwrap().text.unwrap();
+    assert!(updated.contains("# Page 1\n\nThe pilot date is 14 December."));
+    assert!(updated.contains("# Page 3\n\n> Reading order on page 3 is uncertain:"));
+    assert!(updated.contains("# Page 4\n\nSingle column control."));
+    assert_eq!(fs::read(&source_path).unwrap(), pdf_bytes);
+    assert_eq!(
+        fs::read(project.root().join("mixed/source/source.pdf")).unwrap(),
+        original_copy
+    );
+    assert_eq!(
+        fs::read(project.root().join("mixed/source/import-report.md")).unwrap(),
+        original_report
+    );
+    assert_eq!(root.review_history(relative).unwrap().checkpoints.len(), 1);
+
+    // Restore checkpoint -> exact pre-correction Markdown bytes recovered.
+    let restored = root
+        .restore_checkpoint(relative, &revision, checkpoint_id)
+        .unwrap();
+    assert!(matches!(restored, crate::workspace::Save::Saved { .. }));
+    assert_eq!(
+        fs::read(project.root().join(&imported.markdown_path)).unwrap(),
+        original_md
+    );
+    eprintln!("P3-T05 PASSED LIVE with model={model}");
 }

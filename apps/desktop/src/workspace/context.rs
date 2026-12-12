@@ -140,6 +140,120 @@ impl ContextReader {
         self.resolve(workspace, path, true).map(|_| ())
     }
 
+    pub(crate) fn open_confined(
+        &self,
+        workspace: &Workspace,
+        path: &str,
+        directory: bool,
+    ) -> io::Result<File> {
+        let mut handle = workspace.root.try_clone()?;
+        let root = platform::real_path(&handle)?;
+        if root.components().any(|part| part.as_os_str() == ".git") {
+            return Err(excluded());
+        }
+        self.check_handle(&handle, &root, &platform::stat(&handle)?, true)?;
+        let mut rules = Vec::new();
+        let mut prefix = String::new();
+        if path.is_empty() && directory {
+            return Ok(handle);
+        }
+        if path.len() > 4096 {
+            return Err(excluded());
+        }
+        let mut names = path.split('/').peekable();
+        while let Some(name) = names.next() {
+            if !visible_name(name) || rules.len() == PATH_DEPTH {
+                return Err(excluded());
+            }
+            rules.push(rules::DirectoryRules::read(&handle, &prefix).map_err(|_| excluded())?);
+            prefix = join(&prefix, name);
+            let is_dir = names.peek().is_some() || directory;
+            if rules::excluded(&rules, &prefix, name, is_dir) {
+                return Err(excluded());
+            }
+            handle = open(&descriptor(&handle).join(name), is_dir).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    io::Error::new(io::ErrorKind::NotFound, "The requested file was not found.")
+                } else {
+                    excluded()
+                }
+            })?;
+            self.check_handle(&handle, &root, &platform::stat(&handle)?, is_dir)?;
+        }
+        Ok(handle)
+    }
+
+    pub(crate) fn read_bounded_bytes(
+        &self,
+        workspace: &Workspace,
+        path: &str,
+        limit: u64,
+    ) -> io::Result<Vec<u8>> {
+        let file = self.open_confined(workspace, path, false)?;
+        let root = platform::real_path(&workspace.root)?;
+        let metadata = platform::stat(&file)?;
+        self.check_handle(&file, &root, &metadata, false)?;
+        if metadata.len() > limit {
+            return Err(io::Error::other(format!(
+                "This file exceeds the {} MiB size limit.",
+                (limit / (1024 * 1024)).max(1)
+            )));
+        }
+        let mut bytes = Vec::new();
+        (&file).take(limit + 1).read_to_end(&mut bytes)?;
+        let after = platform::stat(&file)?;
+        self.check_handle(&file, &root, &after, false)?;
+        if bytes.len() as u64 > limit
+            || bytes.len() as u64 != after.len()
+            || metadata.ctime() != after.ctime()
+            || metadata.ctime_nsec() != after.ctime_nsec()
+            || metadata.mtime() != after.mtime()
+            || metadata.mtime_nsec() != after.mtime_nsec()
+        {
+            return Err(io::Error::other(
+                "A bundle file changed while being read or exceeded its size limit.",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn read_bounded_text(
+        &self,
+        workspace: &Workspace,
+        path: &str,
+        limit: u64,
+    ) -> io::Result<String> {
+        let bytes = self.read_bounded_bytes(workspace, path, limit)?;
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+            .ok_or_else(|| io::Error::other("Bundle text must be valid UTF-8 without NUL bytes."))
+    }
+
+    pub(crate) fn list_markdown_siblings(
+        &self,
+        workspace: &Workspace,
+        folder: &str,
+    ) -> io::Result<Vec<String>> {
+        let directory = self.open_confined(workspace, folder, true)?;
+        let mut names = Vec::new();
+        for entry in fs::read_dir(descriptor(&directory))? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !visible_name(&name) || !is_markdown(Path::new(&name)) {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if !kind.is_dir() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     fn resolve(
         &self,
         workspace: &Workspace,

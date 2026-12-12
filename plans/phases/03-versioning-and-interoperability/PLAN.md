@@ -138,6 +138,15 @@ The published threshold for "uncertain" is part of P3-04, before any AI
 correction is enabled. An AI correction is an ordinary reviewed edit
 against that derivative, with the page reference visible.
 
+P3-07 starts from the imported Markdown derivative. For the Omarchy
+acceptance slice, the user selects one source page and requests a correction
+with an image-capable Codex model. Render that page from the preserved
+PDF copy through the isolated converter. Bind the proposal to the matching
+page body and its saved derivative revision. Show the source page in review
+and use the existing checkpoint flow for acceptance. Keep page labels and
+layout or readability warnings visible. The import report continues to
+describe the original extraction.
+
 **Export.** The destination is chosen by the user and is not the working
 Markdown path. An existing destination file is overwritten only after
 confirmation. The export report lists style substitutions. One mapping
@@ -248,7 +257,7 @@ claim that a power cut was tested.
 | P3-04 | Decision complete on Omarchy | [ADR-0023](../../decisions/ADR-0023-converter-toolchain.md#validation-and-reconsideration) records converter and containment feasibility evidence. Product checks belong to P3-05, P3-06, and P3-08. Release artifact inspection belongs to P3-11. |
 | P3-05 | Implemented and checked on Omarchy | A native Offish test imported a selected DOCX into a subfolder under a different workspace root, verified the original bytes and bundle, and opened the Markdown. The same check opened a standalone PNG, verified folder menu destination selection, and removed roots while preserving the other root's draft and files. |
 | P3-06 | Complete on Omarchy | P3-T04 passed with Poppler 26.11.0 and Tesseract 5.5.5 in the isolated converter. The mixed fixture covered embedded text, offline OCR, two-column uncertainty and a single-column control. The desktop import showed the warning and opened the derivative in the editor. File and folder action bundles and shared DOCX import bundles preserved the source bytes. |
-| P3-07 | Planned | Reject and accept one reviewed PDF correction. |
+| P3-07 | Checked on Omarchy | Desktop review passed with a rendered source page, rejection without a write, and acceptance with a checkpoint. The signed-in mixed fixture also passed reject, accept and restore. One post-fix run failed at provider completion for the second proposal and three subsequent attempts passed. The provider failure cause remains unconfirmed. See the [P3-07 verification](#p3-07--reviewed-pdf-correction). |
 | P3-08 | Planned | Separate DOCX and PDF export without changing the Markdown. |
 | P3-09 | Planned | Explicit push, pull, and clone. |
 | P3-10 | Planned | One OS-synced folder and the sync, history, and backup note. |
@@ -258,6 +267,25 @@ claim that a power cut was tested.
 | P3-14 | Completed | P3-T12 passed with the native offline conversation probe and composer regressions. [Inline file and selection attachments](CHAT_FOLLOW_UP.md#p3-14--inline-file-and-selection-attachments). |
 | P3-15 | Completed | P3-T13 passed with the pinned offline runtime and native conversation probe. [Stream Codex answers](CHAT_FOLLOW_UP.md#p3-15--stream-codex-answers). |
 | P3-16 | Completed | P3-T14 passed with the native chat-tabs probe and host isolation and migration regressions. [Chat tabs, history and follow-up context](CHAT_FOLLOW_UP.md#p3-16--chat-tabs-history-and-follow-up-context). |
+
+### P3-07 · Reviewed PDF correction
+
+The send action requires the rendered preview for the current derivative
+revision and selected page. The host checks the previewed source path and
+hash against the preserved PDF and import report before sending. An
+isolated correction turn keeps its chat lease and interruption record
+without invalidating the ordinary Codex thread. Invalid UTF-8 offsets are
+rejected before the proposed range is sliced.
+
+The Omarchy desktop test used a disposable two-page bundle with garbled
+Markdown on page 2. The preview and review showed the source page. Reject
+preserved the derivative. Accept saved the corrected text and reported a
+checkpoint. The PDF copy and import report remained byte-identical. The
+signed-in P3-T05 backend test used the mixed import fixture with Codex CLI
+0.177.1 and GPT-6.2 Sol. Passing runs corrected the two-column order,
+preserved the PDF and report, and restored the derivative from a checkpoint.
+Formatting, the locked build, 230 headless Rust tests, 84 frontend tests,
+and the 22 strict PDF isolation checks passed.
 
 ### P3-02a · Bind the local commit preview
 
