@@ -1,16 +1,23 @@
 const workspaceOrder = ["files", "files-divider", "editor", "details-divider", "details"];
+const paneStops = ["files", "editor", "details"];
+const dividerStops = ["files-divider", "details-divider"];
 
 export function detailsEntry(key, promptReady) {
     return key === "ArrowRight" && promptReady ? "prompt" : null;
 }
 
-export function paneDestination(current, last, key) {
+export function paneDestination(current, last, key, toDivider = false) {
     if (key === "ArrowUp") return "menu";
     if (key === "ArrowDown") return current === "menu" ? last : null;
     if (key !== "ArrowLeft" && key !== "ArrowRight") return null;
     const index = workspaceOrder.indexOf(current);
     if (index < 0) return null;
-    return workspaceOrder[index + (key === "ArrowLeft" ? -1 : 1)] ?? null;
+    const stops = toDivider ? dividerStops : paneStops;
+    const direction = key === "ArrowLeft" ? -1 : 1;
+    for (let cursor = index + direction; cursor >= 0 && cursor < workspaceOrder.length; cursor += direction) {
+        if (stops.includes(workspaceOrder[cursor])) return workspaceOrder[cursor];
+    }
+    return null;
 }
 
 export function tabCycleIndex(current, count, backward) {

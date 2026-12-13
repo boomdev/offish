@@ -157,6 +157,8 @@ impl Project {
                 roots: vec![root],
                 custom_name: None,
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             },
             &temp.join("recovery"),
         );
@@ -1574,6 +1576,8 @@ fn separate_chats_replay_only_their_approved_transcript() {
             roots: vec![project.root().into()],
             custom_name: None,
             retired_root_ids: Default::default(),
+            open_documents: Vec::new(),
+            active_document: None,
         },
         &project.temp.join("recovery"),
     );
@@ -2984,6 +2988,8 @@ fn cursor_cancel_survives_exit_before_the_marker() {
                 roots: vec![temp.join("pilot")],
                 custom_name: None,
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             },
             &temp.join("recovery"),
         );
@@ -4375,6 +4381,8 @@ fn hold_live_turn() {
             roots: vec![temp.join("pilot")],
             custom_name: None,
             retired_root_ids: Default::default(),
+            open_documents: Vec::new(),
+            active_document: None,
         },
         &temp.join("recovery"),
     );
@@ -5381,6 +5389,8 @@ fn review_recovery_survives_a_crash_and_a_failed_publish() {
                 roots: vec![temp.join("pilot")],
                 custom_name: None,
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             },
             &temp.join("recovery"),
         );
@@ -5433,6 +5443,8 @@ fn review_recovery_survives_a_crash_and_a_failed_publish() {
             roots: vec![root_b],
             custom_name: None,
             retired_root_ids: Default::default(),
+            open_documents: Vec::new(),
+            active_document: None,
         },
         &project.temp.join("recovery"),
     );
@@ -5513,6 +5525,8 @@ fn review_recovery_stays_in_its_workspace_and_follows_the_commit() {
             roots: vec![root_b.clone()],
             custom_name: None,
             retired_root_ids: Default::default(),
+            open_documents: Vec::new(),
+            active_document: None,
         },
         &project.temp.join("recovery"),
     );
@@ -5960,6 +5974,8 @@ fn create_during_rollback() {
             roots: vec![temp.join("pilot")],
             custom_name: None,
             retired_root_ids: Default::default(),
+            open_documents: Vec::new(),
+            active_document: None,
         },
         &temp.join("recovery"),
     );
@@ -6100,6 +6116,8 @@ fn tombstone_child() {
             roots: vec![temp.join("pilot")],
             custom_name: None,
             retired_root_ids: Default::default(),
+            open_documents: Vec::new(),
+            active_document: None,
         },
         &temp.join("recovery"),
     );
@@ -6322,6 +6340,8 @@ fn cancel_child() {
             roots: vec![temp.join("pilot")],
             custom_name: None,
             retired_root_ids: Default::default(),
+            open_documents: Vec::new(),
+            active_document: None,
         },
         &temp.join("recovery"),
     );
@@ -6456,6 +6476,8 @@ fn rollback_child() {
             roots: vec![temp.join("pilot")],
             custom_name: None,
             retired_root_ids: Default::default(),
+            open_documents: Vec::new(),
+            active_document: None,
         },
         &temp.join("recovery"),
     );
@@ -6486,6 +6508,8 @@ fn signed_in_cursor_session_routes() {
                 roots: vec![temp.join("pilot")],
                 custom_name: None,
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             },
             &temp.join("recovery"),
         );

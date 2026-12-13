@@ -636,6 +636,8 @@ mod tests {
                     roots: vec![location.join("first"), location.join("second")],
                     custom_name: None,
                     retired_root_ids: Default::default(),
+                    open_documents: Vec::new(),
+                    active_document: None,
                 },
                 &location.join("recovery"),
             );

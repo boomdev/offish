@@ -16,7 +16,9 @@ mod desktop {
     use offish::markdown::SourceEdits;
     use offish::markdown::table_cell::{self, TableCell, TableCellAddress};
     use offish::pdf;
-    use offish::workspace::context::history::{ChatAction, ChatList, HistoryStore, Message};
+    use offish::workspace::context::history::{
+        ChatAction, ChatList, ChatSettings, HistoryStore, Message,
+    };
     use offish::workspace::git::{GitCommitOutcome, GitFileDetails};
     use offish::workspace::review::{Acceptance, Proposal, ReviewHistory};
     use offish::workspace::search::{NameHit, SearchIndex, SearchReport, SearchRoot};
@@ -403,6 +405,29 @@ mod desktop {
         chat_id: u32,
     ) -> Response<Vec<Message>> {
         with_conversation(&state, scope, chat_id, |_, _, _, history| history.load())
+    }
+
+    #[tauri::command]
+    fn chat_settings(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
+    ) -> Response<ChatSettings> {
+        with_conversation(&state, scope, chat_id, |_, _, _, history| {
+            history.settings()
+        })
+    }
+
+    #[tauri::command]
+    fn save_chat_settings(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
+        settings: ChatSettings,
+    ) -> Response<()> {
+        with_conversation(&state, scope, chat_id, |_, _, _, history| {
+            history.save_settings(settings)
+        })
     }
 
     #[tauri::command]
@@ -1912,6 +1937,9 @@ mod desktop {
         warning: Option<String>,
         startup_folder_notice: Option<Vec<PathBuf>>,
         export_available: bool,
+        open_documents: Vec<String>,
+        active_document: Option<String>,
+        close_button: bool,
     }
 
     #[derive(serde::Serialize)]
@@ -1942,6 +1970,16 @@ mod desktop {
                 Some(format!("Could not load saved workspaces: {error}")),
             ),
         };
+        let (open_documents, active_document) = current
+            .active
+            .as_ref()
+            .map(|active| {
+                (
+                    active.record.open_documents.clone(),
+                    active.record.active_document.clone(),
+                )
+            })
+            .unwrap_or_default();
         Ok(WorkspaceState {
             name: current.active.as_ref().map(|active| active.record.name()),
             id: current.active.as_ref().map(|active| active.record.id),
@@ -1952,7 +1990,35 @@ mod desktop {
                 .as_ref()
                 .map(|change| change.roots.clone()),
             export_available: cfg!(target_os = "linux"),
+            open_documents,
+            active_document,
+            close_button: cfg!(target_os = "linux"),
         })
+    }
+
+    #[tauri::command]
+    fn remember_open_documents(
+        state: State<'_, Current>,
+        paths: Vec<String>,
+        active: Option<String>,
+    ) -> Response<()> {
+        let mut current = state.lock().map_err(|error| error.to_string())?;
+        let snapshot = current
+            .active
+            .as_ref()
+            .ok_or("Open a workspace first.")?
+            .record
+            .clone();
+        let record = current
+            .catalog
+            .update(|catalog| catalog.set_open_documents(&snapshot, paths, active))
+            .map_err(|error| error.to_string())?;
+        if let Some(workspace) = current.active.as_mut() {
+            if workspace.record.id == record.id {
+                workspace.record = record;
+            }
+        }
+        Ok(())
     }
 
     #[tauri::command]
@@ -2751,6 +2817,7 @@ mod desktop {
                 copy_text,
                 clipboard_text,
                 workspace_state,
+                remember_open_documents,
                 create_workspace,
                 add_workspace_folders,
                 open_saved_workspace,
@@ -2760,6 +2827,8 @@ mod desktop {
                 list_chats,
                 change_chat,
                 conversation_history,
+                chat_settings,
+                save_chat_settings,
                 clear_conversation,
                 send_workspace_turn,
                 prepare_agent_turn,

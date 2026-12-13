@@ -521,6 +521,8 @@ mod tests {
                     roots: vec![root],
                     custom_name: None,
                     retired_root_ids: Default::default(),
+                    open_documents: Vec::new(),
+                    active_document: None,
                 },
                 &location.join("recovery"),
             );

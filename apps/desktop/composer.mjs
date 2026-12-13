@@ -1,6 +1,6 @@
 // Inline file, folder and selection attachments for the chat composer.
 
-import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, insertNewline, invertedEffects } from "@codemirror/commands";
 import { Compartment, EditorSelection, EditorState, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, keymap, placeholder } from "@codemirror/view";
 import { icon } from "./icons.mjs";
@@ -55,6 +55,10 @@ export function createComposer(hooks = {}, parent = null) {
         }),
         editable.of(EditorView.editable.of(true)),
         keymap.of([
+            {key: "Shift-Enter", run: view => {
+                if (view.composing || view.compositionStarted) return true;
+                return insertNewline(view);
+            }},
             ...["Enter", "F2", "Escape", "Backspace", "Tab", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " "].map(key => ({
                 key: key === " " ? "Space" : key,
                 run: view => {

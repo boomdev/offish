@@ -17,6 +17,10 @@ pub struct SavedWorkspace {
     pub custom_name: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub retired_root_ids: BTreeSet<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_documents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_document: Option<String>,
 }
 
 impl SavedWorkspace {
@@ -159,6 +163,8 @@ impl Catalog {
                 roots,
                 custom_name: None,
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             };
             self.saved.push(entry.clone());
             entry
@@ -166,6 +172,64 @@ impl Catalog {
         self.last = Some(entry.id);
         Ok(entry)
     }
+
+    pub fn set_open_documents(
+        &mut self,
+        current: &SavedWorkspace,
+        paths: Vec<String>,
+        active: Option<String>,
+    ) -> io::Result<SavedWorkspace> {
+        let entry = self
+            .saved
+            .iter_mut()
+            .find(|entry| entry.id == current.id)
+            .ok_or_else(|| io::Error::other("This saved workspace is unavailable."))?;
+        if entry.roots != current.roots || entry.retired_root_ids != current.retired_root_ids {
+            return Err(io::Error::other(
+                "This workspace changed on disk. Reopen it before updating open files.",
+            ));
+        }
+        let mut open_documents = Vec::new();
+        for path in paths {
+            if !valid_document_path(&path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose a file inside this workspace.",
+                ));
+            }
+            if !open_documents.contains(&path) {
+                open_documents.push(path);
+            }
+        }
+        if open_documents.len() > 32 {
+            return Err(io::Error::other(
+                "Close a file before opening more than 32 documents.",
+            ));
+        }
+        if active
+            .as_ref()
+            .is_some_and(|path| !open_documents.contains(path))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The active file is not open.",
+            ));
+        }
+        entry.open_documents = open_documents;
+        entry.active_document = active;
+        Ok(entry.clone())
+    }
+}
+
+fn valid_document_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 1024
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && !path.chars().any(char::is_control)
 }
 
 pub struct CatalogStore(PathBuf);

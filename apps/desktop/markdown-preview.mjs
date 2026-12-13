@@ -97,9 +97,9 @@ function releaseImage(wrapper) {
     }
 }
 
-function hide(range, state, node, widget) {
+function hide(range, state, node, widget, consumeSpace = false) {
     const start = node.from;
-    const end = widget && state.sliceDoc(node.to, node.to + 1) === " " ? node.to + 1 : node.to;
+    const end = (widget || consumeSpace) && state.sliceDoc(node.to, node.to + 1) === " " ? node.to + 1 : node.to;
     range.push(Decoration.replace({widget}).range(start, end));
 }
 
@@ -137,7 +137,10 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                     styleLine("cm-preview-quote");
                     if (!editing) hide(ranges, state, node);
                     return false;
-                case "HeaderMark": case "EmphasisMark": case "CodeMark":
+                case "HeaderMark":
+                    if (!editing) hide(ranges, state, node, undefined, true);
+                    return false;
+                case "EmphasisMark": case "CodeMark":
                     if (!editing) hide(ranges, state, node);
                     return false;
                 case "LinkMark": case "URL": case "LinkTitle": {
@@ -246,6 +249,22 @@ function showCellInput(cell, button, draft, actions, focus) {
         if (event.key === "Escape") {
             event.preventDefault();
             actions.cancel(draft);
+        } else if (event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+            event.preventDefault();
+            const start = input.selectionStart ?? 0;
+            const end = input.selectionEnd ?? start;
+            if (event.shiftKey) {
+                const before = input.value.slice(Math.max(0, start - 2), start);
+                const remove = before.endsWith("  ") ? 2 : before.endsWith(" ") ? 1 : 0;
+                if (!remove) return;
+                input.value = input.value.slice(0, start - remove) + input.value.slice(start);
+                input.selectionStart = input.selectionEnd = start - remove;
+            } else {
+                input.value = input.value.slice(0, start) + "  " + input.value.slice(end);
+                input.selectionStart = input.selectionEnd = start + 2;
+            }
+            fitRows();
+            actions.change(draft, input.value);
         } else if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
             actions.apply(draft).catch(actions.report);

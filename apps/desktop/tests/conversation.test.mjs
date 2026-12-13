@@ -7,6 +7,10 @@ function setupConversation({invoke, ...options}) {
         if (command === "list_chats") return Promise.resolve({
             scope: 1, active: 1, chats: [{id: 1, open: true, title: "Chat 1"}],
         });
+        if (command === "chat_settings") return Promise.resolve({
+            provider: "", model: "", effort: "", fast: false, mode: "ask",
+        });
+        if (command === "save_chat_settings") return Promise.resolve(null);
         return invoke(command, args);
     }});
 }
@@ -31,8 +35,15 @@ function fixtureDOM(t, frames = []) {
         const handlers = new Map();
         const items = [];
         const node = {
-            tag, open: false, hidden: false, disabled: false, value: "",
+            tag, open: false, hidden: false, disabled: false, value: "", _text: "",
             get children() { return childList(items); },
+            get textContent() {
+                return items.length ? items.map(child => child.textContent ?? "").join("") : node._text;
+            },
+            set textContent(value) {
+                node._text = value == null ? "" : String(value);
+                items.length = 0;
+            },
             setAttribute() {},
             focus() { document.activeElement = this; },
             append(...children) {
@@ -534,7 +545,7 @@ test("Codex identifies the external destination and sends the selected settings"
         }
     });
     await setupConversation({...setting, invoke})(true);
-    assert.equal($("conversation-model-current").textContent, "Offline");
+    assert.equal($("conversation-model-current").textContent, "Codex");
     $("conversation-provider").value = "codex";
     await $("conversation-provider").onchange();
     assert.equal($("conversation-model-current").textContent, "Codex · Sample model");
@@ -875,6 +886,8 @@ test("switching and closing chats isolate drafts and late replies", async t => {
     const reset = setupChatConversation({...setting, invoke(command, args) {
         switch (command) {
             case "list_chats": return {...structuredClone({active, chats: entries}), scope};
+            case "chat_settings": return {provider: "", model: "", effort: "", fast: false, mode: "ask"};
+            case "save_chat_settings": return null;
             case "conversation_history": return args.chatId === 1 ? [] : [{
                 id: "birch", prompt: "Birch fact", answer: "Birch answer", outcome: "complete",
             }];
@@ -968,6 +981,8 @@ test("PDF correction checks image capability and sends single-page turn through 
         invoke(command, args) {
             switch (command) {
                 case "list_chats": return {scope: 4, active: 1, chats: [{id: 1, title: "Chat 1", open: true}]};
+                case "chat_settings": return {provider: "codex", model: "", effort: "", fast: false, mode: "ask"};
+                case "save_chat_settings": return null;
                 case "conversation_history": return [];
                 case "native_fixture_status": return null;
                 case "chatgpt_connected": return true;

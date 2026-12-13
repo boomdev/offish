@@ -32,7 +32,7 @@ test("the active line keeps its source markers and inactive headings, links and 
     const doc = "# Heading\n\n* **bold** [link](note.md)\n  1. Nested\n";
     const extensions = markdownPreview(() => {});
     const state = EditorState.create({doc, extensions});
-    const headingMark = ({from, to, spec}) => from === 0 && to === 1 && "widget" in spec;
+    const headingMark = ({from, to, spec}) => from === 0 && to === 2 && "widget" in spec;
     const initial = decorations(state);
     assert.equal(initial.some(headingMark), false);
     assert.ok(initial.some(({spec}) => spec.class?.includes("cm-preview-heading-1")));
@@ -60,7 +60,7 @@ test("Simple mode hides supported markers on the active line and keeps tables re
     const heading = syntaxTree(state).topNode.getChild("ATXHeading1");
     const editing = state.update({selection: {anchor: heading.from + 2}}).state;
     assert.ok(decorations(editing, undefined, true)
-        .some(({from, to, spec}) => from === heading.from && to === heading.from + 1 && "widget" in spec));
+        .some(({from, to, spec}) => from === heading.from && to === heading.from + 2 && "widget" in spec));
     const table = syntaxTree(state).topNode.getChild("Table");
     const inTable = state.update({selection: {anchor: table.from + 2}}).state;
     const ranges = inTable.facet(EditorView.decorations).filter(value => typeof value !== "function");

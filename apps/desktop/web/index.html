@@ -17,6 +17,9 @@
       <button id="edit-menu" aria-haspopup="menu" aria-expanded="false" aria-controls="floating-menu">Edit</button>
     </div>
     <span id="status" role="status"></span>
+    <button id="close-offish" type="button" class="icon-button" title="Close" aria-label="Close Offish" hidden>
+      <span data-icon="x"></span>
+    </button>
   </header>
   <dialog id="workspace-ai-notice" aria-labelledby="workspace-ai-notice-title" aria-describedby="workspace-ai-notice-description">
     <form method="dialog">
@@ -68,15 +71,7 @@
       <div id="editor-tabs" hidden>
         <div id="tabs" aria-label="Open documents"></div>
         <button id="pdf-correct-open" type="button" hidden>Correct PDF page…</button>
-        <select id="markdown-mode" aria-label="Markdown editing mode" hidden>
-          <option value="live">Live preview</option>
-          <option value="simple">Simple</option>
-          <option value="source">Source</option>
-        </select>
-        <select id="svg-mode" aria-label="SVG view mode" hidden>
-          <option value="preview">Preview</option>
-          <option value="source">Source</option>
-        </select>
+        <button id="document-mode" type="button" hidden>Live preview</button>
       </div>
       <div id="editor">Select a file.</div>
       <button id="add-to-chat" type="button" aria-keyshortcuts="Control+L" hidden>
@@ -193,19 +188,15 @@
         <div id="composer-picker" role="listbox" aria-label="Matching files" hidden></div>
         <div id="composer-tooltip" role="tooltip" hidden></div>
         <div id="conversation-toolbar">
-          <select id="conversation-mode" aria-label="Mode">
-            <option value="ask">Ask</option>
-            <option value="edit">Edit</option>
-          </select>
+          <button id="conversation-mode" type="button" value="ask" aria-pressed="false" aria-label="Ask mode">Ask</button>
           <button id="conversation-model-open" type="button" popovertarget="conversation-settings"
             aria-haspopup="dialog" aria-label="Model settings" title="Model settings">
-            <span id="conversation-model-current">Offline</span>
+            <span id="conversation-model-current">Codex</span>
           </button>
           <div id="conversation-settings" class="pane-popover" popover role="dialog" aria-label="Model settings">
             <label for="conversation-provider">Provider</label>
             <select id="conversation-provider" autofocus>
-              <option value="offline">Offline test provider</option>
-              <option value="codex">Codex (Linux pilot)</option>
+              <option value="codex">Codex</option>
               <option value="cursor">Cursor</option>
             </select>
             <div id="conversation-model-options" hidden>
@@ -386,6 +377,15 @@
         <button id="import-open" type="button" hidden>Open Markdown</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="export-format" aria-labelledby="export-format-heading">
+    <h2 id="export-format-heading">Export</h2>
+    <p id="export-format-file"></p>
+    <div class="entry-buttons">
+      <button id="export-format-docx" type="button">DOCX</button>
+      <button id="export-format-pdf" type="button">PDF</button>
+      <button id="export-format-cancel" type="button">Cancel</button>
+    </div>
   </dialog>
   <dialog id="export-dialog" aria-labelledby="export-heading">
     <h2 id="export-heading">Export</h2>

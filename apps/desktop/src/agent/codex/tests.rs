@@ -461,6 +461,8 @@ fn pinned_research_turn_uses_the_production_transport_offline() {
             roots: vec![notes],
             custom_name: None,
             retired_root_ids: Default::default(),
+            open_documents: Vec::new(),
+            active_document: None,
         },
         &scratch.join("recovery"),
     );
@@ -1412,6 +1414,8 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
             roots: vec![workspace_root],
             custom_name: None,
             retired_root_ids: Default::default(),
+            open_documents: Vec::new(),
+            active_document: None,
         },
         &root.join("recovery"),
     );
@@ -1650,6 +1654,8 @@ fn signed_in_production_codex_session_resumes() {
                 roots: vec![workspace_root.clone(), todo_root.clone()],
                 custom_name: None,
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             },
             &root.join("recovery"),
         );

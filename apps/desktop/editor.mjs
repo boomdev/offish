@@ -1,6 +1,6 @@
 import { history, historyKeymap, isolateHistory, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { Compartment, EditorState, Transaction } from "@codemirror/state";
-import { EditorView, keymap } from "@codemirror/view";
+import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { saveShortcut } from "./save-shortcut.mjs";
 import { setupConversation } from "./conversation.mjs";
 import { fitPanes, paneWidth } from "./layout.mjs";
@@ -44,6 +44,21 @@ let changesetStatus = null;
 const editorLabel = new Compartment();
 const editorPreview = new Compartment();
 const editorReview = new Compartment();
+const editorLines = new Compartment();
+const editorChrome = EditorView.theme({
+    ".cm-gutters": {
+        backgroundColor: "var(--surface)",
+        borderColor: "transparent",
+    },
+    ".cm-lineNumbers .cm-gutterElement": {
+        color: "color-mix(in srgb, var(--muted) 48%, var(--surface))",
+        fontSize: ".78em",
+        padding: "0 .7rem 0 .45rem",
+    },
+    ".cm-activeLineGutter": {
+        backgroundColor: "transparent",
+    },
+});
 
 const status = message => { $("status").textContent = message; };
 const report = error => status(String(error));
@@ -146,11 +161,7 @@ function renderTabs() {
     const pdfDerivative = Boolean(active && canPreview(active) && active.pdfInspection?.recognized);
     $("pdf-correct-open").hidden = !pdfDerivative;
     $("pdf-correct-open").disabled = Boolean(!pdfDerivative || active?.review || active?.reviewBusy || active?.saving);
-    $("markdown-mode").hidden = !canPreview(active);
-    $("markdown-mode").disabled = Boolean(active?.review || active?.reviewBusy);
-    $("markdown-mode").value = active?.markdownMode ?? "live";
-    $("svg-mode").hidden = !active || !isSvg(active.path);
-    $("svg-mode").value = active?.svgMode ?? "preview";
+    renderDocumentMode();
     $("tabs").replaceChildren(...[...documents.values()].map(item => {
         const tab = document.createElement("div");
         tab.className = "tab";
@@ -194,6 +205,7 @@ function closeTab(item) {
     renderTabs();
     renderDetails();
     updateTreeSelection();
+    rememberOpenDocuments();
     if (active) {
         $("tabs").querySelector('[aria-current="true"]')?.focus();
     }
@@ -294,6 +306,49 @@ function labelFor(item) {
 }
 
 const canPreview = item => item?.kind === "markdown" && !item.readOnly;
+const documentModes = {
+    markdown: [["live", "Live preview"], ["simple", "Simple"], ["source", "Source"]],
+    svg: [["preview", "Preview"], ["source", "Source"]],
+};
+
+function activeDocumentMode() {
+    if (canPreview(active)) return {kind: "markdown", value: active.markdownMode ?? "live"};
+    if (active && isSvg(active.path)) return {kind: "svg", value: active.svgMode ?? "preview"};
+    return null;
+}
+
+function renderDocumentMode() {
+    const button = $("document-mode");
+    const current = activeDocumentMode();
+    button.hidden = !current;
+    if (!current) return;
+    const options = documentModes[current.kind];
+    const label = options.find(([value]) => value === current.value)?.[1] ?? options[0][1];
+    button.textContent = label;
+    button.disabled = Boolean(active?.review || active?.reviewBusy);
+    button.setAttribute("aria-label", `${label}. Switch mode`);
+}
+
+function sourceLineNumbers(item) {
+    const source = (canPreview(item) && item.markdownMode === "source") || (isSvg(item.path) && item.svgMode === "source");
+    return source ? lineNumbers() : [];
+}
+
+function insertDocumentSpaces(view) {
+    if (view.state.readOnly) return false;
+    view.dispatch(view.state.replaceSelection("  "), {scrollIntoView: true, userEvent: "input"});
+    return true;
+}
+
+function removeDocumentSpaces(view) {
+    if (view.state.readOnly) return false;
+    const range = view.state.selection.main;
+    if (!range.empty) return true;
+    const before = view.state.sliceDoc(Math.max(0, range.from - 2), range.from);
+    const count = before.endsWith("  ") ? 2 : before.endsWith(" ") ? 1 : 0;
+    if (count) view.dispatch({changes: {from: range.from - count, to: range.from}, userEvent: "delete"});
+    return true;
+}
 const usePreview = item => canPreview(item) && item.markdownMode !== "source";
 
 function finishCell(item, draft) {
@@ -776,26 +831,36 @@ $("review-keep-disk").onclick = async () => {
     if (active === item) focusEditorView();
 };
 
-$("markdown-mode").onchange = async event => {
-    if (!editor || !canPreview(active) || active.review || active.reviewBusy) return;
-    const item = active;
-    const mode = event.target.value;
+async function setMarkdownMode(item, mode) {
+    if (!editor || !canPreview(item) || item.review || item.reviewBusy) return;
     try {
         await applyCell(item);
         if (active !== item) return;
         item.markdownMode = mode;
-        editor.dispatch({effects: editorPreview.reconfigure(previewFor(item))});
+        editor.dispatch({effects: [
+            editorPreview.reconfigure(previewFor(item)),
+            editorLines.reconfigure(sourceLineNumbers(item)),
+        ]});
         editor.focus();
     } catch (error) { report(error); }
-    finally { $("markdown-mode").value = active?.markdownMode ?? "live"; }
-};
+    finally { renderDocumentMode(); }
+}
 
-$("svg-mode").onchange = event => {
-    const item = active;
-    if (!item || !isSvg(item.path)) return;
-    item.svgMode = event.target.value;
-    display(item, false);
-};
+async function cycleDocumentMode() {
+    const current = activeDocumentMode();
+    if (!current || $("document-mode").disabled) return;
+    const options = documentModes[current.kind];
+    const index = Math.max(0, options.findIndex(([value]) => value === current.value));
+    const next = options[(index + 1) % options.length][0];
+    if (current.kind === "svg") {
+        active.svgMode = next;
+        display(active, false);
+        return;
+    }
+    await setMarkdownMode(active, next);
+}
+
+$("document-mode").onclick = () => cycleDocumentMode().catch(report);
 
 function focusEditorView() {
     if (editor) editor.focus();
@@ -866,12 +931,17 @@ function display(item, focusEditor = true) {
                 extensions: [
                     editorReview.of([]),
                     EditorState.lineSeparator.of(separator), EditorState.readOnly.of(item.readOnly),
-                    EditorView.editable.of(!item.readOnly), EditorView.lineWrapping,
+                    EditorView.editable.of(!item.readOnly), EditorView.lineWrapping, editorChrome,
                     editorLabel.of(labelFor(item)),
                     editorPreview.of(item.review ? [] : previewFor(item)),
+                    editorLines.of(sourceLineNumbers(item)),
                     history(), normalizeCrlf, keymap.of(historyKeymap),
                     saveShortcut(() => { save().catch(report); }),
-                    keymap.of([{key: "Ctrl-l", run: addSelectionToChat}]),
+                    keymap.of([
+                        {key: "Tab", run: insertDocumentSpaces},
+                        {key: "Shift-Tab", run: removeDocumentSpaces},
+                        {key: "Ctrl-l", run: addSelectionToChat},
+                    ]),
                     EditorState.changeFilter.of(() => {
                         if (item.review || item.reviewBusy) return false;
                         if (!editedCell(item)) return true;
@@ -894,6 +964,7 @@ function display(item, focusEditor = true) {
         editor.dispatch({effects: [
             editorLabel.reconfigure(labelFor(item)),
             editorReview.reconfigure(reviewFor(item, editor.state)),
+            editorLines.reconfigure(sourceLineNumbers(item)),
         ]});
         item.editorState = editor.state;
     }
@@ -901,10 +972,42 @@ function display(item, focusEditor = true) {
     renderDetails();
     updateTreeSelection();
     positionAddToChat();
+    rememberOpenDocuments();
     if (focusEditor) focusEditorView();
 }
 
-async function open(path, kind) {
+let restoringDocuments = false;
+
+function rememberOpenDocuments() {
+    if (!workspace || restoringDocuments) return;
+    const paths = [...documents.keys()];
+    const activePath = paths.includes(active?.path) ? active.path : null;
+    invoke("remember_open_documents", {paths, active: activePath}).catch(report);
+}
+
+async function restoreOpenDocuments(paths, activePath) {
+    if (!Array.isArray(paths) || !paths.length) return;
+    const epoch = viewEpoch;
+    const ordered = paths.filter(path => path && path !== activePath);
+    const focusPath = activePath && paths.includes(activePath) ? activePath : ordered.at(-1);
+    if (focusPath && !ordered.includes(focusPath)) ordered.push(focusPath);
+    restoringDocuments = true;
+    try {
+        for (const path of ordered) {
+            if (epoch !== viewEpoch) return;
+            try {
+                await open(path, isMarkdown(path) ? "markdown" : "reference", path === focusPath);
+            } catch { /* A removed file is left out of the restored set. */ }
+        }
+    } finally {
+        if (epoch === viewEpoch) {
+            restoringDocuments = false;
+            rememberOpenDocuments();
+        } else restoringDocuments = false;
+    }
+}
+
+async function open(path, kind, focusEditor = true) {
     if (isDocx(path)) {
         showImport({source: path, parent: path.slice(0, Math.max(0, path.lastIndexOf("/")))});
         return;
@@ -913,19 +1016,19 @@ async function open(path, kind) {
     if (!item) {
         const epoch = viewEpoch;
         const base = await invoke("read_document", {path});
-        if (choosing || mutating || epoch !== viewEpoch) return;
+        if ((choosing && !restoringDocuments) || mutating || epoch !== viewEpoch) return;
         item = {path, kind};
         setBase(item, base);
         if (kind === "markdown") {
             try { item.recovered = await invoke("recovery_draft", {path}); }
             catch (error) { report(error); }
         }
-        if (choosing || mutating || epoch !== viewEpoch) return;
+        if ((choosing && !restoringDocuments) || mutating || epoch !== viewEpoch) return;
         documents.set(path, item);
         loadReviewHistory(item).catch(report);
         loadPdfInspection(item).catch(() => {});
     }
-    display(item);
+    display(item, focusEditor);
     return item;
 }
 
@@ -1103,6 +1206,9 @@ function renderTree() {
                             label: action.label,
                             run: () => showImport({source: child, parent: path, format: action.format}),
                         });
+                    }
+                    if (exportAvailable && isMarkdown(child)) {
+                        actions.unshift({label: "Export…", run: () => exportEntry(child)});
                     }
                 }
                 if (isRoot) {
@@ -1345,6 +1451,7 @@ async function changeEntry(action, name) {
     for (const open of branchesAfterMove) expanded.add(open);
     folder = renamedPath(folder, path, destination);
     if (treeFocusPath) treeFocusPath = renamedPath(treeFocusPath, path, destination);
+    rememberOpenDocuments();
     renderTabs();
     renderDetails();
     return warning;
@@ -1899,8 +2006,54 @@ $("import-form").onsubmit = async event => {
 const exportDialog = $("export-dialog");
 let exportRequest = null;
 
-async function showExport(format) {
-    const item = active;
+function exportStillValid(item, path, base) {
+    const openItem = documents.get(path);
+    if (openItem) return openItem === item && item.base === base && canReview(item);
+    return item.path === path && item.base === base && canReview(item);
+}
+
+function askExportFormat(item) {
+    const dialog = $("export-format");
+    $("export-format-file").textContent = filename(item.path);
+    return new Promise(resolve => {
+        let settled = false;
+        const finish = value => {
+            if (settled) return;
+            settled = true;
+            dialog.close();
+            resolve(value);
+        };
+        $("export-format-docx").onclick = () => finish("docx");
+        $("export-format-pdf").onclick = () => finish("pdf");
+        $("export-format-cancel").onclick = () => finish(null);
+        dialog.oncancel = event => {
+            event.preventDefault();
+            finish(null);
+        };
+        dialog.showModal();
+        $("export-format-cancel").focus();
+    });
+}
+
+async function exportEntry(path) {
+    if (!exportAvailable || !isMarkdown(path)) return;
+    const openItem = documents.get(path);
+    if (openItem) return chooseExport(openItem);
+    const base = await invoke("read_document", {path});
+    const item = {path, kind: "markdown"};
+    setBase(item, base);
+    return chooseExport(item);
+}
+
+async function chooseExport(item = active) {
+    if (choosing || mutating || !exportAvailable || !canPreview(item) || document.querySelector("dialog[open]")) return;
+    if (!canReview(item)) return status("Save or resolve changes to this Markdown file before exporting.");
+    const format = await askExportFormat(item);
+    if (!format || document.querySelector("dialog[open]")) return;
+    await showExport(format, item);
+}
+
+async function showExport(format, item = active) {
     if (choosing || mutating || !canPreview(item) || document.querySelector("dialog[open]")) return;
     if (!canReview(item)) return status("Save or resolve changes to this Markdown file before exporting.");
     const epoch = viewEpoch;
@@ -1913,7 +2066,7 @@ async function showExport(format) {
         choosing = false;
     }
     if (!destination) return;
-    if (epoch !== viewEpoch || item !== active || item.path !== path || item.base !== base || !canReview(item)) {
+    if (epoch !== viewEpoch || !exportStillValid(item, path, base)) {
         await invoke("cancel_export", {id: destination.id});
         return;
     }
@@ -2131,19 +2284,28 @@ async function showWorkspaceAiSettings() {
     }
 }
 
+function applyWorkspaceChrome(state) {
+    exportAvailable = Boolean(state?.export_available);
+    const close = $("close-offish");
+    if (close) close.hidden = !state?.close_button;
+}
+
 async function loadWorkspaceState() {
-    let {name, id, saved, warning, startup_folder_notice, export_available} = await invoke("workspace_state");
-    exportAvailable = Boolean(export_available);
-    if (startup_folder_notice) {
+    let state = await invoke("workspace_state");
+    applyWorkspaceChrome(state);
+    if (state.startup_folder_notice) {
         choosing = true;
         try {
-            await confirmWorkspaceFolders({type: "notice", paths: startup_folder_notice});
-            ({name, id, saved, warning} = await invoke("workspace_state"));
+            await confirmWorkspaceFolders({type: "notice", paths: state.startup_folder_notice});
+            state = await invoke("workspace_state");
+            applyWorkspaceChrome(state);
         } finally { choosing = false; }
     }
+    const {name, id, saved, warning, open_documents, active_document} = state;
     setWorkspace(name ?? "", id ?? "");
     if (name) {
         await reloadTree();
+        await restoreOpenDocuments(open_documents, active_document);
         if (!active && document.activeElement === document.body) await focusFiles();
     } else {
         renderWorkspaceHome(saved);
@@ -2170,10 +2332,14 @@ async function selectWorkspace(command, args) {
         if (adding) workspace = name;
         else {
             const state = await invoke("workspace_state");
+            applyWorkspaceChrome(state);
             setWorkspace(state.name ?? name, state.id ?? "");
+            await reloadTree();
+            await restoreOpenDocuments(state.open_documents, state.active_document);
+            setTreeFocus(treeFocusPath, true);
+            return;
         }
         await reloadTree();
-        if (!adding) setTreeFocus(treeFocusPath, true);
     } finally { choosing = false; }
 }
 
@@ -2188,7 +2354,10 @@ async function chooseFile() {
         if (!selected) return;
         if (selected.switched) {
             const state = await invoke("workspace_state");
+            applyWorkspaceChrome(state);
             setWorkspace(state.name ?? selected.workspace, state.id ?? "");
+            await reloadTree();
+            await restoreOpenDocuments(state.open_documents, state.active_document);
         }
         const parents = ancestorFolders(selected.path);
         folder = parents.at(-1) ?? "";
@@ -2225,6 +2394,8 @@ function requestClose() {
     if (choosing || mutating || [...documents.values()].some(item => item.saving)) return status("Wait for the current operation to finish.");
     if (!unsaved() || window.confirm("Discard unsaved drafts and close Offish?")) return invoke("close_offish");
 }
+
+$("close-offish").onclick = () => requestClose();
 
 document.addEventListener("keydown", event => {
     if (event.altKey || event.metaKey || event.isComposing) return;
@@ -2331,13 +2502,35 @@ async function focusWorkspaceZone(zone, previous = null) {
 }
 
 document.addEventListener("keydown", event => {
-    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing ||
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.isComposing ||
         choosing || mutating || document.querySelector("dialog[open]")) return;
+    if (!event.shiftKey && event.key.toLowerCase() === "m") {
+        const inPrompt = event.target.closest?.("#conversation-prompt");
+        const zone = focusZone(event.target.closest?.("#floating-menu") ?
+            document.querySelector('button[aria-controls="floating-menu"][aria-expanded="true"]') : event.target);
+        if (inPrompt || zone === "editor") {
+            event.preventDefault();
+            event.stopPropagation();
+            if (inPrompt) $("conversation-mode").click();
+            else cycleDocumentMode().catch(report);
+        }
+        return;
+    }
+    if (!event.shiftKey && event.key.toLowerCase() === "e") {
+        const zone = focusZone(event.target);
+        if (zone === "editor" && canPreview(active)) {
+            event.preventDefault();
+            event.stopPropagation();
+            chooseExport(active).catch(report);
+        }
+        return;
+    }
+    if (event.shiftKey && event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     const origin = event.target.closest?.("#floating-menu") ?
         document.querySelector('button[aria-controls="floating-menu"][aria-expanded="true"]') : event.target;
     const current = focusZone(origin) ?? lastWorkspaceZone;
     if (!workspace && (event.key === "ArrowLeft" || event.key === "ArrowRight")) return;
-    const destination = paneDestination(current, lastWorkspaceZone, event.key);
+    const destination = paneDestination(current, lastWorkspaceZone, event.key, event.shiftKey);
     if (!destination) {
         if (current !== "menu" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
             event.preventDefault();
@@ -2368,8 +2561,7 @@ $("file-menu").onclick = () => menus.open($("file-menu"), [
         run: () => showImport({format: action.format}),
     })),
     ...(exportAvailable ? [
-        {label: "Export DOCX…", run: () => showExport("docx"), disabled: !canPreview(active)},
-        {label: "Export PDF…", run: () => showExport("pdf"), disabled: !canPreview(active)},
+        {label: "Export…", run: () => chooseExport(active), disabled: !canPreview(active)},
     ] : []),
     {label: "Open folder…", run: () => selectWorkspace("choose_folder")},
     {label: "Add Folder to Workspace…", run: () => selectWorkspace("add_workspace_folders")},

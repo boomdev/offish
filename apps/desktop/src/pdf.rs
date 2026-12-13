@@ -3862,6 +3862,8 @@ sys.stdout.buffer.write(image.tobytes())
             custom_name: None,
             roots: vec![crate::platform::canonicalize(root).unwrap()],
             retired_root_ids: std::collections::BTreeSet::new(),
+            open_documents: Vec::new(),
+            active_document: None,
         };
         ActiveWorkspace::open(record, recovery)
     }

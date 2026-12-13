@@ -1008,6 +1008,8 @@ mod tests {
                 roots: vec![root.clone()],
                 custom_name: None,
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             },
             &temp.join("recovery"),
         );
@@ -1070,6 +1072,8 @@ mod tests {
                 roots: vec![root.clone()],
                 custom_name: Some("Pilot".into()),
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             },
             &temp.join("recovery"),
         );
@@ -1129,6 +1133,8 @@ mod tests {
                 roots: vec![first.clone(), second],
                 custom_name: None,
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             },
             &temp.join("recovery"),
         );
@@ -1211,6 +1217,8 @@ mod tests {
                 roots: vec![root.clone()],
                 custom_name: None,
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             },
             &temp.join("recovery"),
         );
@@ -1253,6 +1261,8 @@ mod tests {
                 roots: vec![git],
                 custom_name: None,
                 retired_root_ids: Default::default(),
+                open_documents: Vec::new(),
+                active_document: None,
             },
             &temp.join("recovery-git"),
         );

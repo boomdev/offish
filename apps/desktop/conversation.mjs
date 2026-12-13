@@ -1,6 +1,7 @@
 // Conversation UI. Offish owns workspace reads and proposal review.
 
 import { createComposer } from "./composer.mjs";
+import { fillFormatted } from "./history-format.mjs";
 import { icon } from "./icons.mjs";
 
 const $ = id => document.getElementById(id);
@@ -44,7 +45,7 @@ const PROVIDERS = {
         catalogNotice: "Using the Cursor model catalog for this account.",
     },
 };
-const providerName = value => PROVIDERS[value]?.name ?? "Offline test provider";
+const providerName = value => PROVIDERS[value]?.name ?? "Codex";
 
 export function setupConversation({invoke, getEditTarget, getFolder, labelForPath, fullPathFor, reviewProposal, onEditApproved, listOpenFiles, revealAttachment, confirmSelection}) {
     const prompt = $("conversation-prompt");
@@ -123,7 +124,11 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         mode.disabled = locked;
         modelButton.disabled = locked;
         const modelName = models.find(entry => entry.model === model.value)?.name;
-        const modelLabel = cloud ? modelName ?? (connected ? cloud.fallback : cloud.idle) : "Offline";
+        const modelLabel = cloud ? modelName ?? (connected ? cloud.fallback : cloud.idle) : "Codex";
+        prompt.placeholder = mode.value === "edit" ? "Describe an edit or a new file." : "Ask a question.";
+        mode.textContent = mode.value === "edit" ? "Edit" : "Ask";
+        mode.setAttribute("aria-pressed", String(mode.value === "edit"));
+        mode.setAttribute("aria-label", mode.value === "edit" ? "Edit mode" : "Ask mode");
         $("conversation-model-current").textContent = cloud && modelLabel !== cloud.name ? `${cloud.name} · ${modelLabel}` : modelLabel;
         const destination = $("conversation-destination");
         destination.hidden = !cloud || fixtureStatus !== null;
@@ -143,7 +148,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         $("conversation-disconnect").textContent = cloud?.name === "Cursor" ? "Disconnect Cursor" : "Disconnect ChatGPT";
         $("conversation-disconnect").hidden = !connected;
         $("conversation-disconnect").disabled = locked || accountBusy;
-        prompt.setAttribute("aria-label", cloud?.label ?? "Message to offline test provider");
+        prompt.setAttribute("aria-label", cloud?.label ?? "Message to Codex");
         composer.setEditable(!locked);
         $("conversation-target-open").hidden = mode.value !== "edit" && fixtureStatus !== "editing";
         $("fixture-grants").hidden = provider.value !== "codex" || fixtureStatus !== "editing";
@@ -307,7 +312,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
 
     function paintHistoryRow(entry, message) {
         const reply = entry.children.item(1);
-        reply.textContent = message.answer ?? "";
+        fillFormatted(reply, message.answer ?? "");
         reply.hidden = !message.answer;
         const status = historyStatus(message);
         let statusNode = namedChild(entry, "conversation-turn-status");
@@ -335,9 +340,9 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         entry.turnId = message.id;
         const text = document.createElement("p");
         text.className = "conversation-user-prompt";
-        text.textContent = message.prompt;
+        fillFormatted(text, message.prompt);
         const reply = document.createElement("p");
-        reply.textContent = message.answer ?? "";
+        fillFormatted(reply, message.answer ?? "");
         reply.hidden = !message.answer;
         entry.append(text, reply);
         if (message.sources?.length) {
@@ -544,8 +549,18 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             models = catalog.models;
             model.replaceChildren(option("", cloud.fallback),
                 ...models.map(entry => option(entry.model, entry.name)));
-            model.value = models.find(entry => entry.model === cloud.preferredModel)?.model ?? models[0]?.model ?? "";
+            const preferred = chat.controls?.model;
+            const fallback = models.find(entry => entry.model === cloud.preferredModel)?.model ?? models[0]?.model ?? "";
+            model.value = models.some(entry => entry.model === preferred) ? preferred : fallback;
             updateEffort();
+            const chosen = models.find(entry => entry.model === model.value);
+            const effortOptions = [...(effort.options ?? effort.children ?? [])];
+            if (chosen && chat.controls?.model === model.value) {
+                if (effortOptions.some(entry => entry.value === chat.controls.effort)) {
+                    effort.value = chat.controls.effort;
+                }
+                if (chosen.fast) fast.checked = Boolean(chat.controls.fast);
+            }
             if (!catalog.account_specific) status(cloud.catalogNotice);
         } catch (error) {
             if (current === generation) status(String(error));
@@ -555,6 +570,13 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     model.onchange = () => {
         updateEffort();
         render();
+        persistSettings();
+    };
+    effort.onchange = () => persistSettings();
+    fast.onchange = () => persistSettings();
+    mode.onclick = () => {
+        mode.value = mode.value === "edit" ? "ask" : "edit";
+        mode.onchange();
     };
     mode.onchange = () => {
         if (mode.value !== "edit") {
@@ -563,6 +585,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         prompt.placeholder = mode.value === "edit" ? "Describe an edit or a new file." : "Ask a question.";
         renderTarget();
         render();
+        persistSettings();
     };
     provider.onchange = async () => {
         const current = generation;
@@ -599,9 +622,45 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
             if (current === generation) {
                 accountBusy = false;
                 render();
+                if (PROVIDERS[provider.value]) persistSettings();
             }
         }
     };
+
+    function controlsFrom(settings = {}) {
+        return {
+            provider: settings.provider === "cursor" ? "cursor" : "codex",
+            mode: settings.mode === "edit" ? "edit" : "ask",
+            model: settings.model || "",
+            effort: settings.effort || "",
+            fast: Boolean(settings.fast),
+            target: settings.target ?? null,
+        };
+    }
+
+    function currentSettings() {
+        return {
+            provider: provider.value === "cursor" ? "cursor" : "codex",
+            mode: mode.value === "edit" ? "edit" : "ask",
+            model: model.value || "",
+            effort: effort.value || "",
+            fast: Boolean(fast.checked),
+        };
+    }
+
+    let settingsWrite = 0;
+    function persistSettings() {
+        if (chat.id === null || !chat.preferencesLoaded) return;
+        chat.preferencesDirty = true;
+        chat.controls = {...currentSettings(), target: chat.controls?.target ?? target};
+        const settings = currentSettings();
+        const id = chat.id;
+        const current = generation;
+        const token = ++settingsWrite;
+        Promise.resolve(invoke("save_chat_settings", {scope, chatId: id, settings})).catch(error => {
+            if (token === settingsWrite && current === generation && chats.get(id) === chat) status(String(error));
+        });
+    }
 
     async function manageAccount(connect) {
         const cloud = PROVIDERS[provider.value];
@@ -985,7 +1044,8 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     $("conversation-review").onclick = showStaged;
 
     function newChat(id) {
-        return {id, history: [], running: null, cursorRetry: null, staged: null, status: "", loaded: false, draft: null, controls: null};
+        return {id, history: [], running: null, cursorRetry: null, staged: null, status: "", loaded: false,
+            draft: null, controls: null, preferencesLoaded: false, preferencesDirty: false};
     }
 
     function chatButton(label, text, action) {
@@ -1064,8 +1124,9 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         chat = next;
         settings.hidePopover();
         const controls = chat.controls;
-        provider.value = controls?.provider ?? "offline";
-        mode.value = controls?.mode ?? "ask";
+        if (controls?.provider === "cursor" || controls?.provider === "codex") provider.value = controls.provider;
+        else if (provider.value === "offline") provider.value = "codex";
+        mode.value = controls?.mode === "edit" ? "edit" : "ask";
         model.value = controls?.model ?? "";
         updateEffort();
         effort.value = controls?.effort ?? "";
@@ -1091,6 +1152,34 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         if (current !== generation) return;
         chat.history = stored;
         chat.loaded = true;
+        if (!chat.preferencesLoaded) {
+            let saved = {};
+            try {
+                saved = await invoke("chat_settings", {scope, chatId: chat.id}) ?? {};
+            } catch (error) {
+                if (current === generation) status(String(error));
+            }
+            if (current !== generation || chats.get(chat.id) !== chat) return;
+            if (!chat.preferencesDirty) {
+                const applied = controlsFrom({...saved, target: chat.controls?.target ?? null});
+                if (saved.provider !== "codex" && saved.provider !== "cursor") applied.provider = provider.value;
+                chat.controls = applied;
+            }
+            chat.preferencesLoaded = true;
+            if (chat.preferencesDirty) persistSettings();
+            else if (chats.get(chat.id) === chat) {
+                const applied = chat.controls;
+                if (applied.provider === "codex" || applied.provider === "cursor") provider.value = applied.provider;
+                mode.value = applied.mode;
+                target = applied.target;
+                const needsModels = Boolean(applied.model || applied.effort || applied.fast || applied.provider === "cursor");
+                if (needsModels) await provider.onchange();
+                else {
+                    renderTarget();
+                    render();
+                }
+            }
+        }
         renderHistory();
         const transcript = $("conversation-history");
         transcript.scrollTop = Number(transcript.scrollHeight) || 0;

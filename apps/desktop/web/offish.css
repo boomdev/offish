@@ -42,6 +42,8 @@ header strong {
 .menu-bar { display: flex; gap: .2rem; }
 .menu-bar button { padding: .2rem .6rem; }
 #status { color: var(--muted); margin-left: auto; font-size: .82rem; }
+#close-offish { margin-inline-start: .35rem; }
+#close-offish[hidden] { display: none; }
 button { font: inherit; cursor: pointer; border: 1px solid var(--line); border-radius: .3rem; background: var(--surface); color: inherit; padding: .3rem .7rem; }
 button:hover:not(:disabled), button[aria-current="true"] { border-color: var(--accent); }
 button:disabled { cursor: default; opacity: .6; }
@@ -127,9 +129,16 @@ h2 { font-size: .9rem; }
      scrollbar buttons beside the mode control and the history button, and a
      wheel tick scrolls the active tab's top border out of view. */
   overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+#tabs::-webkit-scrollbar, .chat-tab-strip::-webkit-scrollbar { height: 4px; }
+#tabs::-webkit-scrollbar-thumb, .chat-tab-strip::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border-radius: 4px;
 }
 #tabs:empty { display: none; }
-#markdown-mode, #svg-mode {
+#document-mode {
   flex: none;
   align-self: center;
   margin-inline: .45rem;
@@ -138,6 +147,7 @@ h2 { font-size: .9rem; }
   background: var(--rail);
   border: 1px solid var(--line);
 }
+#document-mode[hidden] { display: none; }
 .tab {
   display: flex;
   align-items: stretch;
@@ -198,6 +208,17 @@ h2 { font-size: .9rem; }
 }
 #editor p { margin: 1rem; }
 .cm-editor { height: 100%; }
+.cm-editor.cm-light .cm-gutters,
+.cm-editor.cm-dark .cm-gutters {
+  background: var(--surface);
+  border-color: transparent;
+}
+.cm-editor .cm-lineNumbers .cm-gutterElement {
+  color: color-mix(in srgb, var(--muted) 48%, var(--surface));
+  font-size: .78em;
+}
+.cm-editor.cm-light .cm-activeLineGutter,
+.cm-editor.cm-dark .cm-activeLineGutter { background: transparent; }
 .cm-scroller { overflow: auto; overscroll-behavior-y: contain; }
 .review-source-removal { text-decoration: line-through; text-decoration-color: light-dark(#a33442, #e48d91); }
 .inline-review { margin: .35rem .7rem .65rem; border: 1px solid var(--line); border-radius: .35rem; }
@@ -290,7 +311,23 @@ h2 { font-size: .9rem; }
 #add-to-chat kbd { margin-inline-start: .4em; color: var(--muted); font: inherit; font-size: .8em; }
 #conversation-toolbar { display: flex; align-items: stretch; gap: .2rem; font-size: .85rem; }
 #conversation-toolbar > button { padding: .15rem .35rem; }
-#conversation-mode { font: inherit; }
+#conversation-mode { flex: none; font: inherit; color: var(--accent); }
+.conversation-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-inline: .12rem;
+  padding: 0 .28rem;
+  border: 1px solid var(--line);
+  border-radius: .3rem;
+  background: var(--rail);
+  color: var(--muted);
+  font-weight: 500;
+}
+.conversation-codeblock, #conversation-history code {
+  font-family: ui-monospace, monospace;
+  font-size: .92em;
+}
+.conversation-codeblock { white-space: pre-wrap; }
 #conversation-model-open { flex: 1; min-width: 0; text-align: start; }
 #conversation-model-current { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #conversation-settings label:not([hidden]) { display: block; }

@@ -100,6 +100,62 @@ pub enum ChatAction {
     Delete,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSettings {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fast: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
+}
+
+impl ChatSettings {
+    fn is_empty(&self) -> bool {
+        self.provider.is_empty()
+            && self.model.is_empty()
+            && self.effort.is_empty()
+            && !self.fast
+            && self.mode.is_empty()
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        if !matches!(self.provider.as_str(), "codex" | "cursor") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose Codex or Cursor.",
+            ));
+        }
+        if !matches!(self.mode.as_str(), "ask" | "edit") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose Ask or Edit.",
+            ));
+        }
+        plain_setting(&self.model, 128, "model")?;
+        plain_setting(&self.effort, 64, "effort")?;
+        Ok(())
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn plain_setting(value: &str, limit: usize, label: &str) -> io::Result<()> {
+    if value.len() > limit || value.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Choose a valid {label}."),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct Chat {
     id: u32,
@@ -110,6 +166,8 @@ struct Chat {
     workspace_context: Option<[u8; 32]>,
     #[serde(default)]
     research_history_start: usize,
+    #[serde(default, skip_serializing_if = "ChatSettings::is_empty")]
+    settings: ChatSettings,
     messages: Vec<Message>,
 }
 
@@ -201,6 +259,7 @@ impl Catalog {
                 revision: 0,
                 workspace_context: None,
                 research_history_start: 0,
+                settings: ChatSettings::default(),
                 messages,
             }],
             ledger: LedgerSlot::Omitted,
@@ -383,7 +442,8 @@ impl HistoryStore {
                     let id = catalog.next;
                     catalog.next = id.checked_add(1).ok_or_else(storage_error)?;
                     catalog.chats.push(Chat {
-                        id, open: true, revision: 0, workspace_context: None, research_history_start: 0, messages: Vec::new(),
+                        id, open: true, revision: 0, workspace_context: None, research_history_start: 0,
+                        settings: ChatSettings::default(), messages: Vec::new(),
                     });
                     catalog.active = Some(id);
                 }
@@ -413,6 +473,20 @@ impl HistoryStore {
         Ok(std::mem::take(
             &mut catalog.chat_mut(self.chat_id)?.messages,
         ))
+    }
+
+    pub fn settings(&self) -> io::Result<ChatSettings> {
+        let (_directory, target, _lock) = self.lock()?;
+        let catalog = Self::read(&target)?;
+        Ok(catalog.chat(self.chat_id)?.settings.clone())
+    }
+
+    pub fn save_settings(&self, settings: ChatSettings) -> io::Result<()> {
+        settings.validate()?;
+        self.update(|catalog| {
+            catalog.chat_mut(self.chat_id)?.settings = settings;
+            Ok(())
+        })
     }
 
     pub fn followup(&self) -> io::Result<(u64, Vec<FollowUp>)> {

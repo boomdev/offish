@@ -2,12 +2,28 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {ancestorFolders, detailsEntry, paneDestination, tabCycleIndex} from "../pane-focus.mjs";
 
-test("horizontal navigation treats both resize dividers as separate stops", () => {
-    const order = ["files", "files-divider", "editor", "details-divider", "details"];
-    for (let index = 0; index < order.length; index++) {
-        assert.equal(paneDestination(order[index], "editor", "ArrowLeft"), order[index - 1] ?? null);
-        assert.equal(paneDestination(order[index], "editor", "ArrowRight"), order[index + 1] ?? null);
-    }
+test("alt left and right skip resize dividers and land on panes", () => {
+    assert.equal(paneDestination("files", "editor", "ArrowRight"), "editor");
+    assert.equal(paneDestination("files-divider", "editor", "ArrowRight"), "editor");
+    assert.equal(paneDestination("editor", "files", "ArrowRight"), "details");
+    assert.equal(paneDestination("details-divider", "editor", "ArrowRight"), "details");
+    assert.equal(paneDestination("details", "editor", "ArrowRight"), null);
+    assert.equal(paneDestination("details", "editor", "ArrowLeft"), "editor");
+    assert.equal(paneDestination("details-divider", "editor", "ArrowLeft"), "editor");
+    assert.equal(paneDestination("editor", "details", "ArrowLeft"), "files");
+    assert.equal(paneDestination("files-divider", "editor", "ArrowLeft"), "files");
+    assert.equal(paneDestination("files", "editor", "ArrowLeft"), null);
+});
+
+test("alt shift left and right land on resize dividers", () => {
+    assert.equal(paneDestination("files", "editor", "ArrowRight", true), "files-divider");
+    assert.equal(paneDestination("files-divider", "editor", "ArrowRight", true), "details-divider");
+    assert.equal(paneDestination("editor", "files", "ArrowRight", true), "details-divider");
+    assert.equal(paneDestination("details", "editor", "ArrowLeft", true), "details-divider");
+    assert.equal(paneDestination("details-divider", "editor", "ArrowLeft", true), "files-divider");
+    assert.equal(paneDestination("editor", "details", "ArrowLeft", true), "files-divider");
+    assert.equal(paneDestination("files", "editor", "ArrowLeft", true), null);
+    assert.equal(paneDestination("details", "editor", "ArrowRight", true), null);
 });
 
 test("alt right into the conversation pane lands in the chat box", () => {

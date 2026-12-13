@@ -1,6 +1,7 @@
 #![cfg(any(target_os = "linux", windows))]
 
 use offish::markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap};
+use offish::workspace::context::history::{ChatSettings, HistoryStore};
 use offish::workspace::search::{SearchIndex, SearchRoot};
 use offish::workspace::{Save, Workspace};
 use offish::workspaces::{ActiveWorkspace, CatalogStore, SavedWorkspace, canonical_roots};
@@ -951,6 +952,8 @@ fn empty_trash_purges_available_workspace_roots_without_touching_other_data() {
         roots: vec![first.0.clone(), second.0.clone()],
         custom_name: None,
         retired_root_ids: Default::default(),
+        open_documents: Vec::new(),
+        active_document: None,
     };
     let active = ActiveWorkspace::open(record.clone(), &private.0);
     let unrelated = Workspace::open(&outside.0)
@@ -1053,4 +1056,63 @@ fn explorer_permanent_delete_leaves_no_restore_point_and_does_not_follow_links()
     assert!(workspace.list_trash().unwrap().is_empty());
     assert_eq!(fs::read(retained).unwrap(), b"keep");
     assert!(workspace.delete_entry("../outside.md").is_err());
+}
+
+#[test]
+fn open_documents_and_chat_settings_survive_reopen() {
+    let root = Fixture::new();
+    let config = Fixture::new();
+    let chat = Fixture::new();
+    let recovery = Fixture::new();
+    #[cfg(unix)]
+    {
+        for path in [&config.0, &chat.0, &recovery.0] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let store = CatalogStore::new(config.0.clone());
+    let saved = store
+        .update(|catalog| catalog.remember(vec![root.0.clone()]))
+        .unwrap();
+    let updated = store
+        .update(|catalog| {
+            catalog.set_open_documents(
+                &saved,
+                vec!["root-0/brief.md".into(), "root-0/brief.md".into()],
+                Some("root-0/brief.md".into()),
+            )
+        })
+        .unwrap();
+    assert_eq!(updated.open_documents, vec!["root-0/brief.md".to_string()]);
+    assert_eq!(updated.active_document.as_deref(), Some("root-0/brief.md"));
+    let loaded = store.load().unwrap().recent().unwrap().clone();
+    assert_eq!(loaded.open_documents, updated.open_documents);
+    assert_eq!(loaded.active_document, updated.active_document);
+    assert!(
+        store
+            .update(|catalog| catalog.set_open_documents(&saved, vec!["../secret".into()], None))
+            .is_err()
+    );
+
+    let active = ActiveWorkspace::open(updated, &recovery.0);
+    let history = HistoryStore::new(&chat.0, &active).unwrap();
+    let settings = ChatSettings {
+        provider: "codex".into(),
+        model: "gpt-test".into(),
+        effort: "high".into(),
+        fast: true,
+        mode: "edit".into(),
+    };
+    history.save_settings(settings.clone()).unwrap();
+    let reopened = HistoryStore::new(&chat.0, &active).unwrap();
+    assert_eq!(reopened.settings().unwrap(), settings);
+    assert!(
+        reopened
+            .save_settings(ChatSettings {
+                provider: "offline".into(),
+                mode: "ask".into(),
+                ..ChatSettings::default()
+            })
+            .is_err()
+    );
 }
