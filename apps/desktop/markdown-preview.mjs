@@ -49,15 +49,6 @@ const selected = (state, from, to) =>
 const mark = className => Decoration.mark({class: className});
 const lineStyle = className => Decoration.line({class: className});
 
-class Bullet extends WidgetType {
-    eq() { return true; }
-    toDOM() {
-        const bullet = document.createElement("span");
-        bullet.textContent = "• ";
-        return bullet;
-    }
-}
-
 class PreviewImage extends WidgetType {
     constructor(alt, path, load) {
         super();
@@ -150,7 +141,7 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                 }
                 case "ListMark":
                     if (!editing && /^[*+-]$/.test(state.sliceDoc(node.from, node.to))) {
-                        hide(ranges, state, node, new Bullet());
+                        ranges.push(mark("cm-preview-list-mark").range(node.from, node.to));
                     }
                     return false;
                 case "Image": {

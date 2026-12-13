@@ -374,6 +374,7 @@ h2 { font-size: .9rem; }
 .cm-preview-link { color: var(--accent); text-decoration: underline; }
 .cm-preview-code { background: var(--rail); }
 .cm-preview-opaque { color: var(--muted); }
+.cm-preview-list-mark { color: var(--muted); }
 .cm-editor .cm-preview-quote { border-inline-start: 2px solid var(--accent); padding-inline-start: .6rem; }
 .cm-preview-image img { width: auto; max-width: 100%; max-height: 23rem; object-fit: contain; vertical-align: middle; }
 /* CodeMirror measures the table's box for pointer mapping and excludes margins. */

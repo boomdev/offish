@@ -28,6 +28,40 @@ test("preview parses closed metadata fences without interpreting their contents 
     }
 });
 
+test("unordered list markers stay in the source text and ordered markers stay undecorated", () => {
+    const doc = "- alpha\n* beta\n+ gamma\n  - nested\n1. ordered\n";
+    const listMarks = state => {
+        const found = [];
+        syntaxTree(state).iterate({enter(node) {
+            if (node.name === "ListMark") found.push({from: node.from, to: node.to, text: state.sliceDoc(node.from, node.to)});
+        }});
+        return found;
+    };
+    const styled = (state, simple = false) => decorations(state, undefined, simple)
+        .filter(({spec}) => spec.class === "cm-preview-list-mark");
+    const marked = (decorated, marker) => decorated.some(({from, to, spec}) =>
+        from === marker.from && to === marker.to && !("widget" in spec));
+    const live = EditorState.create({doc, extensions: markdownPreview(() => {})});
+    const marks = listMarks(live);
+    assert.deepEqual(marks.map(marker => marker.text), ["-", "*", "+", "-", "1."]);
+    assert.equal(live.sliceDoc(), doc);
+    const awayFromFirst = styled(live);
+    assert.equal(marked(awayFromFirst, marks[0]), false);
+    for (const marker of marks.filter(marker => /^[*+-]$/.test(marker.text) && marker.from !== 0)) {
+        assert.ok(marked(awayFromFirst, marker));
+        assert.equal(doc.slice(marker.from, marker.to), marker.text);
+    }
+    assert.equal(awayFromFirst.some(marker => marker.from === marks.at(-1).from), false);
+    const onNested = live.update({selection: {anchor: doc.indexOf("nested")}}).state;
+    const nestedMarks = styled(onNested);
+    const nested = marks.find(marker => marker.from === doc.indexOf("  - nested") + 2);
+    assert.equal(marked(nestedMarks, nested), false);
+    assert.ok(marked(nestedMarks, marks[0]));
+    const simple = EditorState.create({doc, extensions: markdownPreview(() => {}, {simple: true})});
+    assert.ok(marked(styled(simple, true), marks[0]));
+    assert.equal(simple.sliceDoc(), doc);
+});
+
 test("the active line keeps its source markers and inactive headings, links and lists have decorations", () => {
     const doc = "# Heading\n\n* **bold** [link](note.md)\n  1. Nested\n";
     const extensions = markdownPreview(() => {});
