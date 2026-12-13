@@ -35,7 +35,13 @@
   </dialog>
   <dialog id="workspace-ai-settings" aria-labelledby="workspace-ai-settings-title">
     <form method="dialog">
-      <h2 id="workspace-ai-settings-title">Workspace AI settings</h2>
+      <h2 id="workspace-ai-settings-title">Settings</h2>
+      <label for="settings-preview">Preview type
+        <select id="settings-preview">
+          <option value="wysiwyg">WYSIWYG</option>
+          <option value="visible">Markdown Visible</option>
+        </select>
+      </label>
       <label><input id="workspace-ai-settings-show" type="checkbox"> Show the AI access notice when opening new workspace folders</label>
       <div class="entry-buttons">
         <button value="cancel" autofocus>Cancel</button>
@@ -71,7 +77,7 @@
       <div id="editor-tabs" hidden>
         <div id="tabs" aria-label="Open documents"></div>
         <button id="pdf-correct-open" type="button" hidden>Correct PDF page…</button>
-        <button id="document-mode" type="button" hidden>Live preview</button>
+        <button id="document-mode" type="button" hidden>Preview</button>
       </div>
       <div id="editor">Select a file.</div>
       <button id="add-to-chat" type="button" aria-keyshortcuts="Control+L" hidden>

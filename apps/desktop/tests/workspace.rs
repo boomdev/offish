@@ -4,7 +4,9 @@ use offish::markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap};
 use offish::workspace::context::history::{ChatSettings, HistoryStore};
 use offish::workspace::search::{SearchIndex, SearchRoot};
 use offish::workspace::{Save, Workspace};
-use offish::workspaces::{ActiveWorkspace, CatalogStore, SavedWorkspace, canonical_roots};
+use offish::workspaces::{
+    ActiveWorkspace, CatalogStore, MarkdownPreview, SavedWorkspace, canonical_roots,
+};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
@@ -1115,4 +1117,35 @@ fn open_documents_and_chat_settings_survive_reopen() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn markdown_preview_defaults_to_wysiwyg_and_can_be_saved() {
+    let config = Fixture::new();
+    #[cfg(unix)]
+    fs::set_permissions(&config.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = CatalogStore::new(config.0.clone());
+    assert_eq!(
+        store.load().unwrap().markdown_preview,
+        MarkdownPreview::Wysiwyg
+    );
+    store
+        .update(|catalog| {
+            catalog.markdown_preview = MarkdownPreview::Visible;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.load().unwrap().markdown_preview,
+        MarkdownPreview::Visible
+    );
+    assert_eq!(
+        MarkdownPreview::parse("wysiwyg"),
+        Some(MarkdownPreview::Wysiwyg)
+    );
+    assert_eq!(
+        MarkdownPreview::parse("visible"),
+        Some(MarkdownPreview::Visible)
+    );
+    assert_eq!(MarkdownPreview::parse("simple"), None);
 }

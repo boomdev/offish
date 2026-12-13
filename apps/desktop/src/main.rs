@@ -23,7 +23,9 @@ mod desktop {
     use offish::workspace::review::{Acceptance, Proposal, ReviewHistory};
     use offish::workspace::search::{NameHit, SearchIndex, SearchReport, SearchRoot};
     use offish::workspace::{Document, Entry, PreviewImage, Save, TrashEntry, Workspace};
-    use offish::workspaces::{ActiveWorkspace, CatalogStore, SavedWorkspace, canonical_roots};
+    use offish::workspaces::{
+        ActiveWorkspace, CatalogStore, MarkdownPreview, SavedWorkspace, canonical_roots,
+    };
     #[cfg(target_os = "linux")]
     use offish::{export, export_destination::Destination};
     use std::{
@@ -1217,6 +1219,28 @@ mod desktop {
                 .map(|catalog| !catalog.suppress_workspace_ai_notice)
         }
         .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    fn markdown_preview(state: State<'_, Current>, style: Option<String>) -> Response<String> {
+        let current = state.lock().map_err(|error| error.to_string())?;
+        if let Some(style) = style {
+            let preview =
+                MarkdownPreview::parse(&style).ok_or("Choose WYSIWYG or Markdown Visible.")?;
+            current
+                .catalog
+                .update(|catalog| {
+                    catalog.markdown_preview = preview;
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())?;
+            return Ok(preview.as_str().to_string());
+        }
+        current
+            .catalog
+            .load()
+            .map(|catalog| catalog.markdown_preview.as_str().to_string())
+            .map_err(|error| error.to_string())
     }
 
     #[tauri::command]
@@ -2796,6 +2820,7 @@ mod desktop {
                 choose_folder,
                 confirm_workspace_folders,
                 workspace_ai_notice,
+                markdown_preview,
                 choose_file,
                 choose_docx,
                 discard_docx_selection,

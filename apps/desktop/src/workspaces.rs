@@ -57,12 +57,43 @@ fn root_label(path: &Path) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkdownPreview {
+    #[default]
+    Wysiwyg,
+    Visible,
+}
+
+impl MarkdownPreview {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wysiwyg => "wysiwyg",
+            Self::Visible => "visible",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "wysiwyg" => Some(Self::Wysiwyg),
+            "visible" => Some(Self::Visible),
+            _ => None,
+        }
+    }
+
+    fn is_default(value: &Self) -> bool {
+        *value == Self::Wysiwyg
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct Catalog {
     pub last: Option<u64>,
     pub saved: Vec<SavedWorkspace>,
     #[serde(default)]
     pub suppress_workspace_ai_notice: bool,
+    #[serde(default, skip_serializing_if = "MarkdownPreview::is_default")]
+    pub markdown_preview: MarkdownPreview,
 }
 
 impl Catalog {

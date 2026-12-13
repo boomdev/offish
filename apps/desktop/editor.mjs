@@ -307,12 +307,21 @@ function labelFor(item) {
 
 const canPreview = item => item?.kind === "markdown" && !item.readOnly;
 const documentModes = {
-    markdown: [["live", "Live preview"], ["simple", "Simple"], ["source", "Source"]],
+    markdown: [["preview", "Preview"], ["source", "Source"]],
     svg: [["preview", "Preview"], ["source", "Source"]],
 };
+let markdownVisible = false;
+
+function markdownView(item) {
+    return item?.markdownMode === "source" ? "source" : "preview";
+}
+
+function wysiwygPreview(item) {
+    return markdownView(item) !== "source" && !markdownVisible;
+}
 
 function activeDocumentMode() {
-    if (canPreview(active)) return {kind: "markdown", value: active.markdownMode ?? "live"};
+    if (canPreview(active)) return {kind: "markdown", value: markdownView(active)};
     if (active && isSvg(active.path)) return {kind: "svg", value: active.svgMode ?? "preview"};
     return null;
 }
@@ -330,7 +339,7 @@ function renderDocumentMode() {
 }
 
 function sourceLineNumbers(item) {
-    const source = (canPreview(item) && item.markdownMode === "source") || (isSvg(item.path) && item.svgMode === "source");
+    const source = (canPreview(item) && markdownView(item) === "source") || (isSvg(item.path) && item.svgMode === "source");
     return source ? lineNumbers() : [];
 }
 
@@ -349,7 +358,7 @@ function removeDocumentSpaces(view) {
     if (count) view.dispatch({changes: {from: range.from - count, to: range.from}, userEvent: "delete"});
     return true;
 }
-const usePreview = item => canPreview(item) && item.markdownMode !== "source";
+const usePreview = item => canPreview(item) && markdownView(item) !== "source";
 
 function finishCell(item, draft) {
     if (item.cellDraft !== draft) return;
@@ -425,7 +434,7 @@ function tableActions(item) {
                 }
             }
             const stillOpening = () => request === latestRequest && editor === view &&
-                active === item && !item.cellDraft && item.markdownMode === "simple";
+                active === item && !item.cellDraft && wysiwygPreview(item);
             if (!stillOpening()) return;
             const source = item.text;
             try {
@@ -452,7 +461,7 @@ function tableActions(item) {
 }
 
 function previewFor(item) {
-    const simple = item.markdownMode === "simple";
+    const simple = wysiwygPreview(item);
     return usePreview(item) ? markdownPreview(reference => invoke("read_preview_image", {
         path: item.path, reference,
     }), {simple, actions: simple ? tableActions(item) : undefined}) : [];
@@ -2278,9 +2287,17 @@ async function confirmWorkspaceFolders(result) {
 
 async function showWorkspaceAiSettings() {
     const show = $("workspace-ai-settings-show");
+    const preview = $("settings-preview");
     show.checked = await invoke("workspace_ai_notice");
-    if (await dialogResult($("workspace-ai-settings")) === "save") {
-        await invoke("workspace_ai_notice", {show: show.checked});
+    preview.value = markdownVisible ? "visible" : "wysiwyg";
+    if (await dialogResult($("workspace-ai-settings")) !== "save") return;
+    await invoke("workspace_ai_notice", {show: show.checked});
+    const visible = preview.value === "visible";
+    if (visible === markdownVisible) return;
+    await invoke("markdown_preview", {style: visible ? "visible" : "wysiwyg"});
+    markdownVisible = visible;
+    if (active && canPreview(active) && markdownView(active) !== "source") {
+        await setMarkdownMode(active, "preview");
     }
 }
 
@@ -2291,6 +2308,7 @@ function applyWorkspaceChrome(state) {
 }
 
 async function loadWorkspaceState() {
+    markdownVisible = (await invoke("markdown_preview").catch(() => "wysiwyg")) === "visible";
     let state = await invoke("workspace_state");
     applyWorkspaceChrome(state);
     if (state.startup_folder_notice) {
@@ -2567,7 +2585,7 @@ $("file-menu").onclick = () => menus.open($("file-menu"), [
     {label: "Add Folder to Workspace…", run: () => selectWorkspace("add_workspace_folders")},
     {label: "Create Workspace…", run: () => selectWorkspace("create_workspace")},
     {label: "Close Workspace", run: () => selectWorkspace("close_workspace"), disabled: !workspace},
-    {label: "Workspace AI Settings…", run: showWorkspaceAiSettings},
+    {label: "Settings", run: showWorkspaceAiSettings},
     null,
     {label: "Save", run: () => save(), disabled: !active || active.readOnly || active.saving || !hasChanges(active)},
     {label: "Close tab", run: () => closeTab(active), disabled: !active},

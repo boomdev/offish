@@ -536,6 +536,7 @@ dialog::backdrop { background: #0006; }
 #changeset-preview ins { background: light-dark(#dff4e7, #244c3a); }
 #changeset-status:empty, #changeset-error:empty { display: none; }
 #workspace-ai-notice, #workspace-ai-settings { width: min(32rem, calc(100vw - 3rem)); }
+#settings-preview { display: block; width: 100%; margin-block: .2rem .75rem; font: inherit; }
 #pdf-correct-open { flex: none; align-self: center; margin-inline-end: .35rem; }
 #pdf-correction-dialog { width: min(44rem, calc(100vw - 2rem)); max-height: 88vh; overflow: auto; }
 #pdf-correction-form { display: grid; gap: .45rem; }
