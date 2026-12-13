@@ -916,7 +916,7 @@ fn read_pending(path: &Path) -> io::Result<Option<Pending>> {
     }
 }
 
-fn stage_file(directory: &File) -> io::Result<(File, Staged)> {
+pub(crate) fn stage_file(directory: &File) -> io::Result<(File, Staged)> {
     let parent = descriptor(directory);
     loop {
         let path = parent.join(format!(
@@ -937,9 +937,9 @@ fn stage_file(directory: &File) -> io::Result<(File, Staged)> {
     }
 }
 
-struct Staged(Option<PathBuf>);
+pub(crate) struct Staged(Option<PathBuf>);
 impl Staged {
-    fn publish(mut self, directory: &File, target: &Path) -> io::Result<()> {
+    pub(crate) fn publish(mut self, directory: &File, target: &Path) -> io::Result<()> {
         let name = self
             .0
             .as_ref()
@@ -950,7 +950,7 @@ impl Staged {
         Ok(())
     }
 
-    fn replace(mut self, target: &Path) -> io::Result<()> {
+    pub(crate) fn replace(mut self, target: &Path) -> io::Result<()> {
         fs::rename(self.0.as_ref().expect("active stage"), target)?;
         self.0 = None;
         Ok(())

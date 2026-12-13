@@ -232,7 +232,7 @@ The [AI Chat acceptance cases](CHAT_FOLLOW_UP.md) define P3-T10–T14.
 | Git library or the system `git` binary | Workspace | P3-01 uses the system `git` binary with `--no-optional-locks`. Status does not refresh the index. |
 | DOCX converter command | Maintainer | Decided in P3-04: Pandoc 3.11 (GPL-2.0-or-later) as isolated subprocess. See [ADR-0023](../../decisions/ADR-0023-converter-toolchain.md). |
 | PDF reading-order threshold | Workspace | ADR-0023 records the geometry rule and fixture replay. P3-T04 verifies the user-visible warning, including when geometry is unavailable. |
-| PDF engine and version pinning | Workspace | P3-08 selects and qualifies the PDF export engine and template. WeasyPrint is the starting candidate. |
+| PDF engine and version pinning | Workspace | P3-08 qualified Pandoc 3.11, WeasyPrint 70.0, and the Offish print template with Liberation fonts. See [ADR-0023](../../decisions/ADR-0023-converter-toolchain.md#export-p3-08). |
 | Subprocess containment (Omarchy) | Workspace | P3-04 qualifies Bubblewrap and systemd user services on the reference host. P3-05 and P3-06 verify the implemented bounds and failure paths before enabling conversion. |
 | Release artifact inspection | Maintainer | Must unpack release tarball, verify GPL tools absent from payload and linkage, record artifact hash. Block release until complete. |
 | Which synced client to use on Omarchy | Maintainer | Name the client before P3-T08. If none is installed, record that gap instead of skipping the written strategy. |
@@ -258,7 +258,7 @@ claim that a power cut was tested.
 | P3-05 | Implemented and checked on Omarchy | A native Offish test imported a selected DOCX into a subfolder under a different workspace root, verified the original bytes and bundle, and opened the Markdown. The same check opened a standalone PNG, verified folder menu destination selection, and removed roots while preserving the other root's draft and files. |
 | P3-06 | Complete on Omarchy | P3-T04 passed with Poppler 26.11.0 and Tesseract 5.5.5 in the isolated converter. The mixed fixture covered embedded text, offline OCR, two-column uncertainty and a single-column control. The desktop import showed the warning and opened the derivative in the editor. File and folder action bundles and shared DOCX import bundles preserved the source bytes. |
 | P3-07 | Checked on Omarchy | Desktop review passed with a rendered source page, rejection without a write, and acceptance with a checkpoint. The signed-in mixed fixture also passed reject, accept and restore. One post-fix run failed at provider completion for the second proposal and three subsequent attempts passed. The provider failure cause remains unconfirmed. See the [P3-07 verification](#p3-07--reviewed-pdf-correction). |
-| P3-08 | Planned | Separate DOCX and PDF export without changing the Markdown. |
+| P3-08 | Complete on Omarchy | P3-T06 passed for separate DOCX and PDF output, explicit replacement confirmation, source preservation, and the visible style substitution report. [Export verification](#p3-08--docx-and-pdf-export). |
 | P3-09 | Planned | Explicit push, pull, and clone. |
 | P3-10 | Planned | One OS-synced folder and the sync, history, and backup note. |
 | P3-11 | Planned | Maintainer pass of P3-T01–T14 on Omarchy. |
@@ -286,6 +286,31 @@ signed-in P3-T05 backend test used the mixed import fixture with Codex CLI
 preserved the PDF and report, and restored the derivative from a checkpoint.
 Formatting, the locked build, 230 headless Rust tests, 84 frontend tests,
 and the 22 strict PDF isolation checks passed.
+
+### P3-08 · DOCX and PDF export
+
+The Omarchy desktop exported a saved Markdown fixture through File and the
+native Save As picker to a DOCX inside the workspace and a PDF outside it.
+Both export reports appeared. Declining replacement preserved the previous
+file bytes and confirmation replaced the chosen export. The source
+Markdown and image stayed byte-identical. The maintainer independently
+confirmed that both DOCX and PDF export worked in Offish.
+
+The P3-T06 renderer test ran through Bubblewrap and a transient systemd
+user service with Arch `pandoc-cli` 3.11-94, `python-weasyprint` 70.0-1,
+and `ttf-liberation` 2.1.5-2. The DOCX contained heading styles, numbered
+lists, a linked relationship, a pipe table with a cell break, and an
+embedded raster image. Poppler verified PDF text, links, an embedded
+raster image, and embedded Liberation Sans fonts. Host tests verified
+refusal of changed destinations and safe cleanup on cancellation.
+
+```sh
+cargo test --locked --no-default-features --lib p3_t06_native_renders_docx_and_pdf_with_styles_links_and_image -- --ignored --nocapture
+```
+
+The locked desktop build, formatting, 234 headless Rust tests, and
+84 frontend tests passed. Windows export remains outside the Omarchy
+qualification.
 
 ### P3-02a · Bind the local commit preview
 

@@ -30,6 +30,7 @@ let mutating = false;
 let searching = false;
 let viewEpoch = 0;
 let workspaceId = "";
+let exportAvailable = false;
 let entryAction = null;
 let treeFocusPath = null;
 let lastWorkspaceZone = "editor";
@@ -1895,6 +1896,117 @@ $("import-form").onsubmit = async event => {
     }
 };
 
+const exportDialog = $("export-dialog");
+let exportRequest = null;
+
+async function showExport(format) {
+    const item = active;
+    if (choosing || mutating || !canPreview(item) || document.querySelector("dialog[open]")) return;
+    if (!canReview(item)) return status("Save or resolve changes to this Markdown file before exporting.");
+    const epoch = viewEpoch;
+    const {path, base} = item;
+    let destination;
+    choosing = true;
+    try {
+        destination = await invoke("choose_export_destination", {source: path, base: base.revision, format});
+    } finally {
+        choosing = false;
+    }
+    if (!destination) return;
+    if (epoch !== viewEpoch || item !== active || item.path !== path || item.base !== base || !canReview(item)) {
+        await invoke("cancel_export", {id: destination.id});
+        return;
+    }
+
+    exportRequest = {...destination, epoch, item, path, base, running: false};
+    const title = format.toUpperCase();
+    $("export-heading").textContent = `Export ${title}`;
+    $("export-destination").textContent = destination.label;
+    $("export-message").textContent = destination.overwrite ? "Replace the existing file at this destination?" : "";
+    $("export-error").hidden = true;
+    $("export-report").hidden = true;
+    $("export-cancel").textContent = "Cancel";
+    $("export-cancel").disabled = false;
+    $("export-overwrite").hidden = !destination.overwrite;
+    exportDialog.showModal();
+    $("export-cancel").focus();
+    if (!destination.overwrite) await runExport(exportRequest);
+}
+
+async function runExport(request) {
+    if (!request || request.running) return;
+    const {id, overwrite, epoch, item, path, base} = request;
+    if (epoch !== viewEpoch || item !== active || item.path !== path || item.base !== base || !canReview(item)) {
+        exportDialog.close();
+        return;
+    }
+    request.running = true;
+    mutating = true;
+    $("export-overwrite").hidden = true;
+    $("export-message").textContent = "Exporting…";
+    try {
+        const result = await invoke("export_document", {id, overwrite});
+        if (exportRequest !== request || epoch !== viewEpoch) return;
+        $("export-message").textContent = "Export complete.";
+        const substitutions = result.substitutions.map(detail => {
+            const entry = document.createElement("li");
+            entry.textContent = detail;
+            return entry;
+        });
+        $("export-substitutions").replaceChildren(...substitutions);
+        $("export-substitutions").hidden = !substitutions.length;
+        $("export-no-substitutions").hidden = Boolean(substitutions.length);
+        $("export-meta").textContent = [result.converter, result.style].filter(Boolean).join(" · ");
+        $("export-report").hidden = false;
+        await reloadTree().catch(report);
+    } catch (problem) {
+        if (exportRequest !== request || epoch !== viewEpoch) return;
+        $("export-message").textContent = "";
+        $("export-error").textContent = String(problem);
+        $("export-error").hidden = false;
+    } finally {
+        request.running = false;
+        mutating = false;
+        if (exportRequest === request) {
+            $("export-cancel").textContent = "Close";
+            $("export-cancel").disabled = false;
+            $("export-cancel").focus();
+        }
+    }
+}
+
+async function cancelExport() {
+    const request = exportRequest;
+    if (!request?.running) {
+        exportDialog.close();
+        return;
+    }
+    const cancel = $("export-cancel");
+    if (cancel.disabled) return;
+    cancel.disabled = true;
+    try {
+        await invoke("cancel_export", {id: request.id});
+    } catch (problem) {
+        if (exportRequest !== request || !request.running) return;
+        $("export-error").textContent = String(problem);
+        $("export-error").hidden = false;
+        cancel.disabled = false;
+    }
+}
+
+$("export-overwrite").onclick = () => runExport(exportRequest).catch(report);
+$("export-cancel").onclick = () => cancelExport().catch(report);
+exportDialog.oncancel = event => {
+    if (!exportRequest?.running) return;
+    event.preventDefault();
+    cancelExport().catch(report);
+};
+exportDialog.onclose = () => {
+    const request = exportRequest;
+    exportRequest = null;
+    if (request) invoke("cancel_export", {id: request.id}).catch(report);
+};
+
 $("workspace-rename").onclick = () => showEntryDialog({kind: "workspace"});
 $("entry-cancel").onclick = () => $("entry-dialog").close();
 $("entry-dialog").oncancel = event => { if (mutating) event.preventDefault(); };
@@ -1944,6 +2056,7 @@ function setWorkspace(name, id = "") {
     if ($("changeset-review").open) $("changeset-review").close();
     showChangesetStatus(null);
     if ($("git-dialog").open) $("git-dialog").close();
+    if (exportDialog.open) exportDialog.close();
     $("creation-text").textContent = "";
     setCreationUndo(null);
     resetConversation(Boolean(workspace), workspaceId).catch(report);
@@ -2019,7 +2132,8 @@ async function showWorkspaceAiSettings() {
 }
 
 async function loadWorkspaceState() {
-    let {name, id, saved, warning, startup_folder_notice} = await invoke("workspace_state");
+    let {name, id, saved, warning, startup_folder_notice, export_available} = await invoke("workspace_state");
+    exportAvailable = Boolean(export_available);
     if (startup_folder_notice) {
         choosing = true;
         try {
@@ -2253,6 +2367,10 @@ $("file-menu").onclick = () => menus.open($("file-menu"), [
         disabled: action.disabled,
         run: () => showImport({format: action.format}),
     })),
+    ...(exportAvailable ? [
+        {label: "Export DOCX…", run: () => showExport("docx"), disabled: !canPreview(active)},
+        {label: "Export PDF…", run: () => showExport("pdf"), disabled: !canPreview(active)},
+    ] : []),
     {label: "Open folder…", run: () => selectWorkspace("choose_folder")},
     {label: "Add Folder to Workspace…", run: () => selectWorkspace("add_workspace_folders")},
     {label: "Create Workspace…", run: () => selectWorkspace("create_workspace")},

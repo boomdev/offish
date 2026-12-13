@@ -196,10 +196,30 @@ pub(crate) fn run_isolated_with_limit(
     job: &IsolatedJob,
     output_limit: usize,
 ) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    run_isolated_with_assets(bytes, None, control, bwrap, job, output_limit)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_isolated_with_assets(
+    bytes: &[u8],
+    assets: Option<&BTreeMap<String, Vec<u8>>>,
+    control: &ImportControl,
+    bwrap: &Path,
+    job: &IsolatedJob,
+    output_limit: usize,
+) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     control.check()?;
     systemd_user_ready(job.label)?;
     let staging = PrivateInput::create(job.unit_prefix, job.input_name, bytes, &job.script)?;
-    let args = sandbox_args(job, &staging.file, &staging.script)?;
+    let asset_dir = if let Some(assets) = assets {
+        let directory = staging.directory.join("assets");
+        fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        write_tree(&directory, assets)?;
+        Some(directory)
+    } else {
+        None
+    };
+    let args = sandbox_args(job, &staging.file, &staging.script, asset_dir.as_deref())?;
     let unit = format!(
         "{}-{}-{}.service",
         job.unit_prefix,
@@ -306,7 +326,12 @@ impl Drop for PrivateInput {
 }
 
 #[cfg(target_os = "linux")]
-fn sandbox_args(job: &IsolatedJob, input: &Path, script: &Path) -> io::Result<Vec<String>> {
+fn sandbox_args(
+    job: &IsolatedJob,
+    input: &Path,
+    script: &Path,
+    assets: Option<&Path>,
+) -> io::Result<Vec<String>> {
     let mut args = vec![
         "--unshare-all".into(),
         "--die-with-parent".into(),
@@ -402,6 +427,13 @@ fn sandbox_args(job: &IsolatedJob, input: &Path, script: &Path) -> io::Result<Ve
             args.push(host.clone());
             args.push(guest.clone());
         }
+    }
+    if let Some(assets) = assets {
+        args.extend([
+            "--ro-bind".into(),
+            canonical(job.label, assets)?.display().to_string(),
+            "/input/assets".into(),
+        ]);
     }
     args.push("--".into());
     args.push("/usr/bin/bash".into());

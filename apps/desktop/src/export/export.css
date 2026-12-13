@@ -1,0 +1,18 @@
+@page { size: A4; margin: 20mm; }
+html { color: #141414; font: 11pt/1.45 "Liberation Sans", sans-serif; }
+body { margin: 0; overflow-wrap: break-word; }
+h1, h2, h3, h4, h5, h6 { break-after: avoid; line-height: 1.18; margin: 1.05em 0 .45em; }
+h1 { font-size: 19pt; }
+h2 { font-size: 15pt; }
+h3 { font-size: 13pt; }
+p, ul, ol, blockquote, pre, table { margin: 0 0 .85em; }
+ul, ol { padding-left: 1.6em; }
+li > p { margin-bottom: .35em; }
+a { color: #154e85; text-decoration: underline; }
+blockquote { padding-left: .75em; border-left: 2pt solid #949494; }
+code { font-family: "Liberation Mono", monospace; }
+pre { padding: .5em; white-space: pre-wrap; background: #f2f2f2; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: .3em .45em; border: 0.5pt solid #868686; vertical-align: top; }
+th { background: #f2f2f2; }
+img { max-width: 100%; max-height: 247mm; vertical-align: middle; object-fit: contain; }

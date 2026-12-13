@@ -80,6 +80,19 @@ for guarantees under test and remaining tasks.
 
 Run the filesystem tests with `cargo test --locked --no-default-features`.
 
+### Export Markdown on Omarchy
+
+Save the Markdown document, then choose **File → Export DOCX…** or
+**File → Export PDF…**. Save As can write inside or outside the workspace.
+Offish asks before replacing an existing file and shows the style
+substitution report after export.
+
+Both formats use Pandoc 3.11 in the existing Bubblewrap and systemd user
+sandbox. PDF export also uses WeasyPrint 70.0 and Liberation fonts. The
+Omarchy packages are `pandoc-cli`, `bubblewrap`, `python-weasyprint` and
+`ttf-liberation`. See the [converter decision](plans/decisions/ADR-0023-converter-toolchain.md#export-p3-08)
+for the qualified versions, supported content and expected substitutions.
+
 ## Run on Windows
 
 A Windows build with Omarchy parity is in progress under the proposed

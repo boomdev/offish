@@ -387,6 +387,22 @@
       </div>
     </form>
   </dialog>
+  <dialog id="export-dialog" aria-labelledby="export-heading">
+    <h2 id="export-heading">Export</h2>
+    <p id="export-destination"></p>
+    <p id="export-message" role="status"></p>
+    <p id="export-error" role="alert" hidden></p>
+    <div id="export-report" hidden>
+      <h3>Style substitutions</h3>
+      <ul id="export-substitutions"></ul>
+      <p id="export-no-substitutions" hidden>No style substitutions were reported.</p>
+      <p id="export-meta"></p>
+    </div>
+    <div class="entry-buttons">
+      <button id="export-cancel" type="button">Cancel</button>
+      <button id="export-overwrite" type="button" hidden>Replace file</button>
+    </div>
+  </dialog>
   <dialog id="import-folder-dialog" aria-labelledby="import-folder-title">
     <h2 id="import-folder-title">Choose destination folder</h2>
     <p id="import-folder-location" role="status"></p>

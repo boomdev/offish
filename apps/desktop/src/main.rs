@@ -22,6 +22,8 @@ mod desktop {
     use offish::workspace::search::{NameHit, SearchIndex, SearchReport, SearchRoot};
     use offish::workspace::{Document, Entry, PreviewImage, Save, TrashEntry, Workspace};
     use offish::workspaces::{ActiveWorkspace, CatalogStore, SavedWorkspace, canonical_roots};
+    #[cfg(target_os = "linux")]
+    use offish::{export, export_destination::Destination};
     use std::{
         collections::{HashMap, HashSet},
         io,
@@ -51,6 +53,12 @@ mod desktop {
         next_docx_selection: u64,
         pdf_selection: Option<HostSelection>,
         next_pdf_selection: u64,
+        #[cfg(target_os = "linux")]
+        export_selection: Option<ExportSelection>,
+        #[cfg(target_os = "linux")]
+        export_job: Option<(u64, ImportControl)>,
+        #[cfg(target_os = "linux")]
+        next_export_selection: u64,
         closing: HashSet<(u64, u32)>,
         rolling_back: Option<u64>,
         folder_change: Option<FolderChange>,
@@ -73,6 +81,16 @@ mod desktop {
         key: String,
         root: Workspace,
         relative: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    struct ExportSelection {
+        id: u64,
+        scope: u64,
+        source: String,
+        base: String,
+        format: export::Format,
+        destination: Destination,
     }
 
     struct FolderChange {
@@ -115,6 +133,12 @@ mod desktop {
                 next_docx_selection: 0,
                 pdf_selection: None,
                 next_pdf_selection: 0,
+                #[cfg(target_os = "linux")]
+                export_selection: None,
+                #[cfg(target_os = "linux")]
+                export_job: None,
+                #[cfg(target_os = "linux")]
+                next_export_selection: 0,
                 closing: HashSet::new(),
                 rolling_back: None,
                 folder_change: None,
@@ -132,6 +156,8 @@ mod desktop {
             if let Some(import) = &self.import_job {
                 let _ = import.control().cancel();
             }
+            #[cfg(target_os = "linux")]
+            self.revoke_export();
             for (_, mut conversation) in self.conversations.drain() {
                 conversation.revoke();
             }
@@ -142,6 +168,14 @@ mod desktop {
             self.active = workspace;
             self.search = Arc::default();
             self.folder_change = None;
+        }
+
+        #[cfg(target_os = "linux")]
+        fn revoke_export(&mut self) {
+            self.export_selection = None;
+            if let Some((_, control)) = &self.export_job {
+                let _ = control.cancel();
+            }
         }
 
         #[cfg(test)]
@@ -1014,6 +1048,23 @@ mod desktop {
         multiple: bool,
         initial_folder: Option<PathBuf>,
     ) -> Response<Option<Vec<PathBuf>>> {
+        let action = if folder {
+            gtk::FileChooserAction::SelectFolder
+        } else {
+            gtk::FileChooserAction::Open
+        };
+        pick_gtk_paths(app, title, action, multiple, initial_folder, None).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn pick_gtk_paths(
+        app: &AppHandle,
+        title: &'static str,
+        action: gtk::FileChooserAction,
+        multiple: bool,
+        initial_folder: Option<PathBuf>,
+        filename: Option<String>,
+    ) -> Response<Option<Vec<PathBuf>>> {
         let (send, receive) = tauri::async_runtime::channel(1);
         let owner = app.get_webview_window("main");
         app.run_on_main_thread(move || {
@@ -1021,18 +1072,18 @@ mod desktop {
             let picker = gtk::FileChooserNative::new(
                 Some(title),
                 parent.as_ref(),
-                if folder {
-                    gtk::FileChooserAction::SelectFolder
-                } else {
-                    gtk::FileChooserAction::Open
-                },
-                Some("Open"),
+                action,
+                Some(if filename.is_some() { "Save" } else { "Open" }),
                 Some("Cancel"),
             );
             picker.set_modal(true);
             picker.set_select_multiple(multiple);
             if let Some(folder) = initial_folder {
                 picker.set_current_folder(folder);
+            }
+            if let Some(filename) = filename {
+                picker.set_current_name(&filename);
+                picker.set_do_overwrite_confirmation(false);
             }
             if title == "Choose a Word document" {
                 let filter = gtk::FileFilter::new();
@@ -1181,6 +1232,8 @@ mod desktop {
         if let Some(workspace) = current.active.as_mut() {
             workspace.remove_root(record, position);
         }
+        #[cfg(target_os = "linux")]
+        current.revoke_export();
         for (_, mut conversation) in current.conversations.drain() {
             conversation.revoke();
         }
@@ -1281,6 +1334,223 @@ mod desktop {
     struct PickedDocx {
         source: String,
         label: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(serde::Serialize)]
+    struct ChosenExport {
+        id: u64,
+        label: String,
+        overwrite: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn export_source(workspace: &ActiveWorkspace, route: &str, base: &str) -> Response<PathBuf> {
+        let (root_key, _) = route
+            .split_once('/')
+            .ok_or("Choose a saved Markdown file to export.")?;
+        let (_, root_position) = workspace
+            .root_position(root_key)
+            .map_err(|error| error.to_string())?;
+        let (_, root, relative) = workspace.route(route).map_err(|error| error.to_string())?;
+        let relative_path = std::path::Path::new(relative);
+        if !relative_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+            })
+        {
+            return Err("Choose a saved Markdown file to export.".into());
+        }
+        let document = root.read(relative).map_err(|error| error.to_string())?;
+        if document.revision != base || document.text.is_none() {
+            return Err(
+                "The saved Markdown changed. Reload it and choose the export again.".into(),
+            );
+        }
+        Ok(workspace.record.roots[root_position].join(relative_path))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tauri::command]
+    async fn choose_export_destination(
+        app: AppHandle,
+        state: State<'_, Current>,
+        source: String,
+        base: String,
+        format: export::Format,
+    ) -> Response<Option<ChosenExport>> {
+        let (id, scope, source_file) = {
+            let mut current = state.lock().map_err(|error| error.to_string())?;
+            if current.export_job.is_some() {
+                return Err("An export is already running.".into());
+            }
+            let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+            let source_file = export_source(workspace, &source, &base)?;
+            current.export_selection = None;
+            current.next_export_selection = current
+                .next_export_selection
+                .checked_add(1)
+                .ok_or("Export selection limit reached.")?;
+            (
+                current.next_export_selection,
+                current.chat_scope,
+                source_file,
+            )
+        };
+        let title = match format {
+            export::Format::Docx => "Export DOCX",
+            export::Format::Pdf => "Export PDF",
+        };
+        let filename = source_file.with_extension(format.extension());
+        let Some(path) = pick_gtk_paths(
+            &app,
+            title,
+            gtk::FileChooserAction::Save,
+            false,
+            source_file.parent().map(PathBuf::from),
+            filename
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+        )
+        .await?
+        .and_then(|mut paths| paths.pop()) else {
+            return Ok(None);
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<Current>();
+            let mut current = state.lock().map_err(|error| error.to_string())?;
+            if current.next_export_selection != id || current.export_job.is_some() {
+                return Err("The destination selection expired. Choose the export again.".into());
+            }
+            let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+            if current.chat_scope != scope
+                || export_source(workspace, &source, &base)? != source_file
+            {
+                return Err("The workspace changed. Choose the export again.".into());
+            }
+            let mut protected = current.private_paths.clone();
+            protected.push(source_file);
+            let destination = Destination::prepare(&path, format.extension(), &protected)
+                .map_err(|error| error.to_string())?;
+            let chosen = ChosenExport {
+                id,
+                label: destination.path().display().to_string(),
+                overwrite: destination.exists(),
+            };
+            current.export_selection = Some(ExportSelection {
+                id,
+                scope,
+                source,
+                base,
+                format,
+                destination,
+            });
+            Ok(Some(chosen))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tauri::command]
+    async fn export_document(
+        app: AppHandle,
+        state: State<'_, Current>,
+        id: u64,
+        overwrite: bool,
+    ) -> Response<export::Report> {
+        let control = ImportControl::labelled("Export");
+        let selection = {
+            let mut current = state.lock().map_err(|error| error.to_string())?;
+            if current.export_job.is_some() {
+                return Err("An export is already running.".into());
+            }
+            let chosen = current
+                .export_selection
+                .as_ref()
+                .filter(|selection| selection.id == id && selection.scope == current.chat_scope)
+                .ok_or("The destination selection expired. Choose the export again.")?;
+            if chosen.destination.exists() != overwrite {
+                return Err(
+                    "Confirm replacement of the selected existing file before exporting.".into(),
+                );
+            }
+            let chosen = current
+                .export_selection
+                .take()
+                .expect("validated selection");
+            current.export_job = Some((id, control.clone()));
+            chosen
+        };
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<Current>();
+            let ExportSelection {
+                scope,
+                source,
+                base,
+                format,
+                destination,
+                ..
+            } = selection;
+            let (root, relative, private) = {
+                let current = state.lock().map_err(|error| error.to_string())?;
+                let workspace = current
+                    .active
+                    .as_ref()
+                    .filter(|_| current.chat_scope == scope)
+                    .ok_or("The workspace changed. Choose the export again.")?;
+                let (_, root, relative) = workspace
+                    .route(&source)
+                    .map_err(|error| error.to_string())?;
+                (
+                    root.try_clone().map_err(|error| error.to_string())?,
+                    relative.to_owned(),
+                    current.private_paths.clone(),
+                )
+            };
+            let snapshot = export::snapshot_in_root(&root, &private, &relative, &base)
+                .map_err(|error| error.to_string())?;
+            let rendered =
+                export::render(snapshot, format, &control).map_err(|error| error.to_string())?;
+            let staged = destination
+                .stage(&rendered.bytes, &control)
+                .map_err(|error| error.to_string())?;
+            let current = state.lock().map_err(|error| error.to_string())?;
+            let workspace = current
+                .active
+                .as_ref()
+                .filter(|_| current.chat_scope == scope)
+                .ok_or("The workspace changed. Choose the export again.")?;
+            export_source(workspace, &source, &base)?;
+            staged
+                .publish(overwrite, &control)
+                .map_err(|error| error.to_string())?;
+            Ok(rendered.report)
+        })
+        .await;
+        if let Ok(mut current) = state.lock() {
+            current.export_job = None;
+        }
+        result.map_err(|error| error.to_string())?
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tauri::command]
+    fn cancel_export(state: State<'_, Current>, id: u64) -> Response<()> {
+        let mut current = state.lock().map_err(|error| error.to_string())?;
+        if current
+            .export_selection
+            .as_ref()
+            .is_some_and(|selection| selection.id == id)
+        {
+            current.export_selection = None;
+        }
+        if let Some((_, control)) = current.export_job.as_ref().filter(|(job, _)| *job == id) {
+            control.cancel().map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     #[tauri::command]
@@ -1641,6 +1911,7 @@ mod desktop {
         saved: Vec<WorkspaceTile>,
         warning: Option<String>,
         startup_folder_notice: Option<Vec<PathBuf>>,
+        export_available: bool,
     }
 
     #[derive(serde::Serialize)]
@@ -1680,6 +1951,7 @@ mod desktop {
                 .folder_change
                 .as_ref()
                 .map(|change| change.roots.clone()),
+            export_available: cfg!(target_os = "linux"),
         })
     }
 
@@ -2467,6 +2739,12 @@ mod desktop {
                 discard_pdf_selection,
                 import_pdf,
                 cancel_pdf_import,
+                #[cfg(target_os = "linux")]
+                choose_export_destination,
+                #[cfg(target_os = "linux")]
+                export_document,
+                #[cfg(target_os = "linux")]
+                cancel_export,
                 inspect_pdf_derivative,
                 render_pdf_page_preview,
                 read_pdf_review_page,

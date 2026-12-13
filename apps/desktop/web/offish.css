@@ -533,6 +533,8 @@ dialog::backdrop { background: #0006; }
 #entry-dialog input, #import-dialog input { display: block; margin: .3rem 0 .8rem; font: inherit; }
 #import-dialog { width: min(36rem, calc(100% - 2rem)); }
 #import-losses { margin: .2rem 0 .6rem; padding-left: 1.2rem; }
+#export-dialog { width: min(36rem, calc(100% - 2rem)); overflow-wrap: anywhere; }
+#export-substitutions { margin: .2rem 0 .6rem; padding-left: 1.2rem; }
 #git-dialog { width: min(42rem, calc(100% - 2rem)); max-height: 80vh; }
 #git-dialog[open] { display: flex; flex-direction: column; gap: .4rem; }
 #git-dialog h2 { margin: 0; }

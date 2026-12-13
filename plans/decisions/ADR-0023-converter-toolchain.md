@@ -22,6 +22,8 @@ Use system-installed converters as offline subprocesses. Only Offish may publish
 | [tesseract-data-eng](https://archlinux.org/packages/extra/any/tesseract-data-eng/) | 2:4.1.0-5 | Apache-2.0 |
 | [bubblewrap](https://archlinux.org/packages/extra/x86_64/bubblewrap/) | 0.13.1-1 | LGPL-2.1-or-later |
 | [systemd](https://archlinux.org/packages/core/x86_64/systemd/) | 262.2-1 | LGPL-2.1-or-later, CC0-1.0, GPL-2.0-or-later, MIT-0 |
+| [python-weasyprint](https://archlinux.org/packages/extra/any/python-weasyprint/) | 70.0-1 | BSD-3-Clause |
+| [ttf-liberation](https://archlinux.org/packages/extra/any/ttf-liberation/) | 2.1.5-2 | SIL OFL 1.1 |
 
 LibreOffice adds a larger runtime and needs a separate Markdown conversion path. Keep it as a future option if the Pandoc fixture results cannot meet the Offish profile. Reconsider native libraries when they can match the fixture fidelity and resource controls. The system subprocess boundary keeps converter updates and distribution separate from the MIT-licensed Offish binary. No converter, OCR model, or sandbox executable goes in the release payload.
 
@@ -54,13 +56,39 @@ For reading order, sort word boxes by vertical midpoint. Group consecutive boxes
 
 ### Export (P3-08)
 
-Run DOCX export from a staged copy of the Markdown and its allowed relative assets:
+Use the system Pandoc CLI at version 3.11 for both formats. Run DOCX
+export with the built-in reference document from that version. For PDF,
+stage the versioned Offish HTML and CSS template, and use WeasyPrint 70.0
+with the system Liberation Sans, Serif, and Mono families at version 2.1.5.
+WeasyPrint is a maintained offline renderer for paged CSS. The isolated
+job needs Python and its package dependencies. The regular editor and
+DOCX export do not depend on them. Other platforms have separate runtime
+qualification.
 
 ```sh
-pandoc -f gfm input.md --reference-doc=template.docx -o /output/document.docx
+pandoc --print-default-data-file reference.docx > /tmp/scratch/reference.docx
+pandoc -f gfm-yaml_metadata_block-tex_math_dollars-tex_math_gfm \
+  /input/document.md --lua-filter=/input/assets/filter.lua \
+  --reference-doc=/tmp/scratch/reference.docx -o /output/document.docx
+pandoc -f gfm-yaml_metadata_block-tex_math_dollars-tex_math_gfm \
+  -t html5 --standalone --template=/input/assets/template.html \
+  --syntax-highlighting=none /input/document.md --lua-filter=/input/assets/filter.lua \
+  -o /tmp/scratch/document.html
+python3 -s -m weasyprint --allowed-protocols file --fail-on-http-errors \
+  -s /input/assets/export.css /tmp/scratch/document.html /output/document.pdf
 ```
 
-P3-08 will select, pin, and qualify the PDF engine and template using the same isolation and publication rules. The starting candidate is Pandoc with `--pdf-engine=weasyprint`. Record the exact command, engine and font versions, license terms, and expected fixture substitutions before enabling PDF export. Both formats report substitutions for the supported style mapping, including headings, lists, links, pipe tables, and images.
+The two-step PDF command fixes the derived HTML and stylesheet explicitly.
+Both jobs apply the same filter. Stage only resolved workspace PNG and
+JPEG assets, drop active HTML formatting, and keep portable web, email,
+and anchor links. Omit local-file link targets and substitute alternative
+text for unavailable, remote, or unsupported images. The fixture expects
+template heading hierarchies, list markers and indentation, hyperlink
+styling, table borders and sizing, preserved table-cell breaks, and
+embedded raster images. The PDF uses A4 and 20 mm margins. Both formats
+omit front matter and report applicable style substitutions in Offish.
+The output uses a saved Markdown snapshot, and Offish leaves the source
+and its images untouched.
 
 ### Containment and limits
 
@@ -89,7 +117,7 @@ Preserve the source and any existing destination bytes on failure, cancellation,
 
 ### Distribution and license boundary
 
-On Omarchy, use the system packages `pandoc-cli poppler tesseract tesseract-data-eng bubblewrap` and the existing systemd user manager. Package equivalents for future qualification are `pandoc poppler-utils tesseract-ocr tesseract-ocr-eng bubblewrap` on Debian/Ubuntu and `pandoc poppler-utils tesseract tesseract-langpack-eng bubblewrap` on Fedora. Other distros and package versions need their own runtime and fixture checks. When prerequisites are missing, the editor stays available and explains which conversion prerequisite is missing.
+On Omarchy, use the system packages `pandoc-cli poppler tesseract tesseract-data-eng bubblewrap` and the existing systemd user manager. PDF export additionally uses `python-weasyprint` and `ttf-liberation`. Package equivalents for future import qualification are `pandoc poppler-utils tesseract-ocr tesseract-ocr-eng bubblewrap` on Debian/Ubuntu and `pandoc poppler-utils tesseract tesseract-langpack-eng bubblewrap` on Fedora. Other distros and package versions need their own runtime and fixture checks. When prerequisites are missing, the editor stays available and explains which conversion prerequisite is missing.
 
 Offish invokes Pandoc and Poppler through their command-line interfaces and keeps them outside the binary and release payload under [ADR-0004](ADR-0004-project-license.md). P3-11 inspects the actual tarball, its dependency inventory, build inputs, and binary linkage. Record the artifact hash and inspection results before release.
 
