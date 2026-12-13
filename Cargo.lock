@@ -2276,6 +2276,7 @@ name = "offish"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "cssparser 0.37.0",
  "gtk",
  "httparse",
  "libc",

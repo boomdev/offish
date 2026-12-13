@@ -426,6 +426,261 @@ fn inspect_docx(bytes: &[u8], limits: &Limits) -> io::Result<Inspection> {
     Ok(inspection)
 }
 
+/// Check a user-supplied DOCX reference document before it can be staged for export.
+///
+/// The archive, path, XML, and relationship limits match DOCX import. Macros and
+/// external resource relationships are rejected so a reference cannot carry them
+/// into an exported file. Returned notes are unsupported features that do not
+/// become the exported body.
+pub(crate) fn validate_reference_docx(bytes: &[u8]) -> io::Result<Vec<String>> {
+    if bytes.len() < 4 || &bytes[..2] != b"PK" {
+        return Err(invalid("Choose a DOCX reference document."));
+    }
+    let limits = Limits {
+        inflated: 32 * 1024 * 1024,
+        ..Limits::default()
+    };
+    precheck_archive_names(bytes, limits.entries)?;
+    let mut archive = ZipArchive::new(io::Cursor::new(bytes))
+        .map_err(|_| invalid("The DOCX reference document could not be read."))?;
+    if archive.len() > limits.entries {
+        return Err(invalid(
+            "The DOCX reference exceeds the 10,000 entry archive limit.",
+        ));
+    }
+    let mut names = BTreeSet::new();
+    let mut xml_parts = BTreeMap::new();
+    let mut inflated = 0u64;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|_| invalid("The DOCX reference document could not be read."))?;
+        if entry.encrypted() {
+            return Err(invalid("The DOCX reference contains an encrypted entry."));
+        }
+        match entry.compression() {
+            CompressionMethod::Stored | CompressionMethod::Deflated => {}
+            _ => {
+                return Err(invalid(
+                    "The DOCX reference contains an unsupported archive compression method.",
+                ));
+            }
+        }
+        let normalized = normalize_zip_path(entry.name())?;
+        if entry.is_symlink() {
+            return Err(invalid(
+                "The DOCX reference contains a link or special archive entry.",
+            ));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170000;
+            if matches!(kind, 0o120000 | 0o020000 | 0o060000 | 0o010000 | 0o140000) {
+                return Err(invalid(
+                    "The DOCX reference contains a link or special archive entry.",
+                ));
+            }
+        }
+        if !entry.is_file() && !entry.is_dir() {
+            return Err(invalid(
+                "The DOCX reference contains a special archive entry.",
+            ));
+        }
+        if !names.insert(normalized.trim_end_matches('/').to_string()) {
+            return Err(invalid(
+                "The DOCX reference contains a duplicate archive path.",
+            ));
+        }
+        if rejected_reference_part(&normalized) {
+            return Err(invalid(
+                "The DOCX reference contains macros or an embedded object.",
+            ));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        let declared = entry.size();
+        if inflated.saturating_add(declared) > limits.inflated {
+            return Err(invalid(
+                "The DOCX reference exceeds the 32 MiB expanded-data limit.",
+            ));
+        }
+        let mut body = Vec::new();
+        let remaining = limits.inflated - inflated;
+        entry
+            .by_ref()
+            .take(remaining + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| invalid("The DOCX reference document could not be read."))?;
+        if body.len() as u64 > remaining {
+            return Err(invalid(
+                "The DOCX reference exceeds the 32 MiB expanded-data limit.",
+            ));
+        }
+        inflated += body.len() as u64;
+        if normalized.ends_with(".xml") || normalized.ends_with(".rels") {
+            reject_xml_entities(&body)?;
+            bounded_xml(&body, limits.depth)?;
+            xml_parts.insert(normalized, body);
+        }
+    }
+    for required in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "word/document.xml",
+        "word/styles.xml",
+    ] {
+        if !xml_parts.contains_key(required) {
+            return Err(invalid(
+                "A DOCX reference document needs its document and styles parts.",
+            ));
+        }
+    }
+    let content_types = xml_parts
+        .get("[Content_Types].xml")
+        .map(|body| body.to_ascii_lowercase())
+        .unwrap_or_default();
+    if content_types
+        .windows(b"vbaproject".len())
+        .any(|window| window == b"vbaproject")
+        || content_types
+            .windows(b"macroenabled".len())
+            .any(|window| window == b"macroenabled")
+        || content_types
+            .windows(b"activex".len())
+            .any(|window| window == b"activex")
+    {
+        return Err(invalid(
+            "The DOCX reference contains macros or an embedded object.",
+        ));
+    }
+    let mut saw_document = false;
+    let mut unsupported_chart = names.iter().any(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("chart") || lower.contains("diagram")
+    });
+    for (path, body) in &xml_parts {
+        if !path.ends_with(".rels") {
+            continue;
+        }
+        let directory = directory_of_rels(path);
+        for relation in read_relations(body, &limits)? {
+            if relation.kind == "embedded" || (relation.external && relation.kind != "hyperlink") {
+                return Err(invalid(
+                    "The DOCX reference contains an external resource dependency.",
+                ));
+            }
+            if relation.kind == "chart" {
+                unsupported_chart = true;
+            }
+            if relation.external || relation.kind == "hyperlink" {
+                continue;
+            }
+            let target = resolve_target(directory, &relation.target).ok_or_else(|| {
+                invalid("The DOCX reference contains an unsafe internal relationship.")
+            })?;
+            if rejected_reference_part(&target) {
+                return Err(invalid(
+                    "The DOCX reference contains macros or an embedded object.",
+                ));
+            }
+            if !names.contains(target.trim_end_matches('/')) {
+                return Err(invalid(
+                    "The DOCX reference contains a relationship to a missing part.",
+                ));
+            }
+            if directory.is_empty() && relation.kind == "document" && target == "word/document.xml"
+            {
+                saw_document = true;
+            }
+        }
+    }
+    if !saw_document {
+        return Err(invalid(
+            "The DOCX reference must point at word/document.xml.",
+        ));
+    }
+    let mut notes = vec![
+        "The reference document supplies styles and page properties. Its body text is not copied into the export."
+            .to_string(),
+    ];
+    if names.iter().any(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("comments")
+    }) {
+        notes.push("Comments in the reference document are not copied into the export.".into());
+    }
+    if names
+        .iter()
+        .any(|name| name.to_ascii_lowercase().contains("customxml"))
+    {
+        notes.push("Custom XML in the reference document is ignored.".into());
+    }
+    if unsupported_chart {
+        notes.push(
+            "Charts or diagrams in the reference document are not applied to the exported text."
+                .into(),
+        );
+    }
+    Ok(notes)
+}
+
+fn rejected_reference_part(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "vbaproject",
+        "vbadata",
+        "activex",
+        "embeddings/",
+        "oleobject",
+        "attachedtemplate",
+    ]
+    .into_iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn directory_of_rels(path: &str) -> &str {
+    path.rsplit_once("/_rels/")
+        .map(|(directory, _)| directory)
+        .unwrap_or("")
+}
+
+fn bounded_xml(bytes: &[u8], depth_limit: usize) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut reader = NsReader::from_reader(bytes);
+    reader.config_mut().check_end_names = true;
+    let mut depth = 0usize;
+    loop {
+        let event = reader
+            .read_resolved_event()
+            .map_err(|_| invalid("The DOCX reference contains XML that could not be parsed."))?;
+        let empty = matches!(event.1, XmlEvent::Empty(_));
+        match event.1 {
+            XmlEvent::Start(_) | XmlEvent::Empty(_) => {
+                depth += 1;
+                if depth > depth_limit {
+                    return Err(invalid(
+                        "The DOCX reference exceeds the 128-level XML nesting limit.",
+                    ));
+                }
+                if empty {
+                    depth -= 1;
+                }
+            }
+            XmlEvent::End(_) => depth = depth.saturating_sub(1),
+            XmlEvent::DocType(_) => {
+                return Err(invalid(
+                    "The DOCX reference contains an XML document type or entity declaration.",
+                ));
+            }
+            XmlEvent::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn part_directory(part: &str) -> &str {
     part.rsplit_once('/')
         .map(|(directory, _)| directory)
@@ -485,7 +740,7 @@ fn classify_relation(
         "image" if relation.external => {
             inspection.losses.insert(LossKind::ExternalMedia);
         }
-        "embedded" => {
+        "embedded" | "chart" => {
             inspection.losses.insert(LossKind::EmbeddedObjects);
         }
         "unsupported" if !relation.external => {
@@ -575,9 +830,8 @@ fn relation_kind(typ: &str) -> Option<&'static str> {
         "image" => "image",
         "styles" | "numbering" | "fontTable" | "theme" | "settings" | "webSettings" | "people"
         | "commentsExtended" | "commentsIds" | "commentsExtensible" => "skip",
-        "oleObject" | "chart" | "diagram" | "package" | "subDocument" | "attachedTemplate" => {
-            "embedded"
-        }
+        "chart" | "diagram" => "chart",
+        "oleObject" | "package" | "subDocument" | "attachedTemplate" => "embedded",
         _ if typ.to_ascii_lowercase().contains("activex")
             || typ.to_ascii_lowercase().contains("oleobject")
             || typ.to_ascii_lowercase().contains("embeddedobject") =>

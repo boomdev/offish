@@ -90,6 +90,49 @@ omit front matter and report applicable style substitutions in Offish.
 The output uses a saved Markdown snapshot, and Offish leaves the source
 and its images untouched.
 
+The built-in DOCX reference and Offish print stylesheet remain the default
+for every export. Optional profiles can be chosen in the export flow or
+managed from File → Settings. A DOCX profile is a reference document passed
+with Pandoc's existing `--reference-doc` option. A PDF profile is a
+self-contained print stylesheet passed as the existing WeasyPrint `-s`
+argument. Offish keeps a validated copy in private application data and
+does not require the original file to stay in place. The original file and
+the source Markdown are left untouched.
+
+```sh
+pandoc -f gfm-yaml_metadata_block-tex_math_dollars-tex_math_gfm \
+  /input/document.md --lua-filter=/input/assets/filter.lua \
+  --reference-doc=/input/assets/reference.docx -o /output/document.docx
+```
+
+The custom DOCX command replaces only the reference path. The built-in
+command still prints Pandoc's own reference into scratch. A custom PDF
+stylesheet is staged at the same `/input/assets/export.css` path the
+built-in command already uses. Both commands stay fixed. No template path
+from the user is passed into the sandbox.
+
+Imported DOCX references use the DOCX import archive, XML, and relationship
+limits. They must contain the document and styles parts. Macros, embedded
+objects, and external resource relationships are rejected so they cannot be
+carried into the exported file. The reference supplies styles and supported
+page properties. Pandoc still writes the body from the Markdown snapshot.
+Unsupported reference features are named in the export report.
+
+Servo's `cssparser` 0.37, already present in the dependency lockfile, validates
+UTF-8 print stylesheet syntax and detects decoded resource tokens. Reject
+stylesheets with malformed rules, no declarations, or resource dependencies
+such as imports, external fonts, and URLs. This cross-platform Rust parser
+uses MPL-2.0 and adds no rendering runtime.
+WeasyPrint keeps `--allowed-protocols file` and `--fail-on-http-errors`.
+The isolated job mounts only the staged stylesheet, the fixed HTML shell,
+and the system Liberation fonts. Profiles are not loaded in the application
+WebView. Offish copies the selected profile into the converter staging area
+before the job starts, so a later removal or a change to the original file
+cannot affect that export. If the profile is already gone when export
+resolves it, Offish reports the error and does not write the destination.
+Each export starts on the built-in profile. The report names the profile
+that was used.
+
 ### Containment and limits
 
 Launch each conversion request in a transient systemd user service with `MemoryMax=512M`, `CPUQuota=100%`, `TasksMax=64`, `RuntimeMaxSec=60s`, and `KillMode=control-group`. The 60-second conversion budget covers the whole request, including multiple PDF pages. Offish enforces that deadline from launch and ends the unit on timeout or cancellation. Reap the launcher and confirm the unit has stopped before releasing staging. A missing executable, unavailable sandbox or resource control, or missing OCR data returns an actionable prerequisite error.

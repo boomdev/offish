@@ -13,6 +13,10 @@ mod desktop {
         Conversation, CreationReceipt, FixtureAccess, FixtureScope, Prepared, Request, Update,
     };
     use offish::docx::{self, ImportControl};
+    use offish::export;
+    #[cfg(target_os = "linux")]
+    use offish::export_destination::Destination;
+    use offish::export_templates::{self, Library};
     use offish::markdown::SourceEdits;
     use offish::markdown::table_cell::{self, TableCell, TableCellAddress};
     use offish::pdf;
@@ -26,8 +30,6 @@ mod desktop {
     use offish::workspaces::{
         ActiveWorkspace, CatalogStore, MarkdownPreview, SavedWorkspace, canonical_roots,
     };
-    #[cfg(target_os = "linux")]
-    use offish::{export, export_destination::Destination};
     use std::{
         collections::{HashMap, HashSet},
         io,
@@ -52,6 +54,7 @@ mod desktop {
         warning: Option<String>,
         search: Arc<Mutex<SearchIndex>>,
         private_paths: Vec<PathBuf>,
+        templates: Library,
         import_job: Option<ActiveImport>,
         docx_selection: Option<HostSelection>,
         next_docx_selection: u64,
@@ -94,6 +97,7 @@ mod desktop {
         source: String,
         base: String,
         format: export::Format,
+        template: String,
         destination: Destination,
     }
 
@@ -131,6 +135,7 @@ mod desktop {
                 active: None,
                 warning: None,
                 search: Arc::default(),
+                templates: Library::new(data.join("export-templates")),
                 private_paths: vec![config, data],
                 import_job: None,
                 docx_selection: None,
@@ -1048,7 +1053,9 @@ mod desktop {
             let owner = owner.and_then(|window| window.hwnd().ok());
             let filter = match title {
                 "Choose a Word document" => Some(("Word documents", "*.docx")),
+                "Choose a DOCX export template" => Some(("DOCX reference documents", "*.docx")),
                 "Choose a PDF" => Some(("PDF documents", "*.pdf")),
+                "Choose a CSS print stylesheet" => Some(("CSS print stylesheets", "*.css")),
                 _ => None,
             };
             let _ = send.try_send(crate::windows_shell::pick(
@@ -1112,14 +1119,26 @@ mod desktop {
                 picker.set_current_name(&filename);
                 picker.set_do_overwrite_confirmation(false);
             }
-            if title == "Choose a Word document" {
+            if title == "Choose a Word document" || title == "Choose a DOCX export template" {
                 let filter = gtk::FileFilter::new();
-                filter.set_name(Some("Word documents"));
+                filter.set_name(Some(if title == "Choose a DOCX export template" {
+                    "DOCX reference documents"
+                } else {
+                    "Word documents"
+                }));
                 filter.add_mime_type(
                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 );
                 filter.add_pattern("*.docx");
                 filter.add_pattern("*.DOCX");
+                picker.add_filter(filter);
+            }
+            if title == "Choose a CSS print stylesheet" {
+                let filter = gtk::FileFilter::new();
+                filter.set_name(Some("CSS print stylesheets"));
+                filter.add_mime_type("text/css");
+                filter.add_pattern("*.css");
+                filter.add_pattern("*.CSS");
                 picker.add_filter(filter);
             }
             if title == "Choose a PDF" {
@@ -1421,6 +1440,68 @@ mod desktop {
         Ok(workspace.record.roots[root_position].join(relative_path))
     }
 
+    #[tauri::command]
+    fn list_export_templates(
+        state: State<'_, Current>,
+        format: export::Format,
+    ) -> Response<Vec<export_templates::TemplateInfo>> {
+        let current = state.lock().map_err(|error| error.to_string())?;
+        current
+            .templates
+            .list(format)
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    fn check_export_template(
+        state: State<'_, Current>,
+        format: export::Format,
+        id: String,
+    ) -> Response<String> {
+        let current = state.lock().map_err(|error| error.to_string())?;
+        current
+            .templates
+            .resolve(format, &id)
+            .map(|template| template.label)
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    fn remove_export_template(state: State<'_, Current>, id: String) -> Response<()> {
+        let current = state.lock().map_err(|error| error.to_string())?;
+        current
+            .templates
+            .remove(&id)
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    async fn import_export_template(
+        app: AppHandle,
+        state: State<'_, Current>,
+        format: export::Format,
+    ) -> Response<Option<export_templates::TemplateInfo>> {
+        let title = match format {
+            export::Format::Docx => "Choose a DOCX export template",
+            export::Format::Pdf => "Choose a CSS print stylesheet",
+        };
+        let Some(path) = pick_paths(&app, title, false, false, None)
+            .await?
+            .and_then(|mut paths| paths.pop())
+        else {
+            return Ok(None);
+        };
+        let library = {
+            let current = state.lock().map_err(|error| error.to_string())?;
+            current.templates.clone()
+        };
+        tauri::async_runtime::spawn_blocking(move || library.import_file(format, &path))
+            .await
+            .map_err(|error| error.to_string())?
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
     #[cfg(target_os = "linux")]
     #[tauri::command]
     async fn choose_export_destination(
@@ -1429,6 +1510,7 @@ mod desktop {
         source: String,
         base: String,
         format: export::Format,
+        template: String,
     ) -> Response<Option<ChosenExport>> {
         let (id, scope, source_file) = {
             let mut current = state.lock().map_err(|error| error.to_string())?;
@@ -1437,6 +1519,10 @@ mod desktop {
             }
             let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
             let source_file = export_source(workspace, &source, &base)?;
+            current
+                .templates
+                .resolve(format, &template)
+                .map_err(|error| error.to_string())?;
             current.export_selection = None;
             current.next_export_selection = current
                 .next_export_selection
@@ -1479,6 +1565,10 @@ mod desktop {
             {
                 return Err("The workspace changed. Choose the export again.".into());
             }
+            current
+                .templates
+                .resolve(format, &template)
+                .map_err(|error| error.to_string())?;
             let mut protected = current.private_paths.clone();
             protected.push(source_file);
             let destination = Destination::prepare(&path, format.extension(), &protected)
@@ -1494,6 +1584,7 @@ mod desktop {
                 source,
                 base,
                 format,
+                template,
                 destination,
             });
             Ok(Some(chosen))
@@ -1540,10 +1631,11 @@ mod desktop {
                 source,
                 base,
                 format,
+                template,
                 destination,
                 ..
             } = selection;
-            let (root, relative, private) = {
+            let (root, relative, private, applied) = {
                 let current = state.lock().map_err(|error| error.to_string())?;
                 let workspace = current
                     .active
@@ -1553,16 +1645,21 @@ mod desktop {
                 let (_, root, relative) = workspace
                     .route(&source)
                     .map_err(|error| error.to_string())?;
+                let applied = current
+                    .templates
+                    .resolve(format, &template)
+                    .map_err(|error| error.to_string())?;
                 (
                     root.try_clone().map_err(|error| error.to_string())?,
                     relative.to_owned(),
                     current.private_paths.clone(),
+                    applied,
                 )
             };
             let snapshot = export::snapshot_in_root(&root, &private, &relative, &base)
                 .map_err(|error| error.to_string())?;
-            let rendered =
-                export::render(snapshot, format, &control).map_err(|error| error.to_string())?;
+            let rendered = export::render(snapshot, format, &applied, &control)
+                .map_err(|error| error.to_string())?;
             let staged = destination
                 .stage(&rendered.bytes, &control)
                 .map_err(|error| error.to_string())?;
@@ -2830,6 +2927,10 @@ mod desktop {
                 discard_pdf_selection,
                 import_pdf,
                 cancel_pdf_import,
+                list_export_templates,
+                check_export_template,
+                import_export_template,
+                remove_export_template,
                 #[cfg(target_os = "linux")]
                 choose_export_destination,
                 #[cfg(target_os = "linux")]

@@ -44,6 +44,9 @@
       </label>
       <label><input id="workspace-ai-settings-show" type="checkbox"> Show the AI access notice when opening new workspace folders</label>
       <div class="entry-buttons">
+        <button id="settings-export-templates" type="button">Export templates…</button>
+      </div>
+      <div class="entry-buttons">
         <button value="cancel" autofocus>Cancel</button>
         <button value="save">Save</button>
       </div>
@@ -393,9 +396,40 @@
       <button id="export-format-cancel" type="button">Cancel</button>
     </div>
   </dialog>
+  <dialog id="export-templates" aria-labelledby="export-templates-heading">
+    <h2 id="export-templates-heading">Export templates</h2>
+    <label id="export-templates-format-label">Format
+      <select id="export-templates-format">
+        <option value="docx">DOCX</option>
+        <option value="pdf">PDF</option>
+      </select>
+    </label>
+    <p id="export-templates-hint"></p>
+    <div class="export-templates-tools">
+      <div id="export-templates-list" role="listbox" tabindex="0" aria-label="Templates"></div>
+      <div class="entry-buttons">
+        <button id="export-templates-add" type="button">Add template</button>
+        <button id="export-templates-remove" type="button">Remove</button>
+      </div>
+    </div>
+    <p id="export-templates-status" role="status"></p>
+    <p id="export-templates-error" role="alert" hidden></p>
+    <div id="export-templates-confirm" hidden>
+      <p id="export-templates-confirm-text"></p>
+      <div class="entry-buttons">
+        <button id="export-templates-confirm-cancel" type="button">Keep</button>
+        <button id="export-templates-confirm-remove" type="button">Remove copy</button>
+      </div>
+    </div>
+    <div class="entry-buttons">
+      <button id="export-templates-cancel" type="button">Close</button>
+      <button id="export-templates-continue" type="button">Continue</button>
+    </div>
+  </dialog>
   <dialog id="export-dialog" aria-labelledby="export-heading">
     <h2 id="export-heading">Export</h2>
     <p id="export-destination"></p>
+    <p id="export-template"></p>
     <p id="export-message" role="status"></p>
     <p id="export-error" role="alert" hidden></p>
     <div id="export-report" hidden>

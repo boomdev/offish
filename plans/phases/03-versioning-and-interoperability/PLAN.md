@@ -153,6 +153,14 @@ confirmation. The export report lists style substitutions. One mapping
 covers headings, lists, links, pipe tables, and workspace images. Features
 outside that mapping are reported rather than invented.
 
+The P3-08 follow-up adds a format-specific template picker to export and
+template management under File → Settings. Offish stores imported
+reference DOCX documents and PDF print stylesheets in local application
+data. The qualified P3-08 templates remain available as built-in
+defaults. Template selection uses the existing export isolation and
+publication checks. Authoring templates and editing page layouts inside
+Offish remain deferred.
+
 **Synced folders.** The first check uses a folder the operating system is
 already syncing. Offish does not log in to a sync vendor. The written
 strategy says: sync copies the files a person put in that folder, history
@@ -311,6 +319,25 @@ cargo test --locked --no-default-features --lib p3_t06_native_renders_docx_and_p
 The locked desktop build, formatting, 234 headless Rust tests, and
 84 frontend tests passed. Windows export remains outside the Omarchy
 qualification.
+
+### P3-08 follow-up evidence
+
+The template picker uses a separate session for each opening. Tests delay
+list, validation, and import responses across format switches and dialog
+reopens. The template library tests cover failed catalog publication,
+directory sync, and copy deletion, with recovery after reopening the
+library. The stylesheet tests reject malformed and resource-dependent
+files and accept nested page rules.
+
+The locked desktop build, formatting, the full no-default-features Rust
+suite, and 102 frontend tests passed. Both native converter tests passed
+with the qualified Pandoc and WeasyPrint versions. A desktop smoke test
+exported an unopened Markdown file to PDF from its file-tree action.
+In an isolated desktop profile, a seeded PDF template remained available
+after a restart. Removing it selected the built-in profile and deleted
+only the stored copy. The native GTK Add template interaction could not
+be completed by the desktop automation. Template import and export were
+verified through the Rust library and native converter tests.
 
 ### P3-02a · Bind the local commit preview
 

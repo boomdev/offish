@@ -7,6 +7,7 @@ import { fitPanes, paneWidth } from "./layout.mjs";
 import { inlineReview, reviewHunks } from "./inline-review.mjs";
 import { listEnter, listTab } from "./list-enter.mjs";
 import { markdownPreview } from "./markdown-preview.mjs";
+import {createExportTemplatePicker} from "./export-templates.mjs";
 import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
@@ -2073,6 +2074,8 @@ function askExportFormat(item) {
     });
 }
 
+const manageExportTemplates = createExportTemplatePicker({document, $, invoke});
+
 async function exportEntry(path) {
     if (!exportAvailable || !isMarkdown(path)) return;
     const openItem = documents.get(path);
@@ -2096,10 +2099,20 @@ async function showExport(format, item = active) {
     if (!canReview(item)) return status("Save or resolve changes to this Markdown file before exporting.");
     const epoch = viewEpoch;
     const {path, base} = item;
+    const template = await manageExportTemplates({mode: "export", format, returnFocus: $("file-menu")});
+    if (!template || epoch !== viewEpoch || !exportStillValid(item, path, base)) return;
+    if (document.querySelector("dialog[open]")) return;
     let destination;
     choosing = true;
     try {
-        destination = await invoke("choose_export_destination", {source: path, base: base.revision, format});
+        destination = await invoke("choose_export_destination", {
+            source: path,
+            base: base.revision,
+            format,
+            template: template.id,
+        });
+    } catch (problem) {
+        return status(String(problem));
     } finally {
         choosing = false;
     }
@@ -2113,6 +2126,7 @@ async function showExport(format, item = active) {
     const title = format.toUpperCase();
     $("export-heading").textContent = `Export ${title}`;
     $("export-destination").textContent = destination.label;
+    $("export-template").textContent = `Template: ${template.label}`;
     $("export-message").textContent = destination.overwrite ? "Replace the existing file at this destination?" : "";
     $("export-error").hidden = true;
     $("export-report").hidden = true;
@@ -2127,7 +2141,7 @@ async function showExport(format, item = active) {
 async function runExport(request) {
     if (!request || request.running) return;
     const {id, overwrite, epoch, item, path, base} = request;
-    if (epoch !== viewEpoch || item !== active || item.path !== path || item.base !== base || !canReview(item)) {
+    if (epoch !== viewEpoch || !exportStillValid(item, path, base)) {
         exportDialog.close();
         return;
     }
@@ -2147,7 +2161,7 @@ async function runExport(request) {
         $("export-substitutions").replaceChildren(...substitutions);
         $("export-substitutions").hidden = !substitutions.length;
         $("export-no-substitutions").hidden = Boolean(substitutions.length);
-        $("export-meta").textContent = [result.converter, result.style].filter(Boolean).join(" · ");
+        $("export-meta").textContent = [result.converter, result.style, result.template].filter(Boolean).join(" · ");
         $("export-report").hidden = false;
         await reloadTree().catch(report);
     } catch (problem) {
@@ -2314,12 +2328,14 @@ async function confirmWorkspaceFolders(result) {
     return invoke("confirm_workspace_folders", {accepted, suppress: accepted && suppress.checked});
 }
 
-async function showWorkspaceAiSettings() {
+async function showWorkspaceAiSettings(returnFocus = $("file-menu")) {
     const show = $("workspace-ai-settings-show");
     const preview = $("settings-preview");
     show.checked = await invoke("workspace_ai_notice");
     preview.value = markdownVisible ? "visible" : "wysiwyg";
-    if (await dialogResult($("workspace-ai-settings")) !== "save") return;
+    const saved = await dialogResult($("workspace-ai-settings")) === "save";
+    if (returnFocus?.isConnected) returnFocus.focus();
+    if (!saved) return;
     await invoke("workspace_ai_notice", {show: show.checked});
     const visible = preview.value === "visible";
     if (visible === markdownVisible) return;
@@ -2329,6 +2345,16 @@ async function showWorkspaceAiSettings() {
         await setMarkdownMode(active, "preview");
     }
 }
+
+$("settings-export-templates").onclick = event => {
+    event.preventDefault();
+    event.stopPropagation();
+    manageExportTemplates({
+        mode: "manage",
+        format: "docx",
+        returnFocus: $("settings-export-templates"),
+    }).catch(report);
+};
 
 function applyWorkspaceChrome(state) {
     exportAvailable = Boolean(state?.export_available);
@@ -2459,6 +2485,7 @@ document.addEventListener("keydown", event => {
     if (event.shiftKey) return;
     const dialog = event.target.closest?.("dialog[open]");
     if (dialog && !event.ctrlKey && event.target.matches("button") &&
+        !event.target.closest("#export-templates-list") &&
         (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
         const buttons = [...dialog.querySelectorAll("button:not(:disabled)")]
             .filter(button => !button.closest("[hidden]"));
@@ -2614,7 +2641,7 @@ $("file-menu").onclick = () => menus.open($("file-menu"), [
     {label: "Add Folder to Workspace…", run: () => selectWorkspace("add_workspace_folders")},
     {label: "Create Workspace…", run: () => selectWorkspace("create_workspace")},
     {label: "Close Workspace", run: () => selectWorkspace("close_workspace"), disabled: !workspace},
-    {label: "Settings", run: showWorkspaceAiSettings},
+    {label: "Settings", run: () => showWorkspaceAiSettings($("file-menu"))},
     null,
     {label: "Save", run: () => save(), disabled: !active || active.readOnly || active.saving || !hasChanges(active)},
     {label: "Close tab", run: () => closeTab(active), disabled: !active},

@@ -575,7 +575,17 @@ dialog::backdrop { background: #0006; }
 #entry-dialog input, #import-dialog input { display: block; margin: .3rem 0 .8rem; font: inherit; }
 #import-dialog { width: min(36rem, calc(100% - 2rem)); }
 #import-losses { margin: .2rem 0 .6rem; padding-left: 1.2rem; }
-#export-dialog { width: min(36rem, calc(100% - 2rem)); overflow-wrap: anywhere; }
+#export-dialog, #export-templates { width: min(36rem, calc(100% - 2rem)); overflow-wrap: anywhere; }
+#export-templates-format-label { display: block; }
+#export-templates-format-label[hidden] { display: none; }
+#export-templates-format { display: block; width: 100%; margin: .2rem 0 .6rem; font: inherit; }
+#export-templates-hint, #export-template, #export-templates-status, #export-templates-confirm-text { margin: .2rem 0 .6rem; }
+#export-templates-error { margin: .2rem 0 .6rem; color: light-dark(#9e2230, #f3a1a8); }
+.export-templates-tools { display: flex; gap: .5rem; align-items: stretch; }
+#export-templates-list { flex: 1; display: grid; align-content: start; gap: .15rem; max-height: 16rem; overflow: auto; margin: 0; padding: .3rem; border: 1px solid var(--line); }
+#export-templates-list .template-option { text-align: start; }
+#export-templates-list .template-option[aria-selected="true"] { background: var(--line); }
+.export-templates-tools .entry-buttons { flex-direction: column; }
 #export-substitutions { margin: .2rem 0 .6rem; padding-left: 1.2rem; }
 #git-dialog { width: min(42rem, calc(100% - 2rem)); max-height: 80vh; }
 #git-dialog[open] { display: flex; flex-direction: column; gap: .4rem; }

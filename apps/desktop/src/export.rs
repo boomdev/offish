@@ -37,6 +37,27 @@ impl Format {
     }
 }
 
+/// Bytes copied before conversion so later library changes cannot affect the job.
+pub struct AppliedTemplate {
+    pub label: String,
+    pub bytes: Option<Vec<u8>>,
+    pub notes: Vec<String>,
+}
+
+impl AppliedTemplate {
+    pub fn builtin(format: Format) -> Self {
+        Self {
+            label: match format {
+                Format::Docx => "Built-in reference document",
+                Format::Pdf => "Built-in print stylesheet",
+            }
+            .into(),
+            bytes: None,
+            notes: Vec::new(),
+        }
+    }
+}
+
 pub struct Snapshot {
     markdown: String,
     assets: BTreeMap<String, Vec<u8>>,
@@ -47,6 +68,7 @@ pub struct Snapshot {
 pub struct Report {
     pub converter: String,
     pub style: String,
+    pub template: String,
     pub substitutions: Vec<String>,
 }
 
@@ -253,10 +275,72 @@ fn valid_raster(extension: &str, bytes: &[u8]) -> bool {
     }
 }
 
+struct PreparedTemplate {
+    script: &'static str,
+    style: String,
+}
+
+fn prepare_template(
+    format: Format,
+    template: &AppliedTemplate,
+    assets: &mut BTreeMap<String, Vec<u8>>,
+) -> io::Result<PreparedTemplate> {
+    if template
+        .bytes
+        .as_ref()
+        .is_some_and(|bytes| bytes.is_empty())
+    {
+        return Err(converter::invalid("The selected template is empty."));
+    }
+    let custom = template.bytes.as_ref();
+    let (script, style) = match format {
+        Format::Docx => {
+            if let Some(bytes) = custom {
+                assets.insert("reference.docx".into(), bytes.clone());
+                (
+                    include_str!("export/docx-reference.sh"),
+                    "Imported reference document".into(),
+                )
+            } else {
+                (
+                    include_str!("export/docx.sh"),
+                    "Pandoc 3.11 reference document".into(),
+                )
+            }
+        }
+        Format::Pdf => {
+            assets.insert(
+                "template.html".into(),
+                include_bytes!("export/template.html").to_vec(),
+            );
+            assets.insert(
+                "export.css".into(),
+                custom
+                    .cloned()
+                    .unwrap_or_else(|| include_bytes!("export/export.css").to_vec()),
+            );
+            assets.insert(
+                "fonts.conf".into(),
+                include_bytes!("export/fonts.conf").to_vec(),
+            );
+            (
+                include_str!("export/pdf.sh"),
+                if custom.is_some() {
+                    "Imported print stylesheet".into()
+                } else {
+                    "Offish print template v1 with Liberation fonts".into()
+                },
+            )
+        }
+    };
+    Ok(PreparedTemplate { script, style })
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn render(
     snapshot: Snapshot,
     _format: Format,
+    _template: &AppliedTemplate,
     _control: &converter::ImportControl,
 ) -> io::Result<Rendered> {
     let Snapshot {
@@ -274,6 +358,7 @@ pub fn render(
 pub fn render(
     mut snapshot: Snapshot,
     format: Format,
+    template: &AppliedTemplate,
     control: &converter::ImportControl,
 ) -> io::Result<Rendered> {
     use converter::tool_on_path;
@@ -296,59 +381,38 @@ pub fn render(
         "/usr/share/haskell-pandoc".into(),
     )];
     let mut environment = Vec::new();
-    let (script, style) = match format {
-        Format::Docx => (
-            include_str!("export/docx.sh"),
-            "Pandoc 3.11 reference document",
-        ),
-        Format::Pdf => {
-            if !Path::new("/usr/bin/weasyprint").is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    converter::missing_prerequisite(LABEL, "WeasyPrint 70.0", "python-weasyprint"),
-                ));
-            }
-            binaries.push(("/usr/bin/python3".into(), "/usr/bin/python3".into()));
-            let fonts = "/usr/share/fonts/liberation";
-            if ["Sans", "Serif", "Mono"].into_iter().any(|family| {
-                !Path::new(fonts)
-                    .join(format!("Liberation{family}-Regular.ttf"))
-                    .is_file()
-            }) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    converter::missing_prerequisite(LABEL, "Liberation fonts", "ttf-liberation"),
-                ));
-            }
-            directories.push((fonts.into(), fonts.into()));
-            environment.push(("FONTCONFIG_FILE", "/input/assets/fonts.conf"));
-            environment.push(("PYTHONDONTWRITEBYTECODE", "1"));
-            snapshot.substitutions.insert("The PDF uses the fixed Liberation fonts. Characters absent from those fonts may appear as missing glyphs.");
-            snapshot.assets.insert(
-                "template.html".into(),
-                include_bytes!("export/template.html").to_vec(),
-            );
-            snapshot.assets.insert(
-                "export.css".into(),
-                include_bytes!("export/export.css").to_vec(),
-            );
-            snapshot.assets.insert(
-                "fonts.conf".into(),
-                include_bytes!("export/fonts.conf").to_vec(),
-            );
-            (
-                include_str!("export/pdf.sh"),
-                "Offish print template v1 with Liberation fonts",
-            )
+    if format == Format::Pdf {
+        if !Path::new("/usr/bin/weasyprint").is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                converter::missing_prerequisite(LABEL, "WeasyPrint 70.0", "python-weasyprint"),
+            ));
         }
-    };
+        binaries.push(("/usr/bin/python3".into(), "/usr/bin/python3".into()));
+        let fonts = "/usr/share/fonts/liberation";
+        if ["Sans", "Serif", "Mono"].into_iter().any(|family| {
+            !Path::new(fonts)
+                .join(format!("Liberation{family}-Regular.ttf"))
+                .is_file()
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                converter::missing_prerequisite(LABEL, "Liberation fonts", "ttf-liberation"),
+            ));
+        }
+        directories.push((fonts.into(), fonts.into()));
+        environment.push(("FONTCONFIG_FILE", "/input/assets/fonts.conf"));
+        environment.push(("PYTHONDONTWRITEBYTECODE", "1"));
+        snapshot.substitutions.insert("The PDF uses the fixed Liberation fonts. Characters absent from those fonts may appear as missing glyphs.");
+    }
+    let prepared = prepare_template(format, template, &mut snapshot.assets)?;
     let job = converter::IsolatedJob {
         label: LABEL,
         unit_prefix: "offish-export",
         input_name: "document.md",
         guest_input: "/input/document.md",
         budget: converter::CONVERSION_BUDGET,
-        script: script.into(),
+        script: prepared.script.into(),
         binaries,
         symlinks: Vec::new(),
         optional_dirs: directories,
@@ -405,16 +469,19 @@ pub fn render(
             .substitutions
             .insert("Paragraphs use the export template's font and spacing.");
     }
+    let mut substitutions: BTreeSet<String> = snapshot
+        .substitutions
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    substitutions.extend(template.notes.iter().cloned());
     Ok(Rendered {
         bytes,
         report: Report {
             converter: version,
-            style: style.into(),
-            substitutions: snapshot
-                .substitutions
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            style: prepared.style,
+            template: template.label.clone(),
+            substitutions: substitutions.into_iter().collect(),
         },
     })
 }
@@ -590,6 +657,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn template_bytes_are_staged_without_replacing_the_built_in_profiles() {
+        let mut assets = BTreeMap::new();
+        let builtin = prepare_template(
+            Format::Docx,
+            &AppliedTemplate::builtin(Format::Docx),
+            &mut assets,
+        )
+        .unwrap();
+        assert!(builtin.script.contains("print-default-data-file"));
+        assert!(!assets.contains_key("reference.docx"));
+        assert_eq!(builtin.style, "Pandoc 3.11 reference document");
+        let reference = b"PK reference bytes".to_vec();
+        let custom = AppliedTemplate {
+            label: "Report.docx".into(),
+            bytes: Some(reference.clone()),
+            notes: vec!["The reference document supplies styles and page properties. Its body text is not copied into the export.".into()],
+        };
+        let mut assets = BTreeMap::new();
+        let staged = prepare_template(Format::Docx, &custom, &mut assets).unwrap();
+        assert_eq!(assets.get("reference.docx"), Some(&reference));
+        assert!(
+            staged
+                .script
+                .contains("--reference-doc=/input/assets/reference.docx")
+        );
+        assert!(!staged.script.contains("print-default-data-file"));
+        assert_eq!(staged.style, "Imported reference document");
+        reference_changed_after_snapshot(&reference, assets.get("reference.docx").unwrap());
+        let mut assets = BTreeMap::new();
+        let pdf = prepare_template(
+            Format::Pdf,
+            &AppliedTemplate::builtin(Format::Pdf),
+            &mut assets,
+        )
+        .unwrap();
+        assert_eq!(
+            assets.get("export.css").map(Vec::as_slice),
+            Some(include_bytes!("export/export.css").as_slice())
+        );
+        assert_eq!(pdf.style, "Offish print template v1 with Liberation fonts");
+        let css = b"@page { size: 180mm 240mm; }\n".to_vec();
+        let custom_pdf = AppliedTemplate {
+            label: "Narrow.css".into(),
+            bytes: Some(css.clone()),
+            notes: Vec::new(),
+        };
+        let mut assets = BTreeMap::new();
+        let staged = prepare_template(Format::Pdf, &custom_pdf, &mut assets).unwrap();
+        assert_eq!(assets.get("export.css"), Some(&css));
+        assert!(staged.script.contains("-s /input/assets/export.css"));
+        assert_eq!(staged.style, "Imported print stylesheet");
+        assert!(
+            prepare_template(
+                Format::Docx,
+                &AppliedTemplate {
+                    label: "Empty.docx".into(),
+                    bytes: Some(Vec::new()),
+                    notes: Vec::new(),
+                },
+                &mut BTreeMap::new(),
+            )
+            .is_err()
+        );
+    }
+
+    fn reference_changed_after_snapshot(original: &[u8], staged: &[u8]) {
+        let mut changed = original.to_vec();
+        changed.push(b'x');
+        assert_eq!(staged, original);
+        assert_ne!(staged, changed.as_slice());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires the qualified Pandoc/WeasyPrint packages and systemd user manager"]
@@ -597,8 +737,27 @@ mod tests {
         use std::{fs, io::Read, process::Command};
         let fixture = Fixture::new();
         let control = converter::ImportControl::labelled("Document export");
-        let docx = render(fixture.snapshot(), Format::Docx, &control).unwrap();
-        let pdf = render(fixture.snapshot(), Format::Pdf, &control).unwrap();
+        let docx = render(
+            fixture.snapshot(),
+            Format::Docx,
+            &AppliedTemplate::builtin(Format::Docx),
+            &control,
+        )
+        .unwrap();
+        let pdf = render(
+            fixture.snapshot(),
+            Format::Pdf,
+            &AppliedTemplate::builtin(Format::Pdf),
+            &control,
+        )
+        .unwrap();
+        assert_eq!(docx.report.style, "Pandoc 3.11 reference document");
+        assert_eq!(docx.report.template, "Built-in reference document");
+        assert_eq!(
+            pdf.report.style,
+            "Offish print template v1 with Liberation fonts"
+        );
+        assert_eq!(pdf.report.template, "Built-in print stylesheet");
         assert!(
             docx.report
                 .substitutions
@@ -698,5 +857,157 @@ mod tests {
             fs::read(fixture.location.join("root/notes/document.md")).unwrap(),
             SOURCE.as_bytes()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the qualified Pandoc/WeasyPrint packages and systemd user manager"]
+    fn custom_templates_change_docx_styles_and_pdf_typography_without_touching_sources() {
+        use std::{
+            fs,
+            io::{Read, Write},
+            process::Command,
+        };
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+        let fixture = Fixture::new();
+        let control = converter::ImportControl::labelled("Document export");
+        let default_reference = Command::new("pandoc")
+            .args(["--print-default-data-file", "reference.docx"])
+            .output()
+            .unwrap();
+        assert!(default_reference.status.success());
+        let reference = marked_reference(&default_reference.stdout);
+        let reference_path = fixture.location.join("Report.docx");
+        fs::write(&reference_path, &reference).unwrap();
+        let css = b"@page { size: 180mm 240mm; margin: 12mm; }\nhtml { color: #141414; font: 16pt/1.45 \"Liberation Serif\", serif; }\nbody { margin: 0; }\nh1 { font-size: 28pt; }\n";
+        let css_path = fixture.location.join("Narrow.css");
+        fs::write(&css_path, css).unwrap();
+        let docx = render(
+            fixture.snapshot(),
+            Format::Docx,
+            &AppliedTemplate {
+                label: "Report.docx".into(),
+                bytes: Some(reference.clone()),
+                notes: vec!["The reference document supplies styles and page properties. Its body text is not copied into the export.".into()],
+            },
+            &control,
+        )
+        .unwrap();
+        let pdf = render(
+            fixture.snapshot(),
+            Format::Pdf,
+            &AppliedTemplate {
+                label: "Narrow.css".into(),
+                bytes: Some(css.to_vec()),
+                notes: vec!["The print stylesheet controls typography, spacing, and page rules. External files and network content are not loaded.".into()],
+            },
+            &control,
+        )
+        .unwrap();
+        assert_eq!(docx.report.template, "Report.docx");
+        assert_eq!(docx.report.style, "Imported reference document");
+        assert!(
+            docx.report
+                .substitutions
+                .iter()
+                .any(|note| note.contains("body text is not copied"))
+        );
+        assert_eq!(pdf.report.template, "Narrow.css");
+        assert!(
+            pdf.report
+                .substitutions
+                .iter()
+                .any(|note| note.contains("External files"))
+        );
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(docx.bytes)).unwrap();
+        let mut document = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut document)
+            .unwrap();
+        assert!(document.contains("Export heading"));
+        assert!(document.contains("w:w=\"10080\""));
+        assert!(!document.contains("TEMPLATE BODY SECRET"));
+        let mut styles = String::new();
+        archive
+            .by_name("word/styles.xml")
+            .unwrap()
+            .read_to_string(&mut styles)
+            .unwrap();
+        assert!(styles.contains("OffishTemplateSerif"));
+        let output = fixture.location.join("custom.pdf");
+        fs::write(&output, &pdf.bytes).unwrap();
+        let info = Command::new("pdfinfo").arg(&output).output().unwrap();
+        assert!(info.status.success());
+        let info = String::from_utf8_lossy(&info.stdout);
+        assert!(info.contains("510."), "{info}");
+        assert!(!info.contains("A4"));
+        let text = Command::new("pdftotext")
+            .arg(&output)
+            .arg("-")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&text.stdout).contains("Export heading"));
+        let fonts = Command::new("pdffonts").arg(&output).output().unwrap();
+        assert!(String::from_utf8_lossy(&fonts.stdout).contains("Liberation-Serif"));
+        assert_eq!(fs::read(&reference_path).unwrap(), reference);
+        assert_eq!(fs::read(&css_path).unwrap(), css);
+        assert_eq!(
+            fs::read(fixture.location.join("root/notes/document.md")).unwrap(),
+            SOURCE.as_bytes()
+        );
+
+        fn marked_reference(bytes: &[u8]) -> Vec<u8> {
+            let mut input = zip::ZipArchive::new(io::Cursor::new(bytes.to_vec())).unwrap();
+            let mut output = ZipWriter::new(io::Cursor::new(Vec::new()));
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for index in 0..input.len() {
+                let mut entry = input.by_index(index).unwrap();
+                if entry.is_dir() {
+                    continue;
+                }
+                let name = entry.name().to_owned();
+                let mut body = Vec::new();
+                entry.read_to_end(&mut body).unwrap();
+                if name == "word/document.xml" {
+                    let mut text = String::from_utf8(body).unwrap();
+                    text = text.replace(
+                        "</w:body>",
+                        "<w:p><w:r><w:t>TEMPLATE BODY SECRET</w:t></w:r></w:p></w:body>",
+                    );
+                    if let Some(start) = text.find("<w:pgSz") {
+                        let end = start + text[start..].find('>').unwrap();
+                        let close = if text[start..=end].contains("/>") {
+                            "/>"
+                        } else {
+                            ">"
+                        };
+                        text = format!(
+                            "{}<w:pgSz w:w=\"10080\" w:h=\"15840\"{close}{}",
+                            &text[..start],
+                            &text[end + 1..]
+                        );
+                    } else {
+                        text = text.replace(
+                            "</w:sectPr>",
+                            "<w:pgSz w:w=\"10080\" w:h=\"15840\"/></w:sectPr>",
+                        );
+                    }
+                    body = text.into_bytes();
+                } else if name == "word/styles.xml" {
+                    let text = String::from_utf8(body).unwrap();
+                    let marker = "w:ascii=\"";
+                    let start = text.find(marker).unwrap() + marker.len();
+                    let end = start + text[start..].find('"').unwrap();
+                    body = format!("{}OffishTemplateSerif{}", &text[..start], &text[end..])
+                        .into_bytes();
+                }
+                output.start_file(&name, options).unwrap();
+                output.write_all(&body).unwrap();
+            }
+            output.finish().unwrap().into_inner()
+        }
     }
 }
