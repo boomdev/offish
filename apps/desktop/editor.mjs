@@ -5,6 +5,7 @@ import { saveShortcut } from "./save-shortcut.mjs";
 import { setupConversation } from "./conversation.mjs";
 import { fitPanes, paneWidth } from "./layout.mjs";
 import { inlineReview, reviewHunks } from "./inline-review.mjs";
+import { listEnter, listTab } from "./list-enter.mjs";
 import { markdownPreview } from "./markdown-preview.mjs";
 import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
@@ -346,8 +347,32 @@ function sourceLineNumbers(item) {
     return source ? lineNumbers() : [];
 }
 
+function continueList(view) {
+    if (view.composing || view.state.readOnly || !view.state.selection.main.empty) return false;
+    if (!canPreview(active) || markdownView(active) === "source") return false;
+    const edit = listEnter(view.state.doc.toString(), view.state.selection.main.head, "\n");
+    if (!edit) return false;
+    view.dispatch({
+        changes: {from: edit.from, to: edit.to, insert: edit.insert},
+        selection: {anchor: edit.caret},
+        userEvent: "input",
+    });
+    return true;
+}
+
 function insertDocumentSpaces(view) {
     if (view.state.readOnly) return false;
+    if (!view.composing && view.state.selection.main.empty && canPreview(active)) {
+        const edit = listTab(view.state.doc.toString(), view.state.selection.main.head, "\n");
+        if (edit) {
+            view.dispatch({
+                changes: {from: edit.from, to: edit.to, insert: edit.insert},
+                selection: {anchor: edit.caret},
+                userEvent: "input",
+            });
+            return true;
+        }
+    }
     view.dispatch(view.state.replaceSelection("  "), {scrollIntoView: true, userEvent: "input"});
     return true;
 }
@@ -950,6 +975,7 @@ function display(item, focusEditor = true) {
                     history(), normalizeCrlf, keymap.of(historyKeymap),
                     saveShortcut(() => { save().catch(report); }),
                     keymap.of([
+                        {key: "Enter", run: continueList},
                         {key: "Tab", run: insertDocumentSpaces},
                         {key: "Shift-Tab", run: removeDocumentSpaces},
                         {key: "Ctrl-l", run: addSelectionToChat},
