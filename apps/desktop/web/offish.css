@@ -41,6 +41,7 @@ header strong {
 }
 .menu-bar { display: flex; gap: .2rem; }
 .menu-bar button { padding: .2rem .6rem; }
+.menu-bar button:focus-visible { outline-offset: -2px; }
 #status { color: var(--muted); margin-left: auto; font-size: .82rem; }
 #close-offish { margin-inline-start: .35rem; }
 #close-offish[hidden] { display: none; }
@@ -216,6 +217,8 @@ h2 { font-size: .9rem; }
 .cm-editor .cm-lineNumbers .cm-gutterElement {
   color: color-mix(in srgb, var(--muted) 48%, var(--surface));
   font-size: .78em;
+  line-height: calc(1.4em / 0.78);
+  padding: 0 .7rem 0 .45rem;
 }
 .cm-editor.cm-light .cm-activeLineGutter,
 .cm-editor.cm-dark .cm-activeLineGutter { background: transparent; }
@@ -626,6 +629,20 @@ dialog::backdrop { background: #0006; }
 .workspace > .keyboard-pane-focus:not(.pane-divider) {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
+}
+/* The line-number gutter and the chat tab strip paint over the inset outline. */
+#editor-pane.keyboard-pane-focus,
+#details-pane.keyboard-pane-focus {
+  outline: none;
+}
+#editor-pane.keyboard-pane-focus::after,
+#details-pane.keyboard-pane-focus::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--accent);
+  pointer-events: none;
+  z-index: 5;
 }
 .pane-divider.keyboard-pane-focus {
   outline: 1px solid var(--accent);

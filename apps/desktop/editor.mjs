@@ -53,6 +53,9 @@ const editorChrome = EditorView.theme({
     ".cm-lineNumbers .cm-gutterElement": {
         color: "color-mix(in srgb, var(--muted) 48%, var(--surface))",
         fontSize: ".78em",
+        // Match one editor line (line-height 1.4 on the 1em text) so the
+        // smaller digits are centered on the first visual row of a wrap.
+        lineHeight: "calc(1.4em / 0.78)",
         padding: "0 .7rem 0 .45rem",
     },
     ".cm-activeLineGutter": {
