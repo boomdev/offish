@@ -1,6 +1,6 @@
 # ADR-0028 — Saved passages and revision-bound Markdown references
 
-Status: Passage disclosure implemented in DC-03. DC-04 references, DC-05 bounded reads and the DC-06 Codex relay are implemented behind the test gate. Cursor parity, provider rollout and automatic context pending.
+Status: Passage disclosure implemented in DC-03. Explicit oversized Markdown mentions enabled in DC-07 for workspace Codex and Cursor. Automatic context pending.
 Date: 2026-12-17
 Owner: Codex · [Phase 3 document collaboration](../phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md) · AI-01, AI-02, DOC-01, NFR-04
 
@@ -25,6 +25,12 @@ A selected passage suppresses automatic inclusion of the same source. A separate
 The host binds a reference to the current workspace and root identity, routed relative path, saved revision and byte size within one chat turn and provider binding. The raw revision includes device and inode information and stays local. A label, path, size or provider-supplied ID alone proves nothing. Validate the root, permissions, exclusions, private paths, file identity, revision and size at preparation, before dispatch and on each reference read. Serve bytes from the validated snapshot. Reject unknown, expired and cross-turn handles. Invalidate on cancellation, root loss, account change or revision mismatch. Require a fresh attachment or preparation on stale input. Never substitute newer content under an old citation.
 
 Authorized workspace research remains independent of initial attachment disclosure. Each later read is mediated, bounded, cancellable and attributed. Report continuation and incomplete coverage. Exhaustion, access loss or provider failure must not trigger broader disclosure, silent retries against a different source or a claim of full review. Store the existing citation in place of inline excerpts in Offish's transcript and replay. Reissue eligible references from current state only. Native providers may retain earlier inputs under [ADR-0022](ADR-0022-native-provider-sessions.md).
+
+## DC-07 session compatibility
+
+The Codex app-server registers dynamic tools at thread creation. New native workspace threads register read_document even if their first turn has no large attachment. Only the current turn’s grant can resolve IDs. Offish records tool support in a private, generation-specific sibling directory outside the provider mount. A resumed native session without this marker remains available for ordinary work. An oversized mention there requires a new chat or a passage. Keep the existing ledger and session contents intact.
+
+Cursor receives structured research instructions with current reference metadata on each step. Both adapters share host validation, result limits and range correction. An invalid range permits a fresh budgeted request. Unknown IDs, access loss and budget failures stop the turn. No direct CLI tool permission is added.
 
 ## Compatibility and rollout
 

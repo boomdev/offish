@@ -737,7 +737,7 @@ pub enum Update {
 
 #[derive(Default)]
 pub struct Conversation {
-    // No production adapter can retrieve references until DC-05–07.
+    // Exercise the same path with an offline recording adapter.
     #[cfg(test)]
     test_document_retrieval: bool,
     phase: Phase,
@@ -1118,6 +1118,25 @@ impl Conversation {
             Some((generation, followup)),
             workspace_access,
         )?;
+        if prepared.document_count != 0
+            && let Some(account) = codex_session_account.as_deref()
+            && let Err(error) = history
+                .session_resume(Provider::Codex, account)
+                .and_then(|route| {
+                    if route == SessionResume::Continue {
+                        session_state::require_document_tool(
+                            history.directory(),
+                            workspace.record.id,
+                            history.chat_id(),
+                            generation,
+                        )?;
+                    }
+                    Ok(())
+                })
+        {
+            self.clear_turn();
+            return Err(error);
+        }
         prepared.codex_session_account = codex_session_account;
         self.phase = Phase::AwaitingApproval(prepared.clone());
         if let Some(approval) = cursor {
@@ -1301,11 +1320,11 @@ impl Conversation {
                 Ok::<_, io::Error>(grant)
             })
             .transpose()?;
+        let supports_documents = matches!(request.provider, Provider::Codex | Provider::Cursor);
         #[cfg(test)]
-        {
-            reader.allow_markdown_references =
-                self.test_document_retrieval && workspace_access && grant.is_some();
-        }
+        let supports_documents = supports_documents || self.test_document_retrieval;
+        reader.allow_markdown_references =
+            supports_documents && workspace_access && grant.is_some();
         // Normal turns pass folder routes for research instead of collecting their children.
         let mut folders = Vec::new();
         for mention in mentions
@@ -1654,6 +1673,22 @@ impl Conversation {
                     "The saved Cursor session does not match this chat. Send again to start fresh.",
                 ));
             }
+        }
+        // A competing process may have established a binding since preparation.
+        // Confirm the actual resume target under the turn lease before sending.
+        if prepared.document_count != 0
+            && let Some(account) = prepared.codex_session_account.as_deref()
+            && let Some(generation) = prepared.history_revision
+            && history
+                .dispatched_session_handle(Provider::Codex, account, &message.id, generation)?
+                .is_some()
+        {
+            session_state::require_document_tool(
+                history.directory(),
+                workspace.record.id,
+                history.chat_id(),
+                generation,
+            )?;
         }
         if let Err(error) = history.append(message.clone(), prepared.history_revision) {
             drop(session_lease);

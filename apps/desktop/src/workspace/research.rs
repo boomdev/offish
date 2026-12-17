@@ -475,6 +475,28 @@ impl Grant {
         Ok(())
     }
 
+    /// Both adapters may request a corrected offset with a fresh budgeted call.
+    /// All other failures terminate the turn without provider-visible file details.
+    pub(crate) fn document_reply(
+        &mut self,
+        call: &str,
+        id: &str,
+        range: std::ops::Range<usize>,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<(bool, String)> {
+        match self.read_document(call, id, range, stop, deadline) {
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidInput
+                    && self.documents.iter().any(|doc| doc.id == id) =>
+            {
+                let note = self.bounded_reply("Invalid byte range. Choose UTF-8 and CRLF boundaries within the document size.".into())?;
+                Ok((false, note))
+            }
+            result => result.map(|text| (true, text)),
+        }
+    }
+
     /// Read a half-open UTF-8 byte range from this turn's opaque document ID.
     /// The serialized reply, including escapes and metadata, shares the research budget.
     pub fn read_document(
@@ -699,7 +721,7 @@ impl Grant {
         (!body.is_empty() && rendered.len() <= RESULT).then_some((rendered, end_line))
     }
 
-    pub(crate) fn bounded_reply(&mut self, reply: String) -> io::Result<String> {
+    fn bounded_reply(&mut self, reply: String) -> io::Result<String> {
         if self.result_bytes + reply.len() > TOTAL {
             return Err(io::Error::other("The research result budget is exhausted."));
         }

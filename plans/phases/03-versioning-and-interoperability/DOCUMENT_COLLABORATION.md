@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-06 accepted 17 December 2026. DC-07 is next. Remaining phases pending.
+Status · DC-01 through DC-07 accepted 17 December 2026. DC-08 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -170,3 +170,13 @@ The [scripted Linux app-server peer](../../../apps/desktop/src/agent/codex/tests
 All 17 focused tests passed. Locked offline desktop build, formatting and diff checks passed. System Clippy completed with existing warnings. The first suite run encountered an active turn in the offline history cap test during concurrent build work. That test passed in isolation and the full no-default-features rerun passed (264 passed, 17 ignored). No history code changed.
 
 No live account or external model was used for the fixture. The test gate remains closed in production. DC-07 must check tool availability before qualifying resumed Codex sessions, especially threads originally started without read_document. The scripted turn covers a fresh thread only.
+
+## DC-07 evidence · 17 December 2026
+
+[Workspace preparation](../../../apps/desktop/src/agent.rs) now permits large named Markdown references for Codex and Cursor when workspace research is authorized. [Cursor](../../../apps/desktop/src/agent/cursor.rs) parses typed research requests and supplies current descriptors. [Codex](../../../apps/desktop/src/agent/codex.rs) registers the reader on new native research threads. A [private capability marker](../../../apps/desktop/src/agent/session_state.rs) distinguishes older threads. Both use the [shared reader](../../../apps/desktop/src/workspace/research.rs). See [ADR-0028](../../decisions/ADR-0028-document-context.md), the workspace access plan and README for rollout and limitations.
+
+The [Linux Cursor fixture](../../../apps/desktop/src/agent/tests/document_context.rs) ran the production workspace send through bubblewrap with a scripted CLI. It read the final 256 bytes of a 1 MiB contract after correcting a bad range. It verified the workspace was inaccessible and CLI permissions denied direct reads, writes, shell and MCP. A direct tool attempt, extra path arguments, a foreign ID and exhausted calls failed. Legacy Codex chats retained passage support.
+
+The installed Codex 0.177.1 experimental schema has dynamicTools on thread/start only. The [native restart test](../../../apps/desktop/src/agent/codex/tests.rs) passed with the installed app-server and synthetic local Responses relay. A thread created without a document resumed and read the last 16 bytes of a 1 MiB file through read_document. Reproduce with `cargo test --locked --offline --no-default-features --lib native_app_server_researches_after_resume_through_the_local_relay -- --ignored`.
+
+All 19 focused tests and the full no-default-features suite passed (266 passed, 17 ignored, including the separately exercised restart test). The locked offline desktop build, formatting and diff checks passed. System Clippy completed with existing warnings. No live model or Windows runtime was tested. Windows Cursor still has the filesystem limitations in ADR-0026. DC-08 adds automatic removable context. Until then use an explicit file mention.

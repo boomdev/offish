@@ -762,3 +762,207 @@ fn codex_reads_the_late_clause_after_a_corrected_range() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    let project = Project::new();
+    let path = project.root().join("brief.md");
+    let body = contract(1024 * 1024);
+    fs::write(&path, &body).unwrap();
+    let script = project.temp.join("fixture-cursor");
+    fs::write(&script, r###"#!/usr/bin/python3
+import json, os, sys
+if "--version" in sys.argv:
+    print("2026.12.04-3564be9")
+    raise SystemExit
+payload = json.load(sys.stdin)
+assert not os.path.exists("WORKSPACE_FILE")
+permissions = json.load(open(".cursor/cli.json"))["permissions"]
+assert permissions["allow"] == []
+assert {"Read(*)","Write(*)","Shell(*)","Mcp(*:*)"} <= set(permissions["deny"])
+assert payload["references"] == [] and payload["document"] is None
+doc, = payload["document_references"]
+assert set(doc) == {"label","bytes","id"} and doc["bytes"] == 1048576
+assert "read_document" in payload["instructions"]
+assert "Goods are inspected" not in str({k:v for k,v in payload.items() if k != "research_results"})
+notes = payload.get("research_results", [])
+mode = payload["request"].split("[")[0]
+args = {"tool":"read_document","id":doc["id"],"start":doc["bytes"]-256,"end":doc["bytes"]}
+if mode == "direct":
+    print(json.dumps({"type":"tool_call","tool":"Shell"}))
+    raise SystemExit
+elif mode == "foreign":
+    args["id"] = "root-0/brief.md"
+elif mode == "extra":
+    args["path"] = "root-0/brief.md"
+elif mode == "budget":
+    args.update(start=0,end=1)
+elif not notes:
+    assert "notice." not in str(payload)
+    args["start"] = doc["bytes"]+1
+elif len(notes) == 1:
+    assert "Invalid byte range" in notes[0]
+else:
+    excerpt = json.loads(notes[1])
+    assert excerpt["id"] == doc["id"] and excerpt["next"] is None
+    assert len(excerpt["text"].encode()) == 256
+    clause = excerpt["text"].split("## Annex A\r\n")[1].splitlines()[0]
+    print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps({"summary":clause,"requires_edit":False})}))
+    raise SystemExit
+print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps({"research":args})}))
+"###.replace("WORKSPACE_FILE",path.to_str().unwrap())).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+    let mut restore = Restore(vec![]);
+    for (key, value) in [
+        ("OFFISH_CURSOR_BINARY", script.as_os_str()),
+        (
+            "OFFISH_CURSOR_FIXTURE_TOKEN",
+            std::ffi::OsStr::new("fixture-token"),
+        ),
+    ] {
+        restore.0.push((key, std::env::var_os(key)));
+        unsafe {
+            std::env::set_var(key, value);
+        }
+    }
+    let accounts = codex::auth::AccountStore::new(project.temp.join("codex-accounts"));
+    let cursor = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
+    let history = project.history();
+    for (prompt, expected) in [
+        ("ask", ""),
+        ("extra", "outside this conversation"),
+        ("foreign", "Unknown document reference"),
+        ("budget", "budget is exhausted"),
+        ("direct", "tried to use a tool"),
+    ] {
+        let mut chat = Conversation::default();
+        let mut req = request(&project, Route::Ask, "");
+        req.provider = Provider::Cursor;
+        req.prompt = prompt.into();
+        req.inline.push(InlineAttachment::File {
+            at: prompt.len(),
+            path: "root-0/brief.md".into(),
+            directory: false,
+        });
+        let message = chat
+            .send_workspace_turn(
+                &project.workspace,
+                &project.private,
+                req,
+                &history,
+                &accounts,
+                &cursor,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            assert!(Instant::now() < deadline, "{prompt} timed out");
+            match project.poll(&mut chat, &message.id) {
+                Update::Waiting | Update::Delta { .. } => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Update::Done {
+                    message,
+                    staged: None,
+                } if expected.is_empty() => {
+                    assert_eq!(message.answer, NOTICE);
+                    assert_eq!(message.sources.len(), 1);
+                    assert_eq!(message.sources[0].path, "root-0/brief.md");
+                    break;
+                }
+                Update::Failed { error, .. } => {
+                    assert!(
+                        !expected.is_empty() && error.contains(expected),
+                        "{prompt}: {error}"
+                    );
+                    break;
+                }
+                _ => panic!("unexpected outcome for {prompt}"),
+            }
+        }
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), body);
+}
+
+#[test]
+fn codex_legacy_session_needs_a_new_chat_only_for_oversized_mentions() {
+    let project = Project::new();
+    let history = project.history();
+    let account = "native:fixture-account";
+    let (generation, _) = history
+        .workspace_followup(Provider::Codex, Some(account))
+        .unwrap();
+    let lease = history
+        .dispatch_turn(Provider::Codex, account, "ordinary", Some(generation))
+        .unwrap();
+    let mut message = owned_message("ordinary");
+    message.provider = Provider::Codex;
+    history.append(message.clone(), Some(generation)).unwrap();
+    history
+        .note_provider_handle(
+            Provider::Codex,
+            account,
+            generation,
+            "ordinary",
+            "saved-thread",
+        )
+        .unwrap();
+    message.outcome = Outcome::Complete;
+    history.finish_turn(&message, false).unwrap();
+    drop(lease);
+    let body = contract(49153);
+    fs::write(project.root().join("brief.md"), &body).unwrap();
+    let prepare = |route| {
+        let mut req = request(&project, route, &body);
+        req.provider = Provider::Codex;
+        Conversation::default().prepare_in_chat_with_policy(
+            &project.workspace,
+            &project.private,
+            req,
+            &history,
+            None,
+            true,
+            Some("fixture-account"),
+        )
+    };
+    if std::env::var("OFFISH_DISABLE_CODEX_NATIVE_SESSIONS").as_deref() != Ok("1") {
+        assert!(
+            prepare(Route::Mention)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("new chat")
+        );
+    }
+    assert_eq!(prepare(Route::Passage).unwrap().document_count, 0);
+    let state = |resume| {
+        session_state::prepare(
+            history.directory(),
+            1,
+            history.chat_id(),
+            generation,
+            resume,
+        )
+        .unwrap()
+    };
+    let dir = state(false);
+    assert_eq!(state(true), dir);
+    assert_eq!(prepare(Route::Mention).unwrap().document_count, 1);
+    assert_eq!(history.load().unwrap().len(), 1);
+}

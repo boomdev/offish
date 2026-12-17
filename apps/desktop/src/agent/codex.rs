@@ -1368,7 +1368,9 @@ fn open_thread_with_mode(
             {"type":"function","name":"search_text","description":"Search the approved scope for literal text or list entries with a routed folder query ending in a slash.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}},
             {"type":"function","name":"read_excerpt","description":"Read a line range from a routed path returned by search.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path","start_line","end_line"],"additionalProperties":false}}
         ]);
-        if documents {
+        // Native threads retain their initial tool set across resumes. A call
+        // still needs a reference issued for the current turn.
+        if documents || production {
             params["dynamicTools"].as_array_mut().expect("tool array").push(json!({
                 "type":"function", "name":"read_document",
                 "description":"Read an attached Markdown reference. Use zero-based UTF-8 byte offsets [start,end), up to bytes. Avoid splitting Unicode or CRLF. Each result includes actual start and end, text, next (null at EOF) and truncated.",
@@ -2513,23 +2515,15 @@ pub(super) fn research_call(
                 end: usize,
             }
             let request = RangeRequest::deserialize(arguments).map_err(|_| protocol_error())?;
-            match grant.read_document(
+            let (ok, text) = grant.document_reply(
                 call_id,
                 request.id,
                 request.start..request.end,
                 stop,
                 deadline,
-            ) {
-                Err(error)
-                    if error.kind() == io::ErrorKind::InvalidInput
-                        && grant.documents.iter().any(|doc| doc.id == request.id) =>
-                {
-                    // A fresh call may correct a byte boundary. Never retry a failed read ourselves.
-                    success = false;
-                    grant.bounded_reply("Invalid byte range. Choose UTF-8 and CRLF boundaries within the document size.".into())
-                }
-                result => result,
-            }
+            )?;
+            success = ok;
+            Ok(text)
         }
         Some("search_text")
             if arguments

@@ -1527,6 +1527,65 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
         Mode::Ask,
         "sample before restart",
     );
+    // The first turn had no references. A resumed native thread must still
+    // have its original read_document declaration for this new attachment.
+    let contract = format!("{}\nLate clause 9d47", "x".repeat(1024 * 1024 - 17));
+    let bytes = contract.len();
+    let (_, root, _) = workspace.route("root-0/contract.md").unwrap();
+    fs::write(Path::new(&root.name).join("contract.md"), &contract).unwrap();
+    let mut reader = crate::workspace::context::ContextReader::new(&[]);
+    reader.allow_markdown_references = true;
+    reader.mention(root, 0, "contract.md", false).unwrap();
+    let mut grant = Grant::prepare(&workspace, &[], "workspace", None, false).unwrap();
+    grant
+        .bind_document(&workspace, reader.references.pop().unwrap())
+        .unwrap();
+    let _access = grant.activate_documents();
+    let doc_id = grant.documents[0].id.clone();
+    let input = json!({"request":"Read the final clause.", "task_mode":"ask","document_references":grant.documents});
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut count = 0;
+    let relay = relay::Relay::start_synthetic(
+        relay::Policy::Research, deadline, stop.clone(), Arc::new(move |body| {
+            let request: Value = serde_json::from_slice(body).unwrap();
+            let input = request["input"].to_string();
+            assert!(input.contains(&doc_id));
+            if input.contains("Late clause 9d47") {
+                assert_code_mode_result(&request,"late","Late clause 9d47");
+                Ok(scripted_http(json!({"summary":"Late clause 9d47","requires_edit":false})))
+            } else {
+                assert!(input.contains("read_document("));
+                assert!(!input.contains("xxxxxxxxxxxxxxxx"));
+                Ok(code_mode_call("late",&format!("text(await tools.read_document({{id: {doc_id:?}, start: {}, end: {bytes}}}));", bytes-16)))
+            }
+        })
+    ).unwrap();
+    let grant = Arc::new(Mutex::new(grant));
+    let mut progress = NativeProgress::NotStarted;
+    let answer = turn_with_relay(
+        &binary,
+        "synthetic-token",
+        input,
+        Mode::Ask,
+        (MODEL.into(), None, "default".into()),
+        &stop,
+        Some(grant.clone()),
+        |_| {},
+        None,
+        Some(&ProductionSession {
+            state_dir: first.clone(),
+            handle: Some(handle.clone()),
+        }),
+        &mut progress,
+        &mut |_| count += 1,
+        &relay,
+        deadline,
+    )
+    .unwrap();
+    assert_eq!(answer.summary, "Late clause 9d47");
+    assert_eq!(grant.lock().unwrap().sources.len(), 1);
+    assert_eq!(count, 1);
+    drop(relay);
     fs::write(&notes, "# Notes\nsample after restart\n").unwrap();
     assert_eq!(
         run(

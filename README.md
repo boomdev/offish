@@ -80,6 +80,19 @@ for guarantees under test and remaining tasks.
 
 Run the filesystem tests with `cargo test --locked --no-default-features`.
 
+### Ask about a large Markdown document
+
+Save the document. In a workspace chat, choose Codex or Cursor, type `@`
+and select the Markdown file. Ask a specific question about the clause or
+section you want to check. For files over 48 KiB, Offish sends a reference
+and lets the provider request excerpts. Older Codex chats may require a new
+chat for large files. You can also attach a selected passage on its own.
+
+Research is limited to five calls and 8 MiB of local reads per turn. Each
+reference read checks the whole saved file against its revision. An answer
+may cover only part of the document. Check the cited passages before
+relying on a conclusion about the entire file.
+
 ### Export Markdown on Omarchy
 
 Save the Markdown document, then choose **File → Export DOCX…** or
