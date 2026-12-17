@@ -924,6 +924,32 @@ fn cursor_place(
     }
 }
 
+// Match provider failure diagnostics only, never prompts or successful answers.
+fn context_limit_diagnostic(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "context length exceeded",
+        "exceeds the context limit",
+        "contextwindowexceeded",
+        "context window exceeded",
+        "exceeds the context window",
+        "exceeds the model's context window",
+        "maximum context length",
+        "prompt is too long",
+        "prompt too long",
+    ]
+    .iter()
+    .any(|marker| detail.contains(marker))
+}
+
+fn context_limit_error(provider: &str) -> io::Error {
+    io::Error::other(format!(
+        "{provider} reached its context limit. Start a new chat or attach a shorter passage."
+    ))
+}
+
 impl Conversation {
     pub fn send_workspace_turn(
         &mut self,

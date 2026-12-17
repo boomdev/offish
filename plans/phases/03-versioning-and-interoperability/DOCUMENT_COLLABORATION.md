@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-08 accepted 17 December 2026. DC-09 is next. Remaining phases pending.
+Status · DC-01 through DC-09 accepted 17 December 2026. DC-10 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -190,3 +190,13 @@ All 19 focused tests and the full no-default-features suite passed (266 passed, 
 The clean npm install and bundle passed, with 103 JavaScript tests passing. A headless Chromium smoke check with mocked desktop calls exercised two 50,000-byte Markdown tabs, a real CodeMirror edit, blocked submission, switching and removal. The locked offline Rust suite passed with 269 tests and 17 ignored. The desktop build, formatting and diff checks passed. System Clippy completed with existing warnings.
 
 No live provider or native DOCX import was exercised in this phase. DC-09 covers the imported contract through first Ask on Omarchy and recovery messages. The existing bounded research limits still apply.
+
+## DC-09 evidence · 17 December 2026
+
+On Omarchy, the [first Ask integration test](../../../apps/desktop/src/agent/tests/document_context.rs) generated a [synthetic DOCX](../../../apps/desktop/src/docx.rs) and ran the isolated Pandoc 3.11 importer for each fresh workspace and empty chat. The resulting review/contract.md was 85,069 bytes. Both the [scripted Codex app-server peer](../../../apps/desktop/src/agent/codex/tests.rs) and the sandboxed Cursor CLI fixture answered “Give 30 days’ notice.” for automatic context, an explicit mention and a passage. The first two routes retrieved the final 256 bytes with source attribution. The passage disclosed the quote without the adjacent clause or a document reference. The source and derivative remained unchanged. The first fixture run assumed every Codex turn had a retrieval tool. Moving that assertion to reference turns fixed the passage case. All six cases passed on rerun.
+
+Reproduce with `cargo test --locked --offline --no-default-features --lib imported_docx_first_ask -- --ignored --nocapture`. The test requires the host user bus, isolated converter and bubblewrap. Codex uses test preparation and the actual protocol transport. Cursor uses workspace send with synthetic credentials. These peers know where to look. Live model search quality and the original contract failure remain unverified.
+
+[Conversation](../../../apps/desktop/conversation.mjs) preserves the draft and identifies preparation failures. [Research](../../../apps/desktop/src/workspace/research.rs) reports incomplete coverage and a narrower next step. [Codex](../../../apps/desktop/src/agent/codex.rs) and [Cursor](../../../apps/desktop/src/agent/cursor.rs) use [shared diagnostics](../../../apps/desktop/src/agent.rs) for recognized model context failures. Unrecognized provider errors retain their existing handling. See the README and [UI tests](../../../apps/desktop/tests/conversation.test.mjs).
+
+The bundled editor displayed all three recovery states in WebKitGTK on a nested headless Wayland display with mocked desktop calls. This check used DOM interaction separately from the Rust import test. The accessibility bus was unavailable. Clean npm install, bundle, 104 JavaScript tests, locked offline desktop build, formatting and diff checks passed. The full no-default-features Rust suite passed with 271 passed and 18 ignored, including the separately exercised import test. System Clippy completed with the same warnings as DC-08. DC-10 starts repeated-match and paged search.

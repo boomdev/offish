@@ -2077,6 +2077,14 @@ fn completed_text(item: &Value) -> io::Result<String> {
     Ok(text.to_owned())
 }
 
+fn context_limit(error: &Value) -> bool {
+    ["codexErrorInfo", "code", "message"].iter().any(|field| {
+        error[*field]
+            .as_str()
+            .is_some_and(super::context_limit_diagnostic)
+    })
+}
+
 fn finish_turn(
     server: &mut Transport<'_>,
     thread: &str,
@@ -2102,7 +2110,7 @@ fn finish_turn(
     let mut compacted = false;
     let budget_error = || {
         io::Error::other(
-            "Codex compacted its context without completing this turn. Prepare the request again with turn-only document retention.",
+            "Codex compacted its context without completing this turn. Start a new chat or attach a shorter passage.",
         )
     };
     loop {
@@ -2146,6 +2154,11 @@ fn finish_turn(
             ));
         }
         match frame["method"].as_str() {
+            Some("error")
+                if same_turn && params["willRetry"] == false && context_limit(&params["error"]) =>
+            {
+                return Err(super::context_limit_error("Codex"));
+            }
             Some("item/started") if same_turn => {
                 let item = &params["item"];
                 let phase = item["phase"].as_str().unwrap_or("");
@@ -2199,6 +2212,9 @@ fn finish_turn(
             }
             Some("turn/completed") if params["turn"]["id"].as_str() == Some(turn_id.as_str()) => {
                 if params["turn"]["status"] != "completed" {
+                    if context_limit(&params["turn"]["error"]) {
+                        return Err(super::context_limit_error("Codex"));
+                    }
                     if compacted {
                         return Err(budget_error());
                     }
@@ -2415,6 +2431,9 @@ impl<'a> Transport<'a> {
         loop {
             let frame = self.frame()?;
             if frame["id"].as_u64() == Some(id) {
+                if id == 3 && context_limit(&frame["error"]) {
+                    return Err(super::context_limit_error("Codex"));
+                }
                 return frame.get("result").cloned().ok_or_else(protocol_error);
             }
         }

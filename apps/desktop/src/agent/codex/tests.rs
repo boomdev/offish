@@ -2070,7 +2070,7 @@ fn native_sandbox_grants_only_the_chat_provider_state() {
 
 /// A local app-server peer that learns the reference ID only from turn/start.
 #[cfg(target_os = "linux")]
-pub(crate) struct ScriptedDocument;
+pub(crate) struct ScriptedDocument(pub usize);
 
 #[cfg(target_os = "linux")]
 impl Adapter for ScriptedDocument {
@@ -2078,7 +2078,7 @@ impl Adapter for ScriptedDocument {
         let input = provider_input(&context);
         let mut command = Command::new("python3");
         command.args(["-I", "-B", "-u", "-c", r###"
-import json
+import json, sys
 def receive(method):
     frame = json.loads(input())
     assert frame["method"] == method
@@ -2089,19 +2089,27 @@ receive("initialize")
 send(id=1, result={})
 receive("initialized")
 thread = receive("thread/start")
-tool, = [t for t in thread["dynamicTools"] if t["name"] == "read_document"]
-assert set(tool["inputSchema"]["required"]) == {"id","start","end"}
-assert "read_document" in thread["baseInstructions"]
 send(id=2, result={"thread":{"id":"fixture"}})
 turn = receive("turn/start")
 raw = turn["input"][0]["text"]
-assert len(raw) < 2048 and "notice." not in raw and "Goods are inspected" not in raw
+assert len(raw) < 2048 and "Goods are inspected" not in raw and "Adjacent clause." not in raw
 payload = json.loads(raw)
 assert payload["references"] == [] and payload["document"] is None
-doc, = payload["document_references"]
-assert set(doc) == {"label","bytes","id"} and doc["bytes"] == 1048576
 send(id=3, result={"turn":{"id":"ask"}})
 scope = {"threadId":"fixture","turnId":"ask"}
+def finish(clause):
+    answer = json.dumps({"summary":clause,"requires_edit":False})
+    send(method="item/completed",params=dict(scope,item={"type":"agentMessage","id":"answer","phase":"final_answer","text":answer}))
+    send(method="turn/completed",params={"threadId":"fixture","turn":{"id":"ask","status":"completed"}})
+    raise SystemExit
+if "document_references" not in payload:
+    finish(payload["request"].split('"')[1])
+tool, = [t for t in thread["dynamicTools"] if t["name"] == "read_document"]
+assert set(tool["inputSchema"]["required"]) == {"id","start","end"}
+assert "read_document" in thread["baseInstructions"]
+assert "notice." not in raw
+doc, = payload["document_references"]
+assert set(doc) == {"label","bytes","id"} and doc["bytes"] == int(sys.argv[1])
 def read(call, start):
     args = {"id":doc["id"], "start":start, "end":doc["bytes"]}
     send(id=call,method="item/tool/call",params=dict(scope,callId=call,tool="read_document",arguments=args))
@@ -2115,11 +2123,9 @@ ok, reply = read("retry", doc["bytes"]-256)
 excerpt = json.loads(reply)
 assert ok and excerpt["id"] == doc["id"] and excerpt["next"] is None
 assert excerpt["start"] == doc["bytes"]-256 and len(excerpt["text"].encode()) == 256
-clause = excerpt["text"].split("## Annex A\r\n")[1].splitlines()[0]
-answer = json.dumps({"summary":clause,"requires_edit":False})
-send(method="item/completed",params=dict(scope,item={"type":"agentMessage","id":"answer","phase":"final_answer","text":answer}))
-send(method="turn/completed",params={"threadId":"fixture","turn":{"id":"ask","status":"completed"}})
-"###]);
+clause = excerpt["text"].split("Annex A")[1].strip().splitlines()[0]
+finish(clause)
+"###]).arg(self.0.to_string());
         let stop = AtomicBool::new(false);
         let mut server =
             Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(5)).unwrap();
@@ -2151,4 +2157,37 @@ send(method="turn/completed",params={"threadId":"fixture","turn":{"id":"ask","st
         let reply = finish_turn(&mut server, &thread, "synthetic", |_| {}).unwrap();
         Box::new([Event::Answer(reply.summary), Event::Complete].into_iter())
     }
+}
+
+#[test]
+fn context_limit_is_reported_only_for_the_current_failed_turn() {
+    let failure = json!({"codexErrorInfo":"contextWindowExceeded","message":"private diagnostic"});
+    for frames in [
+        vec![json!({"id":3,"error":{"message":"maximum context length exceeded"}})],
+        vec![
+            json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+            json!({"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":false,"error":failure}}),
+        ],
+        vec![
+            json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"failed","error":failure}}}),
+        ],
+    ] {
+        let error = finish_fixture(&frames).err().unwrap().to_string();
+        assert!(error.contains("Codex reached its context limit"), "{error}");
+        assert!(!error.contains("private diagnostic"));
+    }
+    let frames = [
+        json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+        json!({"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":true,"error":failure}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"foreign","status":"failed","error":failure}}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"failed","error":{"message":"permission denied"}}}}),
+    ];
+    assert!(
+        !finish_fixture(&frames)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("context limit")
+    );
 }

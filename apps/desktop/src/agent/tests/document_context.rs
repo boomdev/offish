@@ -727,22 +727,33 @@ fn codex_reads_the_late_clause_after_a_corrected_range() {
     let project = Project::new();
     let body = contract(1024 * 1024);
     fs::write(project.root().join("brief.md"), &body).unwrap();
+    codex_first_ask(
+        &project,
+        request(&project, Route::Mention, &body),
+        body.len(),
+        Some("root-0/brief.md"),
+        10000,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn codex_first_ask(
+    project: &Project,
+    req: Request,
+    bytes: usize,
+    source: Option<&str>,
+    minimum_line: usize,
+) {
     let mut chat = retrieval_chat();
     let prepared = chat
-        .prepare_with_history(
-            &project.workspace,
-            &project.private,
-            request(&project, Route::Mention, &body),
-            None,
-            true,
-        )
+        .prepare_with_history(&project.workspace, &project.private, req, None, true)
         .unwrap();
     chat.approve_with(
         &prepared.id,
         &project.workspace,
         &project.private,
         &project.history(),
-        &codex::ScriptedDocument,
+        &codex::ScriptedDocument(bytes),
     )
     .unwrap();
     loop {
@@ -753,9 +764,11 @@ fn codex_reads_the_late_clause_after_a_corrected_range() {
                 staged: None,
             } => {
                 assert_eq!(message.answer, NOTICE);
-                assert_eq!(message.sources.len(), 1);
-                assert_eq!(message.sources[0].path, "root-0/brief.md");
-                assert!(message.sources[0].line > 10000);
+                assert_eq!(message.sources.len(), usize::from(source.is_some()));
+                if let Some(path) = source {
+                    assert_eq!(message.sources[0].path, path);
+                    assert!(message.sources[0].line > minimum_line);
+                }
                 break;
             }
             _ => panic!("expected an answer without edits"),
@@ -766,12 +779,36 @@ fn codex_reads_the_late_clause_after_a_corrected_range() {
 #[cfg(target_os = "linux")]
 #[test]
 fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
-    use std::{os::unix::fs::PermissionsExt, time::Duration};
     let _guard = cursor::ENV_LOCK.lock().unwrap();
     let project = Project::new();
     let path = project.root().join("brief.md");
     let body = contract(1024 * 1024);
     fs::write(&path, &body).unwrap();
+    let _fixture = cursor_fixture(&project, &path, body.len());
+    for (prompt, expected) in [
+        ("ask", ""),
+        ("extra", "outside this conversation"),
+        ("foreign", "Unknown document reference"),
+        ("budget", "Coverage may be incomplete"),
+        ("context", "Cursor reached its context limit"),
+        ("direct", "tried to use a tool"),
+    ] {
+        let mut req = request(&project, Route::Ask, "");
+        req.provider = Provider::Cursor;
+        req.prompt = prompt.into();
+        req.inline.push(InlineAttachment::File {
+            at: prompt.len(),
+            path: "root-0/brief.md".into(),
+            directory: false,
+        });
+        cursor_ask(&project, req, expected, Some("root-0/brief.md"));
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), body);
+}
+
+#[cfg(target_os = "linux")]
+fn cursor_fixture(project: &Project, path: &std::path::Path, bytes: usize) -> impl Drop {
+    use std::os::unix::fs::PermissionsExt;
     let script = project.temp.join("fixture-cursor");
     fs::write(&script, r###"#!/usr/bin/python3
 import json, os, sys
@@ -784,14 +821,22 @@ permissions = json.load(open(".cursor/cli.json"))["permissions"]
 assert permissions["allow"] == []
 assert {"Read(*)","Write(*)","Shell(*)","Mcp(*:*)"} <= set(permissions["deny"])
 assert payload["references"] == [] and payload["document"] is None
+if "document_references" not in payload:
+    assert "Adjacent clause." not in str(payload) and "Goods are inspected" not in str(payload)
+    clause = payload["request"].split('"')[1]
+    print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps({"summary":clause,"requires_edit":False})}))
+    raise SystemExit
 doc, = payload["document_references"]
-assert set(doc) == {"label","bytes","id"} and doc["bytes"] == 1048576
+assert set(doc) == {"label","bytes","id"} and doc["bytes"] == EXPECTED_BYTES
 assert "read_document" in payload["instructions"]
 assert "Goods are inspected" not in str({k:v for k,v in payload.items() if k != "research_results"})
 notes = payload.get("research_results", [])
 mode = payload["request"].split("[")[0]
 args = {"tool":"read_document","id":doc["id"],"start":doc["bytes"]-256,"end":doc["bytes"]}
-if mode == "direct":
+if mode == "context":
+    print(json.dumps({"type":"result","is_error":True,"result":"context_length_exceeded private diagnostic"}))
+    raise SystemExit
+elif mode == "direct":
     print(json.dumps({"type":"tool_call","tool":"Shell"}))
     raise SystemExit
 elif mode == "foreign":
@@ -809,11 +854,11 @@ else:
     excerpt = json.loads(notes[1])
     assert excerpt["id"] == doc["id"] and excerpt["next"] is None
     assert len(excerpt["text"].encode()) == 256
-    clause = excerpt["text"].split("## Annex A\r\n")[1].splitlines()[0]
+    clause = excerpt["text"].split("Annex A")[1].strip().splitlines()[0]
     print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps({"summary":clause,"requires_edit":False})}))
     raise SystemExit
 print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps({"research":args})}))
-"###.replace("WORKSPACE_FILE",path.to_str().unwrap())).unwrap();
+"###.replace("EXPECTED_BYTES",&bytes.to_string()).replace("WORKSPACE_FILE",path.to_str().unwrap())).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
     impl Drop for Restore {
@@ -841,63 +886,55 @@ print(json.dumps({"type":"result","session_id":"fixture-session","result":json.d
             std::env::set_var(key, value);
         }
     }
+    restore
+}
+
+#[cfg(target_os = "linux")]
+fn cursor_ask(project: &Project, req: Request, expected: &str, source: Option<&str>) {
+    use std::time::Duration;
+    let prompt = req.prompt.clone();
+    let mut chat = Conversation::default();
     let accounts = codex::auth::AccountStore::new(project.temp.join("codex-accounts"));
     let cursor = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
     let history = project.history();
-    for (prompt, expected) in [
-        ("ask", ""),
-        ("extra", "outside this conversation"),
-        ("foreign", "Unknown document reference"),
-        ("budget", "budget is exhausted"),
-        ("direct", "tried to use a tool"),
-    ] {
-        let mut chat = Conversation::default();
-        let mut req = request(&project, Route::Ask, "");
-        req.provider = Provider::Cursor;
-        req.prompt = prompt.into();
-        req.inline.push(InlineAttachment::File {
-            at: prompt.len(),
-            path: "root-0/brief.md".into(),
-            directory: false,
-        });
-        let message = chat
-            .send_workspace_turn(
-                &project.workspace,
-                &project.private,
-                req,
-                &history,
-                &accounts,
-                &cursor,
-            )
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            assert!(Instant::now() < deadline, "{prompt} timed out");
-            match project.poll(&mut chat, &message.id) {
-                Update::Waiting | Update::Delta { .. } => {
-                    std::thread::sleep(Duration::from_millis(10))
+    let message = chat
+        .send_workspace_turn(
+            &project.workspace,
+            &project.private,
+            req,
+            &history,
+            &accounts,
+            &cursor,
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        assert!(Instant::now() < deadline, "{prompt} timed out");
+        match project.poll(&mut chat, &message.id) {
+            Update::Waiting | Update::Delta { .. } => std::thread::sleep(Duration::from_millis(10)),
+            Update::Done {
+                message,
+                staged: None,
+            } if expected.is_empty() => {
+                assert_eq!(message.answer, NOTICE);
+                assert_eq!(message.sources.len(), usize::from(source.is_some()));
+                if let Some(path) = source {
+                    assert_eq!(message.sources[0].path, path);
+                    assert!(message.sources[0].line > 1000);
                 }
-                Update::Done {
-                    message,
-                    staged: None,
-                } if expected.is_empty() => {
-                    assert_eq!(message.answer, NOTICE);
-                    assert_eq!(message.sources.len(), 1);
-                    assert_eq!(message.sources[0].path, "root-0/brief.md");
-                    break;
-                }
-                Update::Failed { error, .. } => {
-                    assert!(
-                        !expected.is_empty() && error.contains(expected),
-                        "{prompt}: {error}"
-                    );
-                    break;
-                }
-                _ => panic!("unexpected outcome for {prompt}"),
+                break;
             }
+            Update::Failed { error, .. } => {
+                assert!(!error.contains("private diagnostic"));
+                assert!(
+                    !expected.is_empty() && error.contains(expected),
+                    "{prompt}: {error}"
+                );
+                break;
+            }
+            _ => panic!("unexpected outcome for {prompt}"),
         }
     }
-    assert_eq!(fs::read_to_string(path).unwrap(), body);
 }
 
 #[test]
@@ -1073,5 +1110,77 @@ fn active_document_requires_ordinary_ask_without_explicit_attachments() {
             "{case}"
         );
         assert_eq!(recorder.calls.get(), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "Omarchy integration requires isolated Pandoc, bubblewrap and the host user bus"]
+fn imported_docx_first_ask() {
+    use crate::docx::{self, ImportControl};
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    let original = docx::tests::contract_docx(NOTICE);
+    for provider in [Provider::Codex, Provider::Cursor] {
+        for route in [Route::Ask, Route::Passage, Route::Mention] {
+            let project = Project::new();
+            let source = project.root().join("contract.docx");
+            fs::write(&source, &original).unwrap();
+            let (_, root, _) = project.workspace.route("root-0/contract.docx").unwrap();
+            let imported =
+                docx::import_docx(root, "contract.docx", "", "review", &ImportControl::new())
+                    .unwrap();
+            let path = format!("root-0/{}", imported.markdown_path);
+            let saved = root.read(&imported.markdown_path).unwrap();
+            let body = saved.text.unwrap();
+            assert!(body.len() > 49152 && body.find(NOTICE).unwrap() > 49152);
+            let mut req = request(&project, Route::Ask, "");
+            req.inline.push(match route {
+                Route::Ask => InlineAttachment::ActiveDocument {
+                    path: path.clone(),
+                    base: saved.revision,
+                },
+                Route::Mention => InlineAttachment::File {
+                    at: QUESTION.len(),
+                    path: path.clone(),
+                    directory: false,
+                },
+                Route::Passage => {
+                    let start = body.find(NOTICE).unwrap();
+                    let range = SourceMap::new(&body)
+                        .unwrap()
+                        .editor_range(start..start + NOTICE.len())
+                        .unwrap();
+                    InlineAttachment::Selection {
+                        at: QUESTION.len(),
+                        path: path.clone(),
+                        base: saved.revision,
+                        from: range.start,
+                        to: range.end,
+                    }
+                }
+                _ => unreachable!(),
+            });
+            assert!(project.history().load().unwrap().is_empty());
+            let expected = (!matches!(route, Route::Passage)).then_some(path.as_str());
+            let file = project.root().join(&imported.markdown_path);
+            if provider == Provider::Codex {
+                codex_first_ask(&project, req, body.len(), expected, 1000);
+            } else {
+                let _fixture = cursor_fixture(&project, &file, body.len());
+                req.provider = provider;
+                cursor_ask(&project, req, "", expected);
+            }
+            let history = project.history().load().unwrap();
+            assert_eq!(history.len(), 1);
+            assert!(history[0].prompt.contains("review/contract.md"));
+            assert!(!history[0].prompt.contains(NOTICE));
+            assert_eq!(fs::read(source).unwrap(), original);
+            assert_eq!(fs::read_to_string(file).unwrap(), body);
+            eprintln!(
+                "{} {route:?} {} bytes",
+                serde_json::json!(provider),
+                body.len()
+            );
+        }
     }
 }

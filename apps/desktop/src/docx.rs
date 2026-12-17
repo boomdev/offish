@@ -1438,7 +1438,7 @@ fn depth_error() -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::converter::JOBS;
     use std::io::Write;
@@ -1470,6 +1470,17 @@ mod tests {
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         writer.start_file(name, options).unwrap();
         writer.write_all(bytes).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn contract_docx(notice: &str) -> Vec<u8> {
+        let paragraph = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+        let mut body = paragraph("Supply agreement");
+        body.push_str(&paragraph("Goods are inspected on delivery.").repeat(2500));
+        for line in ["Annex A", notice, "Adjacent clause."] {
+            body.push_str(&paragraph(line));
+        }
+        minimal_docx(&word_document(&body))
     }
 
     fn minimal_docx(document: &str) -> Vec<u8> {

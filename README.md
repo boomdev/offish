@@ -100,6 +100,15 @@ reference read checks the whole saved file against its revision. An answer
 may cover only part of the document. Check the cited passages before
 relying on a conclusion about the entire file.
 
+If a question fails, check the message above the composer.
+
+- **Offish could not prepare the turn** means the draft is still available.
+  Resolve the reported issue, such as a changed file, before sending again.
+- **Research budget exhausted** means the answer may be incomplete.
+  Ask about one section or attach the relevant passage.
+- **Provider context limit** means the model could not fit the request.
+  Start a new chat or attach a shorter passage.
+
 ### Export Markdown on Omarchy
 
 Save the Markdown document, then choose **File → Export DOCX…** or

@@ -818,7 +818,13 @@ export function setupConversation({invoke, getActiveDocument, getEditTarget, get
             if (doc) request.inline.push({kind: "active_document", path: doc.path, base: doc.base});
             const args = {scope, chatId: chat.id, request};
             if (fixtureStatus === null) {
-                const message = await invoke("send_workspace_turn", args);
+                let message;
+                try {
+                    message = await invoke("send_workspace_turn", args);
+                } catch (error) {
+                    if (current === generation) status(`Offish could not prepare the turn. ${error}`);
+                    return;
+                }
                 if (current !== generation) return;
                 startMessage(message, modeValue === "edit" ? selection?.path : undefined, doc);
                 return;

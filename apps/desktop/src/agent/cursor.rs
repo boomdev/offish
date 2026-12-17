@@ -613,6 +613,11 @@ fn turn(
             trace.map(|trace| (trace, step + 1, history.then_some(input.followup.len()))),
         )?;
         let _ = store.store_rotation(&material.refresh, &output.access, &output.refresh);
+        if (output.code != 0 && super::context_limit_diagnostic(&output.stderr))
+            || output.lines.iter().any(|line| context_failure(line))
+        {
+            return Err(super::context_limit_error("Cursor"));
+        }
         if output.code != 0 {
             return Err(io::Error::other(failure_text(
                 &output.stderr,
@@ -658,7 +663,7 @@ fn turn(
         parsed.session = saved;
         return Ok(parsed);
     }
-    Err(io::Error::other("The research budget is exhausted."))
+    Err(crate::workspace::research::exhausted("research"))
 }
 
 fn research_note(
@@ -2266,6 +2271,25 @@ fn session_from(lines: &[String]) -> Option<String> {
     None
 }
 
+fn context_failure(line: &str) -> bool {
+    let Ok(frame) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if frame["type"] != "error" && !(frame["type"] == "result" && frame["is_error"] == true) {
+        return false;
+    }
+    [
+        &frame["code"],
+        &frame["message"],
+        &frame["error"],
+        &frame["error"]["code"],
+        &frame["error"]["message"],
+        &frame["result"],
+    ]
+    .iter()
+    .any(|value| value.as_str().is_some_and(super::context_limit_diagnostic))
+}
+
 fn answer_text(lines: &[String]) -> Option<String> {
     let mut assistant = String::new();
     let mut result = None;
@@ -2474,6 +2498,20 @@ fn cancelled() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_failure_ignores_successful_answers_and_unrelated_errors() {
+        for line in [
+            json!({"type":"result","result":"prompt too long"}),
+            json!({"type":"assistant","message":"maximum context length"}),
+            json!({"type":"error","message":"request rate limit exceeded"}),
+        ] {
+            assert!(!context_failure(&line.to_string()));
+        }
+        assert!(context_failure(
+            &json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string()
+        ));
+    }
 
     #[cfg(target_os = "linux")]
     fn execute_fixture(

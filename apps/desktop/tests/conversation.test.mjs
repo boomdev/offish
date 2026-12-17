@@ -1174,3 +1174,45 @@ test("workspace Ask follows saved tabs, blocks dirty context and respects overri
     await $("conversation-provider").onchange();
     assert.equal(chip.hidden, false);
 });
+
+test("Ask separates local preparation from research and model limits without resending", async t => {
+    const $ = fixtureDOM(t);
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    let sends = 0;
+    let failure = "";
+    await setupConversation({...setting, async invoke(command, args) {
+        switch (command) {
+            case "conversation_history": return [];
+            case "chatgpt_connected": return true;
+            case "native_fixture_status": return null;
+            case "codex_models": return {models: []};
+            case "send_workspace_turn":
+                sends++;
+                if (!failure) throw "The active document changed on disk. Reopen it or remove it from Ask.";
+                return {id: String(sends), provider: "codex", prompt: args.request.prompt, answer: "", outcome: "interrupted"};
+            case "poll_agent_turn": return {type: "failed", error: failure};
+            default: assert.fail(command);
+        }
+    }})(true);
+    $("conversation-provider").value = "codex";
+    await $("conversation-provider").onchange();
+    const submit = () => $("conversation-form").onsubmit({preventDefault() {}});
+    const prompt = $("conversation-prompt");
+    prompt.value = "What notice is required?";
+    await submit();
+    assert.match($("conversation-status").textContent, /Offish could not prepare.*changed on disk/);
+    assert.equal(prompt.value, "What notice is required?");
+    for (failure of [
+        "The research budget is exhausted. Coverage may be incomplete. Ask about one section or attach a passage.",
+        "Codex reached its context limit. Start a new chat or attach a shorter passage.",
+    ]) {
+        prompt.value = "What notice is required?";
+        await submit();
+        t.mock.timers.tick(400);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal($("conversation-status").textContent, failure);
+        assert.equal($("conversation-send").disabled, false);
+    }
+    assert.equal(sends, 3);
+});

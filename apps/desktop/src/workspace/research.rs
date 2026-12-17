@@ -20,6 +20,12 @@ const RESULT: usize = 8 * 1024;
 const TOTAL: usize = 64 * 1024;
 const QUERY: usize = 256;
 
+pub(crate) fn exhausted(budget: &str) -> io::Error {
+    io::Error::other(format!(
+        "The {budget} budget is exhausted. Coverage may be incomplete. Ask about one section or attach a passage."
+    ))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SourceRef {
     pub path: String,
@@ -558,7 +564,7 @@ impl Grant {
                 end -= 1;
             }
             if end == start && !range.is_empty() {
-                return Err(io::Error::other("The research result budget is exhausted."));
+                return Err(exhausted("research result"));
             }
             let json = serde_json::json!({
                 "id": id, "start": start, "end": end, "text": &text[start..end],
@@ -570,7 +576,7 @@ impl Grant {
                 break json;
             }
             if end == start {
-                return Err(io::Error::other("The research result budget is exhausted."));
+                return Err(exhausted("research result"));
             }
             // Escaped control characters can expand to six times the source length.
             end = start + (end - start) * room / json.len();
@@ -678,7 +684,7 @@ impl Grant {
             return Err(io::Error::other("The tool call is invalid or repeated."));
         }
         if self.calls >= CALLS {
-            return Err(io::Error::other("The research budget is exhausted."));
+            return Err(exhausted("research"));
         }
         self.calls += 1;
         self.seen_calls.push(call_id.to_owned());
@@ -723,7 +729,7 @@ impl Grant {
 
     fn bounded_reply(&mut self, reply: String) -> io::Result<String> {
         if self.result_bytes + reply.len() > TOTAL {
-            return Err(io::Error::other("The research result budget is exhausted."));
+            return Err(exhausted("research result"));
         }
         self.result_bytes += reply.len();
         Ok(reply)
@@ -791,7 +797,7 @@ impl Grant {
         }
         let room = DISK.saturating_sub(self.disk);
         if metadata.len() > room {
-            return Err(io::Error::other("The research disk budget is exhausted."));
+            return Err(exhausted("research disk"));
         }
         let mut bytes = Vec::new();
         file.try_clone()?
@@ -799,7 +805,7 @@ impl Grant {
             .read_to_end(&mut bytes)?;
         self.disk = self.disk.saturating_add(bytes.len() as u64);
         if self.disk > DISK {
-            return Err(io::Error::other("The research disk budget is exhausted."));
+            return Err(exhausted("research disk"));
         }
         let text = stable_text(&file, &metadata, bytes)?;
         Ok((text, metadata))
@@ -850,7 +856,7 @@ impl Grant {
                 let entry = entry?;
                 self.visited += 1;
                 if self.visited > VISITS {
-                    return Err(io::Error::other("The research visit budget is exhausted."));
+                    return Err(exhausted("research visit"));
                 }
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
@@ -890,7 +896,7 @@ impl Grant {
                 }
                 let room = DISK.saturating_sub(self.disk);
                 if metadata.len() > room {
-                    return Err(io::Error::other("The research disk budget is exhausted."));
+                    return Err(exhausted("research disk"));
                 }
                 let mut bytes = Vec::new();
                 file.try_clone()?.take(room).read_to_end(&mut bytes)?;
