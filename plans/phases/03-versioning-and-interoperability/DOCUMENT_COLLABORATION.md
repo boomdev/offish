@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-09 accepted 17 December 2026. DC-10 is next. Remaining phases pending.
+Status · DC-01 through DC-10 accepted 17 December 2026. DC-11 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -200,3 +200,13 @@ Reproduce with `cargo test --locked --offline --no-default-features --lib import
 [Conversation](../../../apps/desktop/conversation.mjs) preserves the draft and identifies preparation failures. [Research](../../../apps/desktop/src/workspace/research.rs) reports incomplete coverage and a narrower next step. [Codex](../../../apps/desktop/src/agent/codex.rs) and [Cursor](../../../apps/desktop/src/agent/cursor.rs) use [shared diagnostics](../../../apps/desktop/src/agent.rs) for recognized model context failures. Unrecognized provider errors retain their existing handling. See the README and [UI tests](../../../apps/desktop/tests/conversation.test.mjs).
 
 The bundled editor displayed all three recovery states in WebKitGTK on a nested headless Wayland display with mocked desktop calls. This check used DOM interaction separately from the Rust import test. The accessibility bus was unavailable. Clean npm install, bundle, 104 JavaScript tests, locked offline desktop build, formatting and diff checks passed. The full no-default-features Rust suite passed with 271 passed and 18 ignored, including the separately exercised import test. System Clippy completed with the same warnings as DC-08. DC-10 starts repeated-match and paged search.
+
+## DC-10 evidence · 17 December 2026
+
+[Scoped search](../../../apps/desktop/src/workspace/research.rs) walks roots and sorted directory entries under the existing access rules. [Search pages](../../../apps/desktop/src/workspace/research/pages.rs) return non-overlapping literal occurrences, including repeats on one line. Each content hit carries a line, zero-based UTF-8 byte position and bounded context. Case-sensitive matching remains the default. Set case_sensitive to false for Unicode simple case folding. Path-only hits are labelled. Routed folder queries still list the directory.
+
+Each page contains up to eight hits within 8 KiB. A single-use cursor binds the query and case setting to the grant. Offish checks the paths, identities and contents scanned through the first omitted hit’s file on continuation. An invalid or shifted cursor fails before publishing results. Unvisited files can still change. No file body is retained for paging. Each page consumes a call and repeated scans count against disk and visit limits. See the README for partial coverage and older Codex chat limitations. DC-13 will measure reuse.
+
+The [Codex](../../../apps/desktop/src/agent/codex.rs) and [Cursor](../../../apps/desktop/src/agent/cursor.rs) adapters share the request format. [Search tests](../../../apps/desktop/src/agent/tests/search_pages.rs) cover same-line hits, CRLF, long Unicode lines, literal punctuation, case, multiple roots, ignored content, byte and call limits, exact page boundaries, strict arguments and stale or foreign cursors. The [Cursor fixture](../../../apps/desktop/src/agent/tests.rs) read the ninth occurrence from a second root and retained path discovery and edit review. The [native Codex test](../../../apps/desktop/src/agent/codex/tests.rs) exercised two pages in code mode through the installed app-server and a local synthetic relay, then resumed the session. Reproduce with `cargo test --locked --offline --no-default-features --lib native_app_server_researches_after_resume_through_the_local_relay -- --ignored`.
+
+Ten focused tests passed. The full locked offline no-default-features Rust suite passed with 276 passed and 18 ignored, including the separately exercised native Codex test. All 104 JavaScript tests, the locked offline desktop build, formatting and diff checks passed. System Clippy reported the same warnings as DC-09. No live model or Windows runtime was exercised. DC-11 adds the Markdown outline.

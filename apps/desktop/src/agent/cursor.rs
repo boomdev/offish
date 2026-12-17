@@ -686,7 +686,9 @@ fn research_note(
         .map_err(|_| io::Error::other("The research grant has expired."))?;
     let call = format!("cursor-{step}");
     let text = match request {
-        ResearchRequest::SearchText { query } => grant.search(&call, query, stop, deadline)?,
+        ResearchRequest::SearchText(request) => {
+            grant.search_page(&call, request, stop, deadline)?
+        }
         ResearchRequest::ReadExcerpt {
             path,
             start_line,
@@ -704,9 +706,7 @@ fn research_note(
 #[derive(serde::Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 enum ResearchRequest {
-    SearchText {
-        query: String,
-    },
+    SearchText(crate::workspace::research::SearchQuery),
     ReadExcerpt {
         path: String,
         start_line: usize,
@@ -886,6 +886,9 @@ fn prompt_for(
         input.folder.is_some(),
     )
     .to_owned();
+    if grant.is_some() {
+        guidance.push_str(crate::workspace::research::SEARCH_GUIDANCE);
+    }
     if grant
         .as_ref()
         .is_some_and(|grant| !grant.documents.is_empty())

@@ -95,7 +95,14 @@ For a Markdown file up to 48 KiB, it sends the saved text. For larger
 files, it sends a reference and lets the provider request excerpts.
 Older Codex chats may require a new chat for large files.
 
+For repeated terms, try “Find occurrences of ‘notice’ regardless of case
+and tell me which sections you checked.” Workspace search matches literal
+text, including multiple occurrences on one line. It defaults to matching
+case. The provider can request more pages, each with up to eight hits.
+Older Codex chats may need a new chat for these search options.
+
 Research is limited to five calls and 8 MiB of local reads per turn. Each
+search page uses one call and rechecks the files scanned so far. Each
 reference read checks the whole saved file against its revision. An answer
 may cover only part of the document. Check the cited passages before
 relying on a conclusion about the entire file.

@@ -1,4 +1,5 @@
 mod document_context;
+mod search_pages;
 
 use super::*;
 use crate::workspace::review::Acceptance;
@@ -3719,6 +3720,7 @@ fn workspace_send_discovers_and_reviews_files_across_roots() {
     let mut project = Project::new();
     let second = project.temp.join("second");
     fs::create_dir(&second).unwrap();
+    fs::write(second.join("terms.md"), "Grace Period\n".repeat(9)).unwrap();
     let existing = second.join("agenda.md");
     fs::write(&existing, "# Agenda\n\nOriginal plan.\n").unwrap();
     fs::write(second.join(".offishignore"), "blocked.md\n").unwrap();
@@ -3744,6 +3746,18 @@ if request == 'hold':
     time.sleep(30)
 if request == 'route':
     result = {'summary': 'resumed' if '--resume' in sys.argv else 'fresh', 'requires_edit': False}
+elif request == 'pages':
+    assert 'case_sensitive' in payload['instructions']
+    args = {'tool':'search_text','query':'grace period','case_sensitive':False}
+    if not notes:
+        result = {'research':args}
+    elif len(notes) == 1:
+        assert notes[0].count('Grace Period') == 8
+        args['cursor'] = notes[0].split('[next cursor=')[1].split(']')[0]
+        result = {'research':args}
+    else:
+        assert 'root-1/terms.md:9-9' in notes[1] and 'next cursor' not in notes[1]
+        result = {'summary':'Nine matches','requires_edit':False}
 elif request == 'create':
     result = {'summary': 'Draft', 'create': {'path': 'root-1/new.md', 'text': '# New\n'}}
 elif request == 'group':
@@ -3831,6 +3845,12 @@ print(json.dumps({'type': 'result', 'session_id': 'workspace-session', 'result':
             .iter()
             .all(|source| source.path == "root-1/agenda.md")
     );
+    assert!(proposal.is_none());
+
+    let pages = send(&mut conversation, Mode::Ask, "pages");
+    let (answer, proposal) = finish(&mut conversation, &pages.id);
+    assert_eq!(answer.answer, "Nine matches");
+    assert_eq!(answer.sources.len(), 9);
     assert!(proposal.is_none());
 
     let edit = send(&mut conversation, Mode::Edit, "edit");

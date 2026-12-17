@@ -1,5 +1,8 @@
 //! Bounded search and excerpt reads inside one approved research scope.
 
+mod pages;
+pub(crate) use pages::{SEARCH_GUIDANCE, SearchQuery};
+
 use super::search::rules;
 use super::{descriptor, identity, is_markdown, open, revision};
 use crate::platform::{self, MetadataExt, Stat};
@@ -76,6 +79,7 @@ pub struct Grant {
     disk: u64,
     result_bytes: usize,
     seen_calls: Vec<String>,
+    search_pages: Vec<pages::Continuation>,
     pub sources: Vec<SourceRef>,
     pub capture: Option<Capture>,
     pub(crate) group_captures: Vec<Capture>,
@@ -147,6 +151,7 @@ impl Grant {
             disk: 0,
             result_bytes: 0,
             seen_calls: Vec::new(),
+            search_pages: Vec::new(),
             sources: Vec::new(),
             capture: None,
             group_captures: Vec::new(),
@@ -322,86 +327,6 @@ impl Grant {
             return Some(format!("{listing}\n{excerpt}"));
         }
         Some(listing)
-    }
-
-    pub fn search(
-        &mut self,
-        call_id: &str,
-        query: &str,
-        stop: &AtomicBool,
-        deadline: Instant,
-    ) -> io::Result<String> {
-        self.begin(call_id, stop, deadline)?;
-        if query.is_empty() || query.len() > QUERY || query.chars().any(|char| char.is_control()) {
-            return Err(io::Error::other("The search query is invalid."));
-        }
-        if query.starts_with("root-")
-            && let Some(directory) = query.strip_suffix('/')
-        {
-            return self.list_directory(directory, stop, deadline);
-        }
-        let mut hits = Vec::new();
-        let mut sources = Vec::new();
-        let mut reply_len = 0usize;
-        let mut limited = false;
-        for index in 0..self.roots.len() {
-            self.walk(index, "", stop, deadline, &mut |grant, path, text| {
-                if hits.len() >= 8 {
-                    limited = true;
-                    return false;
-                }
-                let Some(line) = text
-                    .lines()
-                    .position(|line| line.contains(query))
-                    .or_else(|| (grant.explicit_capture && path.contains(query)).then_some(0))
-                else {
-                    return true;
-                };
-                let excerpt = text.lines().nth(line).unwrap_or("(empty file)");
-                let Some((piece, end_line)) = grant.preview(&path, line + 1, line + 1, excerpt)
-                else {
-                    limited = true;
-                    return false;
-                };
-                let extra = usize::from(reply_len > 0);
-                if reply_len + extra + piece.len() > RESULT
-                    || grant.result_bytes + reply_len + extra + piece.len() > TOTAL
-                {
-                    limited = true;
-                    return false;
-                }
-                reply_len += extra + piece.len();
-                sources.push(SourceRef {
-                    path,
-                    line: line + 1,
-                    end_line,
-                });
-                hits.push(piece);
-                if hits.len() >= 8 {
-                    limited = true;
-                    return false;
-                }
-                true
-            })?;
-            if limited {
-                break;
-            }
-        }
-        self.ready(stop, deadline)?;
-        let mut reply = if hits.is_empty() {
-            "No matches.".to_owned()
-        } else {
-            hits.join("\n")
-        };
-        if limited
-            && reply.len() + "\n[truncated]".len() <= RESULT
-            && self.result_bytes + reply.len() + "\n[truncated]".len() <= TOTAL
-        {
-            reply.push_str("\n[truncated]");
-        }
-        let reply = self.bounded_reply(reply)?;
-        self.sources.extend(sources);
-        Ok(reply)
     }
 
     fn list_directory(
@@ -839,7 +764,7 @@ impl Grant {
         directory: &str,
         stop: &AtomicBool,
         deadline: Instant,
-        visit: &mut dyn FnMut(&mut Self, String, &str) -> bool,
+        mut visit: impl FnMut(&str, &str, &Stat) -> io::Result<bool>,
     ) -> io::Result<()> {
         let mut pending = vec![directory.to_owned()];
         while let Some(relative) = pending.pop() {
@@ -850,14 +775,21 @@ impl Grant {
                     Err(error) if excluded_error(&error) => continue,
                     Err(error) => return Err(error),
                 };
-            let entries = fs::read_dir(descriptor(&directory_handle))?;
-            for entry in entries {
+            // Filesystem enumeration order can change between pages. Charge
+            // visits before buffering entries so sorting stays bounded.
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(descriptor(&directory_handle))? {
                 self.ready(stop, deadline)?;
-                let entry = entry?;
                 self.visited += 1;
                 if self.visited > VISITS {
                     return Err(exhausted("research visit"));
                 }
+                entries.push(entry?);
+            }
+            entries.sort_unstable_by_key(|entry| entry.file_name());
+            let pending_start = pending.len();
+            for entry in entries {
+                self.ready(stop, deadline)?;
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
                 if !visible(name) {
@@ -904,10 +836,11 @@ impl Grant {
                 let Ok(text) = stable_text(&file, &metadata, bytes) else {
                     continue;
                 };
-                if !visit(self, routed, &text) {
+                if !visit(&routed, &text, &metadata)? {
                     return Ok(());
                 }
             }
+            pending[pending_start..].reverse();
         }
         Ok(())
     }

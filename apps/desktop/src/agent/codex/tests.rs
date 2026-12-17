@@ -1407,7 +1407,14 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
     crate::platform::create_private_dir(&other, false).unwrap();
     fs::create_dir(&workspace_root).unwrap();
     let notes = workspace_root.join("notes.md");
-    fs::write(&notes, "# Notes\nsample before restart\n").unwrap();
+    fs::write(
+        &notes,
+        format!(
+            "# Notes\nsample before restart\n{}sample on page two\n",
+            "sample\n".repeat(7)
+        ),
+    )
+    .unwrap();
     let workspace = ActiveWorkspace::open(
         SavedWorkspace {
             id: 1,
@@ -1441,6 +1448,16 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
                         assert!(!input.contains("conversation_history"));
                         assert!(input.contains("declare const tools: { search_text("));
                         assert_eq!(input.contains(marker), evidence != "No matches.");
+                        if evidence == "sample before restart" {
+                            assert!(input.contains("case_sensitive") && input.contains("cursor"));
+                            return Ok(code_mode_call("search", r#"
+                                const args = {query:"SAMPLE", case_sensitive:false};
+                                const page = await tools.search_text(args);
+                                text(page);
+                                const cursor = JSON.stringify(page).match(/next cursor=([0-9a-f]{32})/)[1];
+                                text(await tools.search_text({...args, cursor}));
+                            "#));
+                        }
                         let query = if evidence == "No matches." { "missing" } else { "sample" };
                         Ok(code_mode_call("search", &format!("text(await tools.search_text({{query: {query:?}}}));")))
                     }
@@ -1450,6 +1467,9 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
                     }
                     1 => {
                         assert_code_mode_result(&request, "search", evidence);
+                        if evidence == "sample before restart" {
+                            assert_code_mode_result(&request, "search", "sample on page two");
+                        }
                         let end = if mode == Mode::Edit { 1_000_000 } else { 2 };
                         Ok(code_mode_call("read", &format!(r#"text(await tools.read_excerpt({{path: "root-0/notes.md", start_line: 1, end_line: {end}}}));"#)))
                     }
@@ -1496,7 +1516,11 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
         let grant = grant.lock().unwrap();
         assert_eq!(
             grant.sources.len(),
-            if expected_requests == 3 { 2 } else { 0 }
+            match evidence {
+                "sample before restart" => 10,
+                "No matches." => 0,
+                _ => 2,
+            }
         );
         if mode == Mode::Edit {
             let capture = grant.capture.clone().expect("full edit capture");
