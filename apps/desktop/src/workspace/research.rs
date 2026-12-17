@@ -18,7 +18,13 @@ use std::{
     time::Instant,
 };
 
-const CALLS: u8 = 5;
+pub(crate) const DOCUMENT_CALLS: u8 = 12;
+struct Snapshot {
+    path: String,
+    stat: Stat,
+    text: std::sync::Arc<String>,
+}
+
 const VISITS: usize = 2_000;
 const DISK: u64 = 8 * 1024 * 1024;
 const RESULT: usize = 8 * 1024;
@@ -77,6 +83,8 @@ pub struct Grant {
     pub find_target: bool,
     pub(crate) explicit_capture: bool,
     calls: u8,
+    snapshot: Option<Snapshot>,
+    recent_ranges: Vec<(String, usize, usize)>,
     visited: usize,
     disk: u64,
     result_bytes: usize,
@@ -149,6 +157,8 @@ impl Grant {
             find_target,
             explicit_capture: false,
             calls: 0,
+            snapshot: None,
+            recent_ranges: Vec::new(),
             visited: 0,
             disk: 0,
             result_bytes: 0,
@@ -452,6 +462,11 @@ impl Grant {
                 "Invalid document byte range.",
             ));
         }
+        let key = (id.to_owned(), range.start, range.end);
+        if self.recent_ranges.iter().filter(|r| **r == key).count() >= 4 {
+            return Err(exhausted("repeated range"));
+        }
+        self.recent_ranges.push(key);
         let text = self.document_text(index, stop, deadline)?;
         self.range_reply(index, &text, range, false, stop, deadline)
     }
@@ -469,8 +484,33 @@ impl Grant {
         index: usize,
         stop: &AtomicBool,
         deadline: Instant,
-    ) -> io::Result<String> {
+    ) -> io::Result<std::sync::Arc<String>> {
         let path = self.documents[index].source.path.clone();
+        if let Some(saved) = self.snapshot.as_ref().filter(|s| s.path == path) {
+            let check = self
+                .locate(&path)
+                .and_then(|(i, rel)| self.open_scope(i, &rel, false, stop, deadline))
+                .and_then(|(file, _)| platform::stat(&file));
+            if let Ok(now) = check {
+                let old = &saved.stat;
+                if now.is_file()
+                    && now.nlink() == 1
+                    && identity(&now) == identity(old)
+                    && now.len() == old.len()
+                    && now.mtime() == old.mtime()
+                    && now.mtime_nsec() == old.mtime_nsec()
+                    && now.ctime() == old.ctime()
+                    && now.ctime_nsec() == old.ctime_nsec()
+                {
+                    self.document_access(stop, deadline)?;
+                    return Ok(saved.text.clone());
+                }
+            }
+            self.snapshot = None;
+            self.documents.remove(index);
+            return Err(changed());
+        }
+        self.snapshot = None;
         let (text, metadata) = match self.load(&path, stop, deadline) {
             Ok(saved) => saved,
             Err(error) => {
@@ -486,6 +526,12 @@ impl Grant {
             return Err(io::Error::other("The document changed. Attach it again."));
         }
         self.document_access(stop, deadline)?;
+        let text = std::sync::Arc::new(text);
+        self.snapshot = Some(Snapshot {
+            path,
+            stat: metadata,
+            text: text.clone(),
+        });
         Ok(text)
     }
 
@@ -639,7 +685,13 @@ impl Grant {
         {
             return Err(io::Error::other("The tool call is invalid or repeated."));
         }
-        if self.calls >= CALLS {
+        if self.calls
+            >= if self.documents.is_empty() {
+                5
+            } else {
+                DOCUMENT_CALLS
+            }
+        {
             return Err(exhausted("research"));
         }
         self.calls += 1;
@@ -756,9 +808,16 @@ impl Grant {
             return Err(exhausted("research disk"));
         }
         let mut bytes = Vec::new();
-        file.try_clone()?
-            .take(metadata.len().saturating_add(1))
-            .read_to_end(&mut bytes)?;
+        let mut reader = file.try_clone()?.take(metadata.len().saturating_add(1));
+        let mut block = [0; 65536];
+        loop {
+            self.ready(stop, deadline)?;
+            let n = reader.read(&mut block)?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&block[..n]);
+        }
         self.disk = self.disk.saturating_add(bytes.len() as u64);
         if self.disk > DISK {
             return Err(exhausted("research disk"));

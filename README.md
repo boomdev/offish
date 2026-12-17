@@ -106,9 +106,9 @@ text, including multiple occurrences on one line. It defaults to matching
 case. The provider can request more pages, each with up to eight hits.
 Older Codex chats may need a new chat for these search options.
 
-Research is limited to five calls and 8 MiB of local reads per turn. Each
+Research allows five calls, or twelve with large document references, and 8 MiB of local reads per turn. Each
 search page uses one call and rechecks the files scanned so far. Each
-reference read checks the whole saved file against its revision. An answer
+reference read rechecks access and file identity, size and timestamps. Offish retains one revision-checked snapshot for this turn. An answer
 may cover only part of the document. Check the cited passages before
 relying on a conclusion about the entire file.
 

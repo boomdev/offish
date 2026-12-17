@@ -568,12 +568,30 @@ mod range_reads {
         let (_chat, grant, id) = start(&project, &body);
         let last = read(&grant, "last", &id, limit - 1..limit).unwrap();
         assert_eq!(last["text"], "a");
+        // Eight distinct reads formerly required 64 MiB of disk allowance.
+        for i in 0..7 {
+            assert_eq!(
+                read(&grant, &format!("page-{i}"), &id, i..i + 1).unwrap()["text"],
+                "a"
+            );
+        }
+        let stop = AtomicBool::new(true);
         assert!(
-            read(&grant, "over", &id, 0..1)
-                .unwrap_err()
-                .to_string()
-                .contains("disk budget")
+            grant
+                .lock()
+                .unwrap()
+                .read_document(
+                    "stop",
+                    &id,
+                    0..1,
+                    &stop,
+                    Instant::now() + Duration::from_secs(2)
+                )
+                .is_err()
         );
+        fs::write(project.root().join("brief.md"), "b".repeat(limit)).unwrap();
+        assert!(read(&grant, "changed", &id, 0..1).is_err());
+        assert!(grant.lock().unwrap().documents.is_empty());
 
         let other = Project::new();
         let oversized = "a".repeat(limit + 1);
@@ -658,8 +676,11 @@ mod range_reads {
         assert_eq!(reply["text"], "😀\r\n");
         assert_eq!(reply["next"], 6);
         assert_eq!(reply["truncated"], false);
-        assert!(read(&grant, "budget", &id, 6..7).is_err());
-        assert_eq!(grant.lock().unwrap().sources.len(), 1);
+        for i in 6..13 {
+            read(&grant, &format!("more-{i}"), &id, i..i + 1).unwrap();
+        }
+        assert!(read(&grant, "budget", &id, 13..14).is_err());
+        assert_eq!(grant.lock().unwrap().sources.len(), 8);
     }
 
     #[test]

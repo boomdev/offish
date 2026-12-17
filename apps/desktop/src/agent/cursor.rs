@@ -591,7 +591,7 @@ fn turn(
     let include_history = resume.is_none();
     let mut resume = resume;
     let mut notes = Vec::new();
-    for step in 0..6 {
+    for step in 0..=usize::from(crate::workspace::research::DOCUMENT_CALLS) {
         check(stop, deadline)?;
         if input.place.as_ref().is_some_and(retired) {
             return Err(cleared_session());
