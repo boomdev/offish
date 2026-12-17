@@ -15,6 +15,11 @@ use std::{
 const FILE_BYTES: u64 = 4096;
 /// An explicitly named file uses the same budget as an approved document.
 const MENTION_BYTES: u64 = 48 * 1024;
+enum Origin {
+    Named,
+    Folder,
+}
+
 const FILES: usize = 8;
 const ENTRIES: usize = 256;
 const DEPTH: usize = 8;
@@ -28,7 +33,16 @@ pub struct Snippet {
     pub label: Option<String>,
 }
 
+/// Local binding only. The grant creates a separate provider-facing descriptor.
+pub(crate) struct MarkdownSource {
+    pub path: String,
+    pub revision: String,
+    pub bytes: u64,
+}
+
 pub struct ContextReader {
+    pub(crate) allow_markdown_references: bool,
+    pub(crate) references: Vec<MarkdownSource>,
     private: Vec<PathBuf>,
     private_ids: Vec<(u64, u64)>,
     selection_id: Option<(u64, u64)>,
@@ -55,6 +69,8 @@ impl ContextReader {
             private,
             private_ids,
             selection_id: None,
+            allow_markdown_references: false,
+            references: Vec::new(),
             entries_left: ENTRIES,
             files: Vec::new(),
             limited: false,
@@ -112,7 +128,7 @@ impl ContextReader {
             self.folder(&handle, &root, root_index, path, &mut rules, 0);
             Ok(())
         } else {
-            self.snippet(&handle, &root, root_index, path, MENTION_BYTES)
+            self.snippet(&handle, &root, root_index, path, Origin::Named)
         }
     }
 
@@ -305,7 +321,10 @@ impl ContextReader {
         rules: &mut Vec<rules::DirectoryRules>,
         depth: usize,
     ) {
-        if depth >= DEPTH || self.entries_left == 0 || self.files.len() == FILES {
+        if depth >= DEPTH
+            || self.entries_left == 0
+            || self.files.len() + self.references.len() >= FILES
+        {
             self.limited = true;
             return;
         }
@@ -325,7 +344,7 @@ impl ContextReader {
         entries.sort_by_cached_key(|entry| entry.as_ref().ok().map(|entry| entry.file_name()));
         rules.push(local);
         for entry in entries {
-            if self.files.len() == FILES {
+            if self.files.len() + self.references.len() >= FILES {
                 self.limited = true;
                 break;
             }
@@ -358,7 +377,7 @@ impl ContextReader {
                     self.folder(&handle, root, root_index, &path, rules, depth + 1);
                 }
             } else if self
-                .snippet(&handle, root, root_index, &path, FILE_BYTES)
+                .snippet(&handle, root, root_index, &path, Origin::Folder)
                 .is_err()
             {
                 self.limited = true;
@@ -373,10 +392,16 @@ impl ContextReader {
         root: &Path,
         root_index: usize,
         relative: &str,
-        limit: u64,
+        origin: Origin,
     ) -> io::Result<()> {
+        let limit = match origin {
+            Origin::Named => MENTION_BYTES,
+            Origin::Folder => FILE_BYTES,
+        };
         let path = format!("root-{root_index}/{relative}");
-        if self.files.iter().any(|item| item.path == path) {
+        if self.files.iter().any(|item| item.path == path)
+            || self.references.iter().any(|item| item.path == path)
+        {
             return Ok(());
         }
         let metadata = platform::stat(file)?;
@@ -385,11 +410,37 @@ impl ContextReader {
             // The active document already has its own, possibly narrower snapshot.
             return Ok(());
         }
-        if self.files.len() == FILES {
+        if self.files.len() + self.references.len() >= FILES {
             return Err(too_many());
         }
         if metadata.len() > limit {
-            return Err(too_large(limit));
+            if matches!(origin, Origin::Folder) || !is_markdown(Path::new(relative)) {
+                return Err(too_large(limit));
+            }
+            if !self.allow_markdown_references {
+                return Err(io::Error::other(
+                    "This chat cannot retrieve Markdown files over 48 KiB. Attach a shorter passage instead.",
+                ));
+            }
+            // Hash the same confined, stable snapshot used for saved selections.
+            // Retain no document text after validating it.
+            let (after, bytes) = snapshot_file(file)?;
+            self.check_handle(file, root, &after, false)?;
+            if after.len() != metadata.len() || bytes.len() as u64 != after.len() {
+                return Err(io::Error::other(
+                    "The document changed. Prepare the context again.",
+                ));
+            }
+            let saved = document(&after, bytes);
+            if saved.text.is_none() {
+                return Err(io::Error::other("Choose a saved UTF-8 Markdown document."));
+            }
+            self.references.push(MarkdownSource {
+                path,
+                revision: saved.revision,
+                bytes: after.len(),
+            });
+            return Ok(());
         }
         let mut bytes = Vec::new();
         file.take(limit + 1).read_to_end(&mut bytes)?;

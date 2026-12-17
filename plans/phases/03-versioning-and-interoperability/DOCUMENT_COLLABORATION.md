@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-03 accepted 17 December 2026. DC-04 is next. Remaining phases pending.
+Status · DC-01 through DC-04 accepted 17 December 2026. DC-05 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -142,3 +142,11 @@ All six focused tests and Rust formatting passed. The full locked offline no-def
 [Mixed attachments](../../../apps/desktop/src/agent/tests.rs) and [boundary and replay tests](../../../apps/desktop/src/agent/tests/document_context.rs) verify exact provider input, Unicode and CRLF, duplicate and stale selections, and citation-only prompt replay. The recorded passage now reaches the adapter once with zero attached source bytes at all five sizes through 1 MiB. The recorder emits an explicit completion event so the follow-up check uses a completed turn.
 
 High review found no blocking issues. Its read-only environment prevented temporary fixture creation. The main Medium session verified all seven focused tests and the full Rust suite (254 passed, 17 ignored), formatting, diff checks and locked offline desktop build. No live account or user contract was used. The expanded prompt limit remains 32 KiB. DC-04 introduces host references for oversized named Markdown behind the rollout gate.
+
+## DC-04 evidence · 17 December 2026
+
+The [context reader](../../../apps/desktop/src/workspace/context.rs) validates oversized named Markdown using the existing bounded local snapshot. The [research grant](../../../apps/desktop/src/workspace/research.rs) binds the routed source, workspace and root identity, revision and byte size for the turn. Only a random ID, disambiguated label and byte size serialize. [Conversation preparation](../../../apps/desktop/src/agent.rs) rechecks access and revision before dispatch and counts the reference without storing its ID in history. Existing small snapshots, folder limits, whole Edit and non-Markdown caps remain. The capability switch exists only in tests. Production rejects unsupported oversized Markdown with a passage suggestion.
+
+The [nine focused tests](../../../apps/desktop/src/agent/tests/document_context.rs) replace the predicted routing table with real preparation and fake dispatch. They cover mixed sizes, duplicate paths and root names, fresh IDs per turn, exclusions, private files, malformed text, folder scope, changed workspace or root, same-size rewrite and deletion. Formatting, diff checks, locked offline desktop build and full no-default-features Rust suite passed (256 passed, 17 ignored).
+
+DC-05 must resolve IDs only inside the issuing grant and revalidate each bounded read. Local validation currently reads the full saved file at preparation and approval. Repeated-read performance remains for DC-13. Neither live provider receives references yet.

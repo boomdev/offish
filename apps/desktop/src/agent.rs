@@ -381,6 +381,8 @@ pub struct Prepared {
     mode: Mode,
     settings: codex::Settings,
     files: Vec<Snippet>,
+    #[serde(skip)]
+    document_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     folders: Vec<FolderReference>,
     #[serde(skip)]
@@ -733,6 +735,9 @@ pub enum Update {
 
 #[derive(Default)]
 pub struct Conversation {
+    // No production adapter can retrieve references until DC-05–07.
+    #[cfg(test)]
+    test_document_retrieval: bool,
     phase: Phase,
     creation: Option<creation::Pending>,
     changeset: Option<changesets::Group>,
@@ -1279,7 +1284,7 @@ impl Conversation {
                 "Open a workspace folder to request a change.",
             ));
         }
-        let grant = request
+        let mut grant = request
             .research
             .as_ref()
             .map(|choice| {
@@ -1293,8 +1298,12 @@ impl Conversation {
                 grant.explicit_capture = workspace_access;
                 Ok::<_, io::Error>(grant)
             })
-            .transpose()?
-            .map(|grant| std::sync::Arc::new(std::sync::Mutex::new(grant)));
+            .transpose()?;
+        #[cfg(test)]
+        {
+            reader.allow_markdown_references =
+                self.test_document_retrieval && workspace_access && grant.is_some();
+        }
         // Normal turns pass folder routes for research instead of collecting their children.
         let mut folders = Vec::new();
         for mention in mentions
@@ -1313,6 +1322,13 @@ impl Conversation {
                 reader.mention(root, index, relative, mention.directory)?;
             }
         }
+        let document_count = reader.references.len();
+        if let Some(grant) = &mut grant {
+            for source in reader.references {
+                grant.bind_document(workspace, source)?;
+            }
+        }
+        let grant = grant.map(|grant| std::sync::Arc::new(std::sync::Mutex::new(grant)));
         for file in &mut reader.files {
             file.label = Some(workspace.reference_label(&file.path)?);
         }
@@ -1350,6 +1366,7 @@ impl Conversation {
             selection,
             creation_folder,
             files: reader.files,
+            document_count,
             folders,
             inline_revisions,
             fixture_access: None,
@@ -1533,10 +1550,21 @@ impl Conversation {
                 checked_source(&mut reader, root, relative, Some(revision))?;
             }
             if let Some(grant) = &self.grant {
-                grant
+                let grant = grant
                     .lock()
-                    .map_err(|_| io::Error::other("The research grant has expired."))?
-                    .revalidate(workspace)?;
+                    .map_err(|_| io::Error::other("The research grant has expired."))?;
+                grant.revalidate(workspace)?;
+                for reference in &grant.documents {
+                    let source = &reference.source;
+                    let (_, root, relative) = workspace.route(&source.path)?;
+                    let (text, _) =
+                        checked_source(&mut reader, root, relative, Some(&source.revision))?;
+                    if text.len() as u64 != source.bytes {
+                        return Err(io::Error::other(
+                            "The document changed. Prepare the context again.",
+                        ));
+                    }
+                }
             }
             Ok(())
         })() {
@@ -1556,6 +1584,7 @@ impl Conversation {
                 &prepared.id,
                 prepared.selection.as_ref(),
                 !prepared.files.is_empty()
+                    || prepared.document_count != 0
                     || !prepared.inline_revisions.is_empty()
                     || prepared.creation_folder.is_some(),
                 access,
@@ -1566,7 +1595,7 @@ impl Conversation {
             id: prepared.id,
             prompt: prepared.stored_prompt,
             answer: String::new(),
-            references: prepared.files.len(),
+            references: prepared.files.len() + prepared.document_count,
             shareable: native.is_none()
                 && prepared.codex_session_account.is_none()
                 && prepared.pdf_source.is_none(),

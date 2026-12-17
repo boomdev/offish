@@ -44,7 +44,18 @@ pub(crate) struct RouteLabel {
     name: String,
 }
 
+#[derive(Serialize)]
+pub(crate) struct DocumentReference {
+    pub id: String,
+    pub label: String,
+    pub bytes: u64,
+    #[serde(skip)]
+    pub(crate) source: super::context::MarkdownSource,
+}
+
 pub struct Grant {
+    workspace_id: u64,
+    pub(crate) documents: Vec<DocumentReference>,
     roots: Vec<ScopeRoot>,
     private: Vec<PathBuf>,
     private_ids: Vec<(u64, u64)>,
@@ -112,6 +123,8 @@ impl Grant {
             ));
         }
         let mut grant = Self {
+            workspace_id: workspace.record.id,
+            documents: Vec::new(),
             roots,
             private,
             private_ids,
@@ -164,7 +177,30 @@ impl Grant {
         })
     }
 
+    pub(crate) fn bind_document(
+        &mut self,
+        workspace: &ActiveWorkspace,
+        source: super::context::MarkdownSource,
+    ) -> io::Result<()> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        self.check_routed_path(&source.path)?;
+        let mut random = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| io::Error::other("Could not create a document reference."))?;
+        self.documents.push(DocumentReference {
+            id: random.iter().map(|byte| format!("{byte:02x}")).collect(),
+            label: workspace.reference_label(&source.path)?,
+            bytes: source.bytes,
+            source,
+        });
+        Ok(())
+    }
+
     pub fn revalidate(&self, workspace: &ActiveWorkspace) -> io::Result<()> {
+        if self.workspace_id != workspace.record.id {
+            return Err(changed());
+        }
         for root in &self.roots {
             let route = root.route();
             let (_, current, relative) = workspace.route(&route)?;
