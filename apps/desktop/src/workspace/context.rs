@@ -76,26 +76,6 @@ impl ContextReader {
         Ok(document(&metadata, bytes))
     }
 
-    pub(crate) fn include_selection_source(&mut self, path: &str, text: &str) -> io::Result<()> {
-        if self.files.iter().any(|file| file.path == path) {
-            return Ok(());
-        }
-        if self.files.len() >= FILES {
-            return Err(too_many());
-        }
-        if text.len() as u64 > MENTION_BYTES || text.contains('\0') {
-            return Err(io::Error::other(
-                "The source of an attached passage must be UTF-8 text of at most 48 KiB.",
-            ));
-        }
-        self.files.push(Snippet {
-            path: path.into(),
-            text: text.into(),
-            label: None,
-        });
-        Ok(())
-    }
-
     pub(crate) fn creation_parent(
         &self,
         workspace: &Workspace,

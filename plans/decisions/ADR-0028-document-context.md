@@ -1,6 +1,6 @@
 # ADR-0028 — Saved passages and revision-bound Markdown references
 
-Status: Accepted design, staged implementation from DC-03
+Status: Passage disclosure implemented in DC-03. Reference retrieval and automatic context pending.
 Date: 2026-12-17
 Owner: Codex · [Phase 3 document collaboration](../phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md) · AI-01, AI-02, DOC-01, NFR-04
 

@@ -92,7 +92,7 @@ impl Adapter for Recorder {
         if self.fail {
             Box::new(std::iter::once(Event::Failed(FAILURE.into())))
         } else {
-            Box::new(std::iter::once(Event::Text("Recorded.".into())))
+            Box::new([Event::Text("Recorded.".into()), Event::Complete].into_iter())
         }
     }
 }
@@ -140,7 +140,7 @@ fn first_turn_document_boundaries() {
                 recorder.calls.get(),
                 prompt.len()
             );
-            if bytes > LIMIT && !matches!(route, Route::Ask) {
+            if bytes > LIMIT && matches!(route, Route::Mention | Route::Edit) {
                 let error = result.err().expect("expected local preparation refusal");
                 assert!(error.to_string().contains("48 KiB"), "{route:?}: {error}");
                 assert_eq!(recorder.calls.get(), 0);
@@ -151,7 +151,7 @@ fn first_turn_document_boundaries() {
             assert_eq!(recorder.calls.get(), 1);
             assert_eq!(prompt.contains(NOTICE), matches!(route, Route::Passage));
             match route {
-                Route::Passage | Route::Mention => assert_eq!(files, [body.as_str()]),
+                Route::Mention => assert_eq!(files, [body.as_str()]),
                 _ => assert!(files.is_empty()),
             }
             assert_eq!(
@@ -177,10 +177,9 @@ fn provider_refusal_occurs_after_dispatch() {
 }
 
 // DC-02 executable specification. Only this test module models the future route.
-// DC-03 and DC-04 replace these predictions with assertions on actual dispatch.
+// DC-04 replaces the remaining predictions with assertions on actual dispatch.
 #[derive(Debug, PartialEq)]
 enum Disclosure {
-    Inline,
     Snapshot,
     Reference,
     Refuse,
@@ -188,11 +187,10 @@ enum Disclosure {
 
 fn disclosure(route: Route, bytes: usize, retrieval: bool) -> Disclosure {
     match route {
-        Route::Passage => Disclosure::Inline,
         Route::Mention | Route::Edit if bytes <= DOCUMENT_BYTES => Disclosure::Snapshot,
         Route::Mention if retrieval => Disclosure::Reference,
         Route::Edit | Route::Mention => Disclosure::Refuse,
-        Route::Ask => unreachable!("ordinary Ask has no explicit attachment"),
+        Route::Ask | Route::Passage => unreachable!("only whole documents use this table"),
     }
 }
 
@@ -205,7 +203,6 @@ fn explicit_context_contract_by_size_and_capability() {
         (49153, false, Refuse, Refuse),
         (49153, true, Reference, Refuse),
     ] {
-        assert_eq!(disclosure(Route::Passage, bytes, retrieval), Inline);
         assert_eq!(disclosure(Route::Mention, bytes, retrieval), named);
         assert_eq!(disclosure(Route::Edit, bytes, retrieval), edit);
     }
@@ -213,68 +210,76 @@ fn explicit_context_contract_by_size_and_capability() {
 
 #[test]
 fn passage_contract_uses_exact_saved_range_and_citation_only_history() {
-    let project = Project::new();
     for bytes in [49152, 49153, 1024 * 1024] {
+        let project = Project::new();
         let body = contract(bytes);
         fs::write(project.root().join("brief.md"), &body).unwrap();
-        let mut req = request(&project, Route::Passage, &body);
-        let InlineAttachment::Selection {
-            path,
-            base,
-            from,
-            to,
-            ..
-        } = req.inline.pop().unwrap()
-        else {
-            unreachable!()
-        };
-        // Exercise the existing range validator independently of inline expansion.
-        let captured = capture(
-            &project.workspace,
-            &mut ContextReader::new(&project.private),
-            Selection {
-                path,
-                base: Some(base.clone()),
-                from: Some(from),
-                to: Some(to),
-            },
-            Mode::Ask,
-        )
-        .unwrap();
-        assert_eq!(captured.path, "root-0/brief.md");
-        assert_eq!(captured.base, base);
-        assert_eq!(captured.text, NOTICE);
-        assert_eq!(&body[captured.from..captured.to], NOTICE);
-        let line = body[..captured.from].matches('\n').count() + 1;
+        let line = body[..body.find(NOTICE).unwrap()].matches('\n').count() + 1;
         let citation = format!("[pilot/brief.md l{line}]");
-        let prompt = format!("{QUESTION}\"{NOTICE}\" {citation}");
-        let stored = format!("{QUESTION}{citation}");
-        req.selection = Some(Selection {
-            path: captured.path,
-            base: Some(base),
-            from: Some(from),
-            to: Some(to),
-        });
         let recorder = Recorder::default();
+        let req = request(&project, Route::Passage, &body);
         assert!(matches!(
             dispatch(&project, req, &recorder).unwrap(),
             Update::Done { .. }
         ));
-        assert_eq!(recorder.selection.take().as_deref(), Some(NOTICE));
+        assert_eq!(
+            recorder.prompt.take(),
+            format!("{QUESTION}\"{NOTICE}\" {citation}")
+        );
         assert!(recorder.files.take().is_empty());
-        assert!(!recorder.prompt.take().contains("Adjacent clause."));
-        if bytes <= DOCUMENT_BYTES {
-            let prepared = Conversation::default()
-                .prepare(
-                    &project.workspace,
-                    &project.private,
-                    request(&project, Route::Passage, &body),
-                )
-                .unwrap();
-            assert_eq!(prepared.prompt, prompt);
-            assert_eq!(prepared.stored_prompt, stored);
-        }
+        assert!(recorder.selection.take().is_none());
+
+        let history = project.history();
+        let saved = history.load().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(matches!(saved[0].outcome, Outcome::Complete));
+        assert_eq!(saved[0].prompt, format!("{QUESTION}{citation}"));
+        let serialized = serde_json::to_string(&saved).unwrap();
+        assert!(!serialized.contains(NOTICE));
+        assert!(!serialized.contains("Adjacent clause."));
+        let next = Conversation::default()
+            .prepare_in_chat(
+                &project.workspace,
+                &project.private,
+                request(&project, Route::Ask, &body),
+                &history,
+            )
+            .unwrap();
+        assert_eq!(next.followup.len(), 1);
+        assert_eq!(next.followup[0].prompt, saved[0].prompt);
+        assert!(next.files.is_empty() && next.selection.is_none());
     }
+}
+
+#[test]
+fn repeated_passages_validate_every_base_without_retrieval() {
+    let project = Project::new();
+    let body = contract(49153);
+    fs::write(project.root().join("brief.md"), &body).unwrap();
+    let pair = || {
+        let mut req = request(&project, Route::Passage, &body);
+        req.research = None;
+        req.inline
+            .extend(request(&project, Route::Passage, &body).inline);
+        req
+    };
+    let mut chat = Conversation::default();
+    let prepared = chat
+        .prepare(&project.workspace, &project.private, pair())
+        .unwrap();
+    assert_eq!(prepared.prompt.matches(NOTICE).count(), 2);
+    assert_eq!(prepared.inline_revisions.len(), 1);
+    assert!(prepared.files.is_empty());
+    let mut stale = pair();
+    let InlineAttachment::Selection { base, .. } = &mut stale.inline[1] else {
+        unreachable!()
+    };
+    base.push('x');
+    let err = chat
+        .prepare(&project.workspace, &project.private, stale)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("changed on disk"));
 }
 
 #[test]

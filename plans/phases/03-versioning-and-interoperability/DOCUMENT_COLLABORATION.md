@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 and DC-02 accepted 17 December 2026. DC-03 is next. Remaining phases pending.
+Status · DC-01 through DC-03 accepted 17 December 2026. DC-04 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -134,3 +134,11 @@ Both focused tests passed. Rust formatting and diff checks passed. The full lock
 [ADR-0028](../../decisions/ADR-0028-document-context.md) defines initial disclosure, source revalidation, retrieval capability and fallback. ADR-0009 and ADR-0027 link to their staged amendments. The [context tests](../../../apps/desktop/src/agent/tests/document_context.rs) exercise existing range capture and dispatch, citation storage at the current boundary, changed access, same-size rewrites, root substitution, deletion and refusal without retrieval. The capability table models future behavior only. The DC-01 baseline remains unchanged.
 
 All six focused tests and Rust formatting passed. The full locked offline no-default-features suite passed with 253 passed and 17 ignored. No application behavior changed. DC-03 must exercise actual inline disclosure and transcript replay on large sources, replacing the passage prediction with integration evidence. Reference issuance and per-read checks remain DC-04–05.
+
+## DC-03 evidence · 17 December 2026
+
+[Prompt expansion](../../../apps/desktop/src/agent.rs) keeps the inline quote, citation and revision validation. The [workspace reader](../../../apps/desktop/src/workspace/context.rs) no longer adds a source snapshot for a passage. Separate file mentions and authorized workspace reads remain independent. ADR-0028 records rollout status.
+
+[Mixed attachments](../../../apps/desktop/src/agent/tests.rs) and [boundary and replay tests](../../../apps/desktop/src/agent/tests/document_context.rs) verify exact provider input, Unicode and CRLF, duplicate and stale selections, and citation-only prompt replay. The recorded passage now reaches the adapter once with zero attached source bytes at all five sizes through 1 MiB. The recorder emits an explicit completion event so the follow-up check uses a completed turn.
+
+High review found no blocking issues. Its read-only environment prevented temporary fixture creation. The main Medium session verified all seven focused tests and the full Rust suite (254 passed, 17 ignored), formatting, diff checks and locked offline desktop build. No live account or user contract was used. The expanded prompt limit remains 32 KiB. DC-04 introduces host references for oversized named Markdown behind the rollout gate.

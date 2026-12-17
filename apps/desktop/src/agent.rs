@@ -1237,7 +1237,6 @@ impl Conversation {
         let mut inline_revisions = Vec::new();
         let (prompt, stored_prompt) = expand_prompt(
             workspace,
-            &mut reader,
             private,
             &request.prompt,
             request.inline,
@@ -2580,7 +2579,6 @@ impl Captured {
 
 fn expand_prompt(
     workspace: &ActiveWorkspace,
-    reader: &mut ContextReader,
     private: &[PathBuf],
     prompt: &str,
     attachments: Vec<InlineAttachment>,
@@ -2634,7 +2632,7 @@ fn expand_prompt(
                 let label = workspace.reference_label(&path)?;
                 expanded.push_str(&format!("\"{}\" [{label} l{line}]", &source[range]));
                 stored.push_str(&format!("[{label} l{line}]"));
-                reader.include_selection_source(&path, &source)?;
+                // Retain the revision for approval without attaching the surrounding file.
                 if !revisions.iter().any(|(existing, _)| existing == &path) {
                     revisions.push((path, revision));
                 }

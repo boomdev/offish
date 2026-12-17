@@ -66,17 +66,20 @@ fn expands_inline_passages_and_files_into_the_approved_provider_message() {
         .unwrap();
     assert_eq!(prepared.prompt, expected);
     assert!(prepared.selection.is_none());
-    assert_eq!(prepared.files.len(), 2);
-    assert_eq!(prepared.files[0].text, BRIEF);
-    assert_eq!(prepared.files[0].label.as_deref(), Some("pilot/brief.md"));
-    assert_eq!(prepared.files[1].text, REF);
+    assert_eq!(prepared.files.len(), 1);
+    assert_eq!(prepared.files[0].text, REF);
+    assert_eq!(
+        prepared.files[0].label.as_deref(),
+        Some("pilot/refs/assumptions.md")
+    );
+    assert_eq!(prepared.inline_revisions.len(), 1);
 
     struct Verify<'a>(&'a str);
     impl Adapter for Verify<'_> {
         fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
             assert_eq!(context.prompt, self.0);
-            assert_eq!(context.files[0].text, BRIEF);
-            assert_eq!(context.files[1].text, REF);
+            assert_eq!(context.files.len(), 1);
+            assert_eq!(context.files[0].text, REF);
             assert!(context.selection.is_none());
             Box::new(std::iter::empty())
         }
