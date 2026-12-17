@@ -2143,7 +2143,8 @@ impl Conversation {
         } else {
             Outcome::Stale
         };
-        if let Some(grant) = turn.research.as_ref().and_then(|grant| grant.lock().ok()) {
+        if let Some(mut grant) = turn.research.as_ref().and_then(|grant| grant.lock().ok()) {
+            turn.message.answer = grant.resolve_citations(&turn.message.answer);
             turn.message.sources = grant.sources.clone();
         }
         self.grant = None;

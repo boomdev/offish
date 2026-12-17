@@ -210,6 +210,7 @@ impl Page {
             }
             self.reply.push_str(&piece);
             self.sources.push(super::SourceRef {
+                evidence: None,
                 path: path.into(),
                 line,
                 end_line: line,

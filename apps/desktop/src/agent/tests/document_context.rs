@@ -606,6 +606,34 @@ mod range_reads {
     }
 
     #[test]
+    fn citations_bind_to_this_turn_and_survive_serialization() {
+        let project = Project::new();
+        let body = format!("😀{}", "a".repeat(50000));
+        let (_chat, g, id) = start(&project, &body);
+        let r = read(&g, "one", &id, 0..4).unwrap();
+        let marker = format!("[[cite:{}]]", r["evidence"].as_str().unwrap());
+        let mut grant = g.lock().unwrap();
+        assert_eq!(grant.resolve_citations(&marker), "[Source 1]");
+        assert_eq!(
+            grant.resolve_citations("[[cite:fake]]"),
+            "[unverified citation]"
+        );
+        let saved = serde_json::to_string(&grant.sources).unwrap();
+        let loaded: Vec<crate::workspace::research::SourceRef> =
+            serde_json::from_str(&saved).unwrap();
+        let ev = loaded[0].evidence.as_ref().unwrap();
+        assert!(ev.cited && !ev.revision.is_empty());
+        assert_eq!((ev.start, ev.end), (0, 4));
+        let other = Project::new();
+        let (_chat, g, id) = start(&other, &body);
+        read(&g, "one", &id, 0..4).unwrap();
+        assert_eq!(
+            g.lock().unwrap().resolve_citations(&marker),
+            "[unverified citation]"
+        );
+    }
+
+    #[test]
     fn json_escaping_alone_can_require_continuation() {
         let project = Project::new();
         let body = format!("{}{}", "\t".repeat(6000), "a".repeat(50000));

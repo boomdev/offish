@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-13 accepted. DC-14 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
+Status · DC-01 through DC-14 accepted. DC-15 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -236,3 +236,7 @@ Each operation still charges the full file against the shared 8 MiB disk allowan
 ## DC-13 evidence · 18 December 2026
 
 workspace/research.rs and agent/cursor.rs allow twelve calls with document references and five otherwise. Eight one-byte reads of an 8 MiB fixture now fit the original 8 MiB disk cap instead of requiring 64 MiB. Keep one snapshot up to 8 MiB, recheck scope, identity, size and timestamps, check cancellation every 64 KiB during loading and cap identical ranges at four. Result limits remain 8 KiB and 64 KiB aggregate. Metadata checks cannot detect changes invisible to filesystem timestamps. The document_context and search_pages suites passed 32 tests including cancellation, replacement and repeated calls. DC-14 binds evidence.
+
+## DC-14 evidence · 18 December 2026
+
+workspace/research.rs issues identifiers for nonempty document and section reads, bound to the random turn reference, call, revision and returned byte span. agent.rs resolves markers against that grant before saving the message. Invalid IDs are marked unverified. Discovery and legacy line sources remain informational. 33 document_context and search_pages tests passed including serialization, unauthorized attempts and foreign citations. DC-15 provides navigation.

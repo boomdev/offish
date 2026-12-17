@@ -38,7 +38,18 @@ pub(crate) fn exhausted(budget: &str) -> io::Error {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct Evidence {
+    pub id: String,
+    pub revision: String,
+    pub start: usize,
+    pub end: usize,
+    pub cited: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SourceRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
     pub path: String,
     pub line: usize,
     pub end_line: usize,
@@ -535,6 +546,23 @@ impl Grant {
         Ok(text)
     }
 
+    pub(crate) fn resolve_citations(&mut self, answer: &str) -> String {
+        let marker = regex::Regex::new(r"\[\[cite:([^\]\n]*)\]\]").unwrap();
+        marker
+            .replace_all(answer, |caps: &regex::Captures<'_>| {
+                for (i, source) in self.sources.iter_mut().enumerate() {
+                    if let Some(ev) = &mut source.evidence
+                        && ev.id == caps[1]
+                    {
+                        ev.cited = true;
+                        return format!("[Source {}]", i + 1);
+                    }
+                }
+                "[unverified citation]".to_string()
+            })
+            .into_owned()
+    }
+
     fn range_reply(
         &mut self,
         index: usize,
@@ -547,6 +575,7 @@ impl Grant {
         let doc = &self.documents[index];
         let id = &doc.id;
         let path = doc.source.path.clone();
+        let revision = doc.source.revision.clone();
         let limit = if section { range.end } else { text.len() };
         let boundary = |at: usize| {
             text.is_char_boundary(at)
@@ -558,6 +587,7 @@ impl Grant {
                 "A document range cannot split UTF-8 or CRLF.",
             ));
         }
+        let evidence_id = format!("{}-{}", id, self.calls);
         let start = range.start;
         let mut end = range.end.min(start + RESULT);
         let room = RESULT.min(TOTAL.saturating_sub(self.result_bytes));
@@ -569,7 +599,7 @@ impl Grant {
                 return Err(exhausted("research result"));
             }
             let json = serde_json::json!({
-                "id": id, "start": start, "end": end, "text": &text[start..end],
+                "evidence": (end>start).then_some(&evidence_id), "id": id, "start": start, "end": end, "text": &text[start..end],
                 "next": (end < limit).then_some(end),
                 "truncated": end < range.end,
             })
@@ -594,6 +624,13 @@ impl Grant {
         let reply = self.bounded_reply(reply)?;
         if end > start {
             self.sources.push(SourceRef {
+                evidence: Some(Evidence {
+                    id: evidence_id,
+                    revision,
+                    start,
+                    end,
+                    cited: false,
+                }),
                 path,
                 line,
                 end_line,
@@ -665,6 +702,7 @@ impl Grant {
         }
         let shown = self.bounded_reply(shown)?;
         self.sources.push(SourceRef {
+            evidence: None,
             path: path.to_owned(),
             line: start_line,
             end_line,
@@ -766,6 +804,7 @@ impl Grant {
         }
         let reply = self.bounded_reply(reply)?;
         self.sources.push(SourceRef {
+            evidence: None,
             path: path.to_owned(),
             line: start_line,
             end_line,
