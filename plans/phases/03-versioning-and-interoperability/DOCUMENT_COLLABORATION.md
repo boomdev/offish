@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-11 accepted 17 December 2026. DC-12 is next. Remaining phases pending.
+Status · DC-01 through DC-12 accepted 17 December 2026. DC-13 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -222,3 +222,13 @@ Each section has a disjoint UTF-8 byte span through the next heading, plus a sub
 The full locked offline Rust suite passed with 280 passed and 18 ignored. Formatting, diff checks and the desktop build passed. System Clippy reported the same warnings as DC-10. During the build, an existing CodeMirror preview test observed only two of five list markers. All 12 preview tests passed in isolation and all 104 JavaScript tests passed twice after the build. No JavaScript changed.
 
 The outline requires valid source-map coordinates. Mixed and standalone CR line endings remain unsupported for this operation. No provider received an outline in this phase. DC-12 connects outline, section reads and cross-reference lookup to mediated research.
+
+## DC-12 evidence · 17 December 2026
+
+The [shared request types and heading lookup](../../../apps/desktop/src/workspace/research/sections.rs) expose `document_outline`, `lookup_reference` and `read_section` to both providers for authorized large Markdown references. The [range reader](../../../apps/desktop/src/workspace/research.rs) stops at the next heading, including a child heading. Lookup follows one reference at a time and reports cycles when the provider supplies the visited section starts. Plain paragraph labels still require text search. See [ADR-0028](../../decisions/ADR-0028-document-context.md) for paging, access checks and older chat compatibility.
+
+The [section tests](../../../apps/desktop/src/agent/tests/document_context/sections.rs) cover ambiguous numbers across pages, missing targets, cycles, Unicode continuation, table counts, malformed requests, changed files and revoked access. The [Cursor fixture](../../../apps/desktop/src/agent/tests/document_context.rs) located and read a late annex. The [installed Codex app-server](../../../apps/desktop/src/agent/codex/tests.rs) used all three operations after resuming a chat through a local synthetic relay. The isolated Pandoc regression passed all six combinations of first question, passage and explicit mention across both adapters.
+
+The focused run passed 33 tests. The full locked offline Rust suite without default features passed 285 tests with 18 ignored. The native relay and Pandoc regressions above ran separately. All 104 JavaScript tests, the desktop build, formatting and diff checks passed. System Clippy reported the same warnings as DC-11. No live model or Windows runtime was exercised.
+
+Each operation still charges the full file against the shared 8 MiB disk allowance. A turn can run out of bytes or reach five calls before checking every reference. DC-13 will measure repeated reads and test bounded reuse, cancellation, invalidation and questions requiring more than five operations.

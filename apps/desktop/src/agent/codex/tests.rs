@@ -1553,7 +1553,8 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
     );
     // The first turn had no references. A resumed native thread must still
     // have its original read_document declaration for this new attachment.
-    let contract = format!("{}\nLate clause 9d47", "x".repeat(1024 * 1024 - 17));
+    let tail = "# Annex A\nLate clause 9d47";
+    let contract = format!("{}\n{tail}", "x".repeat(1024 * 1024 - tail.len() - 1));
     let bytes = contract.len();
     let (_, root, _) = workspace.route("root-0/contract.md").unwrap();
     fs::write(Path::new(&root.name).join("contract.md"), &contract).unwrap();
@@ -1570,20 +1571,42 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut count = 0;
     let relay = relay::Relay::start_synthetic(
-        relay::Policy::Research, deadline, stop.clone(), Arc::new(move |body| {
+        relay::Policy::Research,
+        deadline,
+        stop.clone(),
+        Arc::new(move |body| {
             let request: Value = serde_json::from_slice(body).unwrap();
             let input = request["input"].to_string();
             assert!(input.contains(&doc_id));
             if input.contains("Late clause 9d47") {
-                assert_code_mode_result(&request,"late","Late clause 9d47");
-                Ok(scripted_http(json!({"summary":"Late clause 9d47","requires_edit":false})))
+                assert_code_mode_result(&request, "late", "Late clause 9d47");
+                assert_code_mode_result(&request, "late", "resolved");
+                assert_code_mode_result(&request, "late", "outline");
+                assert_code_mode_result(&request, "late", "# Annex A");
+                Ok(scripted_http(
+                    json!({"summary":"Late clause 9d47","requires_edit":false}),
+                ))
             } else {
                 assert!(input.contains("read_document("));
                 assert!(!input.contains("xxxxxxxxxxxxxxxx"));
-                Ok(code_mode_call("late",&format!("text(await tools.read_document({{id: {doc_id:?}, start: {}, end: {bytes}}}));", bytes-16)))
+                Ok(code_mode_call(
+                    "late",
+                    &format!(
+                        r#"
+                    const id = {doc_id:?};
+                    text(await tools.document_outline({{id}}));
+                    text(await tools.lookup_reference({{id, target:"Annex A"}}));
+                    text(await tools.read_section({{id, start:{}}}));
+                    text(await tools.read_document({{id, start:{}, end:{bytes}}}));
+                "#,
+                        bytes - tail.len(),
+                        bytes - 16
+                    ),
+                ))
             }
-        })
-    ).unwrap();
+        }),
+    )
+    .unwrap();
     let grant = Arc::new(Mutex::new(grant));
     let mut progress = NativeProgress::NotStarted;
     let answer = turn_with_relay(
@@ -1607,7 +1630,7 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
     )
     .unwrap();
     assert_eq!(answer.summary, "Late clause 9d47");
-    assert_eq!(grant.lock().unwrap().sources.len(), 1);
+    assert_eq!(grant.lock().unwrap().sources.len(), 4);
     assert_eq!(count, 1);
     drop(relay);
     fs::write(&notes, "# Notes\nsample after restart\n").unwrap();

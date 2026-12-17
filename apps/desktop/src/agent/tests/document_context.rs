@@ -1,3 +1,4 @@
+mod sections;
 use super::*;
 use std::time::Instant;
 
@@ -456,7 +457,10 @@ mod range_reads {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
-    fn start(project: &Project, body: &str) -> (Conversation, Arc<Mutex<Grant>>, String) {
+    pub(super) fn start(
+        project: &Project,
+        body: &str,
+    ) -> (Conversation, Arc<Mutex<Grant>>, String) {
         fs::write(project.root().join("brief.md"), body).unwrap();
         let mut chat = retrieval_chat();
         let prepared = chat
@@ -787,6 +791,7 @@ fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
     let _fixture = cursor_fixture(&project, &path, body.len());
     for (prompt, expected) in [
         ("ask", ""),
+        ("sections", ""),
         ("extra", "outside this conversation"),
         ("foreign", "Unknown document reference"),
         ("budget", "Coverage may be incomplete"),
@@ -833,7 +838,27 @@ assert "Goods are inspected" not in str({k:v for k,v in payload.items() if k != 
 notes = payload.get("research_results", [])
 mode = payload["request"].split("[")[0]
 args = {"tool":"read_document","id":doc["id"],"start":doc["bytes"]-256,"end":doc["bytes"]}
-if mode == "context":
+if mode == "sections":
+    assert all(t in payload["instructions"] for t in ("document_outline","lookup_reference","read_section"))
+    args = {"id":doc["id"]}
+    if not notes:
+        args.update(tool="document_outline")
+    elif len(notes) == 1:
+        outline = json.loads(notes[0])
+        assert outline["status"] == "outline" and outline["sections"][-1]["title"] == "Annex A"
+        assert "notice." not in notes[0]
+        args.update(tool="lookup_reference",target="annex a")
+    elif len(notes) == 2:
+        lookup = json.loads(notes[1])
+        assert lookup["status"] == "resolved" and lookup["count"] == 1
+        args.update(tool="read_section",start=lookup["sections"][0]["start"])
+    else:
+        section = json.loads(notes[2])
+        assert section["next"] is None and section["text"].startswith("## Annex A")
+        clause = section["text"].splitlines()[1]
+        print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps({"summary":clause,"requires_edit":False})}))
+        raise SystemExit
+elif mode == "context":
     print(json.dumps({"type":"result","is_error":True,"result":"context_length_exceeded private diagnostic"}))
     raise SystemExit
 elif mode == "direct":
@@ -917,10 +942,15 @@ fn cursor_ask(project: &Project, req: Request, expected: &str, source: Option<&s
                 staged: None,
             } if expected.is_empty() => {
                 assert_eq!(message.answer, NOTICE);
-                assert_eq!(message.sources.len(), usize::from(source.is_some()));
+                let expected_sources = if prompt == "sections" {
+                    5
+                } else {
+                    usize::from(source.is_some())
+                };
+                assert_eq!(message.sources.len(), expected_sources);
                 if let Some(path) = source {
-                    assert_eq!(message.sources[0].path, path);
-                    assert!(message.sources[0].line > 1000);
+                    assert!(message.sources.iter().all(|item| item.path == path));
+                    assert!(message.sources.last().unwrap().line > 1000);
                 }
                 break;
             }

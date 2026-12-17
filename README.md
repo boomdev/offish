@@ -93,7 +93,12 @@ Attaching a passage, file or folder replaces automatic context for that
 message. Offish sends only the selected text and citation for a passage.
 For a Markdown file up to 48 KiB, it sends the saved text. For larger
 files, it sends a reference and lets the provider request excerpts.
-Older Codex chats may require a new chat for large files.
+For example, ask “Read Clause 7.2 and check its reference to Annex A.”
+With a large file reference, the provider can request the outline, look up
+a heading or clause number, and read a section up to the next heading.
+Repeated numbers can have several matches. If the imported document uses
+plain paragraphs for clause numbers, ask for a text search as well.
+Older Codex chats may need a new chat for these tools.
 
 For repeated terms, try “Find occurrences of ‘notice’ regardless of case
 and tell me which sections you checked.” Workspace search matches literal

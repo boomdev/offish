@@ -1,7 +1,9 @@
 //! Bounded search and excerpt reads inside one approved research scope.
 
 mod pages;
+mod sections;
 pub(crate) use pages::{SEARCH_GUIDANCE, SearchQuery};
+pub(crate) use sections::{ResearchRequest, SECTION_GUIDANCE};
 
 use super::search::rules;
 use super::{descriptor, identity, is_markdown, open, revision};
@@ -439,12 +441,7 @@ impl Grant {
         deadline: Instant,
     ) -> io::Result<String> {
         self.begin(call_id, stop, deadline)?;
-        self.document_access(stop, deadline)?;
-        let index = self
-            .documents
-            .iter()
-            .position(|doc| doc.id == id)
-            .ok_or_else(|| io::Error::other("Unknown document reference."))?;
+        let index = self.document_index(id, stop, deadline)?;
         let source = &self.documents[index].source;
         if range.end as u64 > source.bytes
             || range.start > range.end
@@ -455,7 +452,25 @@ impl Grant {
                 "Invalid document byte range.",
             ));
         }
-        let path = source.path.clone();
+        let text = self.document_text(index, stop, deadline)?;
+        self.range_reply(index, &text, range, false, stop, deadline)
+    }
+
+    fn document_index(&self, id: &str, stop: &AtomicBool, deadline: Instant) -> io::Result<usize> {
+        self.document_access(stop, deadline)?;
+        self.documents
+            .iter()
+            .position(|doc| doc.id == id)
+            .ok_or_else(|| io::Error::other("Unknown document reference."))
+    }
+
+    fn document_text(
+        &mut self,
+        index: usize,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<String> {
+        let path = self.documents[index].source.path.clone();
         let (text, metadata) = match self.load(&path, stop, deadline) {
             Ok(saved) => saved,
             Err(error) => {
@@ -471,6 +486,22 @@ impl Grant {
             return Err(io::Error::other("The document changed. Attach it again."));
         }
         self.document_access(stop, deadline)?;
+        Ok(text)
+    }
+
+    fn range_reply(
+        &mut self,
+        index: usize,
+        text: &str,
+        range: std::ops::Range<usize>,
+        section: bool,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<String> {
+        let doc = &self.documents[index];
+        let id = &doc.id;
+        let path = doc.source.path.clone();
+        let limit = if section { range.end } else { text.len() };
         let boundary = |at: usize| {
             text.is_char_boundary(at)
                 && !(at > 0 && text.as_bytes().get(at - 1..=at) == Some(b"\r\n"))
@@ -493,7 +524,7 @@ impl Grant {
             }
             let json = serde_json::json!({
                 "id": id, "start": start, "end": end, "text": &text[start..end],
-                "next": (end < text.len()).then_some(end),
+                "next": (end < limit).then_some(end),
                 "truncated": end < range.end,
             })
             .to_string();

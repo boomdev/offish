@@ -1,6 +1,6 @@
 # ADR-0028 — Saved passages and revision-bound Markdown references
 
-Status: Passage disclosure implemented in DC-03. Explicit oversized Markdown mentions enabled in DC-07 for workspace Codex and Cursor. Removable active Markdown context enabled in DC-08.
+Status: Passage disclosure implemented in DC-03. Explicit oversized Markdown mentions enabled in DC-07 for workspace Codex and Cursor. Removable active Markdown context enabled in DC-08. Section navigation enabled in DC-12.
 Date: 2026-12-17
 Owner: Codex · [Phase 3 document collaboration](../phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md) · AI-01, AI-02, DOC-01, NFR-04
 
@@ -37,6 +37,14 @@ Authorized workspace research remains independent of initial attachment disclosu
 The Codex app-server registers dynamic tools at thread creation. New native workspace threads register read_document even if their first turn has no large attachment. Only the current turn’s grant can resolve IDs. Offish records tool support in a private, generation-specific sibling directory outside the provider mount. A resumed native session without this marker remains available for ordinary work. An oversized mention there requires a new chat or a passage. Keep the existing ledger and session contents intact.
 
 Cursor receives structured research instructions with current reference metadata on each step. Both adapters share host validation, result limits and range correction. An invalid range permits a fresh budgeted request. Unknown IDs, access loss and budget failures stop the turn. No direct CLI tool permission is added.
+
+## DC-12 section navigation
+
+Both adapters use the same host request types. New Codex research threads register document_outline, lookup_reference and read_section alongside read_document. Older threads may continue to use their existing range reader. Cursor receives instructions for the new operations only when the current request has a document reference. A section start alone grants no access. Each operation validates the current document ID, workspace access, saved revision and byte size and consumes the existing shared research allowance.
+
+Outline and lookup pages return up to 16 entries within 8 KiB. Each title is limited to 256 UTF-8 bytes with an explicit truncation flag. The page carries absolute section starts, exclusive ends, subtree ends, parent positions, levels, table counts and a continuation when needed. Heading line ranges enter the source list independently of body reads. Each section read uses the range reader and stops at the next heading. Use the same section start and the returned next offset for continuation.
+
+Lookup resolves a single heading title or identifier within the referenced document. The provider can supply a trail of visited section starts to identify a cycle. The host checks those starts against the current outline and never follows links automatically. A repeated identifier stays ambiguous across pages. A missing heading is inconclusive about ordinary paragraphs. Use scoped search when needed. Outline data and matches confer no edit permission.
 
 ## Compatibility and rollout
 
