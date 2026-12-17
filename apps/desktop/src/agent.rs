@@ -335,6 +335,10 @@ struct Mention {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum InlineAttachment {
+    ActiveDocument {
+        path: String,
+        base: String,
+    },
     File {
         at: usize,
         path: String,
@@ -1175,6 +1179,25 @@ impl Conversation {
         {
             return Err(io::Error::other("Enter a message of up to 2 KiB."));
         }
+        let active_base = request
+            .inline
+            .iter()
+            .find_map(|attachment| match attachment {
+                InlineAttachment::ActiveDocument { base, .. } => Some(base.clone()),
+                _ => None,
+            });
+        if active_base.is_some()
+            && (request.mode != Mode::Ask
+                || request.prompt.trim().is_empty()
+                || request.inline.len() != 1
+                || !request.mentions.is_empty()
+                || request.selection.is_some()
+                || request.pdf_correction.is_some())
+        {
+            return Err(io::Error::other(
+                "Use the active document alone with an Ask question.",
+            ));
+        }
         let inline_selections = request
             .inline
             .iter()
@@ -1325,6 +1348,11 @@ impl Conversation {
         let supports_documents = supports_documents || self.test_document_retrieval;
         reader.allow_markdown_references =
             supports_documents && workspace_access && grant.is_some();
+        if active_base.is_some() && !reader.allow_markdown_references {
+            return Err(io::Error::other(
+                "Active documents require a workspace Ask provider.",
+            ));
+        }
         // Normal turns pass folder routes for research instead of collecting their children.
         let mut folders = Vec::new();
         for mention in mentions
@@ -1340,7 +1368,13 @@ impl Conversation {
                     label: workspace.reference_label(&mention.path)?,
                 });
             } else {
-                reader.mention(root, index, relative, mention.directory)?;
+                reader.mention(
+                    root,
+                    index,
+                    relative,
+                    mention.directory,
+                    active_base.as_deref(),
+                )?;
             }
         }
         let document_count = reader.references.len();
@@ -2662,6 +2696,7 @@ fn expand_prompt(
     let mut selection_reader = ContextReader::new(private);
     for attachment in attachments {
         let at = match &attachment {
+            InlineAttachment::ActiveDocument { .. } => 0,
             InlineAttachment::File { at, .. } | InlineAttachment::Selection { at, .. } => *at,
         };
         let segment = prompt.get(cursor..at).ok_or_else(|| {
@@ -2671,6 +2706,16 @@ fn expand_prompt(
         stored.push_str(segment);
         cursor = at;
         match attachment {
+            InlineAttachment::ActiveDocument { path, base } => {
+                let citation = format!("[{}] ", workspace.reference_label(&path)?);
+                expanded.push_str(&citation);
+                stored.push_str(&citation);
+                revisions.push((path.clone(), base));
+                mentions.push(Mention {
+                    path,
+                    directory: false,
+                });
+            }
             InlineAttachment::File {
                 path, directory, ..
             } => {

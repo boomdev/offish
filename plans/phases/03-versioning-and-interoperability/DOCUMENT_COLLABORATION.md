@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-07 accepted 17 December 2026. DC-08 is next. Remaining phases pending.
+Status · DC-01 through DC-08 accepted 17 December 2026. DC-09 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -180,3 +180,13 @@ The [Linux Cursor fixture](../../../apps/desktop/src/agent/tests/document_contex
 The installed Codex 0.177.1 experimental schema has dynamicTools on thread/start only. The [native restart test](../../../apps/desktop/src/agent/codex/tests.rs) passed with the installed app-server and synthetic local Responses relay. A thread created without a document resumed and read the last 16 bytes of a 1 MiB file through read_document. Reproduce with `cargo test --locked --offline --no-default-features --lib native_app_server_researches_after_resume_through_the_local_relay -- --ignored`.
 
 All 19 focused tests and the full no-default-features suite passed (266 passed, 17 ignored, including the separately exercised restart test). The locked offline desktop build, formatting and diff checks passed. System Clippy completed with existing warnings. No live model or Windows runtime was tested. Windows Cursor still has the filesystem limitations in ADR-0026. DC-08 adds automatic removable context. Until then use an explicit file mention.
+
+## DC-08 evidence · 17 December 2026
+
+[Conversation](../../../apps/desktop/conversation.mjs), [editor](../../../apps/desktop/editor.mjs) and [styles](../../../apps/desktop/web/offish.css) show a removable Reading label for ordinary Codex and Cursor Ask. Explicit attachments take precedence. Removal is local to the path and in-memory chat. The README and [ADR-0028](../../decisions/ADR-0028-document-context.md) describe disclosure and continued workspace research.
+
+[Preparation](../../../apps/desktop/src/agent.rs) and [context collection](../../../apps/desktop/src/workspace/context.rs) validate the editor revision against the actual bytes and recheck before dispatch. [Document tests](../../../apps/desktop/src/agent/tests/document_context.rs) cover 49,152 and 49,153 bytes, changed files before preparation and dispatch, and invalid combinations. The [Codex fixture](../../../apps/desktop/src/agent/codex/tests.rs) keeps its explicit mention. [UI tests](../../../apps/desktop/tests/conversation.test.mjs) cover no tab, switching, dirty files, overrides, duplicate prevention, removal, reset and changed retry context.
+
+The clean npm install and bundle passed, with 103 JavaScript tests passing. A headless Chromium smoke check with mocked desktop calls exercised two 50,000-byte Markdown tabs, a real CodeMirror edit, blocked submission, switching and removal. The locked offline Rust suite passed with 269 tests and 17 ignored. The desktop build, formatting and diff checks passed. System Clippy completed with existing warnings.
+
+No live provider or native DOCX import was exercised in this phase. DC-09 covers the imported contract through first Ask on Omarchy and recovery messages. The existing bounded research limits still apply.

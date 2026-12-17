@@ -47,7 +47,7 @@ const PROVIDERS = {
 };
 const providerName = value => PROVIDERS[value]?.name ?? "Codex";
 
-export function setupConversation({invoke, getEditTarget, getFolder, labelForPath, fullPathFor, reviewProposal, onEditApproved, listOpenFiles, revealAttachment, confirmSelection}) {
+export function setupConversation({invoke, getActiveDocument, getEditTarget, getFolder, labelForPath, fullPathFor, reviewProposal, onEditApproved, listOpenFiles, revealAttachment, confirmSelection}) {
     const prompt = $("conversation-prompt");
     const form = $("conversation-form");
     const send = $("conversation-send");
@@ -161,13 +161,25 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         $("context-approve").disabled = busy;
         $("context-deny").disabled = busy;
         attachmentHooks.editable = () => !locked;
+        renderTarget();
+    }
+
+    function askDocument() {
+        if (mode.value !== "ask" || !PROVIDERS[provider.value] || fixtureStatus !== null ||
+            chat.id === null || composer.mentions().length || composer.selections().length) return null;
+        const doc = getActiveDocument?.();
+        return doc && !chat.removedDocuments.has(doc.path) ? doc : null;
     }
 
     function renderTarget() {
-        $("conversation-target").hidden = !target || (mode.value !== "edit" && fixtureStatus !== "editing");
-        if (target) {
-            $("conversation-target-name").textContent = `${mode.value === "edit" ? "Editing" : "Reading"} ${labelForPath(target)}`;
-        }
+        const doc = askDocument();
+        const editing = mode.value === "edit";
+        const path = doc?.path ?? (editing || fixtureStatus === "editing" ? target : null);
+        $("conversation-target").hidden = !path;
+        if (!path) return;
+        const warning = doc && !doc.base ? " · Save or resolve changes before sending" : "";
+        $("conversation-target-name").textContent = `${editing ? "Editing" : "Reading"} ${labelForPath(path)}${warning}`;
+        $("conversation-target-clear").textContent = editing ? "Clear edit target" : "Remove";
     }
 
     function clearTarget() {
@@ -423,7 +435,10 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         tip.style.bottom = `${window.innerHeight - anchor.top + gap}px`;
         tip.style.left = `${Math.max(gap, Math.min(anchor.left, window.innerWidth - tip.offsetWidth - gap))}px`;
     }
-    attachmentHooks.onFocus = positionTooltip;
+    attachmentHooks.onFocus = value => {
+        positionTooltip(value);
+        renderTarget();
+    };
     attachmentHooks.onDismiss = () => {
         attachmentHooks.loading = false;
         attachmentHooks.items = [];
@@ -492,8 +507,11 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     }
     $("conversation-target-open").onclick = () => openPicker("target");
     $("conversation-target-clear").onclick = () => {
+        const doc = askDocument();
+        if (doc) chat.removedDocuments.add(doc.path);
         clearTarget();
         render();
+        prompt.focus();
     };
     $("mention-up").onclick = () => listFolder(directory.substring(0, directory.lastIndexOf("/")));
     $("mention-folder").onclick = () => {};
@@ -739,6 +757,19 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         const cloud = PROVIDERS[provider.value];
         if (cloud && !canSendCloud()) return;
         const modeValue = mode.value;
+        const doc = askDocument();
+        if (doc && !doc.base) {
+            renderTarget();
+            status("Save or reopen the active document, or remove it from Ask before sending.");
+            return;
+        }
+        if (!doc && modeValue === "ask" && cloud && fixtureStatus === null && composer.mentions().length) {
+            const active = getActiveDocument?.();
+            if (active && !active.base && composer.mentions().some(item => item.path === active.path)) {
+                status("Save or reopen the active document, or remove its file mention before sending.");
+                return;
+            }
+        }
         const attachments = composer.selections();
         for (const attached of attachments) {
             const stale = attached.stale || confirmSelection?.(attached);
@@ -784,11 +815,12 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
                     model: model.value || null, effort: effort.value || null, fast: fast.checked,
                 } : {},
             };
+            if (doc) request.inline.push({kind: "active_document", path: doc.path, base: doc.base});
             const args = {scope, chatId: chat.id, request};
             if (fixtureStatus === null) {
                 const message = await invoke("send_workspace_turn", args);
                 if (current !== generation) return;
-                startMessage(message, modeValue === "edit" ? selection?.path : undefined);
+                startMessage(message, modeValue === "edit" ? selection?.path : undefined, doc);
                 return;
             }
             const prepared = await invoke("prepare_agent_turn", args);
@@ -858,6 +890,12 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         mode.value = retry.mode;
         target = retry.target;
         renderTarget();
+        const doc = askDocument();
+        if (retry.doc?.path !== doc?.path || retry.doc?.base !== doc?.base) {
+            status("The active document changed. Check the restored message and its context before sending.");
+            prompt.focus();
+            return;
+        }
         return form.onsubmit({preventDefault() {}});
     };
 
@@ -945,11 +983,11 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         }, POLL_DELAY);
     }
 
-    function startMessage(message, editPath) {
+    function startMessage(message, editPath, doc = null) {
         if (editPath) onEditApproved(editPath);
         chat.running = message;
         chat.cursorRetry = message.provider === "cursor" ? {
-            draft: composer.saveDraft(), mode: mode.value, target,
+            draft: composer.saveDraft(), mode: mode.value, target, doc,
         } : null;
         chat.staged = null;
         chat.history = [...chat.history, message].slice(-HISTORY_LIMIT);
@@ -1044,7 +1082,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
     $("conversation-review").onclick = showStaged;
 
     function newChat(id) {
-        return {id, history: [], running: null, cursorRetry: null, staged: null, status: "", loaded: false,
+        return {id, removedDocuments: new Set(), history: [], running: null, cursorRetry: null, staged: null, status: "", loaded: false,
             draft: null, controls: null, preferencesLoaded: false, preferencesDirty: false};
     }
 
@@ -1347,6 +1385,7 @@ export function setupConversation({invoke, getEditTarget, getFolder, labelForPat
         }
     }
 
+    reset.refreshDocument = renderTarget;
     reset.getPdfCorrectionState = () => {
         const selectedId = model.value || PROVIDERS.codex.preferredModel;
         const choice = models.find(entry => entry.model === selectedId) ?? null;

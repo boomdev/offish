@@ -82,11 +82,18 @@ Run the filesystem tests with `cargo test --locked --no-default-features`.
 
 ### Ask about a large Markdown document
 
-Save the document. In a workspace chat, choose Codex or Cursor, type `@`
-and select the Markdown file. Ask a specific question about the clause or
-section you want to check. For files over 48 KiB, Offish sends a reference
-and lets the provider request excerpts. Older Codex chats may require a new
-chat for large files. You can also attach a selected passage on its own.
+Open the saved Markdown file and choose **Ask** with Codex or Cursor.
+Check the **Reading** label above the message box, then ask about a clause
+or section. Switching tabs changes the document. Save unsaved work or
+choose **Remove** to ask without attaching it. Offish remembers removal
+for that path in the current chat until the workspace reloads. Use `@`
+to include it again. Removing a reference leaves workspace research enabled.
+
+Attaching a passage, file or folder replaces automatic context for that
+message. Offish sends only the selected text and citation for a passage.
+For a Markdown file up to 48 KiB, it sends the saved text. For larger
+files, it sends a reference and lets the provider request excerpts.
+Older Codex chats may require a new chat for large files.
 
 Research is limited to five calls and 8 MiB of local reads per turn. Each
 reference read checks the whole saved file against its revision. An answer

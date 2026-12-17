@@ -966,3 +966,112 @@ fn codex_legacy_session_needs_a_new_chat_only_for_oversized_mentions() {
     assert_eq!(prepare(Route::Mention).unwrap().document_count, 1);
     assert_eq!(history.load().unwrap().len(), 1);
 }
+
+fn active_request(project: &Project) -> Request {
+    let mut req = request(project, Route::Ask, "");
+    let target = project.request(&[]).selection.unwrap();
+    req.inline.push(
+        serde_json::from_value(serde_json::json!({
+            "kind": "active_document", "path": target.path, "base": target.base,
+        }))
+        .unwrap(),
+    );
+    req
+}
+
+#[test]
+fn active_document_uses_one_revision_bound_snapshot_or_reference() {
+    for bytes in [49152, 49153] {
+        let project = Project::new();
+        let body = contract(bytes);
+        fs::write(project.root().join("brief.md"), &body).unwrap();
+        let recorder = Recorder::default();
+        dispatch_with(
+            &mut retrieval_chat(),
+            &project,
+            active_request(&project),
+            &recorder,
+        )
+        .unwrap();
+        assert_eq!(
+            recorder.prompt.take(),
+            format!("[pilot/brief.md] {QUESTION}")
+        );
+        assert!(recorder.selection.take().is_none());
+        assert_eq!(project.history().load().unwrap()[0].references, 1);
+        assert_eq!(
+            recorder.documents.take().as_array().unwrap().len(),
+            usize::from(bytes > 49152)
+        );
+        assert_eq!(
+            recorder.files.take(),
+            if bytes <= 49152 { vec![body] } else { vec![] }
+        );
+    }
+}
+
+#[test]
+fn active_document_rejects_external_changes_before_preparation_and_dispatch() {
+    for bytes in [49152, 49153] {
+        let project = Project::new();
+        let path = project.root().join("brief.md");
+        let body = contract(bytes);
+        fs::write(&path, &body).unwrap();
+        let mut chat = retrieval_chat();
+        let stale = active_request(&project);
+        let prepared = chat
+            .prepare_with_history(
+                &project.workspace,
+                &project.private,
+                active_request(&project),
+                None,
+                true,
+            )
+            .unwrap();
+        fs::write(&path, body.replace("30 days", "90 days")).unwrap();
+        let recorder = Recorder::default();
+        assert!(
+            chat.approve_with(
+                &prepared.id,
+                &project.workspace,
+                &project.private,
+                &project.history(),
+                &recorder
+            )
+            .is_err()
+        );
+        assert!(
+            dispatch_with(&mut chat, &project, stale, &recorder)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("changed on disk")
+        );
+        assert_eq!(recorder.calls.get(), 0);
+        assert!(project.history().load().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn active_document_requires_ordinary_ask_without_explicit_attachments() {
+    let project = Project::new();
+    for case in ["edit", "override", "blank", "no research"] {
+        let mut req = active_request(&project);
+        match case {
+            "edit" => req.mode = Mode::Edit,
+            "override" => req.inline.push(InlineAttachment::File {
+                at: 0,
+                path: "root-0/brief.md".into(),
+                directory: false,
+            }),
+            "blank" => req.prompt.clear(),
+            _ => req.research = None,
+        }
+        let recorder = Recorder::default();
+        assert!(
+            dispatch_with(&mut retrieval_chat(), &project, req, &recorder).is_err(),
+            "{case}"
+        );
+        assert_eq!(recorder.calls.get(), 0);
+    }
+}

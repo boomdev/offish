@@ -162,6 +162,7 @@ anchorPanePopover(checkpointPopover, $("checkpoint-open"));
 anchorPanePopover($("conversation-settings"), $("conversation-toolbar"));
 
 function renderTabs() {
+    resetConversation.refreshDocument();
     $("editor-tabs").hidden = documents.size === 0;
     const pdfDerivative = Boolean(active && canPreview(active) && active.pdfInspection?.recognized);
     $("pdf-correct-open").hidden = !pdfDerivative;
@@ -1362,6 +1363,7 @@ async function refresh() {
             const disk = await invoke("read_document", {path});
             if (epoch !== viewEpoch || mutating) return;
             if (item.saving || item.cellDraft || item.base !== base || item.path !== path) continue;
+            if (!item.readOnly) item.problem = null;
             if (disk.revision === base.revision) {
                 item.conflict = null;
                 continue;
@@ -1388,6 +1390,7 @@ async function refresh() {
         }
     }
     renderDetails();
+    resetConversation.refreshDocument();
 }
 
 const entryTitles = {
@@ -2710,6 +2713,7 @@ $("discard").onclick = async () => {
     try {
         await invoke("discard_recovery", {path: item.path, draft: item.recovered});
         item.recovered = null;
+        resetConversation.refreshDocument();
         renderDetails();
     } catch (error) { report(error); }
 };
@@ -3054,6 +3058,16 @@ const resetConversation = setupConversation({
             return "The attached selection is stale. Remove it or attach the current revision.";
         }
         return "";
+    },
+    getActiveDocument() {
+        if (!active || !isMarkdown(active.path)) return null;
+        const {path, base} = active;
+        const unavailable = mutating || affectedTabs(path).some(open => {
+            const item = documents.get(open);
+            return item.text === null || item.saving || item.problem || item.conflict || item.recovered != null ||
+                item.review || item.reviewBusy || hasChanges(item) || item.base.revision !== base.revision;
+        });
+        return {path, base: unavailable ? null : base.revision};
     },
     getEditTarget(path) {
         const roots = branches.get("") ?? [];

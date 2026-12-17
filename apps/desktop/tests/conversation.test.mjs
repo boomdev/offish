@@ -565,6 +565,7 @@ test("Cursor retry sends the previous user draft without a context approval", as
     const $ = fixtureDOM(t);
     t.mock.timers.enable({apis: ["setTimeout"]});
     let sent = 0;
+    let active = {path: "root-0/a.md", base: "a1"};
     const invoke = t.mock.fn(async (command, args) => {
         switch (command) {
             case "conversation_history": return [];
@@ -577,6 +578,7 @@ test("Cursor retry sends the previous user draft without a context approval", as
                 assert.equal(args.request.provider, "cursor");
                 assert.equal(args.request.prompt, "Explain.");
                 assert.deepEqual(args.request.settings, {model: "grok-4.7", effort: null, fast: false});
+                assert.deepEqual(args.request.inline, [{kind: "active_document", ...active}]);
                 sent += 1;
                 return {id: `cursor-turn-${sent}`, provider: "cursor", prompt: "Explain.", answer: "",
                     references: 0, outcome: "interrupted"};
@@ -585,7 +587,7 @@ test("Cursor retry sends the previous user draft without a context approval", as
             default: assert.fail(command);
         }
     });
-    await setupConversation({...setting, invoke})(true);
+    await setupConversation({...setting, invoke, getActiveDocument: () => active})(true);
     $("conversation-provider").value = "cursor";
     await $("conversation-provider").onchange();
     assert.equal($("conversation-model-current").textContent, "Cursor · Grok 4.7");
@@ -605,6 +607,14 @@ test("Cursor retry sends the previous user draft without a context approval", as
     assert.match($("conversation-status").textContent, /new provider session/);
     await $("conversation-cursor-retry").onclick();
     assert.equal(sent, 2);
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    await Promise.resolve();
+    active = {path: "root-0/b.md", base: "b2"};
+    await $("conversation-cursor-retry").onclick();
+    assert.equal(sent, 2);
+    assert.equal($("conversation-prompt").value, "Explain.");
+    assert.match($("conversation-status").textContent, /active document changed/);
     assert.equal($("context-dialog").open, false);
 });
 
@@ -701,7 +711,7 @@ test("an Edit result opens inline review automatically and a whole document need
     assert.equal($("conversation-target").hidden, true);
 });
 
-test("Ask and file creation ignore the open document, draft, and highlight", async t => {
+test("Offline Ask and file creation ignore the open document, draft, and highlight", async t => {
     const $ = fixtureDOM(t);
     t.mock.timers.enable({apis: ["setTimeout"]});
     const flush = async () => {
@@ -1070,4 +1080,97 @@ test("PDF correction checks image capability and sends single-page turn through 
     assert.equal(reviewed.length, 1);
     assert.equal(reviewed[0].chatId, 1);
     assert.equal(reviewed[0].proposal.source_reference.page, 2);
+});
+
+test("workspace Ask follows saved tabs, blocks dirty context and respects overrides and removal", async t => {
+    const $ = fixtureDOM(t);
+    const sent = [];
+    let active = null;
+    const reset = setupConversation({...setting, getActiveDocument: () => active, async invoke(command, args) {
+        switch (command) {
+            case "conversation_history": return [];
+            case "native_fixture_status": return null;
+            case "chatgpt_connected": return true;
+            case "codex_models": return {models: []};
+            case "send_workspace_turn":
+                sent.push(args.request);
+                throw new Error("Synthetic refusal keeps the draft");
+            default: assert.fail(command);
+        }
+    }});
+    await reset(true);
+    $("conversation-provider").value = "codex";
+    await $("conversation-provider").onchange();
+    const prompt = $("conversation-prompt");
+    const chip = $("conversation-target");
+    const label = $("conversation-target-name");
+    const submit = () => $("conversation-form").onsubmit({preventDefault() {}});
+    prompt.value = "Explain.";
+    assert.equal(chip.hidden, true);
+    await submit();
+    assert.deepEqual(sent.pop().inline, []);
+    active = {path: "root-0/a.md", base: "a1"};
+    reset.refreshDocument();
+    assert.equal(chip.hidden, false);
+    assert.match(label.textContent, /a\.md/);
+    active = {path: "root-0/b.md", base: null};
+    reset.refreshDocument();
+    assert.match(label.textContent, /b\.md.*Save/);
+    await submit();
+    assert.equal(sent.length, 0);
+    assert.equal(prompt.value, "Explain.");
+    assert.match($("conversation-status").textContent, /remove/);
+    prompt.attachFile({path: active.path, directory: false});
+    await submit();
+    assert.equal(sent.length, 0);
+    assert.match($("conversation-status").textContent, /file mention/);
+    prompt.value = "";
+    prompt.value = "Explain.";
+    for (const directory of [true, false]) {
+        prompt.attachFile({path: directory ? "root-0/folder" : "root-0/a.md", directory});
+        assert.equal(chip.hidden, true);
+        await submit();
+        assert.deepEqual(sent.pop().inline.map(item => item.kind), ["file"]);
+        prompt.value = "";
+        prompt.value = "Explain.";
+        assert.equal(chip.hidden, false);
+    }
+    active = {...active, base: "b2"};
+    reset.refreshDocument();
+    await submit();
+    assert.deepEqual(sent.pop().inline, [{kind: "active_document", ...active}]);
+    prompt.attachFile({path: active.path, directory: false});
+    await submit();
+    assert.deepEqual(sent.pop().inline.map(item => item.kind), ["file"]);
+    prompt.value = "";
+    prompt.value = "Explain.";
+    prompt.attachSelection({...active, editorFrom: 0, editorTo: 4, excerpt: "Text"});
+    assert.equal(chip.hidden, true);
+    await submit();
+    assert.deepEqual(sent.pop().inline.map(item => item.kind), ["selection"]);
+    prompt.value = "";
+    prompt.value = "Explain.";
+    active = {...active, base: null};
+    reset.refreshDocument();
+    $("conversation-target-clear").onclick();
+    assert.equal(chip.hidden, true);
+    await submit();
+    assert.deepEqual(sent.pop().inline, []);
+    active = {path: "root-0/a.md", base: "a1"};
+    reset.refreshDocument();
+    assert.equal(chip.hidden, false);
+    $("conversation-mode").value = "edit";
+    $("conversation-mode").onchange();
+    assert.equal(chip.hidden, true);
+    await submit();
+    assert.deepEqual(sent.pop().inline, []);
+    $("conversation-mode").value = "ask";
+    $("conversation-mode").onchange();
+    active = {path: "root-0/b.md", base: "b3"};
+    reset.refreshDocument();
+    assert.equal(chip.hidden, true);
+    await reset(true);
+    $("conversation-provider").value = "codex";
+    await $("conversation-provider").onchange();
+    assert.equal(chip.hidden, false);
 });

@@ -15,8 +15,8 @@ use std::{
 const FILE_BYTES: u64 = 4096;
 /// An explicitly named file uses the same budget as an approved document.
 const MENTION_BYTES: u64 = 48 * 1024;
-enum Origin {
-    Named,
+enum Origin<'a> {
+    Named(Option<&'a str>),
     Folder,
 }
 
@@ -122,13 +122,17 @@ impl ContextReader {
         root_index: usize,
         path: &str,
         directory: bool,
+        expected: Option<&str>,
     ) -> io::Result<()> {
+        if expected.is_some() && (directory || !is_markdown(Path::new(path))) {
+            return Err(io::Error::other("Choose a saved Markdown document."));
+        }
         let (handle, mut rules, root) = self.resolve(workspace, path, directory)?;
         if directory {
             self.folder(&handle, &root, root_index, path, &mut rules, 0);
             Ok(())
         } else {
-            self.snippet(&handle, &root, root_index, path, Origin::Named)
+            self.snippet(&handle, &root, root_index, path, Origin::Named(expected))
         }
     }
 
@@ -392,10 +396,18 @@ impl ContextReader {
         root: &Path,
         root_index: usize,
         relative: &str,
-        origin: Origin,
+        origin: Origin<'_>,
     ) -> io::Result<()> {
+        let verify = |revision: &str| {
+            if matches!(origin, Origin::Named(Some(expected)) if revision != expected) {
+                return Err(io::Error::other(
+                    "The active document changed on disk. Reopen it or remove it from Ask.",
+                ));
+            }
+            Ok(())
+        };
         let limit = match origin {
-            Origin::Named => MENTION_BYTES,
+            Origin::Named(_) => MENTION_BYTES,
             Origin::Folder => FILE_BYTES,
         };
         let path = format!("root-{root_index}/{relative}");
@@ -432,6 +444,7 @@ impl ContextReader {
                 ));
             }
             let saved = document(&after, bytes);
+            verify(&saved.revision)?;
             if saved.text.is_none() {
                 return Err(io::Error::other("Choose a saved UTF-8 Markdown document."));
             }
@@ -456,6 +469,9 @@ impl ContextReader {
             return Err(io::Error::other(
                 "A reference changed while being read or exceeded the limit.",
             ));
+        }
+        if matches!(origin, Origin::Named(Some(_))) {
+            verify(&super::revision(&after, &bytes))?;
         }
         let text = String::from_utf8(bytes)
             .ok()

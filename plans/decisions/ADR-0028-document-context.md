@@ -1,6 +1,6 @@
 # ADR-0028 — Saved passages and revision-bound Markdown references
 
-Status: Passage disclosure implemented in DC-03. Explicit oversized Markdown mentions enabled in DC-07 for workspace Codex and Cursor. Automatic context pending.
+Status: Passage disclosure implemented in DC-03. Explicit oversized Markdown mentions enabled in DC-07 for workspace Codex and Cursor. Removable active Markdown context enabled in DC-08.
 Date: 2026-12-17
 Owner: Codex · [Phase 3 document collaboration](../phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md) · AI-01, AI-02, DOC-01, NFR-04
 
@@ -15,10 +15,16 @@ DC-01 found that a quoted sentence also sends its entire saved file at 48 KiB an
 | Attach a passage (DC-03) | Exact saved range and a relative source citation. The attachment alone adds no file snapshot. | Reject invalid or stale ranges and over-budget messages with an actionable explanation. A short quote works without retrieval. |
 | Explicitly name saved Markdown up to and including 49,152 UTF-8 bytes | Preserve the existing snapshot where eligible. | Reject inaccessible files before sending. |
 | Explicitly name larger saved Markdown (DC-04–07) | A provider with qualified retrieval receives a label, size and opaque reference. No file body is inlined. | If the route cannot retrieve it, explain how to attach a passage or choose a capable route. Do not send the turn. |
-| Ordinary Ask (DC-08) | Introduce a visible, removable reference to the active saved document after both adapters qualify. | No open file or deliberate removal leaves ordinary workspace Ask. A dirty or unavailable target requires saving or removing it before sending. |
+| Ordinary Ask (DC-08) | Show the active saved Markdown file as a removable reference. Use the same small snapshot or large reference as an explicit mention. | No open file or deliberate removal leaves ordinary workspace Ask. A dirty or unavailable target requires saving or removing it before sending. |
 | Edit | Preserve explicit intent, bounded selection or whole editable body, revision checks and review. | Oversized whole-body replacement stays unsupported. Offer a specific selection. A read reference never authorizes a write. |
 
 A selected passage suppresses automatic inclusion of the same source. A separate explicit file mention requests independent context subject to existing captured-target deduplication. Repeated passages preserve order and citations. Validate each base, even for repeated paths. Preserve the 2 KiB typed prompt, 32 KiB JSON-encoded expanded prompt, six file or folder mentions, eight inline passages and eight collected files. A reference consumes a mention slot when explicitly named. A passage alone consumes no collected-file slot. Preserve independent file-open limits and validation for UTF-8, NUL, editor offsets, CRLF and nonempty ranges.
+
+## DC-08 automatic context
+
+In ordinary workspace Ask, show the active Markdown path and send its saved revision to the host. Compare it with the bytes actually collected and check again before dispatch. A highlight alone has no effect. Any explicit passage, file or folder suppresses automatic context for that message. A file mention of the dirty active path still requires resolving the draft or removing that mention. A retry with changed automatic context restores the draft for review.
+
+Removal applies to that path in the current in-memory chat. Reloading the workspace clears the preference. An explicit mention can still include the file. Removal does not revoke workspace research or erase earlier provider inputs. Edit, offline and synthetic fixture controls retain their existing behavior.
 
 ## Authority and lifetime
 

@@ -355,6 +355,7 @@ h2 { font-size: .9rem; }
 #workspace-ai-notice-paths { overflow-wrap: anywhere; }
 #conversation-mentions li, #conversation-target { display: flex; justify-content: space-between; align-items: baseline; gap: .4rem; margin-block: .25rem; }
 #conversation-target { font-size: .85rem; font-weight: 650; }
+#conversation-target-name { overflow-wrap: anywhere; }
 #conversation-target[hidden], #conversation-target-open[hidden] { display: none; }
 #conversation-review, #creation-undo { margin-block: 0 .5rem; }
 #creation-undo:not([hidden]) { display: flex; width: fit-content; max-width: 100%; }

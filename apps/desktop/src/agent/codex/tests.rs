@@ -1535,7 +1535,7 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
     fs::write(Path::new(&root.name).join("contract.md"), &contract).unwrap();
     let mut reader = crate::workspace::context::ContextReader::new(&[]);
     reader.allow_markdown_references = true;
-    reader.mention(root, 0, "contract.md", false).unwrap();
+    reader.mention(root, 0, "contract.md", false, None).unwrap();
     let mut grant = Grant::prepare(&workspace, &[], "workspace", None, false).unwrap();
     grant
         .bind_document(&workspace, reader.references.pop().unwrap())
