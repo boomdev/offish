@@ -1,3 +1,5 @@
+mod document_context;
+
 use super::*;
 use crate::workspace::review::Acceptance;
 use crate::workspaces::SavedWorkspace;

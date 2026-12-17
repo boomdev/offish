@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · Planned 17 December 2026. All DC phases are pending. Start with DC-01.
+Status · DC-01 accepted 17 December 2026. DC-02 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -113,3 +113,18 @@ For each provider verify first Ask, explicit attachment, selection, late-clause 
 Run focused tests per row and the applicable [repository validation sequence](../../../.codex/workflow.md#validation) including Rust and editor CI for cross-layer changes. Test native interactions on Omarchy when UI changes. Track Windows evidence separately under [ADR-0025](../../decisions/ADR-0025-windows-port.md). Split newly discovered fixes into independently verified rows when necessary. Do not waive failed checks to meet a usage target.
 
 Preserve [mediated access](../../decisions/ADR-0005-mediated-agent-integration.md), [native session ownership](../../decisions/ADR-0022-native-provider-sessions.md), [Cursor containment limits](../../decisions/ADR-0026-cursor-mediated-provider.md) and [review and recovery](../../decisions/ADR-0002-proposals-and-recovery.md). Revisit [explicit mention budgets](../../decisions/ADR-0027-explicit-file-mention-budget.md) only through DC-02. Keep small-document behavior as fallback where feasible. When retrieval is unavailable, explain the limitation without silently truncating or widening access. Defer embeddings, unrestricted filesystem tools, new document formats and automatic writes.
+
+## DC-01 evidence · 17 December 2026
+
+At 7c75a58, [agent tests](../../../apps/desktop/src/agent/tests.rs) register the [contract fixture and recording adapter](../../../apps/desktop/src/agent/tests/document_context.rs). Run `cargo test --locked --offline --no-default-features document_context -- --nocapture`. The test uses fresh projects and real preparation, approval and polling with a synthetic workspace research grant. It bypasses account binding and makes no live requests. Each cell below shows adapter starts and file or edit-target bytes. Prompt bytes are separate.
+
+| Source size | Ask | Passage | File mention | Whole Edit |
+|---|---|---|---|---|
+| 49,152 bytes | 1 / 0 | 1 / 49,152 | 1 / 49,152 | 1 / 49,152 |
+| 49,153 bytes, 50 KiB, 250 KiB and 1 MiB | 1 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+At the boundary the passage also appears in the 72-byte prompt. Plain Ask sends a 24-byte question with research available. The fake performs no retrieval. Each oversized refusal precedes dispatch and leaves history empty. A separate injected provider refusal reaches the adapter once and surfaces through polling. The original user incident remains unattributed.
+
+One local debug run measured preparation through polling or rejection, excluding fixture and request construction. At 49,152 bytes Ask, passage, mention and Edit took 13.9, 17.4, 12.6 and 6.7 ms respectively. At 1 MiB they took 8.5, 86.8, 1.5 and 26.6 ms. These are single observations, unsuitable for latency thresholds.
+
+Both focused tests passed. Rust formatting and diff checks passed. The full locked offline no-default-features suite passed with 249 passed and 17 ignored after rerunning with the host user bus for PDF isolation. No production paths changed. DC-02 should specify the replacement disclosure rules before changing these baseline assertions.
