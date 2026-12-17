@@ -47,7 +47,35 @@ const PROVIDERS = {
 };
 const providerName = value => PROVIDERS[value]?.name ?? "Codex";
 
-export function setupConversation({invoke, getActiveDocument, getEditTarget, getFolder, labelForPath, fullPathFor, reviewProposal, onEditApproved, listOpenFiles, revealAttachment, confirmSelection}) {
+export function citationRange(disk, evidence) {
+    const {revision, start, end} = evidence;
+    if (!revision || disk.revision !== revision || typeof disk.text !== "string" ||
+        !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end) {
+        throw new Error("The cited source has changed or moved.");
+    }
+    const bytes = new TextEncoder().encode(disk.text);
+    const offset = at => {
+        if (at > bytes.length || (bytes[at - 1] === 13 && bytes[at] === 10)) throw new Error("Invalid citation.");
+        return new TextDecoder("utf-8", {fatal: true, ignoreBOM: true})
+            .decode(bytes.subarray(0, at)).replaceAll("\r\n", "\n").length;
+    };
+    return {anchor: offset(start), head: offset(end)};
+}
+
+export function paintCitations(node, message, label, reveal) {
+    node.textContent = label;
+    message.sources.forEach((source, i) => {
+        if (!source.evidence || !reveal) return;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = (source.evidence.cited ? "Source " : "Read ") + (i + 1);
+        button.title = source.path + " · line " + source.line + " · Escape returns here";
+        button.addEventListener("click", () => reveal(source, button));
+        node.append(button);
+    });
+}
+
+export function setupConversation({invoke, revealCitation, getActiveDocument, getEditTarget, getFolder, labelForPath, fullPathFor, reviewProposal, onEditApproved, listOpenFiles, revealAttachment, confirmSelection}) {
     const prompt = $("conversation-prompt");
     const form = $("conversation-form");
     const send = $("conversation-send");
@@ -343,7 +371,7 @@ export function setupConversation({invoke, getActiveDocument, getEditTarget, get
                 sourcesNode.className = "conversation-sources";
                 entry.append(sourcesNode);
             }
-            sourcesNode.textContent = sourceLabel(message);
+            paintCitations(sourcesNode, message, sourceLabel(message), revealCitation);
         } else if (sourcesNode) sourcesNode.remove();
     }
 
@@ -360,7 +388,7 @@ export function setupConversation({invoke, getActiveDocument, getEditTarget, get
         if (message.sources?.length) {
             const sources = document.createElement("small");
             sources.className = "conversation-sources";
-            sources.textContent = sourceLabel(message);
+            paintCitations(sources, message, sourceLabel(message), revealCitation);
             entry.append(sources);
         }
         const status = historyStatus(message);

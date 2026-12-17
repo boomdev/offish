@@ -2,7 +2,7 @@ import { history, historyKeymap, isolateHistory, redo, redoDepth, undo, undoDept
 import { Compartment, EditorState, Transaction } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { saveShortcut } from "./save-shortcut.mjs";
-import { setupConversation } from "./conversation.mjs";
+import { citationRange, setupConversation } from "./conversation.mjs";
 import { fitPanes, paneWidth } from "./layout.mjs";
 import { inlineReview, reviewHunks } from "./inline-review.mjs";
 import { listEnter, listTab } from "./list-enter.mjs";
@@ -3041,7 +3041,38 @@ async function revealAttachment(pill) {
     }
 }
 
+let citationReturn;
+document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && editor?.hasFocus && citationReturn?.isConnected) {
+        event.preventDefault();
+        citationReturn.focus();
+        citationReturn = null;
+    }
+});
+
 const resetConversation = setupConversation({
+    async revealCitation({path, evidence}, button) {
+        const epoch = viewEpoch;
+        try {
+            const disk = await invoke("read_document", {path});
+            const selection = citationRange(disk, evidence);
+            if (epoch !== viewEpoch || !button.isConnected) return;
+            const item = documents.get(path) ?? await open(path, "markdown");
+            if (epoch !== viewEpoch || !button.isConnected) return;
+            if (!item || item.path !== path || item.base.revision !== evidence.revision ||
+                hasChanges(item) || item.review || item.conflict || item.problem || item.saving || mutating) {
+                throw new Error("The cited source has changed or is unavailable.");
+            }
+            if (active !== item) display(item);
+            if (!editor || editor.state.doc.toString() !== disk.text.replaceAll("\r\n", "\n")) {
+                throw new Error("Open the saved source to view this citation.");
+            }
+            editor.dispatch({selection, effects: EditorView.scrollIntoView(selection.anchor, {y: "center"})});
+            citationReturn = button;
+            editor.focus();
+            status("Showing cited passage. Press Escape to return to the citation.");
+        } catch (error) { report(error); }
+    },
     invoke,
     labelForPath: shownPath,
     fullPathFor: path => workspaceFilePath(path, branches.get("") ?? []),
