@@ -497,7 +497,10 @@ impl Grant {
             || range.start > range.end
             || (range.is_empty() && range.end as u64 != source.bytes)
         {
-            return Err(io::Error::other("Invalid document byte range."));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid document byte range.",
+            ));
         }
         let path = source.path.clone();
         let (text, metadata) = match self.load(&path, stop, deadline) {
@@ -520,7 +523,8 @@ impl Grant {
                 && !(at > 0 && text.as_bytes().get(at - 1..=at) == Some(b"\r\n"))
         };
         if !boundary(range.start) || !boundary(range.end) {
-            return Err(io::Error::other(
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
                 "A document range cannot split UTF-8 or CRLF.",
             ));
         }
@@ -695,7 +699,7 @@ impl Grant {
         (!body.is_empty() && rendered.len() <= RESULT).then_some((rendered, end_line))
     }
 
-    fn bounded_reply(&mut self, reply: String) -> io::Result<String> {
+    pub(crate) fn bounded_reply(&mut self, reply: String) -> io::Result<String> {
         if self.result_bytes + reply.len() > TOTAL {
             return Err(io::Error::other("The research result budget is exhausted."));
         }

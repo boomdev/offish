@@ -2008,3 +2008,88 @@ fn native_sandbox_grants_only_the_chat_provider_state() {
     assert!(crate::platform::private_path(&state).unwrap());
     assert!(crate::platform::private_path(&state.join("probe-ok")).unwrap());
 }
+
+/// A local app-server peer that learns the reference ID only from turn/start.
+#[cfg(target_os = "linux")]
+pub(crate) struct ScriptedDocument;
+
+#[cfg(target_os = "linux")]
+impl Adapter for ScriptedDocument {
+    fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        let input = provider_input(&context);
+        let mut command = Command::new("python3");
+        command.args(["-I", "-B", "-u", "-c", r###"
+import json
+def receive(method):
+    frame = json.loads(input())
+    assert frame["method"] == method
+    return frame.get("params")
+def send(**frame):
+    print(json.dumps(frame))
+receive("initialize")
+send(id=1, result={})
+receive("initialized")
+thread = receive("thread/start")
+tool, = [t for t in thread["dynamicTools"] if t["name"] == "read_document"]
+assert set(tool["inputSchema"]["required"]) == {"id","start","end"}
+assert "read_document" in thread["baseInstructions"]
+send(id=2, result={"thread":{"id":"fixture"}})
+turn = receive("turn/start")
+raw = turn["input"][0]["text"]
+assert len(raw) < 2048 and "notice." not in raw and "Goods are inspected" not in raw
+payload = json.loads(raw)
+assert payload["references"] == [] and payload["document"] is None
+doc, = payload["document_references"]
+assert set(doc) == {"label","bytes","id"} and doc["bytes"] == 1048576
+send(id=3, result={"turn":{"id":"ask"}})
+scope = {"threadId":"fixture","turnId":"ask"}
+def read(call, start):
+    args = {"id":doc["id"], "start":start, "end":doc["bytes"]}
+    send(id=call,method="item/tool/call",params=dict(scope,callId=call,tool="read_document",arguments=args))
+    frame = json.loads(input())
+    assert frame["id"] == call
+    result = frame["result"]
+    return result["success"],result["contentItems"][0]["text"]
+ok, error = read("bad-offset", doc["bytes"]+1)
+assert not ok and "Invalid byte range" in error
+ok, reply = read("retry", doc["bytes"]-256)
+excerpt = json.loads(reply)
+assert ok and excerpt["id"] == doc["id"] and excerpt["next"] is None
+assert excerpt["start"] == doc["bytes"]-256 and len(excerpt["text"].encode()) == 256
+clause = excerpt["text"].split("## Annex A\r\n")[1].splitlines()[0]
+answer = json.dumps({"summary":clause,"requires_edit":False})
+send(method="item/completed",params=dict(scope,item={"type":"agentMessage","id":"answer","phase":"final_answer","text":answer}))
+send(method="turn/completed",params={"threadId":"fixture","turn":{"id":"ask","status":"completed"}})
+"###]);
+        let stop = AtomicBool::new(false);
+        let mut server =
+            Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(5)).unwrap();
+        server.research = context.research;
+        let thread = open_thread(
+            &mut server,
+            MODEL,
+            Mode::Ask,
+            true,
+            false,
+            false,
+            false,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        let thread = accepted_thread(&thread, None).unwrap();
+        send_turn(
+            &mut server,
+            &thread,
+            input,
+            None,
+            None,
+            "default".into(),
+            reply_schema(Mode::Ask),
+        )
+        .unwrap();
+        let reply = finish_turn(&mut server, &thread, "synthetic", |_| {}).unwrap();
+        Box::new([Event::Answer(reply.summary), Event::Complete].into_iter())
+    }
+}

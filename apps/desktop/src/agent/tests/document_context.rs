@@ -501,6 +501,62 @@ mod range_reads {
     }
 
     #[test]
+    fn codex_refuses_unbound_reads_and_enforces_shared_call_budget() {
+        use serde_json::json;
+        let project = Project::new();
+        let (_chat, grant, id) = start(&project, &contract(50000));
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let call = |turn: &str, key: &str, arguments: serde_json::Value| {
+            codex::research_call(
+                &grant,
+                Some("thread"),
+                Some("turn"),
+                &json!({
+                    "id":key,"method":"item/tool/call","params":{
+                        "threadId":"thread","turnId":turn,"callId":key,"tool":"read_document","arguments":arguments
+                    }
+                }),
+                &stop,
+                deadline,
+            )
+        };
+        let valid = json!({"id":id,"start":0,"end":1});
+        assert!(call("foreign", "bad", valid.clone()).is_err());
+        assert!(
+            call(
+                "turn",
+                "bad",
+                json!({"id":id,"start":0,"end":1,"path":"root-0/brief.md"})
+            )
+            .is_err()
+        );
+        assert!(call("turn", "bad", json!({"id":id,"start":-1,"end":1})).is_err());
+        assert!(
+            call(
+                "turn",
+                "fake",
+                json!({"id":"root-0/brief.md","start":0,"end":1})
+            )
+            .is_err()
+        );
+        assert!(grant.lock().unwrap().sources.is_empty());
+        for key in ["a", "b", "c", "d"] {
+            let frame = call("turn", key, valid.clone()).unwrap();
+            assert_eq!(frame["result"]["success"], true);
+        }
+        assert!(
+            call("turn", "d", valid.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("repeated")
+        );
+        let err = call("turn", "e", valid).unwrap_err();
+        assert!(err.to_string().contains("budget is exhausted"));
+        assert_eq!(grant.lock().unwrap().sources.len(), 4);
+    }
+
+    #[test]
     fn first_read_must_fit_the_disk_budget() {
         let project = Project::new();
         let limit = 8 * 1024 * 1024;
@@ -662,5 +718,47 @@ mod range_reads {
                 .is_err()
         );
         assert!(guard.sources.is_empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_reads_the_late_clause_after_a_corrected_range() {
+    let project = Project::new();
+    let body = contract(1024 * 1024);
+    fs::write(project.root().join("brief.md"), &body).unwrap();
+    let mut chat = retrieval_chat();
+    let prepared = chat
+        .prepare_with_history(
+            &project.workspace,
+            &project.private,
+            request(&project, Route::Mention, &body),
+            None,
+            true,
+        )
+        .unwrap();
+    chat.approve_with(
+        &prepared.id,
+        &project.workspace,
+        &project.private,
+        &project.history(),
+        &codex::ScriptedDocument,
+    )
+    .unwrap();
+    loop {
+        match project.poll(&mut chat, &prepared.id) {
+            Update::Delta { .. } | Update::Waiting => continue,
+            Update::Done {
+                message,
+                staged: None,
+            } => {
+                assert_eq!(message.answer, NOTICE);
+                assert_eq!(message.sources.len(), 1);
+                assert_eq!(message.sources[0].path, "root-0/brief.md");
+                assert!(message.sources[0].line > 10000);
+                break;
+            }
+            _ => panic!("expected an answer without edits"),
+        }
     }
 }

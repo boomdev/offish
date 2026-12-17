@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-05 accepted 17 December 2026. DC-06 is next. Remaining phases pending.
+Status · DC-01 through DC-06 accepted 17 December 2026. DC-07 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -160,3 +160,13 @@ The [reader](../../../apps/desktop/src/workspace/research.rs) accepts a grant-lo
 High review identified two gaps. Reference preparation now refuses a set requiring more than 8 MiB for one validation each, and a 6,000-tab fixture forces truncation through JSON escaping alone. Both regressions passed. The full locked offline no-default-features Rust suite passed (262 passed, 17 ignored), as did formatting, diff checks and the desktop build. System Clippy completed with existing warnings.
 
 DC-06 connects the Codex relay. Provider access remains disabled. Each read still charges the full file against the shared 8 MiB disk budget. At that boundary even a one-byte read consumes the full allowance. The five-call and 64 KiB aggregate limits remain. DC-13 owns reuse and budget tuning.
+
+## DC-06 evidence · 17 December 2026
+
+The [Codex adapter](../../../apps/desktop/src/agent/codex.rs) includes document_references only for a grant with bound documents. New threads with references declare read_document with id, start and end. The adapter skips speculative folder previews in those turns. [Range validation](../../../apps/desktop/src/workspace/research.rs) distinguishes invalid offsets from terminal failures. A range error returns a bounded unsuccessful tool reply. Codex may issue a new call within the original budget. Offish never automatically retries a refused request.
+
+The [scripted Linux app-server peer](../../../apps/desktop/src/agent/codex/tests.rs) exercised initial input, dynamic tool discovery, a bad offset, a corrected read of the final 256 bytes of a 1 MiB synthetic contract and an answer extracted from Annex A. The initial text payload stayed under 2 KiB with no file body. [Context tests](../../../apps/desktop/src/agent/tests/document_context.rs) checked source attribution, foreign turns, path substitution, malformed arguments, duplicate calls and exhaustion.
+
+All 17 focused tests passed. Locked offline desktop build, formatting and diff checks passed. System Clippy completed with existing warnings. The first suite run encountered an active turn in the offline history cap test during concurrent build work. That test passed in isolation and the full no-default-features rerun passed (264 passed, 17 ignored). No history code changed.
+
+No live account or external model was used for the fixture. The test gate remains closed in production. DC-07 must check tool availability before qualifying resumed Codex sessions, especially threads originally started without read_document. The scripted turn covers a fresh thread only.
