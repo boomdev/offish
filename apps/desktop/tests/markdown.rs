@@ -274,3 +274,140 @@ fn no_op_preserves_mixed_line_endings_and_source_with_opaque_spans() {
     );
     assert!(batch(vec![]).apply("invalid\0", 4096).is_err());
 }
+
+#[test]
+fn outline_partitions_a_contract_and_tracks_nested_repeated_titles() {
+    use offish::markdown::outline::Outline;
+    let metadata = "\u{feff}---\r\n# Hidden\r\ntitle: metadata\r\n---\r\n";
+    let parts = [
+        "Preamble 😀 日本語\r\n\r\n",
+        "# 1. **Services**\r\nApplies worldwide.\r\n",
+        "### Notice\r\nFirst clause.\r\n",
+        "#### Timing\r\nFive days.\r\n",
+        "### Notice\r\nSecond clause.\r\n",
+        "## Exceptions\r\nNone.\r\n\r\n",
+        "Annex [A](local.md) &amp; `B`\r\n=======================\r\n",
+        "## Notice\r\nFinal clause.",
+    ];
+    let source = format!("{metadata}{}", parts.concat());
+    let outline = Outline::parse(&source, "r1").unwrap();
+    assert_eq!(outline, Outline::parse(&source, "r1").unwrap());
+    let sections = outline.sections();
+    let map = SourceMap::new(&source).unwrap();
+    assert_eq!(sections.len(), parts.len());
+    let mut at = metadata.len();
+    for (section, expected) in sections.iter().zip(parts) {
+        assert_eq!(section.span, at..at + expected.len());
+        assert_eq!(&source[section.span.clone()], expected);
+        assert_eq!(outline.section("r1", at).unwrap(), section);
+        for span in [section.span.clone(), section.subtree()] {
+            assert_eq!(
+                map.byte_range(map.editor_range(span.clone()).unwrap())
+                    .unwrap(),
+                span
+            );
+        }
+        at = section.span.end;
+    }
+    assert_eq!(at, source.len());
+    assert_eq!(sections[0].subtree(), sections[0].span);
+    assert!(sections[0].heading.is_none());
+    let labels: Vec<_> = sections
+        .iter()
+        .filter_map(|s| s.heading.as_ref())
+        .map(|h| (h.level, h.title.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            (1, "1. Services"),
+            (3, "Notice"),
+            (4, "Timing"),
+            (3, "Notice"),
+            (2, "Exceptions"),
+            (1, "Annex A & B"),
+            (2, "Notice")
+        ]
+    );
+    for (index, parent) in [(2, 1), (3, 2), (4, 1), (5, 1), (7, 6)] {
+        assert_eq!(
+            sections[index].parent_start,
+            Some(sections[parent].span.start)
+        );
+    }
+    assert_eq!(sections[1].subtree().end, sections[6].span.start);
+    assert_eq!(sections[2].subtree().end, sections[4].span.start);
+    assert_eq!(sections[6].subtree().end, source.len());
+    assert!(sections[6].parent_start.is_none());
+    let annex = sections[6].heading.as_ref().unwrap();
+    assert_eq!(&source[annex.span.clone()], parts[6].trim_end());
+    assert!(outline.section("r1", metadata.len() + 1).is_err());
+    assert!(outline.section("r2", sections[2].span.start).is_err());
+}
+
+#[test]
+fn outline_preserves_tables_and_ignores_headings_in_examples() {
+    use offish::markdown::outline::Outline;
+    let table = "| Item | Days |\r\n| --- | ---: |\r\n| Notice | 30 |";
+    let source = format!(
+        "{table}\r\n\r\n  # Fees ###\r\n\r\n> ## Quoted\r\n\r\n- ### Listed\r\n\r\n```md\r\n# Sample\r\n{table}\r\n```\r\n\r\n<!--\r\n# Comment\r\n-->\r\n\r\n{table}\r\n\r\n# End"
+    );
+    let outline = Outline::parse(&source, "r").unwrap();
+    let sections = outline.sections();
+    assert_eq!(sections.len(), 3);
+    let fees = sections[1].heading.as_ref().unwrap();
+    assert_eq!(fees.title, "Fees");
+    assert_eq!(&source[fees.span.clone()], "  # Fees ###");
+    for (section, at) in [
+        (&sections[0], 0),
+        (&sections[1], source.rfind(table).unwrap()),
+    ] {
+        assert_eq!(section.tables.len(), 1);
+        assert_eq!(section.tables[0], at..at + table.len());
+        assert!(section.span.start <= at && section.span.end >= at + table.len());
+        let positions = SourceMap::new(&source)
+            .unwrap()
+            .editor_range(section.tables[0].clone())
+            .unwrap();
+        let address = TableCellAddress {
+            table_from: positions.start,
+            table_to: positions.end,
+            row: 1,
+            column: 1,
+        };
+        assert_eq!(&source[section.tables[0].clone()], table);
+        let cell = table_cell::inspect(&source, &address);
+        if at == 0 {
+            assert_eq!(cell.unwrap().text, "30");
+        } else {
+            // A preceding code fence excludes the second table from Simple
+            // mode editing. Its read-only outline span is still valid.
+            assert!(cell.is_err());
+        }
+    }
+    assert!(sections[2].tables.is_empty());
+}
+
+#[test]
+fn outline_keeps_unheaded_bodies_and_excludes_metadata() {
+    use offish::markdown::outline::Outline;
+    for source in ["", "\u{feff}", "---\n# Hidden\n...\n"] {
+        assert!(Outline::parse(source, "r").unwrap().sections().is_empty());
+    }
+    let body = format!("{}End of agreement.", "No headings here. ".repeat(60000));
+    let source = format!("\u{feff}{body}");
+    let outline = Outline::parse(&source, "r").unwrap();
+    let [only] = outline.sections() else {
+        panic!("expected one unheaded section")
+    };
+    assert!(only.heading.is_none());
+    assert_eq!(&source[only.subtree()], body);
+    let source = "\n\n#\n\n## Next\n";
+    let outline = Outline::parse(source, "r").unwrap();
+    assert_eq!(outline.sections().len(), 2);
+    assert_eq!(outline.sections()[0].heading.as_ref().unwrap().title, "");
+    assert_eq!(&source[outline.sections()[0].subtree()], source);
+    for invalid in ["# NUL\0", "# Mixed\r\nbody\n", "# CR\rbody"] {
+        assert!(Outline::parse(invalid, "r").is_err());
+    }
+}

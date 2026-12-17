@@ -2041,6 +2041,25 @@ pub(crate) mod tests {
                 assert_eq!(imported.source_sha256, hash);
                 let markdown = fs::read_to_string(root.0.join("pilot/pilot.md")).unwrap();
                 assert!(markdown.contains("# Pilot brief"), "{markdown}");
+                let saved = workspace.read(&imported.markdown_path).unwrap();
+                let outline = saved.outline().unwrap();
+                let brief = outline
+                    .sections()
+                    .iter()
+                    .find(|section| {
+                        section
+                            .heading
+                            .as_ref()
+                            .is_some_and(|heading| heading.title == "Pilot brief")
+                    })
+                    .expect("imported heading");
+                assert!(
+                    brief
+                        .tables
+                        .iter()
+                        .any(|span| markdown[span.clone()].contains("| Seats"))
+                );
+
                 assert!(markdown.contains("- Confirm seats"), "{markdown}");
                 assert!(markdown.contains("- Review budget"), "{markdown}");
                 assert!(

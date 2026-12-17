@@ -75,6 +75,16 @@ pub struct Document {
     pub reason: Option<&'static str>,
 }
 
+impl Document {
+    pub fn outline(&self) -> io::Result<crate::markdown::outline::Outline<'_>> {
+        let source = self
+            .text
+            .as_deref()
+            .ok_or_else(|| invalid("Choose a saved UTF-8 Markdown document."))?;
+        crate::markdown::outline::Outline::parse(source, &self.revision)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Save {

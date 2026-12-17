@@ -1149,3 +1149,27 @@ fn markdown_preview_defaults_to_wysiwyg_and_can_be_saved() {
     );
     assert_eq!(MarkdownPreview::parse("simple"), None);
 }
+
+#[test]
+fn saved_outline_rejects_an_old_position_after_a_same_length_rewrite() {
+    let dir = Fixture::new();
+    let workspace = Workspace::open(&dir.0).unwrap();
+    let file = dir.0.join("terms.md");
+    fs::write(&file, "# Notice\n30 days.").unwrap();
+    let first = workspace.read("terms.md").unwrap();
+    let outline = first.outline().unwrap();
+    let span = outline.section(&first.revision, 0).unwrap().span.clone();
+    assert_eq!(&first.text.as_ref().unwrap()[span], "# Notice\n30 days.");
+    fs::write(&file, "# Notice\n90 days.").unwrap();
+    let current = workspace.read("terms.md").unwrap();
+    assert!(outline.section(&current.revision, 0).is_err());
+    assert!(
+        current
+            .outline()
+            .unwrap()
+            .section(&current.revision, 0)
+            .is_ok()
+    );
+    fs::write(&file, [0xff]).unwrap();
+    assert!(workspace.read("terms.md").unwrap().outline().is_err());
+}

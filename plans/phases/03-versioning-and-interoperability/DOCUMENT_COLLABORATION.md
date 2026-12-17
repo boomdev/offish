@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-10 accepted 17 December 2026. DC-11 is next. Remaining phases pending.
+Status · DC-01 through DC-11 accepted 17 December 2026. DC-12 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -210,3 +210,15 @@ Each page contains up to eight hits within 8 KiB. A single-use cursor binds the 
 The [Codex](../../../apps/desktop/src/agent/codex.rs) and [Cursor](../../../apps/desktop/src/agent/cursor.rs) adapters share the request format. [Search tests](../../../apps/desktop/src/agent/tests/search_pages.rs) cover same-line hits, CRLF, long Unicode lines, literal punctuation, case, multiple roots, ignored content, byte and call limits, exact page boundaries, strict arguments and stale or foreign cursors. The [Cursor fixture](../../../apps/desktop/src/agent/tests.rs) read the ninth occurrence from a second root and retained path discovery and edit review. The [native Codex test](../../../apps/desktop/src/agent/codex/tests.rs) exercised two pages in code mode through the installed app-server and a local synthetic relay, then resumed the session. Reproduce with `cargo test --locked --offline --no-default-features --lib native_app_server_researches_after_resume_through_the_local_relay -- --ignored`.
 
 Ten focused tests passed. The full locked offline no-default-features Rust suite passed with 276 passed and 18 ignored, including the separately exercised native Codex test. All 104 JavaScript tests, the locked offline desktop build, formatting and diff checks passed. System Clippy reported the same warnings as DC-09. No live model or Windows runtime was exercised. DC-11 adds the Markdown outline.
+
+## DC-11 evidence · 17 December 2026
+
+The [Markdown outline](../../../apps/desktop/src/markdown/outline.rs) uses the existing pulldown-cmark offset iterator, [source map and front matter rules](../../../apps/desktop/src/markdown.rs). [Saved documents](../../../apps/desktop/src/workspace.rs) supply the host revision. Lookup requires the same revision and an exact section start. These are local coordinates. The caller must still check workspace authority and the saved revision before a read.
+
+Each section has a disjoint UTF-8 byte span through the next heading, plus a subtree span including its children. Together the disjoint spans cover the source body once, excluding the BOM and fenced front matter. An introduction or a nonempty heading-free document has an unnamed section. Leading blank lines stay with the first heading. Empty and metadata-only files have no sections. Top-level ATX and Setext headings define boundaries. Titles can repeat. Annexes use the same heading rules. Quoted and listed headings, fenced examples and HTML comments do not split the surrounding section. Top-level pipe tables keep their original spans. Outlining a table does not grant Simple mode editing access.
+
+[Markdown tests](../../../apps/desktop/tests/markdown.rs) cover duplicate headings, skipped levels, inline formatting, Unicode, CRLF, exact source coverage, a heading-free body over 1 MiB and tables before and after a code fence. [Workspace tests](../../../apps/desktop/tests/workspace.rs) reject stale positions after a same-length rewrite and reject invalid text. The [isolated Pandoc test](../../../apps/desktop/src/docx.rs) verified the imported heading and its table on Omarchy. The first sandbox run skipped conversion due to unavailable systemd access. The host rerun executed it successfully.
+
+The full locked offline Rust suite passed with 280 passed and 18 ignored. Formatting, diff checks and the desktop build passed. System Clippy reported the same warnings as DC-10. During the build, an existing CodeMirror preview test observed only two of five list markers. All 12 preview tests passed in isolation and all 104 JavaScript tests passed twice after the build. No JavaScript changed.
+
+The outline requires valid source-map coordinates. Mixed and standalone CR line endings remain unsupported for this operation. No provider received an outline in this phase. DC-12 connects outline, section reads and cross-reference lookup to mediated research.
