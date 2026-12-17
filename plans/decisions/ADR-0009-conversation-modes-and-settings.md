@@ -4,6 +4,8 @@ Status: Implemented for the Phase 2 pilot.\
 Requirements and phase: AI-01, AI-02, CHG-01, NFR-04 · P2-06 and P2-07 follow-up\
 Related decisions: [ADR-0002](ADR-0002-proposals-and-recovery.md), [ADR-0007](ADR-0007-pilot-conversation-retention.md), [ADR-0008](ADR-0008-linux-codex-pilot.md)
 
+[ADR-0028](ADR-0028-document-context.md) records staged changes to Markdown context from DC-03 onward.
+
 ## Context
 
 Users need to ask about the active document, request an edit without

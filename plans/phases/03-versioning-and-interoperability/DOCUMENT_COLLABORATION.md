@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 accepted 17 December 2026. DC-02 is next. Remaining phases pending.
+Status · DC-01 and DC-02 accepted 17 December 2026. DC-03 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -128,3 +128,9 @@ At the boundary the passage also appears in the 72-byte prompt. Plain Ask sends 
 One local debug run measured preparation through polling or rejection, excluding fixture and request construction. At 49,152 bytes Ask, passage, mention and Edit took 13.9, 17.4, 12.6 and 6.7 ms respectively. At 1 MiB they took 8.5, 86.8, 1.5 and 26.6 ms. These are single observations, unsuitable for latency thresholds.
 
 Both focused tests passed. Rust formatting and diff checks passed. The full locked offline no-default-features suite passed with 249 passed and 17 ignored after rerunning with the host user bus for PDF isolation. No production paths changed. DC-02 should specify the replacement disclosure rules before changing these baseline assertions.
+
+## DC-02 evidence · 17 December 2026
+
+[ADR-0028](../../decisions/ADR-0028-document-context.md) defines initial disclosure, source revalidation, retrieval capability and fallback. ADR-0009 and ADR-0027 link to their staged amendments. The [context tests](../../../apps/desktop/src/agent/tests/document_context.rs) exercise existing range capture and dispatch, citation storage at the current boundary, changed access, same-size rewrites, root substitution, deletion and refusal without retrieval. The capability table models future behavior only. The DC-01 baseline remains unchanged.
+
+All six focused tests and Rust formatting passed. The full locked offline no-default-features suite passed with 253 passed and 17 ignored. No application behavior changed. DC-03 must exercise actual inline disclosure and transcript replay on large sources, replacing the passage prediction with integration evidence. Reference issuance and per-read checks remain DC-04–05.

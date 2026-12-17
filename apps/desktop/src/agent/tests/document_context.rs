@@ -175,3 +175,164 @@ fn provider_refusal_occurs_after_dispatch() {
     assert!(matches!(update, Update::Failed { error, .. } if error == FAILURE));
     assert_eq!(recorder.calls.get(), 1);
 }
+
+// DC-02 executable specification. Only this test module models the future route.
+// DC-03 and DC-04 replace these predictions with assertions on actual dispatch.
+#[derive(Debug, PartialEq)]
+enum Disclosure {
+    Inline,
+    Snapshot,
+    Reference,
+    Refuse,
+}
+
+fn disclosure(route: Route, bytes: usize, retrieval: bool) -> Disclosure {
+    match route {
+        Route::Passage => Disclosure::Inline,
+        Route::Mention | Route::Edit if bytes <= DOCUMENT_BYTES => Disclosure::Snapshot,
+        Route::Mention if retrieval => Disclosure::Reference,
+        Route::Edit | Route::Mention => Disclosure::Refuse,
+        Route::Ask => unreachable!("ordinary Ask has no explicit attachment"),
+    }
+}
+
+#[test]
+fn explicit_context_contract_by_size_and_capability() {
+    use Disclosure::*;
+    for (bytes, retrieval, named, edit) in [
+        (49152, false, Snapshot, Snapshot),
+        (49152, true, Snapshot, Snapshot),
+        (49153, false, Refuse, Refuse),
+        (49153, true, Reference, Refuse),
+    ] {
+        assert_eq!(disclosure(Route::Passage, bytes, retrieval), Inline);
+        assert_eq!(disclosure(Route::Mention, bytes, retrieval), named);
+        assert_eq!(disclosure(Route::Edit, bytes, retrieval), edit);
+    }
+}
+
+#[test]
+fn passage_contract_uses_exact_saved_range_and_citation_only_history() {
+    let project = Project::new();
+    for bytes in [49152, 49153, 1024 * 1024] {
+        let body = contract(bytes);
+        fs::write(project.root().join("brief.md"), &body).unwrap();
+        let mut req = request(&project, Route::Passage, &body);
+        let InlineAttachment::Selection {
+            path,
+            base,
+            from,
+            to,
+            ..
+        } = req.inline.pop().unwrap()
+        else {
+            unreachable!()
+        };
+        // Exercise the existing range validator independently of inline expansion.
+        let captured = capture(
+            &project.workspace,
+            &mut ContextReader::new(&project.private),
+            Selection {
+                path,
+                base: Some(base.clone()),
+                from: Some(from),
+                to: Some(to),
+            },
+            Mode::Ask,
+        )
+        .unwrap();
+        assert_eq!(captured.path, "root-0/brief.md");
+        assert_eq!(captured.base, base);
+        assert_eq!(captured.text, NOTICE);
+        assert_eq!(&body[captured.from..captured.to], NOTICE);
+        let line = body[..captured.from].matches('\n').count() + 1;
+        let citation = format!("[pilot/brief.md l{line}]");
+        let prompt = format!("{QUESTION}\"{NOTICE}\" {citation}");
+        let stored = format!("{QUESTION}{citation}");
+        req.selection = Some(Selection {
+            path: captured.path,
+            base: Some(base),
+            from: Some(from),
+            to: Some(to),
+        });
+        let recorder = Recorder::default();
+        assert!(matches!(
+            dispatch(&project, req, &recorder).unwrap(),
+            Update::Done { .. }
+        ));
+        assert_eq!(recorder.selection.take().as_deref(), Some(NOTICE));
+        assert!(recorder.files.take().is_empty());
+        assert!(!recorder.prompt.take().contains("Adjacent clause."));
+        if bytes <= DOCUMENT_BYTES {
+            let prepared = Conversation::default()
+                .prepare(
+                    &project.workspace,
+                    &project.private,
+                    request(&project, Route::Passage, &body),
+                )
+                .unwrap();
+            assert_eq!(prepared.prompt, prompt);
+            assert_eq!(prepared.stored_prompt, stored);
+        }
+    }
+}
+
+#[test]
+fn reference_requires_current_root_revision_and_access() {
+    use crate::workspace::research::Grant;
+    let project = Project::new();
+    let body = contract(49153);
+    let path = project.root().join("brief.md");
+    fs::write(&path, &body).unwrap();
+    let grant = Grant::prepare(
+        &project.workspace,
+        &project.private,
+        "workspace",
+        None,
+        false,
+    )
+    .unwrap();
+    let target = project.request(&[]).selection.unwrap();
+    let base = target.base.unwrap();
+    // Model a host-held binding with existing production guards. Never expose
+    // the local revision (which includes device and inode) as a provider ID.
+    let resolve = |workspace: &ActiveWorkspace| -> io::Result<usize> {
+        grant.revalidate(workspace)?;
+        let (_, root, relative) = workspace.route(&target.path)?;
+        let (source, _) = checked_source(
+            &mut ContextReader::new(&project.private),
+            root,
+            relative,
+            Some(&base),
+        )?;
+        Ok(source.len())
+    };
+    assert_eq!(resolve(&project.workspace).unwrap(), body.len());
+    let other = Project::new();
+    fs::write(other.root().join("brief.md"), &body).unwrap();
+    assert!(grant.revalidate(&other.workspace).is_err());
+    fs::write(project.root().join(".offishignore"), "brief.md\n").unwrap();
+    assert!(resolve(&project.workspace).is_err());
+    fs::write(project.root().join(".offishignore"), "").unwrap();
+    assert_eq!(resolve(&project.workspace).unwrap(), body.len());
+    fs::write(&path, body.replace("30 days", "90 days")).unwrap();
+    assert!(resolve(&project.workspace).is_err());
+    fs::remove_file(&path).unwrap();
+    assert!(resolve(&project.workspace).is_err());
+}
+
+#[test]
+fn unavailable_retrieval_never_sends_a_truncated_mention() {
+    let project = Project::new();
+    let body = contract(49153);
+    fs::write(project.root().join("brief.md"), &body).unwrap();
+    let mut req = request(&project, Route::Mention, &body);
+    req.research = None;
+    let recorder = Recorder::default();
+    let err = dispatch(&project, req, &recorder)
+        .err()
+        .expect("explicit refusal");
+    assert!(err.to_string().contains("48 KiB"));
+    assert_eq!(recorder.calls.get(), 0);
+    assert!(project.history().load().unwrap().is_empty());
+}

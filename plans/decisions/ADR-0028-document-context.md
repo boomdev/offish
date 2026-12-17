@@ -1,0 +1,34 @@
+# ADR-0028 — Saved passages and revision-bound Markdown references
+
+Status: Accepted design, staged implementation from DC-03
+Date: 2026-12-17
+Owner: Codex · [Phase 3 document collaboration](../phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md) · AI-01, AI-02, DOC-01, NFR-04
+
+## Context and options
+
+DC-01 found that a quoted sentence also sends its entire saved file at 48 KiB and fails locally one byte above it. Raising that ceiling still duplicates text and moves the failure to a larger document. Silently clipping content loses clauses. Giving provider processes filesystem access would bypass host controls. Use the existing Markdown source map, workspace reader and mediated research instead. No new dependency or protocol is required for this decision.
+
+## Decision
+
+| User action | Initial disclosure | When unavailable |
+|---|---|---|
+| Attach a passage (DC-03) | Exact saved range and a relative source citation. The attachment alone adds no file snapshot. | Reject invalid or stale ranges and over-budget messages with an actionable explanation. A short quote works without retrieval. |
+| Explicitly name saved Markdown up to and including 49,152 UTF-8 bytes | Preserve the existing snapshot where eligible. | Reject inaccessible files before sending. |
+| Explicitly name larger saved Markdown (DC-04–07) | A provider with qualified retrieval receives a label, size and opaque reference. No file body is inlined. | If the route cannot retrieve it, explain how to attach a passage or choose a capable route. Do not send the turn. |
+| Ordinary Ask (DC-08) | Introduce a visible, removable reference to the active saved document after both adapters qualify. | No open file or deliberate removal leaves ordinary workspace Ask. A dirty or unavailable target requires saving or removing it before sending. |
+| Edit | Preserve explicit intent, bounded selection or whole editable body, revision checks and review. | Oversized whole-body replacement stays unsupported. Offer a specific selection. A read reference never authorizes a write. |
+
+A selected passage suppresses automatic inclusion of the same source. A separate explicit file mention requests independent context subject to existing captured-target deduplication. Repeated passages preserve order and citations. Validate each base, even for repeated paths. Preserve the 2 KiB typed prompt, 32 KiB JSON-encoded expanded prompt, six file or folder mentions, eight inline passages and eight collected files. A reference consumes a mention slot when explicitly named. A passage alone consumes no collected-file slot. Preserve independent file-open limits and validation for UTF-8, NUL, editor offsets, CRLF and nonempty ranges.
+
+## Authority and lifetime
+
+The host binds a reference to the current workspace and root identity, routed relative path, saved revision and byte size within one chat turn and provider binding. The raw revision includes device and inode information and stays local. A label, path, size or provider-supplied ID alone proves nothing. Validate the root, permissions, exclusions, private paths, file identity, revision and size at preparation, before dispatch and on each reference read. Serve bytes from the validated snapshot. Reject unknown, expired and cross-turn handles. Invalidate on cancellation, root loss, account change or revision mismatch. Require a fresh attachment or preparation on stale input. Never substitute newer content under an old citation.
+
+Authorized workspace research remains independent of initial attachment disclosure. Each later read is mediated, bounded, cancellable and attributed. Report continuation and incomplete coverage. Exhaustion, access loss or provider failure must not trigger broader disclosure, silent retries against a different source or a claim of full review. Store the existing citation in place of inline excerpts in Offish's transcript and replay. Reissue eligible references from current state only. Native providers may retain earlier inputs under [ADR-0022](ADR-0022-native-provider-sessions.md).
+
+## Compatibility and rollout
+
+- [ADR-0009](ADR-0009-conversation-modes-and-settings.md) retains Ask and Edit semantics, model settings, metadata protection, 48 KiB captured-document and edit limits, and explicit change review. DC-08 extends saved Ask context to a removable reference. The 48 KiB capture limit does not constrain the size of the source behind a quote or reference.
+- [ADR-0027](ADR-0027-explicit-file-mention-budget.md) loses its whole-source requirement for passages at DC-03. DC-07 replaces blanket refusal above 48 KiB only for qualified named Markdown retrieval. Other text, folder rules and existing count guards remain. Ordinary workspace folder routes follow the [workspace access plan](../phases/03-versioning-and-interoperability/WORKSPACE_AI_ACCESS.md).
+- Keep DC-01 baseline tests until each route changes. DC-02 tests the existing guards and a prospective routing table. DC-03 must verify actual inline payloads, duplicate passages and replay. DC-04–05 must verify issued handles, stale reads and budget handling. DC-06–07 must exercise both adapters before enabling retrieval. DC-08–09 verify removal, unsaved state and first Ask after import.
+- Disable an unqualified reference route and return an explicit limitation. Never restore whole-source disclosure as a passage fallback. Reconsider size and call budgets after measured retrieval tests in DC-13.
