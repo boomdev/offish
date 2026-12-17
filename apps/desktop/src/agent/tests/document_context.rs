@@ -449,3 +449,218 @@ fn unavailable_retrieval_never_sends_a_truncated_mention() {
     assert_eq!(recorder.calls.get(), 0);
     assert!(project.history().load().unwrap().is_empty());
 }
+
+mod range_reads {
+    use super::*;
+    use crate::workspace::research::Grant;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    fn start(project: &Project, body: &str) -> (Conversation, Arc<Mutex<Grant>>, String) {
+        fs::write(project.root().join("brief.md"), body).unwrap();
+        let mut chat = retrieval_chat();
+        let prepared = chat
+            .prepare_with_history(
+                &project.workspace,
+                &project.private,
+                request(project, Route::Mention, body),
+                None,
+                true,
+            )
+            .unwrap();
+        chat.approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &project.history(),
+            &Recorder::default(),
+        )
+        .unwrap();
+        let grant = chat.grant.clone().unwrap();
+        let id = grant.lock().unwrap().documents[0].id.clone();
+        (chat, grant, id)
+    }
+
+    fn read(
+        grant: &Mutex<Grant>,
+        call: &str,
+        id: &str,
+        range: std::ops::Range<usize>,
+    ) -> io::Result<serde_json::Value> {
+        let reply = grant.lock().unwrap().read_document(
+            call,
+            id,
+            range,
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        assert!(reply.len() <= 8192);
+        let value: serde_json::Value = serde_json::from_str(&reply)?;
+        assert_eq!(value["id"], id);
+        Ok(value)
+    }
+
+    #[test]
+    fn first_read_must_fit_the_disk_budget() {
+        let project = Project::new();
+        let limit = 8 * 1024 * 1024;
+        let body = "a".repeat(limit);
+        let (_chat, grant, id) = start(&project, &body);
+        let last = read(&grant, "last", &id, limit - 1..limit).unwrap();
+        assert_eq!(last["text"], "a");
+        assert!(
+            read(&grant, "over", &id, 0..1)
+                .unwrap_err()
+                .to_string()
+                .contains("disk budget")
+        );
+
+        let other = Project::new();
+        let oversized = "a".repeat(limit + 1);
+        fs::write(other.root().join("brief.md"), &oversized).unwrap();
+        let req = request(&other, Route::Mention, &oversized);
+        let recorder = Recorder::default();
+        let error = dispatch_with(&mut retrieval_chat(), &other, req, &recorder)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("8 MiB"));
+        assert_eq!(recorder.calls.get(), 0);
+    }
+
+    #[test]
+    fn json_escaping_alone_can_require_continuation() {
+        let project = Project::new();
+        let body = format!("{}{}", "\t".repeat(6000), "a".repeat(50000));
+        let (_chat, grant, id) = start(&project, &body);
+        let first = read(&grant, "first", &id, 0..6000).unwrap();
+        assert_eq!(first["truncated"], true);
+        let next = first["next"].as_u64().unwrap() as usize;
+        assert!(next > 0 && next < 6000);
+        let second = read(&grant, "second", &id, next..6000).unwrap();
+        assert_eq!(second["truncated"], false);
+        assert_eq!(second["next"], 6000);
+        assert_eq!(first["text"], &body[..next]);
+        assert_eq!(second["text"], &body[next..6000]);
+    }
+
+    #[test]
+    fn long_line_continues_exactly_through_escapes_and_eof() {
+        let project = Project::new();
+        let body = format!(
+            "{}\r\n{}{}",
+            "a".repeat(50000),
+            "😀".repeat(2200),
+            "\t".repeat(1000)
+        );
+        let (_chat, grant, id) = start(&project, &body);
+        let mut at = 50002;
+        let mut joined = String::new();
+        for call in ["one", "two", "three", "four"] {
+            let value = read(&grant, call, &id, at..body.len()).unwrap();
+            assert_eq!(value["start"], at);
+            let end = value["end"].as_u64().unwrap() as usize;
+            assert!(end > at);
+            assert_eq!(value["text"], &body[at..end]);
+            joined.push_str(value["text"].as_str().unwrap());
+            assert_eq!(value["truncated"], end < body.len());
+            if end == body.len() {
+                assert!(value["next"].is_null());
+                break;
+            }
+            assert_eq!(value["next"], end);
+            at = end;
+        }
+        assert_eq!(joined, &body[50002..]);
+        let eof = read(&grant, "eof", &id, body.len()..body.len()).unwrap();
+        assert_eq!(eof["text"], "");
+        assert!(eof["next"].is_null());
+        assert_eq!(eof["truncated"], false);
+        let guard = grant.lock().unwrap();
+        assert!(guard.sources.len() >= 2);
+        assert!(
+            guard
+                .sources
+                .iter()
+                .all(|s| s.line == 2 && s.end_line == 2 && s.path == "root-0/brief.md")
+        );
+    }
+
+    #[test]
+    fn rejects_paths_split_characters_crlf_and_invalid_offsets() {
+        let project = Project::new();
+        let body = format!("😀\r\n{}", "x".repeat(50000));
+        let (_chat, grant, id) = start(&project, &body);
+        assert!(read(&grant, "path", "root-0/brief.md", 0..4).is_err());
+        assert!(read(&grant, "split", &id, 1..4).is_err());
+        assert!(read(&grant, "cr", &id, 0..5).is_err());
+        assert!(read(&grant, "overflow", &id, 0..usize::MAX).is_err());
+        let reply = read(&grant, "valid", &id, 0..6).unwrap();
+        assert_eq!(reply["text"], "😀\r\n");
+        assert_eq!(reply["next"], 6);
+        assert_eq!(reply["truncated"], false);
+        assert!(read(&grant, "budget", &id, 6..7).is_err());
+        assert_eq!(grant.lock().unwrap().sources.len(), 1);
+    }
+
+    #[test]
+    fn replacement_exclusion_and_removed_root_revoke_retained_handles() {
+        for change in ["rewrite", "replace", "exclude", "remove", "revoke"] {
+            let mut project = Project::new();
+            let body = contract(50000);
+            let path = project.root().join("brief.md");
+            let (mut chat, grant, id) = start(&project, &body);
+            read(&grant, "before", &id, 0..1).unwrap();
+            match change {
+                "rewrite" => fs::write(&path, body.replace("30 days", "90 days")).unwrap(),
+                "replace" => {
+                    fs::rename(&path, project.root().join("prior.md")).unwrap();
+                    fs::write(&path, &body).unwrap();
+                }
+                "exclude" => fs::write(project.root().join(".offishignore"), "brief.md\n").unwrap(),
+                "remove" => {
+                    let mut record = project.workspace.record.clone();
+                    record.roots.remove(0);
+                    record.retired_root_ids.insert(0);
+                    project.workspace.remove_root(record, 0);
+                }
+                "revoke" => chat.revoke(),
+                _ => unreachable!(),
+            }
+            assert!(read(&grant, "after", &id, 0..1).is_err(), "{change}");
+            if change == "rewrite" {
+                fs::write(path, &body).unwrap();
+                assert!(read(&grant, "restored", &id, 0..1).is_err());
+            }
+            assert_eq!(grant.lock().unwrap().sources.len(), 1);
+        }
+    }
+
+    #[test]
+    fn cancellation_timeout_and_foreign_handles_return_no_source() {
+        let project = Project::new();
+        let other = Project::new();
+        let body = contract(50000);
+        let (_chat, grant, id) = start(&project, &body);
+        let (_other, _, foreign) = start(&other, &body);
+        assert!(read(&grant, "foreign", &foreign, 0..1).is_err());
+        let mut guard = grant.lock().unwrap();
+        let now = Instant::now();
+        assert!(
+            guard
+                .read_document("timeout", &id, 0..1, &AtomicBool::new(false), now)
+                .is_err()
+        );
+        assert!(
+            guard
+                .read_document(
+                    "cancel",
+                    &id,
+                    0..1,
+                    &AtomicBool::new(true),
+                    now + Duration::from_secs(5)
+                )
+                .is_err()
+        );
+        assert!(guard.sources.is_empty());
+    }
+}

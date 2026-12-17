@@ -677,6 +677,8 @@ impl Adapter for Fixture {
 }
 
 struct Running {
+    // Only the live turn keeps its document references usable.
+    _document_access: Option<Arc<()>>,
     selection: Option<Captured>,
     creation_folder: Option<creation::Folder>,
     pdf_source: Option<SourceReference>,
@@ -1516,6 +1518,7 @@ impl Conversation {
             unreachable!()
         };
         let mut pdf_page_turn = None;
+        let mut document_access = None;
         if let Err(error) = (|| {
             if let Some(pdf_source) = &prepared.pdf_source {
                 let selection = prepared
@@ -1550,10 +1553,13 @@ impl Conversation {
                 checked_source(&mut reader, root, relative, Some(revision))?;
             }
             if let Some(grant) = &self.grant {
-                let grant = grant
+                let mut grant = grant
                     .lock()
                     .map_err(|_| io::Error::other("The research grant has expired."))?;
                 grant.revalidate(workspace)?;
+                if !grant.documents.is_empty() {
+                    document_access = Some(grant.activate_documents());
+                }
                 for reference in &grant.documents {
                     let source = &reference.source;
                     let (_, root, relative) = workspace.route(&source.path)?;
@@ -1738,6 +1744,7 @@ impl Conversation {
         let cursor_worker = adapter.cursor_worker();
         let worker = take_published_worker();
         self.phase = Phase::Streaming(Box::new(Running {
+            _document_access: document_access,
             selection: prepared.selection,
             creation_folder: prepared.creation_folder,
             pdf_source: prepared.pdf_source,

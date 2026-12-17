@@ -55,6 +55,8 @@ pub(crate) struct DocumentReference {
 
 pub struct Grant {
     workspace_id: u64,
+    root_access: std::sync::Weak<()>,
+    turn_access: std::sync::Weak<()>,
     pub(crate) documents: Vec<DocumentReference>,
     roots: Vec<ScopeRoot>,
     private: Vec<PathBuf>,
@@ -124,6 +126,8 @@ impl Grant {
         }
         let mut grant = Self {
             workspace_id: workspace.record.id,
+            root_access: workspace.root_access(),
+            turn_access: Default::default(),
             documents: Vec::new(),
             roots,
             private,
@@ -184,6 +188,14 @@ impl Grant {
     ) -> io::Result<()> {
         use ring::rand::{SecureRandom, SystemRandom};
         self.check_routed_path(&source.path)?;
+        // Until DC-13 each read validates the entire saved snapshot. Allow at
+        // least one validation per named document within a fresh grant.
+        let bound_bytes: u64 = self.documents.iter().map(|doc| doc.bytes).sum();
+        if source.bytes > DISK.saturating_sub(bound_bytes) {
+            return Err(io::Error::other(
+                "These Markdown references exceed the 8 MiB research budget. Attach fewer files or select a passage.",
+            ));
+        }
         let mut random = [0u8; 16];
         SystemRandom::new()
             .fill(&mut random)
@@ -447,6 +459,113 @@ impl Grant {
             reply.push_str("No visible saved entries.");
         }
         self.bounded_reply(reply)
+    }
+
+    pub(crate) fn activate_documents(&mut self) -> std::sync::Arc<()> {
+        let access = std::sync::Arc::new(());
+        self.turn_access = std::sync::Arc::downgrade(&access);
+        access
+    }
+
+    fn document_access(&self, stop: &AtomicBool, deadline: Instant) -> io::Result<()> {
+        self.ready(stop, deadline)?;
+        if self.turn_access.strong_count() == 0 || self.root_access.strong_count() == 0 {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    /// Read a half-open UTF-8 byte range from this turn's opaque document ID.
+    /// The serialized reply, including escapes and metadata, shares the research budget.
+    pub fn read_document(
+        &mut self,
+        call_id: &str,
+        id: &str,
+        range: std::ops::Range<usize>,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<String> {
+        self.begin(call_id, stop, deadline)?;
+        self.document_access(stop, deadline)?;
+        let index = self
+            .documents
+            .iter()
+            .position(|doc| doc.id == id)
+            .ok_or_else(|| io::Error::other("Unknown document reference."))?;
+        let source = &self.documents[index].source;
+        if range.end as u64 > source.bytes
+            || range.start > range.end
+            || (range.is_empty() && range.end as u64 != source.bytes)
+        {
+            return Err(io::Error::other("Invalid document byte range."));
+        }
+        let path = source.path.clone();
+        let (text, metadata) = match self.load(&path, stop, deadline) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.documents.remove(index);
+                return Err(error);
+            }
+        };
+        let source = &self.documents[index].source;
+        if text.len() as u64 != source.bytes
+            || revision(&metadata, text.as_bytes()) != source.revision
+        {
+            self.documents.remove(index);
+            return Err(io::Error::other("The document changed. Attach it again."));
+        }
+        self.document_access(stop, deadline)?;
+        let boundary = |at: usize| {
+            text.is_char_boundary(at)
+                && !(at > 0 && text.as_bytes().get(at - 1..=at) == Some(b"\r\n"))
+        };
+        if !boundary(range.start) || !boundary(range.end) {
+            return Err(io::Error::other(
+                "A document range cannot split UTF-8 or CRLF.",
+            ));
+        }
+        let start = range.start;
+        let mut end = range.end.min(start + RESULT);
+        let room = RESULT.min(TOTAL.saturating_sub(self.result_bytes));
+        let reply = loop {
+            while !boundary(end) {
+                end -= 1;
+            }
+            if end == start && !range.is_empty() {
+                return Err(io::Error::other("The research result budget is exhausted."));
+            }
+            let json = serde_json::json!({
+                "id": id, "start": start, "end": end, "text": &text[start..end],
+                "next": (end < text.len()).then_some(end),
+                "truncated": end < range.end,
+            })
+            .to_string();
+            if json.len() <= room {
+                break json;
+            }
+            if end == start {
+                return Err(io::Error::other("The research result budget is exhausted."));
+            }
+            // Escaped control characters can expand to six times the source length.
+            end = start + (end - start) * room / json.len();
+        };
+        let line = 1 + text[..start].bytes().filter(|&b| b == b'\n').count();
+        let end_line = line
+            + text.as_bytes()[start..end.saturating_sub(1).max(start)]
+                .iter()
+                .copied()
+                .filter(|&b| b == b'\n')
+                .count();
+        self.document_access(stop, deadline)?;
+        let reply = self.bounded_reply(reply)?;
+        if end > start {
+            self.sources.push(SourceRef {
+                path,
+                line,
+                end_line,
+            });
+        }
+        Ok(reply)
     }
 
     pub fn read(

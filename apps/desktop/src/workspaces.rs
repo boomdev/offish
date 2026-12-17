@@ -314,6 +314,8 @@ impl CatalogStore {
 pub struct ActiveWorkspace {
     pub record: SavedWorkspace,
     roots: Vec<Option<Workspace>>,
+    // A worker's cloned directory handles can outlive workspace access.
+    root_access: std::sync::Arc<()>,
 }
 
 impl ActiveWorkspace {
@@ -323,7 +325,11 @@ impl ActiveWorkspace {
             .iter()
             .map(|path| open_root(path, recovery))
             .collect();
-        Self { record, roots }
+        Self {
+            record,
+            roots,
+            root_access: Default::default(),
+        }
     }
 
     pub fn extend(&mut self, record: SavedWorkspace, recovery: &Path) {
@@ -341,7 +347,12 @@ impl ActiveWorkspace {
         self.record = record;
     }
 
+    pub(crate) fn root_access(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.root_access)
+    }
+
     pub fn remove_root(&mut self, record: SavedWorkspace, position: usize) {
+        self.root_access = Default::default();
         self.roots.remove(position);
         self.record = record;
     }

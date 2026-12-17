@@ -1,6 +1,6 @@
 # ADR-0028 — Saved passages and revision-bound Markdown references
 
-Status: Passage disclosure implemented in DC-03. DC-04 host references are gated to tests. Retrieval, provider rollout and automatic context pending.
+Status: Passage disclosure implemented in DC-03. DC-04 references and DC-05 bounded reads are implemented behind the test gate. Provider rollout and automatic context pending.
 Date: 2026-12-17
 Owner: Codex · [Phase 3 document collaboration](../phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md) · AI-01, AI-02, DOC-01, NFR-04
 

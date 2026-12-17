@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-04 accepted 17 December 2026. DC-05 is next. Remaining phases pending.
+Status · DC-01 through DC-05 accepted 17 December 2026. DC-06 is next. Remaining phases pending.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -150,3 +150,13 @@ The [context reader](../../../apps/desktop/src/workspace/context.rs) validates o
 The [nine focused tests](../../../apps/desktop/src/agent/tests/document_context.rs) replace the predicted routing table with real preparation and fake dispatch. They cover mixed sizes, duplicate paths and root names, fresh IDs per turn, exclusions, private files, malformed text, folder scope, changed workspace or root, same-size rewrite and deletion. Formatting, diff checks, locked offline desktop build and full no-default-features Rust suite passed (256 passed, 17 ignored).
 
 DC-05 must resolve IDs only inside the issuing grant and revalidate each bounded read. Local validation currently reads the full saved file at preparation and approval. Repeated-read performance remains for DC-13. Neither live provider receives references yet.
+
+## DC-05 evidence · 17 December 2026
+
+The [reader](../../../apps/desktop/src/workspace/research.rs) accepts a grant-local opaque ID and a half-open UTF-8 byte range. The reply contains id, start, end, text, next and truncated. Continue at next until the requested end. A null next means EOF. Truncated means this reply stopped before the requested end. An empty range is valid only at EOF. Offsets must preserve character and CRLF boundaries. The 8 KiB reply limit includes JSON escaping and metadata. Successful nonempty reads record source lines.
+
+[Turn lifetime](../../../apps/desktop/src/agent.rs) and [workspace root access](../../../apps/desktop/src/workspaces.rs) expire independently of cloned directory handles. Reads check cancellation, deadline, confinement, revision and byte size. A source change or failed load retires the handle. [Six focused tests](../../../apps/desktop/src/agent/tests/document_context.rs) passed, including foreign IDs, path rejection, long lines, exact continuation, stale content, root removal and turn revocation.
+
+High review identified two gaps. Reference preparation now refuses a set requiring more than 8 MiB for one validation each, and a 6,000-tab fixture forces truncation through JSON escaping alone. Both regressions passed. The full locked offline no-default-features Rust suite passed (262 passed, 17 ignored), as did formatting, diff checks and the desktop build. System Clippy completed with existing warnings.
+
+DC-06 connects the Codex relay. Provider access remains disabled. Each read still charges the full file against the shared 8 MiB disk budget. At that boundary even a one-byte read consumes the full allowance. The five-call and 64 KiB aggregate limits remain. DC-13 owns reuse and budget tuning.
