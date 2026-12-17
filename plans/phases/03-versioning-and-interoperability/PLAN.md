@@ -16,6 +16,8 @@ is checked before any dedicated sync connector exists.
 The phase is complete on Omarchy when P3-T01–T14 pass. macOS and Windows
 are not part of this phase.
 
+Prioritize the [document collaboration plan](DOCUMENT_COLLABORATION.md) for large-document Ask and review. Its DC phases extend AI-01 and AI-02 with separate acceptance evidence. Existing P3 gates retain their IDs.
+
 Schedule the [AI Chat follow-up](CHAT_FOLLOW_UP.md)
 after the accepted P3-02 commit work. Prioritize workspace Ask, explicit
 attachments and streaming before the optional AI correction in P3-07.

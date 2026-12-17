@@ -2,6 +2,8 @@
 
 Offish collects evidence about the existing Codex and Cursor workflow. The collector uses Python 3.11+, Git and native local telemetry. It issues no AI requests. The primary question is whether comparable accepted work consumes fewer Codex tokens under delegation while preserving delivery quality.
 
+Keep collection and summaries local. Only share metrics when the maintainer asks.
+
 ## Task lifecycle
 
 The [Codex workflow](../../../.codex/workflow.md) performs these steps during normal work. Run the script from the primary checkout, even when implementation uses an isolated checkout.

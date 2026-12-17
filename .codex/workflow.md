@@ -4,6 +4,10 @@ Codex owns planning, architecture, handoff documents, independent review and acc
 
 Read the [master plan](../plans/MASTER_PLAN.md) before architectural changes. Update the applicable [phase plan](../plans/README.md) before substantial work, tie tasks and checks to stable requirement IDs, and record significant decisions in ADRs. Keep plans, decisions and the planning index consistent. Seek agreement before changing product scope.
 
+## Document collaboration exception
+
+For the [Phase 3 document collaboration plan](../plans/phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md), Codex owns analysis, implementation, testing, fixes and acceptance. Follow its per-phase model table in place of the default routes. Use direct tracking and skip all user-mediated work packages and Cursor handoffs for this scope.
+
 ## Codex routing
 
 | Work | Route | Model | Effort |
@@ -26,9 +30,9 @@ For a resumed task, keep its ID and run `metrics.py stage TASK planning` (or the
 
 Register each assigned work package with `metrics.py package TASK PACKAGE` and add `--checkout PATH` when it runs in a different checkout. Include the task ID and package key in the handoff so the user can link any wrapper run. When the user supplies a wrapper run, after independent review use `metrics.py review TASK RUN_DIRECTORY --decision accepted`, or record `retry` or `rejected` with the applicable `--reason` from CLI help. Register the same package key for retries.
 
-At task end run `metrics.py finish TASK --status accepted`, or use `partially-completed`, `failed` or `abandoned` as appropriate. Record the applicable reason for any direct work the user explicitly assigns to Codex. Include only the command's compact summary in the completion report. Treat usage shown before the native turn closes as provisional. Later reports reconcile the final counters locally. Resume an interrupted task by ID. An explicitly new task in the same checkout and cohort closes a superseded open task as abandoned.
+At task end run `metrics.py finish TASK --status accepted`, or use `partially-completed`, `failed` or `abandoned` as appropriate. Record the applicable reason for any direct work the user explicitly assigns to Codex. Keep metrics local. Omit usage, summaries and telemetry gaps from user-facing updates and completion reports unless the user requests them. Treat usage shown before the native turn closes as provisional. Later reports reconcile the final counters locally. Resume an interrupted task by ID. An explicitly new task in the same checkout and cohort closes a superseded open task as abandoned.
 
-Metrics are best effort. Keep implementation moving if telemetry or storage is unavailable, report the gap, and never estimate missing token counts. Avoid reading aggregate history during normal work. At the 20-task review notice, the recorded aggregate is available with `metrics.py report --review`. Routing and thresholds require a separate decision. See the [schema and runbook](../plans/phases/development-workflow/METRICS.md).
+Metrics are best effort. Keep implementation moving if telemetry or storage is unavailable and never estimate missing token counts. Avoid reading aggregate history during normal work. At the 20-task review notice, the recorded aggregate is available with `metrics.py report --review`. Routing and thresholds require a separate decision. See the [schema and runbook](../plans/phases/development-workflow/METRICS.md).
 
 ## User-mediated work packages
 
@@ -36,7 +40,7 @@ Metrics are best effort. Keep implementation moving if telemetry or storage is u
 2. Write an initial Markdown handoff, for example `.codex/work/<task>-handoff.md`, with the objective, requirement and decision references, assigned paths, expected behavior, edge cases, checks, acceptance criteria, exclusions, and metrics identifiers. Keep sensitive data out of the handoff. Return the exact path relative to the project root and end the turn so the user can pass it to Cursor. Codex must never launch Cursor, run its wrapper, contact it, or transfer work to it through another tool.
 3. When the user reports that Cursor has finished or otherwise asks for acceptance review, inspect the changes against the handoff and baseline. Review requirements, regressions, maintainability, security, performance and architecture. Run the applicable checks independently. Use any evidence the user shares.
 4. If fixes are needed, preserve the original handoff and write a second document, for example `.codex/work/<task>-correction-1.md`. Reference the initial handoff and give precise findings, affected files, new instructions and acceptance checks. Return the exact project-root-relative path and end the turn so the user can relay it. Apply the same review and correction process after each user-reported completion. Implement fixes directly only when the user explicitly assigns them to Codex. Workflow maintenance is separate.
-5. Accept only after review and applicable checks pass. Record checks, decisions and remaining gaps. Record durable decisions and evidence in plans. Close the task's local metrics record and include its compact summary.
+5. Accept only after review and applicable checks pass. Record checks, decisions and remaining gaps. Record durable decisions and evidence in plans. Close the task's local metrics record.
 
 The maintainer can run the optional Cursor wrapper and share its evidence. The [development workflow plan](../plans/phases/development-workflow/PLAN.md) records the model variants and earlier supervised runs.
 

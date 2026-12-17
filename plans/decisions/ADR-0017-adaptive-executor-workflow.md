@@ -5,6 +5,10 @@ Date: 2026-11-29\
 Supersedes: [ADR-0016](ADR-0016-development-agent-workflow.md).\
 Requirements: [DEV-06 through DEV-09](../phases/development-workflow/PLAN.md).
 
+## Scoped exception of 2026-12-17
+
+The maintainer assigned the [document collaboration phases](../phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md) entirely to Codex, including implementation, verification and fixes. Their model table supersedes default routing for that work. No executor handoffs apply. Codex metrics remain local across the repository unless requested.
+
 ## User-mediated handoff
 
 On 2026-12-10, the maintainer replaced automatic Cursor launches and retries with manual handoffs. Codex writes the specification and returns a path relative to the project root. The maintainer passes it to Cursor and tells the reviewing agent when work is ready to check. The reviewer runs the applicable checks and returns a separate correction document with its project-root-relative path for any required fixes. The maintainer may still run the wrapper and share its evidence.

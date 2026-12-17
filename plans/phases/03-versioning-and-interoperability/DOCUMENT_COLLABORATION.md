@@ -1,0 +1,115 @@
+# Phase 3 · Document collaboration
+
+Status · Planned 17 December 2026. All DC phases are pending. Start with DC-01.
+
+Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
+
+[Phase 3](PLAN.md) · [Master requirements](../../MASTER_PLAN.md) · [Workspace access](WORKSPACE_AI_ACCESS.md) · [Provider sessions](AI_PROVIDER_SESSIONS.md)
+
+## Product outcome
+
+Open an imported contract, ask a question without preparing excerpts, inspect the evidence, review the entire document when requested, then negotiate individual changes in the same chat. Keep accepted Markdown authoritative. A partial search must never appear as an exhaustive review.
+
+The initial reported error is unconfirmed. At baseline 60cbaf8f, ordinary Ask has no automatic active-file target. Explicit mentions and even the saved source of a short inline passage can hit 48 KiB before dispatch. Research has five calls, 8 KiB per result, 64 KiB total and an 8 MiB disk budget. Literal search takes the first match per file. Repeated range reads charge the whole file. Reproduce these routes separately.
+
+## Delivery within the five-hour Codex usage window
+
+Each **row** below is one independently testable phase. Groups are milestones only. Plan one row per fresh allowance by default. The five hours describe the account's usage window. Elapsed development time gives no reliable estimate of quota consumption. No fixed token entitlement or guarantee of uninterrupted execution is assumed.
+
+1. Begin in a fresh Codex context with the row, relevant decisions, last evidence and focused source paths. Check the actual remaining five-hour allowance, reset and any other binding limit where available. Account for concurrent consumption. Keep readings local. Avoid parallel model calls, large transcripts and unfiltered test output.
+2. DC-01 calibrates the smallest phase. Use before/after allowance changes for comparable completed phases at the same model and effort. Include analysis, implementation, checks, review and correction. Keep raw token observations separate from account percentages. Exclude samples distorted by resets or unrelated activity. Never infer remaining quota from context length.
+3. Target at most **half a fresh window** for the planned work, reserving a quarter for unexpected failures and a quarter for uncertainty. These are scheduling targets. Start only when the conservative comparable cost plus reserves fits. Without a trustworthy reading or comparable sample, use the smallest testable slice first. Split uncertain rows before editing, for example by provider, parser versus integration, or negative versus positive fixtures. Give each child a suffix, its own passing check and the parent's model assignments. Keep unfinished behavior disabled.
+4. Recheck after analysis and before integration. If the estimate has grown, move an independent remainder to a numbered child phase and finish verifying the current slice. Preserve mandatory checks. If interrupted, record the last passing check, outstanding work and changed paths when possible. Resume from the diff and evidence. Never count an incomplete phase as accepted.
+5. Keep progress in this document by DC ID with changed paths, checks, results, open risks and next dependency. Keep quota details in local workflow records only. Use direct tracking per [workflow](../../../.codex/workflow.md). Run a separate review pass against the diff and original acceptance case before closing each row.
+
+## Model assignments
+
+**M** means GPT-6.3-Astra Medium. **H** means GPT-6.3-Astra High. A / I / T denotes analysis, implementation and testing including review, in order. Fixes use I and reruns use T. Use one Codex session at a time. H is reserved for bounded decisions or adversarial review. If changing effort requires a new session, carry only the row, evidence and diff references. Verify the actual model and effort before work. If unavailable, use GPT-6.2-Astra at the corresponding effort and recalibrate. Record substitutions. The model assignments concern development, independently of the model a user chooses inside Offish.
+
+## A · First question on a large contract
+
+AI-01, AI-02, IO-01, DOC-01, NFR-04. Run in order. Keep the existing small-file path operational. The first useful fix ships at DC-03. Enable automatic context after provider parity.
+
+| Phase | A / I / T | Scope and passing evidence |
+|---|---|---|
+| DC-01 | M / M / M | Add a deterministic Markdown generator and recording fake provider using existing test helpers. Record baseline latency, calls and disclosure. Characterize ordinary Ask, a short selection, an explicit mention and Edit at 48 KiB and one byte over. Identify pre-dispatch failures separately from provider errors. |
+| DC-02 | H / M / M | Write the context decision and contract tests for revision-bound references, passage-only transmission, stale sources and fallback. Document precisely which parts of ADR-0027 and ADR-0009 change. Resolve conflicts before behavior changes. |
+| DC-03 | M / M / H | In agent.rs and workspace/context.rs validate a selection locally and send only its range with source identity. Assert an adjacent sentinel stays out of initial requests and replay. Cover UTF-8, CRLF, duplicate selections and stale revisions. |
+| DC-04 | M / M / M | Add a host reference for oversized named Markdown in place of eager text. Bind workspace root, path, revision and size. Test mixed small/large mentions, duplicate names, excluded paths and unsupported providers. Keep rollout disabled. |
+| DC-05 | M / M / H | Add a bounded reference reader to workspace/research.rs. Return exact ranges, continuation and truncation metadata. Test a long single line, end-of-file, replacement, cancellation and root removal. No arbitrary path reads. |
+| DC-06 | M / M / M | Connect the Codex research relay to references. A scripted turn reads a late clause from 1 MiB and answers without receiving the whole file. Test refusal, retry and budget exhaustion. |
+| DC-07 | M / M / M | Connect the Cursor structured research loop to the same cases. Verify parity and no direct CLI file or shell access grant. Enable oversized mentions for qualified routes. |
+| DC-08 | M / M / M | In conversation.mjs and editor.mjs show a removable active-document reference in Ask. Test tab switches, explicit overrides, removal, duplicate suppression, unsaved edits and no open file. Never silently answer from a stale saved copy. |
+| DC-09 | M / M / M | Exercise synthetic DOCX import through first Ask on Omarchy with both provider fixtures. Check a late clause, a selected passage and an explicit file. Distinguish local preparation, research exhaustion and provider context errors in recovery UI. |
+
+## B · Targeted investigation and citations
+
+AI-01, AI-02, WS-03, NFR-02, NFR-04, NFR-05. Depends on A. Run in order.
+
+| Phase | A / I / T | Scope and passing evidence |
+|---|---|---|
+| DC-10 | M / M / M | Extend scoped search with multiple hits per document, case handling and paged results. Test repeated terms, ignored files, multiple roots and stable continuation. Preserve workspace discovery. |
+| DC-11 | M / M / M | Build an outline from existing Markdown structure with stable revision-relative spans. Test unheaded introductions, repeated headings, tables, annexes and heading-free files. |
+| DC-12 | M / M / M | Expose outline, section reads and cross-reference lookup through the shared research contract. Reuse range reads. Verify both adapters, ambiguous clause numbers, cycles and missing targets. |
+| DC-13 | H / M / M | Measure repeated reads and implement bounded per-turn reuse. Set explicit call, byte, memory and cancellation limits from fixtures. Test a question needing more than five operations, no-progress loops and invalidation on source change. |
+| DC-14 | M / M / H | Bind answer citations to host-issued evidence IDs, revision and exact spans. Reject fabricated IDs, cross-chat references and unauthorized reads. Preserve valid provenance across reload. |
+| DC-15 | M / M / M | Render keyboard-accessible citations that open and highlight the source. Verify focus return, Unicode offsets, moved or stale files and multiple citations to one file. |
+
+## C · Whole-document review
+
+AI-01, AI-02, NFR-03–NFR-06. Depends on B. Run in order. Keep review opt-in and separate from targeted Ask.
+
+| Phase | A / I / T | Scope and passing evidence |
+|---|---|---|
+| DC-16 | H / M / M | Specify review state, retention and cost bounds in an ADR. Implement deterministic section partitioning with bounded overlap. Assert full source coverage without counting overlap twice, including long tables and annexes. |
+| DC-17 | M / M / M | Implement a serial review runner against a fake provider. Track pending, completed, failed and skipped spans. Validate structured responses before crediting coverage. Cap retries and stop on cancellation. |
+| DC-18 | M / M / H | Persist review progress privately under chat retention rules. Test restart, retry, reset, deletion, revision changes and account isolation. Resume only eligible work. |
+| DC-19 | M / M / M | Build bounded synthesis with deduplication and cross-clause checks. Preserve evidence and unresolved conflicts. A missing annex forces a partial result. Separate processing coverage from finding accuracy. |
+| DC-20 | M / M / M | Wire the review runner to Codex sessions. Verify bounded batches, compaction or fresh-session fallback, interruption and no duplicate findings on retry. |
+| DC-21 | M / M / M | Wire Cursor sessions to the same review suite. Verify session retirement after uncertain cancellation and bounded reconstruction. |
+| DC-22 | M / M / M | Add review action, scope and provider disclosure, progress, stop, resume and omitted-section list. Verify keyboard operation and distinguish partial results from completed processing on both routes. |
+
+## D · Provider capabilities and collaborative editing
+
+AI-01, AI-02, CHG-01, NFR-03–NFR-06. Depends on B. Follow C in the default sequence. Run in order.
+
+| Phase | A / I / T | Scope and passing evidence |
+|---|---|---|
+| DC-23 | H / M / M | Record provider contract decision. Separate driver, configured account and model identity behind existing bindings. Test collision, sign-out and legacy binding migration without changing credentials. |
+| DC-24 | M / M / M | Declare supported tools, model options, context reporting, streaming, cancellation, resume, branching and steering for existing adapters. Test unknown capabilities and safe defaults. |
+| DC-25 | M / M / M | Drive composer controls and request validation from declarations. Test unsupported options, model changes and honest degraded modes. Keep host policy authoritative. |
+| DC-26 | M / M / M | Attach a comment to a finding or highlighted range using DC-14 evidence. Collect several comments in one prompt. Verify removal, navigation and stale references. |
+| DC-27 | H / M / H | Translate one finding into an existing revision-checked change proposal for a bounded range in a large document. Test stale base, front matter, unchanged surrounding bytes, rejection and rollback. |
+| DC-28 | M / M / H | Group several non-overlapping proposals using existing review infrastructure. Verify overlap refusal, partial acceptance, concurrent edits and recovery. Preserve existing multi-file gates. |
+| DC-29 | M / M / M | Project accepted, rejected and pending changes into the next turn. Test revising just the remaining clause after restart on both adapters. |
+
+## E · Provider continuity and extension
+
+AI-01, AI-02, NFR-04, NFR-06. Depends on D. Run in order.
+
+| Phase | A / I / T | Scope and passing evidence |
+|---|---|---|
+| DC-30 | H / M / H | Specify a portable context record and build its bounded serializer. Prioritize original objective, current question, decisions, eligible findings and source references. Exclude credentials, hidden reasoning, raw tool logs and automatic attachment copies. Test redaction and overflow. |
+| DC-31 | M / M / H | Add destination preview and explicit transfer consent. Start an isolated session and revalidate references. Test decline, account changes, deleted sources and switching in both directions. No silent transfer or reuse of native handles. |
+| DC-32 | M / M / M | Evaluate ACP with a local fake agent and capability matrix. Compare dedicated Claude integration, local inference and cloud API options on tools, licensing, portability, isolation and maintenance. Record an adopt/defer decision per option. |
+| DC-33 | H / M / H | If ACP qualifies, prototype one opt-in read-only adapter behind a disabled flag. Test cancellation, unsupported actions, containment and malformed messages. Otherwise record failed criteria and a regression fixture. New production providers require separate qualification. |
+
+## F · Release evidence
+
+Depends on A–E. AI-01, AI-02, IO-01, CHG-01, NFR-02–NFR-06. Keep each route independently reproducible.
+
+| Phase | A / I / T | Scope and passing evidence |
+|---|---|---|
+| DC-34 | M / M / M | Run the benchmark below on Omarchy with the signed-in Codex product provider using authorized synthetic data. Record model, build, results and gaps. |
+| DC-35 | M / M / M | Repeat with the Cursor product provider and verify consented switching. Track parity gaps separately. |
+| DC-36 | M / M / H | Run integrated regression and recovery checks, review containment and document rollout switches, downgrade behavior and platform gaps. Require evidence before enabling each qualified path. |
+
+## Verification and release rules
+
+Generate synthetic 50 KiB, 250 KiB and 1 MiB Markdown contracts with known clause spans and a DOCX import case. Include definitions, repeated terms, conflicting exceptions, an indirect termination right, a late annex, Unicode, a long paragraph and a private excluded canary. Keep real contracts out of tests. Use scripted adapters for deterministic assertions. Live checks require an authorized account and synthetic workspace. Mark unavailable checks pending. Never send private user material for verification.
+
+For each provider verify first Ask, explicit attachment, selection, late-clause lookup, exhaustive termination review, cited answers, proposed amendments, partial acceptance, restart and consented switching. Require every seeded termination ground and exception to be accounted for in the benchmark, every displayed citation to resolve to retrieved evidence, zero excluded canaries and zero unapproved writes. Record omissions and false positives separately from coverage. Measure first response, total latency, tool calls, bytes disclosed, memory and cancellation on the same fixtures. Compare against DC-01 and the master performance targets. A missed finding fails the benchmark even if traversal completed.
+
+Run focused tests per row and the applicable [repository validation sequence](../../../.codex/workflow.md#validation) including Rust and editor CI for cross-layer changes. Test native interactions on Omarchy when UI changes. Track Windows evidence separately under [ADR-0025](../../decisions/ADR-0025-windows-port.md). Split newly discovered fixes into independently verified rows when necessary. Do not waive failed checks to meet a usage target.
+
+Preserve [mediated access](../../decisions/ADR-0005-mediated-agent-integration.md), [native session ownership](../../decisions/ADR-0022-native-provider-sessions.md), [Cursor containment limits](../../decisions/ADR-0026-cursor-mediated-provider.md) and [review and recovery](../../decisions/ADR-0002-proposals-and-recovery.md). Revisit [explicit mention budgets](../../decisions/ADR-0027-explicit-file-mention-budget.md) only through DC-02. Keep small-document behavior as fallback where feasible. When retrieval is unavailable, explain the limitation without silently truncating or widening access. Defer embeddings, unrestricted filesystem tools, new document formats and automatic writes.
