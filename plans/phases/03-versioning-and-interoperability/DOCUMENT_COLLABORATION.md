@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-31 accepted. Paused for the provider switching trial before DC-32. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-32 accepted. DC-33 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -107,7 +107,7 @@ AI-01, AI-02, NFR-04, NFR-06. Depends on D. Run in order.
 |---|---|---|
 | DC-30 | H / M / H | Specify a portable context record and build its bounded serializer. Prioritize original objective, current question, decisions, eligible findings and source references. Exclude credentials, hidden reasoning, raw tool logs and automatic attachment copies. Test redaction and overflow. |
 | DC-31 | M / M / H | Add destination preview and explicit transfer consent. Start an isolated session and revalidate references. Test decline, account changes, deleted sources and switching in both directions. No silent transfer or reuse of native handles. |
-| DC-32 | M / M / M | Evaluate ACP with a local fake agent and capability matrix. Compare dedicated Claude integration, local inference and cloud API options on tools, licensing, portability, isolation and maintenance. Record an adopt/defer decision per option. |
+| DC-32 | M / M / M | Evaluate ACP with a local fake agent, installed OpenCode and a capability matrix. Assess tools, licensing, portability, isolation and maintenance. Defer Claude, local inference and cloud API comparisons by user request. |
 | DC-33 | H / M / H | If ACP qualifies, prototype one opt-in read-only adapter behind a disabled flag. Test cancellation, unsupported actions, containment and malformed messages. Otherwise record failed criteria and a regression fixture. New production providers require separate qualification. |
 
 ## F · Release evidence
@@ -380,3 +380,7 @@ ADR-0031 and agent/transfer.rs specify the 12 KiB record. Three focused Rust tes
 The conversation UI offers Cancel, Send question only and Send with context on a text-only Ask after changing provider. Explicit attachments and edits stay on their ordinary paths. The host checks a single-use preview against both accounts, model settings, chat history and current references. The destination starts a fresh generation without automatic documents, research, previous working decisions or native handles. Local history remains visible. Review the outgoing text for sensitive prose before sharing.
 
 Tests in agent/tests/document_context/collaboration.rs and tests/conversation.test.mjs cover both directions with synthetic providers, cancellation, draft retention, changed accounts, missing sources, changed questions, isolated sessions and an occupied destination. An isolated WebKitGTK keyboard check with simulated IPC passed for Escape and Enter. Passed 309 regular Rust tests with 21 ignored, five additional opt-in integrations and 121 JavaScript tests. The occupied destination assertion also passed a focused rerun. Formatting, diff, bundle, check and native build passed. System Clippy completed with 50 library and 70 test warnings. Live accounts and Windows remain unverified. Trial provider switching before DC-32.
+
+## DC-32 evidence · 18 December 2026
+
+User confirmed the provider switching trial passed. [ADR-0032](../../decisions/ADR-0032-opencode-acp.md) records the capability matrix and prototype decision. The opt-in Rust ACP client in apps/desktop/src/agent/acp.rs passed both the local Python fake and installed OpenCode 2.5.1 probes. Verified an attempted write fails on the read-only work mount. Reproduce on Linux with `cargo test --locked --offline --no-default-features --features acp-prototype --lib agent::acp -- --include-ignored`. Requires bubblewrap, system Python and OpenCode. No live model or Windows checks.

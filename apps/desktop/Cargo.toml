@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [features]
+acp-prototype = []
 default = ["desktop"]
 desktop = ["dep:tauri", "dep:tauri-build", "dep:gtk", "dep:windows", "dep:webview2-com"]
 

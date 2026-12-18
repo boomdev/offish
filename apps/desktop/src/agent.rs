@@ -1,4 +1,6 @@
 //! Host-mediated conversation turns with bounded workspace access.
+#[cfg(all(feature = "acp-prototype", target_os = "linux"))]
+pub mod acp;
 pub mod document_review;
 pub(crate) mod provider;
 pub mod transfer;
