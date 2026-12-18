@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-33 accepted. DC-34 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33A accepted. DC-33B is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -109,6 +109,16 @@ AI-01, AI-02, NFR-04, NFR-06. Depends on D. Run in order.
 | DC-31 | M / M / H | Add destination preview and explicit transfer consent. Start an isolated session and revalidate references. Test decline, account changes, deleted sources and switching in both directions. No silent transfer or reuse of native handles. |
 | DC-32 | M / M / M | Evaluate ACP with a local fake agent, installed OpenCode and a capability matrix. Assess tools, licensing, portability, isolation and maintenance. Defer Claude, local inference and cloud API comparisons by user request. |
 | DC-33 | H / M / H | If ACP qualifies, prototype one opt-in read-only adapter behind a disabled flag. Test cancellation, unsupported actions, containment and malformed messages. Otherwise record failed criteria and a regression fixture. New production providers require separate qualification. |
+
+### OpenCode desktop integration
+
+Requested after the DC-33 trial. AI-01, AI-02, CHG-01 and NFR-04. Use the existing Offish host permissions and proposal workflow. Defer separate providers. Linux first.
+
+| Phase | A / I / T | Scope and passing evidence |
+|---|---|---|
+| DC-33A | H / M / H | Desktop provider, isolated Zen authentication, model catalog and live Ask route. Test discovery, model validation, IPC and UI selection. |
+| DC-33B | H / M / H | Mediate bounded document navigation and fresh full-review batches. Test retrieval, citations, cancellation and saved reviews. |
+| DC-33C | H / M / H | Review amendments, staged proposals, scoped chat persistence and consented switching. Test human acceptance and isolation. |
 
 ## F · Release evidence
 
@@ -390,3 +400,7 @@ User confirmed the provider switching trial passed. [ADR-0032](../../decisions/A
 The disabled Linux feature acp-prototype implements a read-only Offish Adapter. [ADR-0032](../../decisions/ADR-0032-opencode-acp.md) records limits, reproduction and remaining qualification. Seven focused tests passed including malformed and oversized frames, wrong sessions, unexpected actions, cancellation, read-only containment, Edit rejection, catalog discovery and a synthetic Ask through Offish preparation, approval, installed OpenCode 2.5.1 and polling. The private loopback endpoint checked the question and approved passage and excluded a path and private canary. OpenCode also used the prompt for title generation. No document changes or proposals.
 
 Passed 309 regular Rust tests with 21 ignored, formatting, diff checks, feature-enabled desktop check and default native build. System Clippy retained 50 library and 70 test warnings. No UI changes. No external model, credentials or Windows tests. DC-34 remains the signed-in Codex benchmark.
+
+## DC-33A evidence · 18 December 2026
+
+Added OpenCode selection, key-scoped chat identity, isolated model discovery, explicit model validation and live Ask. Public synthetic arithmetic reached Zen and returned HTTP 429 for the free usage limit. No paid or personal data checks. Added a sanitized limit message. Seven focused Rust checks, 122 JavaScript tests, bundle, formatting, desktop check, diff and isolated WebKitGTK keyboard send with simulated IPC passed. See ADR-0032 for authentication and network boundaries.

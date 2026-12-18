@@ -1,8 +1,8 @@
 //! Host-mediated conversation turns with bounded workspace access.
-#[cfg(all(feature = "acp-prototype", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub mod acp;
 pub mod document_review;
-pub(crate) mod provider;
+pub mod provider;
 pub mod transfer;
 
 use crate::{
@@ -982,10 +982,25 @@ impl Conversation {
             ));
         }
         let provider = request.provider;
+        if provider == Provider::Opencode {
+            #[cfg(not(target_os = "linux"))]
+            return Err(io::Error::other("OpenCode currently requires Linux."));
+            #[cfg(target_os = "linux")]
+            acp::validate_model(request.settings.model.as_deref())?;
+        }
         let bound = (provider == Provider::Codex)
             .then(|| accounts.bind_turn())
             .transpose()?;
-        let cursor_account = if provider == Provider::Cursor {
+        let alternate_subject = if provider == Provider::Opencode {
+            #[cfg(target_os = "linux")]
+            {
+                Some(acp::subject())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        } else if provider == Provider::Cursor {
             cursor::verified_account(cursor_accounts)?
         } else {
             None
@@ -1011,7 +1026,7 @@ impl Conversation {
             bound
                 .as_ref()
                 .map(|(_, subject)| subject.as_str())
-                .or(cursor_account.as_deref()),
+                .or(alternate_subject.as_deref()),
         )?;
         self.approve_with_fixture_access(
             &prepared.id,
@@ -1075,6 +1090,9 @@ impl Conversation {
         workspace_access: bool,
         account: Option<&str>,
     ) -> io::Result<Prepared> {
+        if request.provider == Provider::Opencode && (!workspace_access || account.is_none()) {
+            return Err(io::Error::other("OpenCode requires a workspace chat."));
+        }
         recover_review_decisions(workspace, history)?;
         if history.rollback_blocked()? {
             return Err(io::Error::other("Provider sessions are being rolled back."));
@@ -1501,6 +1519,7 @@ impl Conversation {
                             grant.label
                         )
                     }
+                    Provider::Opencode => grant.summary("OpenCode Zen"),
                     Provider::Offline => format!(
                         "The offline test provider does not search the workspace or receive excerpts. Scope: {}.",
                         grant.label
@@ -1561,6 +1580,17 @@ impl Conversation {
                 self.approve_with(id, workspace, private, history, &Fixture)
             }
             Provider::Offline => Err(io::Error::other("Fixture access requires Codex.")),
+            Provider::Opencode => {
+                #[cfg(target_os = "linux")]
+                {
+                    if access.is_some() || native::fixture_switch() {
+                        return Err(io::Error::other("OpenCode is unavailable in fixture mode."));
+                    }
+                    self.approve_with(id, workspace, private, history, &acp::OpenCode::live())
+                }
+                #[cfg(not(target_os = "linux"))]
+                Err(io::Error::other("OpenCode requires Linux."))
+            }
             Provider::Codex => {
                 let store =
                     accounts.ok_or_else(|| io::Error::other("ChatGPT sign-in is unavailable."))?;

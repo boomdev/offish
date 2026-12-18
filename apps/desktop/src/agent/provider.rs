@@ -48,7 +48,7 @@ impl<'a> Instance<'a> {
             Provider::Cursor => {
                 std::env::var("OFFISH_DISABLE_CURSOR_NATIVE_SESSIONS").as_deref() != Ok("1")
             }
-            Provider::Offline => false,
+            Provider::Offline | Provider::Opencode => false,
         };
         Route {
             instance: self,
@@ -145,13 +145,13 @@ impl Capabilities {
         Self {
             driver,
             tools: if cloud { RESEARCH } else { &[] },
-            model_selection: cloud,
+            model_selection: cloud || driver == Provider::Opencode,
             effort: codex,
             fast: codex,
             image_input: codex && cfg!(target_os = "linux"),
             context_reporting: false,
             streaming: cloud,
-            cancellation: cloud,
+            cancellation: cloud || driver == Provider::Opencode,
             resume: cloud,
             branching: false,
             steering: false,

@@ -905,6 +905,29 @@ mod desktop {
     }
 
     #[tauri::command]
+    async fn opencode_connected() -> Response<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            offish::agent::acp::available().map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err("OpenCode currently requires Linux.".into())
+    }
+
+    #[tauri::command]
+    async fn opencode_models() -> Response<offish::agent::provider::ModelCatalog> {
+        #[cfg(target_os = "linux")]
+        {
+            tauri::async_runtime::spawn_blocking(offish::agent::acp::models)
+                .await
+                .map_err(|_| "OpenCode discovery failed.")?
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err("OpenCode currently requires Linux.".into())
+    }
+
+    #[tauri::command]
     async fn cursor_connected(state: State<'_, Current>) -> Response<bool> {
         cursor_account_operation(state, CursorAccountStore::connected).await
     }
@@ -3103,6 +3126,8 @@ mod desktop {
                 codex_models,
                 connect_chatgpt,
                 disconnect_chatgpt,
+                opencode_connected,
+                opencode_models,
                 cursor_connected,
                 cursor_models,
                 connect_cursor,

@@ -27,6 +27,19 @@ const PROVIDERS = {
         preferredModel: "gpt-6.1-sol",
         catalogNotice: "Using the Codex model catalog. ChatGPT checks access when you send.",
     },
+    opencode: {
+        name: "OpenCode",
+        label: "Message to OpenCode",
+        idle: "OpenCode",
+        fallback: "Choose a Zen model",
+        destination: "OpenCode Zen and its model providers (including chat titles)",
+        connectedCommand: "opencode_connected",
+        modelsCommand: "opencode_models",
+        connectLabel: "Check OpenCode",
+        reconnectLabel: "Refresh OpenCode models",
+        preferredModel: "opencode/big-pickle",
+        catalogNotice: "Using OpenCode Zen public models. Start Offish with OPENCODE_API_KEY for authenticated access.",
+    },
     cursor: {
         name: "Cursor",
         label: "Message to Cursor",
@@ -285,7 +298,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         model.disabled = locked || accountBusy || !models.length;
         effort.disabled = locked || accountBusy || !choice?.efforts.length;
         fast.disabled = locked || accountBusy || !choice?.fast;
-        $("document-review-open").disabled = locked || !cloud || !canSendCloud() || fixtureStatus !== null;
+        $("document-review-open").disabled = provider.value === "opencode" || locked || !cloud || !canSendCloud() || fixtureStatus !== null;
         send.disabled = locked || (cloud && !canSendCloud());
         send.hidden = Boolean(chat.running);
         const retry = $("conversation-cursor-retry");
@@ -296,7 +309,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         $("conversation-connect").disabled = locked || accountBusy;
         if (cloud) $("conversation-connect").textContent = connected ? cloud.reconnectLabel : cloud.connectLabel;
         $("conversation-disconnect").textContent = cloud?.name === "Cursor" ? "Disconnect Cursor" : "Disconnect ChatGPT";
-        $("conversation-disconnect").hidden = !connected;
+        $("conversation-disconnect").hidden = !connected || !cloud?.disconnectCommand;
         $("conversation-disconnect").disabled = locked || accountBusy;
         prompt.setAttribute("aria-label", cloud?.label ?? "Message to Codex");
         composer.setEditable(!locked);
@@ -349,7 +362,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     }
 
     function askDocument() {
-        if (mode.value !== "ask" || !PROVIDERS[provider.value] || fixtureStatus !== null ||
+        if (provider.value === "opencode" || mode.value !== "ask" || !PROVIDERS[provider.value] || fixtureStatus !== null ||
             chat.id === null || switchingFrom() || chat.comments.length || composer.mentions().length || composer.selections().length) return null;
         const doc = getActiveDocument?.();
         return doc && !chat.removedDocuments.has(doc.path) ? doc : null;
@@ -745,6 +758,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
 
     function canSendCloud() {
         if (accountBusy) return false;
+        if (provider.value === "opencode") return fixtureStatus === null && connected && Boolean(selectedModel());
         if (provider.value === "cursor") return fixtureStatus === null && connected;
         if (fixtureStatus === null) return connected;
         if (fixtureStatus === "editing") {
@@ -774,7 +788,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 status("Model options unavailable. Using the provider default.");
                 return;
             }
-            model.replaceChildren(option("", cloud.fallback),
+            model.replaceChildren(...(driver === "opencode" ? [] : [option("", cloud.fallback)]),
                 ...models.map(entry => option(entry.model, entry.name)));
             const preferred = chat.controls?.provider === driver ? chat.controls.model : null;
             const fallback = models.find(entry => entry.model === cloud.preferredModel)?.model ?? models[0]?.model ?? "";
@@ -793,8 +807,10 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 ((chat.controls.effort && effort.value !== chat.controls.effort) || (chat.controls.fast && !fast.checked))) {
                 status("This model no longer lists all saved options. Unsupported effort or fast settings were cleared.");
             } else if (!catalog.account_specific) status(cloud.catalogNotice);
+            else if (driver === "opencode") status("OpenCode Zen API key configured. Usage may incur charges.");
         } catch (error) {
-            if (valid()) status("Model options unavailable. Using the provider default. " + String(error));
+            if (valid()) status((driver === "opencode" ? "OpenCode models unavailable. " :
+                "Model options unavailable. Using the provider default. ") + String(error));
         }
     }
 
@@ -869,7 +885,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
 
     function controlsFrom(settings = {}) {
         return {
-            provider: settings.provider === "cursor" ? "cursor" : "codex",
+            provider: PROVIDERS[settings.provider] ? settings.provider : "codex",
             mode: settings.mode === "edit" ? "edit" : "ask",
             model: settings.model || "",
             effort: settings.effort || "",
@@ -881,7 +897,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     function currentSettings() {
         const selected = requestSettings();
         return {
-            provider: provider.value === "cursor" ? "cursor" : "codex",
+            provider: PROVIDERS[provider.value] ? provider.value : "codex",
             mode: mode.value === "edit" ? "edit" : "ask",
             model: selected.model ?? "",
             effort: selected.effort ?? "",
@@ -906,6 +922,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     async function manageAccount(connect) {
         const cloud = PROVIDERS[provider.value];
         if (!cloud || fixtureStatus !== null || chat.id === null || busy || pending || chat.running || accountBusy) return;
+        if (provider.value === "opencode") return provider.onchange();
         const current = generation;
         accountBusy = true;
         if (connect) status(cloud.signingIn);
@@ -1411,7 +1428,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         chat = next;
         settings.hidePopover();
         const controls = chat.controls;
-        if (controls?.provider === "cursor" || controls?.provider === "codex") provider.value = controls.provider;
+        if (PROVIDERS[controls?.provider]) provider.value = controls.provider;
         else if (provider.value === "offline") provider.value = "codex";
         mode.value = controls?.mode === "edit" ? "edit" : "ask";
         model.value = controls?.model ?? "";
@@ -1455,17 +1472,17 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             if (current !== generation || chats.get(chat.id) !== chat) return;
             if (!chat.preferencesDirty) {
                 const applied = controlsFrom({...saved, target: chat.controls?.target ?? null});
-                if (saved.provider !== "codex" && saved.provider !== "cursor") applied.provider = provider.value;
+                if (!PROVIDERS[saved.provider]) applied.provider = provider.value;
                 chat.controls = applied;
             }
             chat.preferencesLoaded = true;
             if (chat.preferencesDirty) persistSettings();
             else if (chats.get(chat.id) === chat) {
                 const applied = chat.controls;
-                if (applied.provider === "codex" || applied.provider === "cursor") provider.value = applied.provider;
+                if (PROVIDERS[applied.provider]) provider.value = applied.provider;
                 mode.value = applied.mode;
                 target = applied.target;
-                const needsModels = Boolean((catalogDriver && catalogDriver !== applied.provider) || applied.model || applied.effort || applied.fast || applied.provider === "cursor");
+                const needsModels = Boolean((catalogDriver && catalogDriver !== applied.provider) || applied.model || applied.effort || applied.fast || applied.provider !== "codex");
                 if (needsModels) await provider.onchange();
                 else {
                     renderTarget();

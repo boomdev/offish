@@ -1,4 +1,80 @@
-//! Experimental ACP v1 client. No desktop driver, credentials or session ledger.
+//! OpenCode ACP v1. A private home and a fresh process for every turn.
+use super::{
+    Provider,
+    provider::{ModelCatalog, ModelChoice},
+};
+use sha2::{Digest, Sha256};
+
+fn api_key() -> Option<String> {
+    std::env::var("OPENCODE_API_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+pub(super) fn subject() -> String {
+    api_key()
+        .map(|key| {
+            format!(
+                "zen:{}",
+                Sha256::digest(key.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            )
+        })
+        .unwrap_or_else(|| "zen:public".into())
+}
+
+pub fn available() -> io::Result<bool> {
+    for path in ["/usr/bin/opencode", "/usr/bin/bwrap"] {
+        if !std::path::Path::new(path).is_file() {
+            return Err(io::Error::other(format!("OpenCode requires {path}.")));
+        }
+    }
+    Ok(true)
+}
+
+fn zen(id: &str) -> bool {
+    id.strip_prefix("opencode/").is_some_and(|name| {
+        !name.is_empty()
+            && name.len() <= 119
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    })
+}
+
+pub(super) fn validate_model(id: Option<&str>) -> io::Result<()> {
+    if !id.is_some_and(zen) {
+        return Err(io::Error::other("Choose an available OpenCode Zen model."));
+    }
+    Ok(())
+}
+
+pub fn models() -> io::Result<ModelCatalog> {
+    available()?;
+    let choices: Vec<_> = discover()?
+        .into_iter()
+        .filter(|id| zen(id))
+        .map(|model| ModelChoice {
+            name: model[9..].to_string(),
+            model,
+            efforts: vec![],
+            default_effort: None,
+            fast: false,
+            image_input: false,
+            fast_tier: None,
+        })
+        .collect();
+    if choices.is_empty() {
+        return Err(invalid());
+    }
+    Ok(ModelCatalog::new(
+        Provider::Opencode,
+        choices,
+        api_key().is_some(),
+    ))
+}
 use super::{Adapter, Event, Mode, ProviderContext};
 use serde_json::{Value, json};
 use std::sync::{
@@ -39,59 +115,83 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn launch(command: &[&str]) -> io::Result<Self> {
-        // Only expose system runtime files. No workspace, host home, sockets,
-        // configuration, inherited environment or shared networking.
-        let mut child = Command::new("/usr/bin/bwrap")
-            .env_clear()
-            .current_dir("/")
-            .args([
-                "--unshare-all",
-                "--die-with-parent",
-                "--new-session",
-                "--clearenv",
-                "--setenv",
-                "HOME",
-                "/home/test",
-                "--setenv",
-                "PATH",
-                "/usr/bin",
-                "--setenv",
-                "OPENCODE_DISABLE_MODELS_FETCH",
-                "true",
-                "--setenv",
-                "OPENCODE_DISABLE_AUTOUPDATE",
-                "true",
-                "--ro-bind",
-                "/usr/bin",
-                "/usr/bin",
-                "--ro-bind",
-                "/usr/lib",
-                "/usr/lib",
-                "--symlink",
-                "usr/bin",
-                "/bin",
-                "--symlink",
-                "usr/lib",
-                "/lib",
-                "--symlink",
-                "usr/lib",
-                "/lib64",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--tmpfs",
-                "/tmp",
-                "--dir",
-                "/home/test",
-                "--tmpfs",
-                "/work",
-                "--remount-ro",
-                "/work",
-                "--chdir",
-                "/work",
-            ])
+    fn launch(command: &[&str], model: Option<&str>, network: bool) -> io::Result<Self> {
+        // No workspace, user home or CLI plugins. Only explicit Zen turns
+        // share networking. Discovery and test peers remain offline.
+        let mut sandbox = Command::new("/usr/bin/bwrap");
+        sandbox.env_clear().current_dir("/").args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--setenv",
+            "HOME",
+            "/home/test",
+            "--setenv",
+            "PATH",
+            "/usr/bin",
+            "--setenv",
+            "OPENCODE_DISABLE_MODELS_FETCH",
+            "true",
+            "--setenv",
+            "OPENCODE_DISABLE_AUTOUPDATE",
+            "true",
+            "--ro-bind",
+            "/usr/bin",
+            "/usr/bin",
+            "--ro-bind",
+            "/usr/lib",
+            "/usr/lib",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib",
+            "/lib64",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/home/test",
+            "--tmpfs",
+            "/work",
+            "--remount-ro",
+            "/work",
+            "--chdir",
+            "/work",
+        ]);
+        if command == OPENCODE {
+            if let Some(key) = api_key() {
+                sandbox.env("OPENCODE_API_KEY", key);
+            }
+            let mut config = json!({"permissions":[{"action":"*","resource":"*","effect":"deny"}]});
+            if let Some(id) = model {
+                validate_model(Some(id))?;
+                config["model"] = json!(id);
+            }
+            sandbox.env("OPENCODE_CONFIG_CONTENT", config.to_string());
+        }
+        if network {
+            if command != OPENCODE || model.is_none() {
+                return Err(invalid());
+            }
+            sandbox.arg("--share-net");
+            for path in [
+                "/etc/resolv.conf",
+                "/etc/hosts",
+                "/etc/ssl/certs",
+                "/etc/ca-certificates",
+                "/etc/nsswitch.conf",
+            ] {
+                sandbox.args(["--ro-bind-try", path, path]);
+            }
+        }
+        let mut child = sandbox
             .args(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -105,7 +205,7 @@ impl Session {
             child,
             tx,
             rx,
-            deadline: Instant::now() + Duration::from_secs(30),
+            deadline: Instant::now() + Duration::from_secs(if network { 180 } else { 30 }),
             id: String::new(),
             models: vec![],
         };
@@ -189,6 +289,23 @@ impl Session {
     }
 
     fn result(mut frame: Value, id: u32) -> io::Result<Value> {
+        // Never echo raw provider diagnostics or request bodies.
+        if frame["id"] == id && frame.get("error").is_some() {
+            return Err(io::Error::other(
+                match frame["error"]["data"]["status"].as_u64() {
+                    Some(429) if frame["error"]["data"]["errorName"] == "provider.free-limit" => {
+                        "OpenCode Zen free usage limit reached. Wait for the reset or restart Offish with OPENCODE_API_KEY."
+                    }
+                    Some(429) => "OpenCode Zen rate limit reached. Try again later.",
+                    Some(401 | 403) => {
+                        "OpenCode Zen rejected access. Check OPENCODE_API_KEY and the selected model."
+                    }
+                    _ => {
+                        "OpenCode could not answer. Check Zen model access and network connectivity."
+                    }
+                },
+            ));
+        }
         if frame["id"] != id
             || frame.get("method").is_some()
             || frame.get("error").is_some()
@@ -200,10 +317,19 @@ impl Session {
     }
 
     fn open(command: &[&str], stop: &AtomicBool) -> io::Result<Self> {
+        Self::configured(command, stop, None, false)
+    }
+
+    fn configured(
+        command: &[&str],
+        stop: &AtomicBool,
+        model: Option<&str>,
+        network: bool,
+    ) -> io::Result<Self> {
         if stop.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let mut session = Self::launch(command)?;
+        let mut session = Self::launch(command, model, network)?;
         session.send(
             1,
             "initialize",
@@ -225,6 +351,13 @@ impl Session {
                 .iter()
                 .filter(|o| o["category"] == "model" && o["type"] == "select")
             {
+                if let Some(expected) = model
+                    && option["currentValue"] != expected
+                {
+                    return Err(io::Error::other(
+                        "OpenCode changed the selected model. Refresh the catalog.",
+                    ));
+                }
                 if let Some(models) = option["options"].as_array() {
                     session.models.extend(
                         models
@@ -235,6 +368,11 @@ impl Session {
                     );
                 }
             }
+        }
+        if let Some(expected) = model
+            && !session.models.iter().any(|id| id == expected)
+        {
+            return Err(invalid());
         }
         Ok(session)
     }
@@ -252,6 +390,9 @@ impl Session {
             if frame.get("id").is_some() {
                 let result = Self::result(frame, 3)?;
                 if result["stopReason"] != "end_turn" || answer.trim().is_empty() {
+                    return Err(invalid());
+                }
+                if api_key().is_some_and(|key| answer.contains(&key)) {
                     return Err(invalid());
                 }
                 return Ok(answer);
@@ -292,15 +433,26 @@ pub fn discover() -> io::Result<Vec<String>> {
     ))
 }
 
-/// Experimental single-turn Ask. The sandbox deliberately cannot reach cloud models.
-/// Only the integration test supplies a model inside its private network.
+/// Live access requires an explicit model. Default construction stays offline.
 pub struct OpenCode {
+    live: bool,
     command: &'static [&'static str],
 }
 
+impl OpenCode {
+    pub(super) fn live() -> Self {
+        Self {
+            command: OPENCODE,
+            live: true,
+        }
+    }
+}
 impl Default for OpenCode {
     fn default() -> Self {
-        Self { command: OPENCODE }
+        Self {
+            command: OPENCODE,
+            live: false,
+        }
     }
 }
 
@@ -313,7 +465,6 @@ fn approved_text(ctx: &ProviderContext<'_>) -> io::Result<String> {
             .files
             .first()
             .is_some_and(|f| f.text.len() > super::DOCUMENT_BYTES)
-        || !ctx.followup.is_empty()
         || ctx.selection.is_some()
         || ctx.creation_folder.is_some()
         || ctx.working.is_some()
@@ -324,7 +475,6 @@ fn approved_text(ctx: &ProviderContext<'_>) -> io::Result<String> {
         || ctx.codex_session.is_some()
         || !ctx.research_followup.is_empty()
         || ctx.pdf_page.is_some()
-        || ctx.settings.model.is_some()
         || ctx.settings.fast
         || ctx.settings.effort.is_some()
     {
@@ -332,7 +482,7 @@ fn approved_text(ctx: &ProviderContext<'_>) -> io::Result<String> {
             "OpenCode supports a fresh question with at most one approved passage.",
         ));
     }
-    let data = json!({"question":ctx.prompt,"passage":ctx.files.first().map(|f|&f.text)});
+    let data = json!({"question":ctx.prompt,"history":ctx.followup,"passage":ctx.files.first().map(|f|&f.text)});
     Ok(format!(
         "Answer in plain text from the supplied data only. Do not use tools.\n{data}"
     ))
@@ -344,6 +494,8 @@ impl Adapter for OpenCode {
             Ok(text) => text,
             Err(error) => return Box::new(std::iter::once(Event::Failed(error.to_string()))),
         };
+        let model = ctx.settings.model.clone();
+        let live = self.live;
         let command = self.command;
         let (worker, done) = super::Worker::pair();
         let (send, events) = mpsc::channel();
@@ -351,17 +503,15 @@ impl Adapter for OpenCode {
         let cancelled = stop.clone();
         thread::spawn(move || {
             let _done = done;
-            let response =
-                Session::open(command, &cancelled).and_then(|s| s.prompt(&text, &cancelled));
+            let response = Session::configured(command, &cancelled, model.as_deref(), live)
+                .and_then(|s| s.prompt(&text, &cancelled));
             match response {
                 Ok(answer) => {
                     let _ = send.send(Event::Answer(answer));
                     let _ = send.send(Event::Complete);
                 }
-                Err(_) => {
-                    let _ = send.send(Event::Failed(
-                        "OpenCode could not complete this isolated request.".into(),
-                    ));
+                Err(error) => {
+                    let _ = send.send(Event::Failed(error.to_string()));
                 }
             }
         });
@@ -395,6 +545,7 @@ impl Drop for Events {
 #[cfg(test)]
 pub(super) fn installed_fixture() -> OpenCode {
     OpenCode {
+        live: false,
         command: &["/usr/bin/python3", "-I", "-c", include_str!("acp/model.py")],
     }
 }
@@ -405,6 +556,8 @@ mod tests {
     const FAKE: &str = include_str!("acp/fake.py");
     #[test]
     fn rejects_wrong_reply_ids_and_ambiguous_envelopes() {
+        let error=Session::result(json!({"id":3,"error":{"message":"private","data":{"status":429,"errorName":"provider.free-limit"}}}),3).unwrap_err().to_string();
+        assert!(error.contains("free usage limit") && !error.contains("private"));
         for frame in [
             json!({"id":2,"result":{}}),
             json!({"id":1,"method":"fs/write_text_file","result":{}}),
@@ -429,7 +582,13 @@ mod tests {
     #[test]
     #[ignore = "requires installed OpenCode and bubblewrap"]
     fn installed_catalog() {
-        assert!(!discover().unwrap().is_empty());
+        let catalog = models().unwrap();
+        let choice = &catalog.models.last().unwrap().model;
+        assert!(zen(choice));
+        let stop = AtomicBool::new(false);
+        Session::configured(OPENCODE, &stop, Some(choice), false).unwrap();
+        assert!(validate_model(Some("some-other-provider/model")).is_err());
+        assert!(validate_model(Some("opencode/../bad")).is_err());
     }
 
     fn fake(scenario: &str) -> Session {

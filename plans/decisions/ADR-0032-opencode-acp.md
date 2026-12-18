@@ -31,3 +31,9 @@ cargo test --locked --offline --no-default-features --features acp-prototype --l
 ```
 
 The test-only Python endpoint runs on loopback inside the isolated network. OpenCode 2.5.1 sent the initial prompt for both title generation and answering. Before enabling network access, verify every destination including auxiliary models, control title generation and disclose any additional recipients. The prototype offers no live model, desktop selector, document search, resumption, or switching. Its test endpoint supplies deterministic text and gives no evidence about answer quality.
+
+## Desktop integration · DC-33A through DC-33C
+
+The requested Linux desktop integration supersedes the prototype-only restriction above. The feature flag retains isolated developer tests. The default build can launch the system OpenCode v2 CLI for an explicitly selected OpenCode Zen model. No other OpenCode integrations, plugins, CLI home, credentials database or session files are imported. The process receives only the optional OPENCODE_API_KEY from Offish's launch environment. Its hash scopes saved context. Public access has its own identity. An API key enables potentially billable models and must be rotated by restarting Offish.
+
+Only live turns share the network, as with the Cursor CLI. This trusts the installed CLI and its routing to Zen, including any title request. It does not enforce an endpoint allowlist. Deny OpenCode tools via V2 permissions, reject tool events, mount system runtimes and TLS roots read-only and use a disposable home and empty read-only working directory. Discovery stays offline. A selected model must match the new session's effective model before sending. No silent fallback at dispatch. Never put credentials in the WebView, logs, command arguments or chat. Windows remains unqualified.

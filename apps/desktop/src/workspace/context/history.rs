@@ -45,6 +45,7 @@ pub enum Provider {
     Offline,
     Codex,
     Cursor,
+    Opencode,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -125,10 +126,10 @@ impl ChatSettings {
     }
 
     fn validate(&self) -> io::Result<()> {
-        if !matches!(self.provider.as_str(), "codex" | "cursor") {
+        if !matches!(self.provider.as_str(), "codex" | "cursor" | "opencode") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Choose Codex or Cursor.",
+                "Choose Codex, Cursor or OpenCode.",
             ));
         }
         if !matches!(self.mode.as_str(), "ask" | "edit") {
@@ -141,6 +142,8 @@ impl ChatSettings {
         plain_setting(&self.effort, 64, "effort")?;
         let driver = if self.provider == "codex" {
             Provider::Codex
+        } else if self.provider == "opencode" {
+            Provider::Opencode
         } else {
             Provider::Cursor
         };

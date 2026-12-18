@@ -1427,3 +1427,33 @@ for (const [source,destination] of [["cursor","codex"],["codex","cursor"]]) {
         assert.deepEqual(sent[1].transfer,{token:"nonce",include_context:false});
     });
 }
+
+test("OpenCode discovers Zen models and sends the selected model without Codex options", async t => {
+    const $ = fixtureDOM(t);
+    const sent = [];
+    const invoke = async (command, args) => {
+        switch (command) {
+            case "conversation_history": return [];
+            case "native_fixture_status": return null;
+            case "chatgpt_connected": return false;
+            case "opencode_connected": return true;
+            case "opencode_models": return {
+                capabilities: {driver:"opencode",model_selection:true},
+                models: ["a","b"].map(name => ({model:"opencode/"+name,name})),
+            };
+            case "send_workspace_turn": sent.push(args.request); throw Error("synthetic stop");
+            default: assert.fail(command);
+        }
+    };
+    await setupConversation({...setting,invoke})(true);
+    $("conversation-provider").value = "opencode";
+    await $("conversation-provider").onchange();
+    assert.equal($("conversation-disconnect").hidden,true);
+    const model = $("conversation-model");
+    model.value = "opencode/b";
+    model.onchange();
+    $("conversation-prompt").value = "What notice is required?";
+    await $("conversation-form").onsubmit({preventDefault(){}});
+    assert.equal(sent[0].provider,"opencode");
+    assert.deepEqual(sent[0].settings,{model:"opencode/b",effort:null,fast:false});
+});
