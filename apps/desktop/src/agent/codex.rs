@@ -52,13 +52,7 @@ pub fn check_runtime() -> io::Result<()> {
     verify_version(&binary()?, &AtomicBool::new(false))
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct Settings {
-    pub(super) model: Option<String>,
-    pub(super) effort: Option<String>,
-    pub(super) fast: bool,
-}
+use super::provider::Settings;
 
 #[derive(Serialize)]
 pub struct ModelChoice {

@@ -196,7 +196,7 @@ impl Project {
             prompt: PROMPT.into(),
             mode: Mode::Edit,
             folder: None,
-            settings: codex::Settings::default(),
+            settings: crate::agent::provider::Settings::default(),
             selection: Some(Selection {
                 path: "root-0/brief.md".into(),
                 base: Some(root.read(relative).unwrap().revision),
@@ -811,7 +811,7 @@ fn explicit_context_is_the_only_material_the_provider_receives() {
         prompt: "What is the schedule?".into(),
         mode: Mode::Ask,
         folder: None,
-        settings: codex::Settings::default(),
+        settings: crate::agent::provider::Settings::default(),
         selection: None,
         mentions: vec![Mention {
             path: "root-0/brief.md".into(),
@@ -1702,7 +1702,7 @@ fn native_request(prompt: &str) -> Request {
         selection: None,
         folder: None,
         mode: Mode::Ask,
-        settings: codex::Settings::default(),
+        settings: crate::agent::provider::Settings::default(),
         mentions: Vec::new(),
         inline: Vec::new(),
         research: None,
@@ -3082,7 +3082,7 @@ fn project_cursor_request() -> Request {
         prompt: String::new(),
         mode: Mode::Ask,
         folder: None,
-        settings: codex::Settings::default(),
+        settings: crate::agent::provider::Settings::default(),
         selection: None,
         mentions: Vec::new(),
         research: None,
@@ -4257,7 +4257,7 @@ fn plain_request(prompt: &str) -> Request {
         prompt: prompt.into(),
         mode: Mode::Ask,
         folder: None,
-        settings: codex::Settings::default(),
+        settings: crate::agent::provider::Settings::default(),
         selection: None,
         mentions: Vec::new(),
         research: None,
@@ -7027,7 +7027,7 @@ fn pdf_correction_end_to_end_stages_host_provenance_accepts_checkpoint_and_resto
         selection: None,
         folder: None,
         mode: Mode::Edit,
-        settings: codex::Settings::default(),
+        settings: crate::agent::provider::Settings::default(),
         mentions: Vec::new(),
         inline: Vec::new(),
         research: None,
@@ -7181,7 +7181,7 @@ fn pdf_correction_rejects_out_of_range_structural_tampered_and_keeps_noop_unstag
         selection: None,
         folder: None,
         mode: Mode::Edit,
-        settings: codex::Settings::default(),
+        settings: crate::agent::provider::Settings::default(),
         mentions: Vec::new(),
         inline: Vec::new(),
         research: None,
@@ -7199,7 +7199,7 @@ fn pdf_correction_rejects_out_of_range_structural_tampered_and_keeps_noop_unstag
         selection: None,
         folder: None,
         mode: Mode::Edit,
-        settings: codex::Settings::default(),
+        settings: crate::agent::provider::Settings::default(),
         mentions: Vec::new(),
         inline: Vec::new(),
         research: None,
@@ -7412,7 +7412,7 @@ fn p3_t05_signed_in_mixed_pdf_correction_reject_accept_restore() {
             selection: None,
             folder: None,
             mode: Mode::Edit,
-            settings: codex::Settings {
+            settings: crate::agent::provider::Settings {
                 model: Some(model.clone()),
                 effort: None,
                 fast: false,
@@ -7648,4 +7648,30 @@ fn document_review_checkpoint_is_private_and_revocable() {
     history.save_document_review(g, None, &saved).unwrap();
     history.delete_at_generation(g).unwrap();
     assert!(history.document_review(&expected).is_err());
+}
+
+#[test]
+fn provider_identity_sign_out_seals_prior_transcript() {
+    let project = Project::new();
+    let history = project.history();
+    let (active, _) = history
+        .workspace_followup(Provider::Codex, Some("same"))
+        .unwrap();
+    let mut message = owned_message("identity");
+    message.provider = Provider::Codex;
+    message.shareable = true;
+    message.outcome = Outcome::Complete;
+    history.append(message, Some(active)).unwrap();
+    let (signed_out, replay) = history.workspace_followup(Provider::Codex, None).unwrap();
+    assert!(signed_out > active && replay.is_empty());
+    let (again, replay) = project
+        .history()
+        .workspace_followup(Provider::Codex, Some("same"))
+        .unwrap();
+    assert!(again > signed_out && replay.is_empty());
+    let (other, replay) = project
+        .history()
+        .workspace_followup(Provider::Cursor, Some("same"))
+        .unwrap();
+    assert!(other > again && replay.is_empty());
 }

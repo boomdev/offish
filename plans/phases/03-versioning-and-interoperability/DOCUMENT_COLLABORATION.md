@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-22 accepted. DC-23 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
+Status · DC-01 through DC-23 accepted. DC-24 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -290,3 +290,7 @@ agent/document_review/transport.rs requires a verified Cursor subject, uses disp
 The desktop Review dialog in document-review.mjs, conversation.mjs and web/index.html uses src/main.rs commands for inspection, one batch and cancellation. The disclosure identifies the destination, default model, full source scope, maximum requests and replacement of prior progress. Results separate processed bytes from omissions, unresolved references and possible conflicts. See README and ADR-0029.
 
 All 110 JavaScript tests and 291 Rust tests passed with 19 Rust tests ignored. Separate opt-in checks passed for the installed Codex app-server with a synthetic relay and the six Pandoc import cases. The Cursor interruption fixture ran in the regular suite. Clean npm installation, editor bundle, Rust formatting, check, locked offline build and diff checks passed. System Clippy matched the existing warnings. A native Omarchy WebKitGTK smoke test using synthetic IPC and keyboard input found a duplicate proposal control ID. After correction it passed citation opening, Escape focus return, review on both provider selections and partial versus complete processing. tests/document-review.test.mjs covers consent, stop, resume, focus and unique IDs. Windows and live model accuracy remain untested. DC-23 is next.
+
+## DC-23 evidence · 18 December 2026
+
+[ADR-0030](../../decisions/ADR-0030-provider-contract.md), agent/provider.rs, agent.rs and workspace/context/history.rs separate the driver, configured subject, session route and model settings. Existing credential and ledger formats are unchanged. Colliding literal subjects and Cursor fallback receive a distinct context key and may start fresh. Eight focused tests passed for identity, sign-out transitions, workspace and account isolation, legacy Cursor migration, unknown identity, PDF dispatch and session lifecycle. Sign-out was simulated locally. DC-24 declares capabilities.

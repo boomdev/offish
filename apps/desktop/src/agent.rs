@@ -1,5 +1,6 @@
 //! Host-mediated conversation turns with bounded workspace access.
 pub mod document_review;
+pub(crate) mod provider;
 
 use crate::{
     markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap, front_matter_range},
@@ -285,7 +286,7 @@ pub struct Request {
     #[serde(default)]
     mode: Mode,
     #[serde(default)]
-    settings: codex::Settings,
+    settings: provider::Settings,
     mentions: Vec<Mention>,
     #[serde(default)]
     inline: Vec<InlineAttachment>,
@@ -384,7 +385,7 @@ pub struct Prepared {
     selection: Option<Captured>,
     creation_folder: Option<creation::Folder>,
     mode: Mode,
-    settings: codex::Settings,
+    settings: provider::Settings,
     files: Vec<Snippet>,
     #[serde(skip)]
     document_count: usize,
@@ -472,7 +473,7 @@ struct ProviderContext<'a> {
     creation_folder: Option<&'a creation::Folder>,
     working: Option<&'a WorkingNote>,
     mode: Mode,
-    settings: &'a codex::Settings,
+    settings: &'a provider::Settings,
     files: &'a [Snippet],
     folders: &'a [FolderReference],
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
@@ -1068,30 +1069,13 @@ impl Conversation {
             return Err(io::Error::other("Provider sessions are being rolled back."));
         }
         history.reconcile_interrupted()?;
-        let codex_session_account = account
-            .filter(|_| {
-                workspace_access
-                    && request.provider == Provider::Codex
-                    && std::env::var("OFFISH_DISABLE_CODEX_NATIVE_SESSIONS").as_deref() != Ok("1")
-            })
-            .map(|subject| format!("native:{subject}"));
-        let cursor_disabled = request.provider == Provider::Cursor
-            && std::env::var("OFFISH_DISABLE_CURSOR_NATIVE_SESSIONS").as_deref() == Ok("1");
-        let cursor_fallback = if cursor_disabled {
-            account.map(|subject| format!("cursor-turn-only:{subject}"))
-        } else {
-            None
-        };
-        let context_account = codex_session_account
-            .as_deref()
-            .or(cursor_fallback.as_deref())
-            .or(account);
+        let identity = provider::Instance::new(request.provider, account);
+        let model = identity.model(&request.settings);
+        let route = model.instance.route(workspace_access);
+        let codex_session_account = route.codex_binding();
+        let cursor_disabled = route.cursor_fallback();
         let (mut generation, mut followup) = if workspace_access {
-            history.workspace_followup_with_cursor_fallback(
-                request.provider,
-                context_account,
-                cursor_fallback.is_some(),
-            )?
+            history.scoped_followup(route)?
         } else {
             history.followup()?
         };

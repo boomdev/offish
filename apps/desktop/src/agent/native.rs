@@ -654,7 +654,7 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
             selection,
             folder: None,
             mode: if editing { Mode::Edit } else { Mode::Ask },
-            settings: super::codex::Settings::default(),
+            settings: super::provider::Settings::default(),
             mentions: Vec::new(),
             inline: Vec::new(),
             research: None,

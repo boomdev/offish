@@ -9,9 +9,8 @@ use debug_log::Trace;
 mod windows;
 
 use super::{
-    Adapter, Event, GroupCandidate, Mode, ProviderContext, REPLACEMENT_BYTES,
-    codex::{self, Settings},
-    creation,
+    Adapter, Event, GroupCandidate, Mode, ProviderContext, REPLACEMENT_BYTES, codex, creation,
+    provider::Settings,
 };
 use crate::markdown::SourceEdit;
 use crate::workspace::research::ResearchRequest;

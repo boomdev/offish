@@ -202,7 +202,7 @@ fn dispatch(
         creation_folder: None,
         working: None,
         mode: Mode::Ask,
-        settings: &codex::Settings::default(),
+        settings: &crate::agent::provider::Settings::default(),
         files: &files,
         folders: &[],
         research: None,

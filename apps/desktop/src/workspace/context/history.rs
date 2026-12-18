@@ -561,17 +561,22 @@ impl HistoryStore {
         provider: Provider,
         account: Option<&str>,
     ) -> io::Result<(u64, Vec<FollowUp>)> {
-        self.workspace_followup_with_cursor_fallback(provider, account, false)
+        self.scoped_followup(crate::agent::provider::Instance::new(provider, account).route(false))
     }
 
-    pub(crate) fn workspace_followup_with_cursor_fallback(
+    pub(crate) fn scoped_followup(
         &self,
-        provider: Provider,
-        account: Option<&str>,
-        cursor_fallback: bool,
+        route: crate::agent::provider::Route<'_>,
     ) -> io::Result<(u64, Vec<FollowUp>)> {
-        let context: [u8; 32] =
-            Sha256::digest(serde_json::to_vec(&(self.roots_key, provider, account))?).into();
+        let provider = route.instance.driver;
+        let account = route.instance.subject;
+        let cursor_fallback = route.cursor_fallback();
+        let bytes = if route.needs_namespace() {
+            serde_json::to_vec(&("offish-route-v2", self.roots_key, route))?
+        } else {
+            serde_json::to_vec(&(self.roots_key, provider, route.legacy_subject()))?
+        };
+        let context: [u8; 32] = Sha256::digest(bytes).into();
         let _rollback = self.hold_rollback_for_mutation()?;
         self.with_sessions(|catalog, sessions| {
             let chat = catalog.chat_mut(self.chat_id)?;
@@ -617,7 +622,7 @@ impl HistoryStore {
             }
             // Cursor reconstructs from an account-bound native session when available.
             // A fresh Cursor session starts without a local transcript from another account.
-            if provider == Provider::Cursor && !cursor_fallback {
+            if provider == Provider::Cursor && (!cursor_fallback || account.is_none()) {
                 return Ok((chat.revision, Vec::new()));
             }
             Self::collect_followup(chat)
