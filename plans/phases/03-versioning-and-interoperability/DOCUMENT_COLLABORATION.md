@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-29c accepted. Paused for the user trial before DC-30. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-30 accepted. DC-31 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -370,3 +370,7 @@ The isolated Omarchy WebKitGTK keyboard check verified hiding the only finding, 
 ### DC-29 trial correction · Attachment scrollbar clearance · 18 December 2026
 
 The review attachment container in web/offish.css reserves 1rem on the scrollbar side for the ×, wrapped text and comment field. In isolated WebKitGTK on Omarchy, a long finding forced vertical scrolling. A virtual pointer click on × removed the attachment without sending. All 119 JavaScript tests and the desktop build passed.
+
+## DC-30 evidence · 18 December 2026
+
+ADR-0031 and agent/transfer.rs specify the 12 KiB record. Three focused Rust tests passed for credential and tool-log screening, Unicode, whole-entry overflow, priority, private revisions, hidden notes and excluded quotations. The module stays test-only until the DC-31 consent flow is connected. Pattern matching cannot identify every sensitive phrase.

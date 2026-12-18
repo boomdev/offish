@@ -1,6 +1,8 @@
 //! Host-mediated conversation turns with bounded workspace access.
 pub mod document_review;
 pub(crate) mod provider;
+#[cfg(test)]
+mod transfer;
 
 use crate::{
     markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap, front_matter_range},

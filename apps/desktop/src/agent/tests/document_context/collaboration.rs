@@ -905,3 +905,27 @@ fn legacy_amendment_materializes_verified_finding_ids() {
     let saved = h.saved_review("codex", "fixture").unwrap();
     assert_eq!(saved.snapshot.unwrap().findings[0].id, ctx.targets[0].0);
 }
+
+#[test]
+fn portable_record_uses_open_notes_without_copying_quotes() {
+    use crate::agent::{document_review::FindingStatus, transfer::Record};
+    let project = Project::new();
+    let r = seed(
+        &project,
+        Provider::Codex,
+        "Original wording. Other clause.",
+        &["Original wording", "Other clause"],
+    );
+    let mut report = r.open_report(&project.workspace, &project.private).unwrap();
+    report.summary.findings[0].finding.note = "Notice period".into();
+    report.summary.findings[1].status = FindingStatus::Hidden;
+    let mut record = Record::new("Continue?", &[]).unwrap();
+    record.review(&report);
+    let (text, refs) = record.finish().unwrap();
+    assert_eq!(refs.len(), 1);
+    assert!(
+        text.contains("Notice period")
+            && !text.contains("Original wording")
+            && !text.contains("Other clause")
+    );
+}
