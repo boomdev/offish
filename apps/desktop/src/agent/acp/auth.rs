@@ -1,0 +1,526 @@
+//! OpenCode Console v2 device authorization. Only the short user code crosses IPC.
+use crate::{
+    agent::cursor::auth::{browser, linux_secret, run},
+    platform,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io,
+    path::PathBuf,
+    process::Command,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use url::Url;
+
+const SERVER: &str = "https://opencode.ai/console";
+#[cfg(not(test))]
+const ENTRY: &str = "opencode-console-v1";
+#[cfg(test)]
+const ENTRY: &str = "opencode-console-test-only";
+const LABEL: &str = "Offish OpenCode Console";
+const CLIENT: &str = "opencode-cli";
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+static PUBLIC: AtomicBool = AtomicBool::new(false);
+static PENDING: Mutex<Option<Login>> = Mutex::new(None);
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+pub fn initialize(directory: PathBuf) {
+    let _ = ROOT.set(directory);
+}
+fn invalid() -> io::Error {
+    io::Error::other("OpenCode Console returned an invalid response. Sign in again.")
+}
+fn reconnect() -> io::Error {
+    io::Error::other("Reconnect OpenCode Console to continue.")
+}
+fn cancelled() -> io::Error {
+    io::Error::other("OpenCode sign-in cancelled or expired.")
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn field(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 16384 && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Account {
+    pub user: String,
+    pub org: Option<String>,
+    pub access: String,
+    refresh: String,
+    pub expires: u64,
+}
+
+#[derive(Deserialize)]
+struct Token {
+    access_token: String,
+    refresh_token: String,
+    expires_in: u64,
+    org_id: Option<String>,
+}
+impl Account {
+    pub(super) fn subject(&self) -> String {
+        let hash = Sha256::digest(json!([self.user, self.org]).to_string().as_bytes());
+        format!(
+            "console:{}",
+            hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        )
+    }
+    fn valid(&self) -> bool {
+        field(&self.user)
+            && self.org.as_deref().is_none_or(field)
+            && field(&self.access)
+            && field(&self.refresh)
+    }
+    fn rotate(&mut self, token: Token) -> io::Result<()> {
+        if token.org_id.is_some() && self.org != token.org_id {
+            return Err(reconnect());
+        }
+        if token.expires_in <= 210 || !field(&token.access_token) || !field(&token.refresh_token) {
+            return Err(invalid());
+        }
+        self.expires = now()
+            .checked_add(token.expires_in)
+            .filter(|n| *n <= u64::MAX / 1000)
+            .ok_or_else(invalid)?;
+        self.access = token.access_token;
+        self.refresh = token.refresh_token;
+        Ok(())
+    }
+}
+fn lock() -> io::Result<(File, platform::Lock)> {
+    let dir = ROOT.get().ok_or_else(reconnect)?;
+    platform::create_private_dir(dir, true)?;
+    let handle = platform::open_with(std::fs::OpenOptions::new().read(true), dir, true, false)?;
+    if !platform::private(&handle)? {
+        return Err(reconnect());
+    }
+    let guard = platform::try_lock(&handle)
+        .map_err(|_| io::Error::other("Another OpenCode account operation is in progress."))?;
+    Ok((handle, guard))
+}
+fn secret(action: &str, input: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
+    linux_secret(action, ENTRY, input, LABEL)
+        .map_err(|_| io::Error::other("Unlock the Linux Secret Service to manage OpenCode."))
+}
+fn load() -> io::Result<Option<Account>> {
+    secret("lookup", None)?
+        .map(|data| {
+            let account: Account = serde_json::from_slice(&data).map_err(|_| reconnect())?;
+            if !account.valid() {
+                return Err(reconnect());
+            }
+            Ok(account)
+        })
+        .transpose()
+}
+fn save(account: &Account) -> io::Result<()> {
+    secret("store", Some(&serde_json::to_vec(account)?))?;
+    PUBLIC.store(false, Ordering::Release);
+    Ok(())
+}
+
+pub fn connected() -> io::Result<bool> {
+    super::available()?;
+    let _guard = lock()?;
+    Ok(load()?.is_some() || PUBLIC.load(Ordering::Acquire))
+}
+
+pub fn public() -> io::Result<()> {
+    super::available()?;
+    let _guard = lock()?;
+    if load()?.is_some() {
+        return Err(io::Error::other(
+            "Disconnect OpenCode before using public models.",
+        ));
+    }
+    PUBLIC.store(true, Ordering::Release);
+    Ok(())
+}
+
+pub fn disconnect() -> io::Result<()> {
+    let mut pending = PENDING.lock().map_err(|_| cancelled())?;
+    *pending = None;
+    let _guard = lock()?;
+    PUBLIC.store(false, Ordering::Release);
+    if secret("lookup", None)?.is_some() {
+        secret("clear", None)?;
+    }
+    Ok(())
+}
+
+// Keep the lock across refresh and replacement. Two processes must never
+// redeem the same refresh token or restore an account after disconnect.
+pub(super) fn account(renew: bool) -> io::Result<Option<Account>> {
+    let _guard = lock()?;
+    let Some(mut account) = load()? else {
+        return if PUBLIC.load(Ordering::Acquire) {
+            Ok(None)
+        } else {
+            Err(reconnect())
+        };
+    };
+    if renew && account.expires <= now() + 240 {
+        let (code, body) = post(
+            "token",
+            json!({"grant_type":"refresh_token","client_id":CLIENT,"refresh_token":account.refresh}),
+        )?;
+        if code != 200 {
+            return Err(reconnect());
+        }
+        account.rotate(serde_json::from_value(body).map_err(|_| invalid())?)?;
+        save(&account)?;
+    }
+    Ok(Some(account))
+}
+
+fn request(path: &str, body: Option<Value>, access: Option<&str>) -> io::Result<(u16, Value)> {
+    let error =
+        || io::Error::other("Cannot reach OpenCode Console. Check the network and try again.");
+    let mut curl = Command::new("/usr/bin/curl");
+    curl.env_clear().args([
+        "-q",
+        "--silent",
+        "--proto",
+        "=https",
+        "--max-time",
+        "20",
+        "--max-filesize",
+        "262144",
+        "-H",
+        "Accept: application/json",
+        "-w",
+        "\n%{http_code}",
+    ]);
+    let input = match (body, access) {
+        (Some(data), None) => {
+            curl.args([
+                "-H",
+                "Content-Type: application/json",
+                "--data-binary",
+                "@-",
+            ]);
+            serde_json::to_vec(&data)?
+        }
+        (None, Some(token)) if field(token) => {
+            curl.args(["-H", "@-"]);
+            format!("Authorization: Bearer {token}\n").into_bytes()
+        }
+        _ => return Err(invalid()),
+    };
+    let (state, out) =
+        run(curl.arg(format!("{SERVER}/{path}")), Some(&input)).map_err(|_| error())?;
+    if state != 0 {
+        return Err(error());
+    }
+    let s = std::str::from_utf8(&out).map_err(|_| invalid())?;
+    let (body, status) = s.rsplit_once('\n').ok_or_else(invalid)?;
+    Ok((
+        status.parse().map_err(|_| invalid())?,
+        serde_json::from_str(body).map_err(|_| invalid())?,
+    ))
+}
+fn post(endpoint: &str, body: Value) -> io::Result<(u16, Value)> {
+    request(&format!("auth/device/{endpoint}"), Some(body), None)
+}
+fn profile(path: &str, token: &Token) -> io::Result<Value> {
+    let (code, data) = request(path, None, Some(&token.access_token))?;
+    if code != 200 {
+        return Err(reconnect());
+    }
+    Ok(data)
+}
+
+fn identify(token: Token, user: Value, orgs: Value) -> io::Result<Account> {
+    let user = user["id"]
+        .as_str()
+        .filter(|s| field(s))
+        .ok_or_else(invalid)?
+        .to_owned();
+    let orgs = orgs.as_array().ok_or_else(invalid)?;
+    let org = match &token.org_id {
+        Some(id) if field(id) && orgs.iter().any(|o| o["id"] == *id) => Some(id.clone()),
+        Some(_) => return Err(reconnect()),
+        None if orgs.is_empty() => None,
+        None if orgs.len() == 1 => Some(
+            orgs[0]["id"]
+                .as_str()
+                .filter(|s| field(s))
+                .ok_or_else(invalid)?
+                .to_owned(),
+        ),
+        None => {
+            return Err(io::Error::other(
+                "Choose one organization in OpenCode Console and reconnect.",
+            ));
+        }
+    };
+    let mut account = Account {
+        user,
+        org,
+        access: String::new(),
+        refresh: String::new(),
+        expires: 0,
+    };
+    account.rotate(token)?;
+    Ok(account)
+}
+
+#[derive(Serialize)]
+pub struct Challenge {
+    id: u64,
+    code: String,
+}
+#[derive(Deserialize)]
+struct Device {
+    device_code: String,
+    user_code: String,
+    verification_uri_complete: String,
+    expires_in: u64,
+    interval: u64,
+}
+struct Login {
+    id: u64,
+    device: String,
+    expires: Instant,
+    interval: Duration,
+    ready: Instant,
+    busy: bool,
+}
+fn verification(uri: &str) -> io::Result<Url> {
+    let root = Url::parse(&format!("{SERVER}/")).map_err(|_| invalid())?;
+    let url = root.join(uri).map_err(|_| invalid())?;
+    if url.origin() != root.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/console/device"
+    {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+pub fn begin() -> io::Result<Challenge> {
+    super::available()?;
+    let (status, reply) = post(
+        "code",
+        json!({"client_id":CLIENT,"supports_org_scope":true}),
+    )?;
+    if status != 200 {
+        return Err(io::Error::other(
+            "OpenCode Console could not start device sign-in.",
+        ));
+    }
+    let device: Device = serde_json::from_value(reply).map_err(|_| invalid())?;
+    let url = verification(&device.verification_uri_complete)?;
+    if !field(&device.device_code)
+        || !field(&device.user_code)
+        || device.user_code.len() > 32
+        || !(1..=3600).contains(&device.expires_in)
+        || !(1..=60).contains(&device.interval)
+    {
+        return Err(invalid());
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let start = Instant::now();
+    let interval = Duration::from_secs(device.interval);
+    let mut pending = PENDING.lock().map_err(|_| cancelled())?;
+    browser(url.as_str())?;
+    *pending = Some(Login {
+        id,
+        device: device.device_code,
+        expires: start + Duration::from_secs(device.expires_in),
+        interval,
+        ready: start + interval,
+        busy: false,
+    });
+    Ok(Challenge {
+        id,
+        code: device.user_code,
+    })
+}
+
+pub fn cancel(id: u64) {
+    if let Ok(mut pending) = PENDING.lock()
+        && pending.as_ref().is_some_and(|p| p.id == id)
+    {
+        *pending = None;
+    }
+}
+
+fn polling(status: u16, data: &Value, interval: Duration) -> io::Result<Duration> {
+    match (status, data["error"].as_str()) {
+        (400 | 200, Some("authorization_pending")) => Ok(interval),
+        (400 | 200, Some("slow_down")) => Ok(interval + Duration::from_secs(5)),
+        (_, Some("access_denied")) => Err(io::Error::other("OpenCode sign-in was declined.")),
+        _ => Err(cancelled()),
+    }
+}
+pub fn poll(id: u64) -> io::Result<bool> {
+    let (device, ready) = {
+        let mut pending = PENDING.lock().map_err(|_| cancelled())?;
+        let login = pending
+            .as_mut()
+            .filter(|p| p.id == id && !p.busy && Instant::now() < p.expires)
+            .ok_or_else(cancelled)?;
+        login.busy = true;
+        (login.device.clone(), login.ready.min(login.expires))
+    };
+    thread::sleep(ready.saturating_duration_since(Instant::now()));
+    if !PENDING
+        .lock()
+        .map_err(|_| cancelled())?
+        .as_ref()
+        .is_some_and(|p| p.id == id && Instant::now() < p.expires)
+    {
+        return Err(cancelled());
+    }
+    let (status, data) = post(
+        "token",
+        json!({"grant_type":"urn:ietf:params:oauth:grant-type:device_code","device_code":device,"client_id":CLIENT}),
+    )?;
+    let account = if status == 200 && data.get("access_token").is_some() {
+        let token: Token = serde_json::from_value(data.clone()).map_err(|_| invalid())?;
+        let user = profile("api/user", &token)?;
+        let orgs = profile("api/orgs", &token)?;
+        Some(identify(token, user, orgs)?)
+    } else {
+        None
+    };
+    let mut pending = PENDING.lock().map_err(|_| cancelled())?;
+    let login = pending
+        .as_mut()
+        .filter(|p| p.id == id && Instant::now() < p.expires)
+        .ok_or_else(cancelled)?;
+    if let Some(account) = account {
+        let _guard = lock()?;
+        if let Some(previous) = load()?
+            && previous.subject() != account.subject()
+        {
+            return Err(io::Error::other(
+                "Disconnect the previous OpenCode account before switching accounts or organizations.",
+            ));
+        }
+        save(&account)?;
+        *pending = None;
+        return Ok(true);
+    }
+    login.interval = polling(status, &data, login.interval)?;
+    login.ready = Instant::now() + login.interval;
+    login.busy = false;
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn token() -> Token {
+        Token {
+            access_token: "access-example".into(),
+            refresh_token: "refresh-example".into(),
+            expires_in: 3600,
+            org_id: Some("org".into()),
+        }
+    }
+    fn fixture() -> Account {
+        identify(token(), json!({"id":"member"}), json!([{"id":"org"}])).unwrap()
+    }
+
+    #[test]
+    fn only_console_device_urls_and_public_challenge_cross_the_boundary() {
+        assert_eq!(
+            verification("/console/device?user_code=123")
+                .unwrap()
+                .host_str(),
+            Some("opencode.ai")
+        );
+        for url in [
+            "//other.invalid/console/device",
+            "https://user@opencode.ai/console/device",
+            "http://opencode.ai/console/device",
+            "/console/device/../other",
+        ] {
+            assert!(verification(url).is_err());
+        }
+        assert_eq!(
+            serde_json::to_value(Challenge {
+                id: 1,
+                code: "test".into()
+            })
+            .unwrap(),
+            json!({"id":1,"code":"test"})
+        );
+    }
+    #[test]
+    fn device_poll_respects_slow_down_and_terminal_failures() {
+        let wait = Duration::from_secs(5);
+        assert_eq!(
+            polling(400, &json!({"error":"authorization_pending"}), wait).unwrap(),
+            wait
+        );
+        assert_eq!(
+            polling(400, &json!({"error":"slow_down"}), wait).unwrap(),
+            wait * 2
+        );
+        for problem in ["access_denied", "expired_token", "provider-private-text"] {
+            let error = polling(400, &json!({"error":problem}), wait).unwrap_err();
+            assert!(!error.to_string().contains(problem));
+        }
+    }
+    #[test]
+    fn renewed_tokens_preserve_the_account_and_organization() {
+        let mut a = fixture();
+        let id = a.subject();
+        assert!(!id.contains("member"));
+        let mut t = token();
+        t.org_id = None;
+        t.access_token = "rotated".into();
+        t.refresh_token = "new-refresh".into();
+        a.rotate(t).unwrap();
+        assert_eq!(a.refresh, "new-refresh");
+        assert_eq!(a.subject(), id);
+        let mut t = token();
+        t.org_id = Some("other".into());
+        assert!(a.rotate(t).is_err());
+        assert_eq!(a.access, "rotated");
+        a.org = None;
+        assert_ne!(a.subject(), id);
+        assert!(identify(token(), json!({"id":"member"}), json!([{"id":"different"}])).is_err());
+        let mut t = token();
+        t.org_id = None;
+        assert!(identify(t, json!({"id":"member"}), json!([{"id":"a"},{"id":"b"}])).is_err());
+        assert!(!field("header\ninvalid"));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable Secret Service and OFFISH_TEST_KEYRING=isolated"]
+    fn isolated_secret_service_roundtrip() {
+        assert_eq!(
+            std::env::var("OFFISH_TEST_KEYRING").as_deref(),
+            Ok("isolated")
+        );
+        initialize(PathBuf::from(std::env::var_os("HOME").unwrap()).join("test-store"));
+        assert!(!connected().unwrap());
+        public().unwrap();
+        assert!(account(false).unwrap().is_none());
+        let saved = fixture();
+        save(&saved).unwrap();
+        assert_eq!(account(true).unwrap().unwrap().subject(), saved.subject());
+        assert!(public().is_err());
+        disconnect().unwrap();
+        assert!(!connected().unwrap());
+        assert!(account(true).is_err());
+    }
+}

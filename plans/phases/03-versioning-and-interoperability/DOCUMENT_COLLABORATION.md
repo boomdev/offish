@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-33C accepted. DC-34 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33D accepted. DC-33E is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -119,6 +119,15 @@ Requested after the DC-33 trial. AI-01, AI-02, CHG-01 and NFR-04. Use the existi
 | DC-33A | H / M / H | Desktop provider, isolated Zen authentication, model catalog and live Ask route. Test discovery, model validation, IPC and UI selection. |
 | DC-33B | H / M / H | Mediate bounded document navigation and fresh full-review batches. Test retrieval, citations, cancellation and saved reviews. |
 | DC-33C | H / M / H | Review amendments, staged proposals, scoped chat persistence and consented switching. Test human acceptance and isolation. |
+
+### Console authentication
+
+AI-01, AI-02 and NFR-04. The requested account flow supersedes use of ambient Zen API keys and anonymous-by-default service. Maintain the Linux sandbox, distinct credentials and account-bound chat and review context.
+
+| Phase | A / I / T | Scope and passing evidence |
+|---|---|---|
+| DC-33D | H / M / H | Console device login, cancellation, renewal, secure storage, account controls and explicit public access. Check the installed protocol, error handling and UI. |
+| DC-33E | H / M / H | Authenticated ACP, model discovery and account and organization isolation. Test installed credential import, invalidation, leaks, regression and live service behavior where authorized. |
 
 ## F · Release evidence
 
@@ -414,3 +423,7 @@ Enabled active Markdown, bounded host research, discussion and fresh review batc
 OpenCode shares Offish’s validated proposal conversion. The installed CLI with a synthetic loopback model produced two amendments, left the file unchanged before approval and applied only the selected hunk. Reopening preserved chat and review history. Different identities had no automatic replay. All six transfer directions passed simulated consent, isolation and change checks. Public Zen returned 429 during DC-33A. Paid accounts, live answer quality and Windows remain unverified. README covers launch and selection.
 
 Passed ten focused Rust checks, 309 regular Rust tests with 21 ignored, five existing opt-in integrations and 126 JavaScript tests. The isolated Linux WebKitGTK keyboard check with simulated IPC verified dropdown selection, model disclosure in Review and Ask dispatch. Formatting, diff, bundle, check and native build passed. System Clippy retained 50 library and 70 test warnings. DC-34 remains the signed-in Codex benchmark.
+
+## DC-33D evidence · 18 December 2026
+
+Added OpenCode Console device authorization, renewal, dedicated Linux secret entry, reconnection, disconnect and session-only public controls. Live Console returned a device code and the expected pending response. Three focused Rust checks passed, plus a separate isolated GNOME Keyring round trip in a temporary D-Bus session. Passed 127 JS checks, editor build, desktop check, formatting and diff checks. WebKitGTK with synthetic IPC verified the login code, Escape, approval, model selection, Review and Ask. Account-backed dispatch remains blocked until DC-33E. No human authorization or paid requests.

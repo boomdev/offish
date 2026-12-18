@@ -908,10 +908,78 @@ mod desktop {
     async fn opencode_connected() -> Response<bool> {
         #[cfg(target_os = "linux")]
         {
-            offish::agent::acp::available().map_err(|e| e.to_string())
+            use offish::agent::acp::auth;
+            tauri::async_runtime::spawn_blocking(move || auth::connected())
+                .await
+                .map_err(|_| "OpenCode account operation failed.")?
+                .map_err(|e| e.to_string())
         }
         #[cfg(not(target_os = "linux"))]
         Err("OpenCode currently requires Linux.".into())
+    }
+
+    #[tauri::command]
+    async fn connect_opencode() -> Response<serde_json::Value> {
+        #[cfg(target_os = "linux")]
+        {
+            use offish::agent::acp::auth;
+            tauri::async_runtime::spawn_blocking(move || {
+                auth::begin().map(|challenge| serde_json::json!(challenge))
+            })
+            .await
+            .map_err(|_| "OpenCode account operation failed.")?
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err("OpenCode currently requires Linux.".into())
+    }
+
+    #[tauri::command]
+    async fn poll_opencode_login(id: u64) -> Response<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            use offish::agent::acp::auth;
+            tauri::async_runtime::spawn_blocking(move || auth::poll(id))
+                .await
+                .map_err(|_| "OpenCode account operation failed.")?
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err("OpenCode currently requires Linux.".into())
+    }
+
+    #[tauri::command]
+    async fn use_public_opencode() -> Response<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use offish::agent::acp::auth;
+            tauri::async_runtime::spawn_blocking(move || auth::public())
+                .await
+                .map_err(|_| "OpenCode account operation failed.")?
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err("OpenCode currently requires Linux.".into())
+    }
+
+    #[tauri::command]
+    async fn disconnect_opencode() -> Response<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use offish::agent::acp::auth;
+            tauri::async_runtime::spawn_blocking(move || auth::disconnect())
+                .await
+                .map_err(|_| "OpenCode account operation failed.")?
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err("OpenCode currently requires Linux.".into())
+    }
+
+    #[tauri::command]
+    fn cancel_opencode_login(id: u64) {
+        #[cfg(target_os = "linux")]
+        offish::agent::acp::auth::cancel(id);
     }
 
     #[tauri::command]
@@ -3035,6 +3103,8 @@ mod desktop {
             .setup(|app| {
                 let config = app.path().app_config_dir()?;
                 let data = app.path().app_local_data_dir()?;
+                #[cfg(target_os = "linux")]
+                offish::agent::acp::auth::initialize(data.join("opencode"));
                 let mut current = Runtime::new(config, data);
                 if let Ok(catalog) = current.catalog.load() {
                     if let Some(record) = catalog.recent().cloned() {
@@ -3127,6 +3197,11 @@ mod desktop {
                 connect_chatgpt,
                 disconnect_chatgpt,
                 opencode_connected,
+                connect_opencode,
+                poll_opencode_login,
+                cancel_opencode_login,
+                use_public_opencode,
+                disconnect_opencode,
                 opencode_models,
                 cursor_connected,
                 cursor_models,

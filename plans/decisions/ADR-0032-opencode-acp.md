@@ -58,3 +58,16 @@ Run the DC-33 test command above with the additional filters
 `opencode_document opencode_amendment provider_transfer` to cover the desktop
 integration. The installed CLI test uses a local model fixture. Desktop network
 availability and model quality depend on the chosen Zen service.
+
+## Console sign-in · DC-33D
+
+Supersedes ambient API-key and anonymous startup from DC-33A. Use the same
+[device flow as OpenCode 2.5.1](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/provider/opencode.ts)
+and its fixed [Console base URL](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/console-access.ts).
+The Rust host initiates browser authorization and polls at the server interval.
+Only a short user code and local attempt number cross IPC. Verify the account
+and organization against Console, reject ambiguous organizations and require
+disconnect before replacing an identity. A dedicated Linux Secret Service
+entry stores account material. Serialize renewal and replacement with the
+private directory lock. The user must deliberately opt in to anonymous
+models on each application launch.

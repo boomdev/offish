@@ -220,6 +220,7 @@
             </div>
             <div id="conversation-account" class="entry-buttons" hidden>
               <button id="conversation-connect" type="button" data-oai-siwc-button>Continue with ChatGPT</button>
+              <button id="opencode-public" type="button" hidden>Use public models this session</button>
               <button id="conversation-disconnect" type="button" hidden>Disconnect ChatGPT</button>
             </div>
           </div>
@@ -243,6 +244,13 @@
     </div>
     <p id="mention-path" role="status"></p>
     <ul id="mention-entries" aria-label="Files and folders"></ul>
+  </dialog>
+  <dialog id="opencode-login" aria-labelledby="opencode-login-title">
+    <h2 id="opencode-login-title">Sign in to OpenCode Console</h2>
+    <p>In your browser, confirm this code and choose the organization to use with Offish.</p>
+    <output id="opencode-login-code"></output>
+    <p>Waiting for approval…</p>
+    <button id="opencode-login-cancel" type="button" autofocus>Cancel</button>
   </dialog>
   <dialog id="provider-transfer" aria-labelledby="transfer-title" aria-describedby="transfer-details">
     <h2 id="transfer-title">Switch provider</h2>

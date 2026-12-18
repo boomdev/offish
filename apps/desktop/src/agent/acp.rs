@@ -1,28 +1,11 @@
 //! OpenCode ACP v1. A private home and a fresh process for every turn.
+pub mod auth;
 use super::{
     Provider,
     provider::{ModelCatalog, ModelChoice},
 };
-use sha2::{Digest, Sha256};
-
-fn api_key() -> Option<String> {
-    std::env::var("OPENCODE_API_KEY")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-}
-
-pub(super) fn subject() -> String {
-    api_key()
-        .map(|key| {
-            format!(
-                "zen:{}",
-                Sha256::digest(key.as_bytes())
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            )
-        })
-        .unwrap_or_else(|| "zen:public".into())
+pub(super) fn subject() -> io::Result<String> {
+    Ok(auth::account(false)?.map_or_else(|| "zen:public".into(), |account| account.subject()))
 }
 
 pub fn available() -> io::Result<bool> {
@@ -53,7 +36,15 @@ pub(super) fn validate_model(id: Option<&str>) -> io::Result<()> {
 
 pub fn models() -> io::Result<ModelCatalog> {
     available()?;
-    let choices: Vec<_> = discover()?
+    if auth::account(false)?.is_some() {
+        return Err(io::Error::other(
+            "Authenticated OpenCode models are not enabled in this build.",
+        ));
+    }
+    catalog(discover()?, false)
+}
+fn catalog(ids: Vec<String>, authenticated: bool) -> io::Result<ModelCatalog> {
+    let choices: Vec<_> = ids
         .into_iter()
         .filter(|id| zen(id))
         .map(|model| ModelChoice {
@@ -72,7 +63,7 @@ pub fn models() -> io::Result<ModelCatalog> {
     Ok(ModelCatalog::new(
         Provider::Opencode,
         choices,
-        api_key().is_some(),
+        authenticated,
     ))
 }
 use super::{Adapter, Event, ProviderContext};
@@ -166,9 +157,6 @@ impl Session {
             "/work",
         ]);
         if command == OPENCODE {
-            if let Some(key) = api_key() {
-                sandbox.env("OPENCODE_API_KEY", key);
-            }
             let mut config = json!({"permissions":[{"action":"*","resource":"*","effect":"deny"}]});
             if let Some(id) = model {
                 validate_model(Some(id))?;
@@ -177,6 +165,9 @@ impl Session {
             sandbox.env("OPENCODE_CONFIG_CONTENT", config.to_string());
         }
         if network {
+            if auth::account(false)?.is_some() {
+                return Err(invalid());
+            }
             if command != OPENCODE || model.is_none() {
                 return Err(invalid());
             }
@@ -294,11 +285,11 @@ impl Session {
             return Err(io::Error::other(
                 match frame["error"]["data"]["status"].as_u64() {
                     Some(429) if frame["error"]["data"]["errorName"] == "provider.free-limit" => {
-                        "OpenCode Zen free usage limit reached. Wait for the reset or restart Offish with OPENCODE_API_KEY."
+                        "OpenCode Zen free usage limit reached. Sign in to OpenCode Console or wait for the reset."
                     }
                     Some(429) => "OpenCode Zen rate limit reached. Try again later.",
                     Some(401 | 403) => {
-                        "OpenCode Zen rejected access. Check OPENCODE_API_KEY and the selected model."
+                        "OpenCode Zen rejected access. Reconnect OpenCode Console and check the selected model."
                     }
                     _ => {
                         "OpenCode could not answer. Check Zen model access and network connectivity."
@@ -406,9 +397,6 @@ impl Session {
             if frame.get("id").is_some() {
                 let result = Self::result(frame, id)?;
                 if result["stopReason"] != "end_turn" || answer.trim().is_empty() {
-                    return Err(invalid());
-                }
-                if api_key().is_some_and(|key| answer.contains(&key)) {
                     return Err(invalid());
                 }
                 return Ok(answer);
@@ -604,7 +592,7 @@ mod tests {
     #[test]
     #[ignore = "requires installed OpenCode and bubblewrap"]
     fn installed_catalog() {
-        let catalog = models().unwrap();
+        let catalog = catalog(discover().unwrap(), false).unwrap();
         let choice = &catalog.models.last().unwrap().model;
         assert!(zen(choice));
         let stop = AtomicBool::new(false);

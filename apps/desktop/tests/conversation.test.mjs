@@ -1451,7 +1451,7 @@ test("OpenCode discovers Zen models and sends the selected model without Codex o
     await setupConversation({...setting,invoke,getActiveDocument:()=>({path:"brief.md",base:"saved"})})(true);
     $("conversation-provider").value = "opencode";
     await $("conversation-provider").onchange();
-    assert.equal($("conversation-disconnect").hidden,true);
+    assert.equal($("conversation-disconnect").hidden,false);
     const model = $("conversation-model");
     assert.equal($("conversation-send").disabled,true);
     model.value = "opencode/b";
@@ -1462,4 +1462,58 @@ test("OpenCode discovers Zen models and sends the selected model without Codex o
     assert.equal($("document-review-open").disabled,false);
     assert.deepEqual(sent[0].inline,[{kind:"active_document",path:"brief.md",base:"saved"}]);
     assert.deepEqual(sent[0].settings,{model:"opencode/b",effort:null,fast:false});
+});
+
+test("OpenCode waits for browser approval and keeps public access explicit", async t => {
+    const $ = fixtureDOM(t);
+    const calls = [];
+    let finish;
+    const invoke = async (command, args) => {
+        calls.push(command);
+        switch (command) {
+            case "conversation_history": return [];
+            case "native_fixture_status": return null;
+            case "chatgpt_connected": case "opencode_connected": return false;
+            case "connect_opencode": return {id: 42,code:"ABCD-EFGH"};
+            case "poll_opencode_login":
+                assert.deepEqual(args,{id:42});
+                return new Promise(resolve => {finish=resolve;});
+            case "cancel_opencode_login": assert.deepEqual(args,{id:42});finish(false);return;
+            case "use_public_opencode": case "disconnect_opencode": return;
+            case "opencode_models": return {
+                capabilities:{driver:"opencode",model_selection:true},account_specific:true,
+                models:[{model:"opencode/model"}]
+            };
+            default: assert.fail(command);
+        }
+    };
+    await setupConversation({...setting,invoke})(true);
+    $("conversation-provider").value="opencode";
+    await $("conversation-provider").onchange();
+    assert.equal($("conversation-connect").textContent,"Continue with OpenCode");
+    assert.equal($("conversation-send").disabled,true);
+    assert.equal(calls.includes("opencode_models"),false);
+    const cancelled=$("conversation-connect").click();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal($("opencode-login").open,true);
+    assert.equal($("opencode-login-code").textContent,"ABCD-EFGH");
+    await $("opencode-login-cancel").click();
+    await cancelled;
+    assert.equal($("opencode-login-code").textContent,"");
+    assert.equal(calls.includes("opencode_models"),false);
+    const connected=$("conversation-connect").click();
+    await new Promise(resolve=>setImmediate(resolve));
+    finish(true);
+    await connected;
+    assert.equal($("opencode-login").open,false);
+    assert.equal($("opencode-login-code").textContent,"");
+    assert.equal($("opencode-public").hidden,true);
+    assert.equal($("conversation-connect").textContent,"Reconnect OpenCode");
+    assert.equal(calls.at(-1),"opencode_models");
+    await $("conversation-disconnect").click();
+    assert.equal($("conversation-send").disabled,true);
+    assert.equal($("opencode-public").hidden,false);
+    assert.equal(calls.includes("use_public_opencode"),false);
+    await $("opencode-public").click();
+    assert.deepEqual(calls.slice(-2),["use_public_opencode","opencode_models"]);
 });

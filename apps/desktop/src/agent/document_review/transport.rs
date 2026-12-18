@@ -88,7 +88,7 @@ impl Task {
                 let model = self.request.model.as_deref();
                 crate::agent::acp::validate_model(model)?;
                 let adapter = crate::agent::acp::OpenCode::review(model.unwrap());
-                self.process(&crate::agent::acp::subject(), &adapter, None, stop)
+                self.process(&crate::agent::acp::subject()?, &adapter, None, stop)
             }
             "cursor" => {
                 let place = cursor::Place {
@@ -284,7 +284,7 @@ pub fn saved(
     let subject = match provider {
         "codex" => accounts.bind_turn()?.1,
         #[cfg(target_os = "linux")]
-        "opencode" => crate::agent::acp::subject(),
+        "opencode" => crate::agent::acp::subject()?,
         "cursor" => cursor::verified_account(cursor_accounts)?
             .ok_or_else(|| io::Error::other("Reconnect the original review account."))?,
         _ => return Err(io::Error::other("Invalid review provider.")),

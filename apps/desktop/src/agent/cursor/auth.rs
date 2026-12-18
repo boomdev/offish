@@ -461,7 +461,7 @@ fn curl() -> Command {
 }
 
 #[cfg(target_os = "linux")]
-fn browser(url: &str) -> io::Result<()> {
+pub(in crate::agent) fn browser(url: &str) -> io::Result<()> {
     let mut child = Command::new("/usr/bin/xdg-open")
         .arg(url)
         .stdin(Stdio::null())
@@ -518,10 +518,20 @@ fn service(
     entry: &str,
     input: Option<&[u8]>,
 ) -> io::Result<Option<Vec<u8>>> {
+    linux_secret(action, entry, input, "Offish Cursor")
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::agent) fn linux_secret(
+    action: &str,
+    entry: &str,
+    input: Option<&[u8]>,
+    label: &str,
+) -> io::Result<Option<Vec<u8>>> {
     let mut command = Command::new("/usr/bin/timeout");
     command.args(["15", "/usr/bin/secret-tool", action]);
     if action == "store" {
-        command.arg("--label=Offish Cursor");
+        command.arg(format!("--label={label}"));
     }
     command.args(["application", "org.offish.desktop", "entry", entry]);
     let (state, bytes) = run(&mut command, input).map_err(|_| auth_error())?;
@@ -534,7 +544,10 @@ fn service(
     }
 }
 
-fn run(command: &mut Command, input: Option<&[u8]>) -> io::Result<(i32, Vec<u8>)> {
+pub(in crate::agent) fn run(
+    command: &mut Command,
+    input: Option<&[u8]>,
+) -> io::Result<(i32, Vec<u8>)> {
     let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()

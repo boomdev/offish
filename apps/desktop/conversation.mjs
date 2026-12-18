@@ -35,10 +35,15 @@ const PROVIDERS = {
         destination: "OpenCode Zen and its model providers (including chat titles)",
         connectedCommand: "opencode_connected",
         modelsCommand: "opencode_models",
-        connectLabel: "Check OpenCode",
-        reconnectLabel: "Refresh OpenCode models",
+        connectCommand: "connect_opencode",
+        disconnectCommand: "disconnect_opencode",
+        connectLabel: "Continue with OpenCode",
+        reconnectLabel: "Reconnect OpenCode",
+        signingIn: "Opening OpenCode Console in your browser…",
+        connectedStatus: "OpenCode Console connected.",
+        disconnectedStatus: "OpenCode disconnected.",
         preferredModel: "opencode/big-pickle",
-        catalogNotice: "Using OpenCode Zen public models. Start Offish with OPENCODE_API_KEY for authenticated access.",
+        catalogNotice: "Using public OpenCode Zen models for this session. Anonymous limits apply.",
     },
     cursor: {
         name: "Cursor",
@@ -309,7 +314,9 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         $("conversation-account").hidden = !cloud || fixtureStatus !== null;
         $("conversation-connect").disabled = locked || accountBusy;
         if (cloud) $("conversation-connect").textContent = connected ? cloud.reconnectLabel : cloud.connectLabel;
-        $("conversation-disconnect").textContent = cloud?.name === "Cursor" ? "Disconnect Cursor" : "Disconnect ChatGPT";
+        $("opencode-public").hidden = provider.value !== "opencode" || connected;
+        $("opencode-public").disabled = accountBusy || locked;
+        $("conversation-disconnect").textContent = "Disconnect " + (provider.value === "codex" ? "ChatGPT" : cloud?.name);
         $("conversation-disconnect").hidden = !connected || !cloud?.disconnectCommand;
         $("conversation-disconnect").disabled = locked || accountBusy;
         prompt.setAttribute("aria-label", cloud?.label ?? "Message to Codex");
@@ -786,7 +793,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             if (!valid()) return;
             models = declaredModels(catalog, driver);
             if (!models.length) {
-                status(driver === "opencode" ? "No OpenCode Zen models available. Refresh OpenCode models." : "Model options unavailable. Using the provider default.");
+                status(driver === "opencode" ? "No OpenCode Zen models available. Reopen settings to retry." : "Model options unavailable. Using the provider default.");
                 return;
             }
             model.replaceChildren(option("", cloud.fallback),
@@ -812,7 +819,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 ((chat.controls.effort && effort.value !== chat.controls.effort) || (chat.controls.fast && !fast.checked))) {
                 status("This model no longer lists all saved options. Unsupported effort or fast settings were cleared.");
             } else if (!catalog.account_specific) status(cloud.catalogNotice);
-            else if (driver === "opencode") status("OpenCode Zen API key configured. Usage may incur charges.");
+            else if (driver === "opencode") status("OpenCode Console connected. Usage may incur charges.");
         } catch (error) {
             if (valid()) status((driver === "opencode" ? "OpenCode models unavailable. " :
                 "Model options unavailable. Using the provider default. ") + String(error));
@@ -924,19 +931,67 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         });
     }
 
-    async function manageAccount(connect) {
+    const login = $("opencode-login");
+    let challenge = null;
+    async function cancelLogin() {
+        const id = challenge;
+        if (id === null) return;
+        challenge = null;
+        $("opencode-login-code").textContent = "";
+        if (login.open) login.close();
+        await invoke("cancel_opencode_login", {id});
+    }
+    $("opencode-login-cancel").onclick = cancelLogin;
+    login.addEventListener("cancel", event => {
+        event.preventDefault();
+        cancelLogin();
+    });
+
+    async function consoleLogin(current) {
+        const {id, code} = await invoke("connect_opencode");
+        if (current !== generation) {
+            await invoke("cancel_opencode_login", {id});
+            return false;
+        }
+        challenge = id;
+        $("opencode-login-code").textContent = code;
+        login.showModal();
+        try {
+            while (current === generation && challenge === id) {
+                if (await invoke("poll_opencode_login", {id})) {
+                    challenge = null;
+                    $("opencode-login-code").textContent = "";
+                    if (login.open) login.close();
+                    return true;
+                }
+            }
+        } catch (error) {
+            if (challenge === id) throw error;
+        } finally {
+            if (challenge === id) await cancelLogin();
+        }
+        return false;
+    }
+
+    async function manageAccount(connect, usePublic = false) {
         const cloud = PROVIDERS[provider.value];
         if (!cloud || fixtureStatus !== null || chat.id === null || busy || pending || chat.running || accountBusy) return;
-        if (provider.value === "opencode") return provider.onchange();
+        if (usePublic && (provider.value !== "opencode" || connected)) return;
         const current = generation;
         accountBusy = true;
-        if (connect) status(cloud.signingIn);
+        if (connect && !usePublic) status(cloud.signingIn);
         render();
         try {
-            await invoke(connect ? cloud.connectCommand : cloud.disconnectCommand);
+            if (usePublic) await invoke("use_public_opencode");
+            else if (connect && provider.value === "opencode") {
+                if (!await consoleLogin(current)) {
+                    if (current === generation) status("OpenCode sign-in cancelled.");
+                    return;
+                }
+            } else await invoke(connect ? cloud.connectCommand : cloud.disconnectCommand);
             if (current !== generation) return;
             connected = connect;
-            status(connect ? cloud.connectedStatus : cloud.disconnectedStatus);
+            status(usePublic ? cloud.catalogNotice : connect ? cloud.connectedStatus : cloud.disconnectedStatus);
             await loadModels();
         } catch (error) {
             if (current === generation) status(String(error));
@@ -948,6 +1003,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         }
     }
 
+    $("opencode-public").onclick = () => manageAccount(true, true);
     $("conversation-connect").onclick = () => manageAccount(true);
     $("conversation-disconnect").onclick = () => manageAccount(false);
 
@@ -1627,6 +1683,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     });
 
     async function reset(enabled, workspaceId) {
+        if (challenge !== null) await cancelLogin();
         resetReview();
         const current = ++generation;
         listing++;

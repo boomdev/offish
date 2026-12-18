@@ -261,18 +261,28 @@ struct Accounts {
     codex: Option<(codex::auth::AccountStore, String)>,
     cursor: Option<String>,
     #[cfg(target_os = "linux")]
-    opencode: String,
+    opencode: Option<String>,
 }
 impl Accounts {
     fn load(
         accounts: &codex::auth::AccountStore,
         cursor_accounts: &cursor::auth::AccountStore,
+        drivers: [Provider; 2],
     ) -> Self {
         Self {
             #[cfg(target_os = "linux")]
-            opencode: super::acp::subject(),
-            codex: accounts.bind_turn().ok(),
-            cursor: cursor::verified_account(cursor_accounts).ok().flatten(),
+            opencode: drivers
+                .contains(&Provider::Opencode)
+                .then(|| super::acp::subject().ok())
+                .flatten(),
+            codex: drivers
+                .contains(&Provider::Codex)
+                .then(|| accounts.bind_turn().ok())
+                .flatten(),
+            cursor: drivers
+                .contains(&Provider::Cursor)
+                .then(|| cursor::verified_account(cursor_accounts).ok().flatten())
+                .flatten(),
         }
     }
     fn subject(&self, driver: Provider) -> Option<&str> {
@@ -280,7 +290,7 @@ impl Accounts {
             Provider::Codex => self.codex.as_ref().map(|(_, s)| s.as_str()),
             Provider::Cursor => self.cursor.as_deref(),
             #[cfg(target_os = "linux")]
-            Provider::Opencode => Some(self.opencode.as_str()),
+            Provider::Opencode => self.opencode.as_deref(),
             _ => None,
         }
     }
@@ -450,11 +460,12 @@ impl Conversation {
         if matches!(self.phase, Phase::Streaming(_)) || super::native::fixture_switch() {
             return Err(expired());
         }
-        let identities = Accounts::load(accounts, cursor_accounts);
+        let origin = history.transfer_source()?;
+        let identities = Accounts::load(accounts, cursor_accounts, [origin, request.provider]);
         let destination = identities.subject(request.provider).ok_or_else(|| {
             io::Error::other("Connect a verified destination account to switch providers.")
         })?;
-        let source = identities.subject(history.transfer_source()?);
+        let source = identities.subject(origin);
         Plan::build(workspace, private, history, &request, source, destination)?
             .preview(self, request.provider)
     }
@@ -479,9 +490,10 @@ impl Conversation {
         stores: (&codex::auth::AccountStore, &cursor::auth::AccountStore),
     ) -> io::Result<Message> {
         let (accounts, cursor_accounts) = stores;
-        let identities = Accounts::load(accounts, cursor_accounts);
+        let origin = history.transfer_source()?;
+        let identities = Accounts::load(accounts, cursor_accounts, [origin, request.provider]);
         let target = identities.subject(request.provider).ok_or_else(expired)?;
-        let source = identities.subject(history.transfer_source()?);
+        let source = identities.subject(origin);
         let prepared = self.prepare_transfer(
             workspace,
             private,

@@ -994,7 +994,7 @@ impl Conversation {
         let alternate_subject = if provider == Provider::Opencode {
             #[cfg(target_os = "linux")]
             {
-                Some(acp::subject())
+                Some(acp::subject()?)
             }
             #[cfg(not(target_os = "linux"))]
             {
