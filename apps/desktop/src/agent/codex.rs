@@ -1063,7 +1063,9 @@ fn turn_with_image(
             token,
             deadline,
             Arc::clone(stop),
-            if research.is_some() {
+            if research.is_some() && input.get("document_references").is_some() {
+                relay::Policy::Document
+            } else if research.is_some() {
                 relay::Policy::Research
             } else {
                 relay::Policy::Ordinary

@@ -2238,3 +2238,27 @@ fn context_limit_is_reported_only_for_the_current_failed_turn() {
             .contains("context limit")
     );
 }
+
+#[test]
+#[ignore = "installed Codex app-server and local relay"]
+fn fresh_review_batches_use_ordinary_relay() {
+    let binary = binary().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    verify_version(&binary, &stop).unwrap();
+    for i in 0..2 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let relay=relay::Relay::start_synthetic(relay::Policy::Ordinary,deadline,stop.clone(),Arc::new(move |body|{
+            let req:Value=serde_json::from_slice(body).unwrap();
+            let input=req["input"].to_string();
+            assert!(input.contains(&format!("ONLY-BATCH-{i}")));
+            assert!(!input.contains(&format!("ONLY-BATCH-{}",1-i)));
+            Ok(scripted_http(json!({"summary":json!({"batch":i,"findings":[]}).to_string(),"requires_edit":false})))
+        })).unwrap();
+        let reply=turn_with_relay(&binary,"synthetic-token",json!({"request":"review","references":[{"path":"core.md","text":format!("ONLY-BATCH-{i}")}]}),Mode::Ask,
+            (MODEL.into(),None,"default".into()),&stop,None,|_|{},None,None,&mut NativeProgress::NotStarted,&mut |_|{},&relay,deadline).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply.summary).unwrap()["batch"],
+            i
+        );
+    }
+}

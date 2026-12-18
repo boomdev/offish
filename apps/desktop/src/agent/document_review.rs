@@ -424,3 +424,5 @@ fn synthesis_retains_disagreements_and_missing_annex() {
     r.batches[0].state = State::Completed;
     assert!(!r.summarize(text).unwrap().partial);
 }
+
+pub mod transport;

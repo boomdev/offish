@@ -35,6 +35,7 @@ const UPLOAD_LIMIT: u64 = 110;
 pub(super) enum Policy {
     Ordinary,
     Research,
+    Document,
 }
 
 impl Policy {
@@ -42,6 +43,7 @@ impl Policy {
         match self {
             Policy::Ordinary => 1,
             Policy::Research => 6,
+            Policy::Document => usize::from(crate::workspace::research::DOCUMENT_CALLS) + 1,
         }
     }
 
@@ -621,6 +623,7 @@ mod tests {
         assert_eq!(Policy::parse("6").unwrap(), Policy::Research);
         assert_eq!(Policy::Ordinary.accepts(), 1);
         assert_eq!(Policy::Research.accepts(), 6);
+        assert_eq!(Policy::Document.accepts(), 13);
         for value in ["", "0", "2", "7", "01", "6 "] {
             assert!(Policy::parse(value).is_err(), "{value}");
         }

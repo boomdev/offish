@@ -1424,7 +1424,7 @@ impl HistoryStore {
         }
     }
 
-    fn acquire_turn_lease(&self) -> io::Result<TurnLease> {
+    pub(crate) fn acquire_turn_lease(&self) -> io::Result<TurnLease> {
         let path = self.lease_path();
         let mut live = LIVE_TURNS.lock().unwrap_or_else(|error| error.into_inner());
         live.retain(|item| item.alive.load(Ordering::Acquire));
