@@ -158,6 +158,8 @@ fn plain_setting(value: &str, limit: usize, label: &str) -> io::Result<()> {
 
 #[derive(Serialize, Deserialize)]
 struct Chat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    document_review: Option<crate::agent::document_review::Review>,
     id: u32,
     open: bool,
     #[serde(default)]
@@ -254,6 +256,7 @@ impl Catalog {
             next: 2,
             active: Some(1),
             chats: vec![Chat {
+                document_review: None,
                 id: 1,
                 open: true,
                 revision: 0,
@@ -442,6 +445,7 @@ impl HistoryStore {
                     let id = catalog.next;
                     catalog.next = id.checked_add(1).ok_or_else(storage_error)?;
                     catalog.chats.push(Chat {
+                        document_review:None,
                         id, open: true, revision: 0, workspace_context: None, research_history_start: 0,
                         settings: ChatSettings::default(), messages: Vec::new(),
                     });
@@ -473,6 +477,61 @@ impl HistoryStore {
         Ok(std::mem::take(
             &mut catalog.chat_mut(self.chat_id)?.messages,
         ))
+    }
+
+    pub(crate) fn review_key(&self, account: &str) -> io::Result<String> {
+        if account.is_empty() {
+            return Err(storage_error());
+        }
+        Ok(format!(
+            "{}-{}",
+            roots_key(&self.roots_key),
+            account_key(account)?
+        ))
+    }
+
+    pub(crate) fn document_review(
+        &self,
+        expected: &crate::agent::document_review::Review,
+    ) -> io::Result<crate::agent::document_review::Review> {
+        let (_directory, target, _lock) = self.lock()?;
+        let mut catalog = Self::read(&target)?;
+        catalog
+            .chat_mut(self.chat_id)?
+            .document_review
+            .take()
+            .filter(|r| {
+                r.account == expected.account
+                    && r.provider == expected.provider
+                    && r.path == expected.path
+                    && r.revision == expected.revision
+                    && r.batches
+                        .iter()
+                        .map(|b| &b.span)
+                        .eq(expected.batches.iter().map(|b| &b.span))
+            })
+            .ok_or_else(|| {
+                io::Error::other(
+                    "No matching review for this chat, provider account and saved revision.",
+                )
+            })
+    }
+
+    pub(crate) fn save_document_review(
+        &self,
+        generation: u64,
+        previous: Option<&crate::agent::document_review::Review>,
+        review: &crate::agent::document_review::Review,
+    ) -> io::Result<()> {
+        self.update(|catalog| {
+            let chat = catalog.chat_mut(self.chat_id)?;
+            check_generation(chat.revision, Some(generation))?;
+            if !chat.open || previous.is_some() && previous != chat.document_review.as_ref() {
+                return Err(io::Error::other("Review superseded or chat closed."));
+            }
+            chat.document_review = Some(review.clone());
+            Ok(())
+        })
     }
 
     pub fn settings(&self) -> io::Result<ChatSettings> {
@@ -663,6 +722,7 @@ impl HistoryStore {
             if generation.is_some() {
                 crate::agent::session_state::clear(&self.path, self.workspace_id, self.chat_id)?;
             }
+            chat.document_review = None;
             chat.messages.clear();
             chat.advance_generation()?;
             seal_chat(sessions, self.chat_id);

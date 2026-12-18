@@ -7578,3 +7578,74 @@ fn p3_t05_signed_in_mixed_pdf_correction_reject_accept_restore() {
     );
     eprintln!("P3-T05 PASSED LIVE with model={model}");
 }
+
+#[test]
+fn document_review_checkpoint_is_private_and_revocable() {
+    use super::document_review::Review;
+    let project = Project::new();
+    let history = project.history();
+    let generation = history.generation().unwrap();
+    let expected = Review::new(
+        "root-0/brief.md".into(),
+        "r".into(),
+        "codex".into(),
+        history.review_key("subject").unwrap(),
+        BRIEF,
+    )
+    .unwrap();
+    let mut job = expected.clone();
+    assert!(
+        job.step(
+            BRIEF,
+            &std::sync::atomic::AtomicBool::new(false),
+            |reserved| history.save_document_review(generation, None, reserved),
+            |_, _, _| Err(io::Error::other("interrupted"))
+        )
+        .is_err()
+    );
+    let reopened = project.history();
+    let saved = reopened.document_review(&expected).unwrap();
+    assert_eq!(saved.batches[0].attempts, 1);
+    let mut retry = saved.clone();
+    retry
+        .step(
+            BRIEF,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| Ok(()),
+            |_, _, _| Ok(r#"{"batch":0,"findings":[]}"#.into()),
+        )
+        .unwrap();
+    reopened
+        .save_document_review(generation, Some(&saved), &retry)
+        .unwrap();
+    assert!(
+        reopened
+            .save_document_review(generation, Some(&saved), &saved)
+            .is_err()
+    );
+    assert!(
+        project
+            .history()
+            .document_review(&expected)
+            .unwrap()
+            .next_batch()
+            .is_none()
+    );
+    let mut wrong = expected.clone();
+    wrong.account = history.review_key("another").unwrap();
+    assert!(history.document_review(&wrong).is_err());
+    wrong = expected.clone();
+    wrong.revision = "changed".into();
+    assert!(history.document_review(&wrong).is_err());
+    history.clear().unwrap();
+    assert!(history.document_review(&expected).is_err());
+    assert!(
+        history
+            .save_document_review(generation, None, &saved)
+            .is_err()
+    );
+    let g = history.generation().unwrap();
+    history.save_document_review(g, None, &saved).unwrap();
+    history.delete_at_generation(g).unwrap();
+    assert!(history.document_review(&expected).is_err());
+}
