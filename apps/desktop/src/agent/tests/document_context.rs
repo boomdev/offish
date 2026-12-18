@@ -841,6 +841,7 @@ fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
     for (prompt, expected) in [
         ("ask", ""),
         ("sections", ""),
+        ("unlisted", "This model is unavailable"),
         ("extra", "outside this conversation"),
         ("foreign", "Unknown document reference"),
         ("budget", "Coverage may be incomplete"),
@@ -850,6 +851,16 @@ fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
         let mut req = request(&project, Route::Ask, "");
         req.provider = Provider::Cursor;
         req.prompt = prompt.into();
+        if prompt == "sections" || prompt == "unlisted" {
+            req.settings.model = Some(
+                if prompt == "sections" {
+                    "sample-model"
+                } else {
+                    "missing-model"
+                }
+                .into(),
+            );
+        }
         req.inline.push(InlineAttachment::File {
             at: prompt.len(),
             path: "root-0/brief.md".into(),
@@ -869,6 +880,11 @@ import json, os, sys
 if "--version" in sys.argv:
     print("2026.12.04-3564be9")
     raise SystemExit
+if "--list-models" in sys.argv:
+    print("sample-model - Sample (default)")
+    raise SystemExit
+if "--model" in sys.argv:
+    assert sys.argv[sys.argv.index("--model")+1] == "sample-model"
 payload = json.load(sys.stdin)
 assert not os.path.exists("WORKSPACE_FILE")
 permissions = json.load(open(".cursor/cli.json"))["permissions"]

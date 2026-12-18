@@ -1106,6 +1106,14 @@ fn open_documents_and_chat_settings_survive_reopen() {
         mode: "edit".into(),
     };
     history.save_settings(settings.clone()).unwrap();
+    assert!(
+        history
+            .save_settings(ChatSettings {
+                provider: "cursor".into(),
+                ..settings.clone()
+            })
+            .is_err()
+    );
     let reopened = HistoryStore::new(&chat.0, &active).unwrap();
     assert_eq!(reopened.settings().unwrap(), settings);
     assert!(

@@ -56,6 +56,30 @@ impl<'a> Instance<'a> {
         }
     }
 }
+impl ModelIdentity<'_> {
+    pub fn validate(self, settings: &Settings) -> std::io::Result<()> {
+        let caps = Capabilities::for_driver(self.instance.driver);
+        let invalid = |value: &str, max: usize| {
+            value.trim().is_empty() || value.len() > max || value.chars().any(char::is_control)
+        };
+        if self
+            .id
+            .is_some_and(|id| !caps.model_selection || invalid(id, 128))
+            || settings
+                .effort
+                .as_deref()
+                .is_some_and(|e| !caps.effort || invalid(e, 64))
+            || settings.fast && !caps.fast
+            || self.id.is_none() && (settings.effort.is_some() || settings.fast)
+        {
+            return Err(std::io::Error::other(
+                "Unsupported model settings. Refresh the model list and choose available options.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Route<'_> {
     pub fn cursor_fallback(self) -> bool {
         self.instance.driver == Provider::Cursor && !self.native
@@ -262,4 +286,24 @@ fn capability_defaults_and_catalog_limits() {
         }
     }
     assert!(serde_json::from_value::<Provider>(json!("unknown")).is_err());
+}
+
+#[test]
+fn rejects_unsupported_options_before_dispatch() {
+    let check = |driver, model: Option<&str>, effort: Option<&str>, fast| {
+        let s = Settings {
+            model: model.map(String::from),
+            effort: effort.map(String::from),
+            fast,
+        };
+        Instance::new(driver, None).model(&s).validate(&s)
+    };
+    assert!(check(Provider::Offline, Some("x"), None, false).is_err());
+    assert!(check(Provider::Codex, None, Some("high"), false).is_err());
+    assert!(check(Provider::Codex, Some("x"), None, true).is_ok());
+    assert!(check(Provider::Cursor, Some("x"), Some("high"), false).is_err());
+    assert!(check(Provider::Cursor, Some("x"), None, true).is_err());
+    assert!(check(Provider::Cursor, Some("x"), None, false).is_ok());
+    assert!(check(Provider::Cursor, None, None, false).is_ok());
+    assert!(check(Provider::Codex, Some("x\n"), None, false).is_err());
 }

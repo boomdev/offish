@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { setupConversation as setupChatConversation } from "../conversation.mjs";
+import { declaredModels, setupConversation as setupChatConversation } from "../conversation.mjs";
 
 function setupConversation({invoke, ...options}) {
     return setupChatConversation({...options, invoke(command, args) {
@@ -531,7 +531,7 @@ test("Codex identifies the external destination and sends the selected settings"
             case "conversation_history": return [];
             case "chatgpt_connected": return true;
             case "native_fixture_status": return null;
-            case "codex_models": return {account_specific: true, models: [
+            case "codex_models": return {capabilities: {driver:"codex",model_selection:true,effort:true,fast:true}, account_specific: true, models: [
                 {model: "sample", name: "Sample model", efforts: ["high"], default_effort: "high", fast: true},
             ]};
             case "send_workspace_turn":
@@ -571,7 +571,7 @@ test("Cursor retry sends the previous user draft without a context approval", as
             case "conversation_history": return [];
             case "cursor_connected": return true;
             case "native_fixture_status": return null;
-            case "cursor_models": return {account_specific: true, models: [
+            case "cursor_models": return {capabilities: {driver:"cursor",model_selection:true}, account_specific: true, models: [
                 {model: "grok-4.7", name: "Grok 4.7", efforts: [], default_effort: null, fast: false},
             ]};
             case "send_workspace_turn":
@@ -997,6 +997,7 @@ test("PDF correction checks image capability and sends single-page turn through 
                 case "native_fixture_status": return null;
                 case "chatgpt_connected": return true;
                 case "codex_models": return {
+                    capabilities: {driver:"codex",model_selection:true,effort:true,image_input:true},
                     account_specific: true,
                     models: [
                         {model: "text-only", name: "Text Only", efforts: [], default_effort: null, fast: false, image_input: false},
@@ -1215,4 +1216,109 @@ test("Ask separates local preparation from research and model limits without res
         assert.equal($("conversation-send").disabled, false);
     }
     assert.equal(sends, 3);
+});
+
+test("model capabilities fail closed for absent, unknown or mismatched declarations", () => {
+    const models = [{model:"same",name:"Shared",efforts:["high"],fast:true,image_input:true}];
+    for (const capabilities of [undefined, {}, {driver:"cursor",model_selection:true}, {driver:"codex",model_selection:"yes"}]) {
+        assert.deepEqual(declaredModels({models, capabilities},"codex"), []);
+    }
+    const [entry] = declaredModels({models, capabilities:{driver:"cursor",model_selection:true,unknown:true}}, "cursor");
+    assert.deepEqual(entry.efforts, []);
+    assert.equal(entry.fast,false);
+    assert.equal(entry.image_input,false);
+});
+
+test("model changes clear disallowed settings and failed discovery keeps default messaging", async t => {
+    const $ = fixtureDOM(t);
+    const sent = [];
+    let missing = false;
+    const invoke = async (command,args) => {
+        switch (command) {
+            case "conversation_history": return [];
+            case "native_fixture_status": return null;
+            case "chatgpt_connected": return true;
+            case "codex_models":
+                if (missing) throw new Error("offline catalog");
+                return {capabilities:{driver:"codex",model_selection:true,effort:true,fast:true},account_specific:true,
+                    models:[{model:"rich",efforts:["high"],fast:true},{model:"basic",efforts:[],fast:false}]};
+            case "send_workspace_turn":
+                sent.push(args.request.settings);
+                throw new Error("synthetic stop");
+            default: assert.fail(command);
+        }
+    };
+    await setupConversation({...setting,invoke})(true);
+    const provider = $("conversation-provider");
+    provider.value="codex";
+    await provider.onchange();
+    const effort=$("conversation-effort"), fast=$("conversation-fast"), model=$("conversation-model");
+    effort.value="high";
+    fast.checked=true;
+    model.value="basic";
+    model.onchange();
+    assert.equal(effort.value,"");
+    assert.ok(!fast.checked && fast.disabled && effort.disabled);
+    effort.value="high";
+    fast.checked=true;
+    $("conversation-prompt").value="Explain.";
+    await $("conversation-form").onsubmit({preventDefault(){}});
+    assert.deepEqual(sent[0],{model:"basic",effort:null,fast:false});
+    missing=true;
+    await provider.onchange();
+    assert.match($("conversation-status").textContent,/provider default/);
+    assert.ok(model.disabled && !$("conversation-send").disabled);
+    await $("conversation-form").onsubmit({preventDefault(){}});
+    assert.deepEqual(sent[1],{model:null,effort:null,fast:false});
+});
+
+test("a late catalog cannot restore another driver's settings", async t => {
+    const $ = fixtureDOM(t);
+    const started = Promise.withResolvers();
+    const delayed = Promise.withResolvers();
+    const catalog = driver => ({
+        capabilities: {driver, model_selection:true, fast:driver === "codex"},
+        account_specific:true, models:[{model:"same",name:driver,efforts:[],fast:true}],
+    });
+    const invoke = async command => {
+        switch (command) {
+            case "conversation_history": return [];
+            case "native_fixture_status": return null;
+            case "chatgpt_connected": case "cursor_connected": return true;
+            case "codex_models": started.resolve(); return delayed.promise;
+            case "cursor_models": return catalog("cursor");
+            default: assert.fail(command);
+        }
+    };
+    await setupConversation({...setting, invoke})(true);
+    const provider = $("conversation-provider");
+    provider.value = "codex";
+    const pending = provider.onchange();
+    await started.promise;
+    provider.value = "cursor";
+    await provider.onchange();
+    delayed.resolve(catalog("codex"));
+    await pending;
+    assert.equal($("conversation-model-current").textContent, "Cursor · cursor");
+    assert.equal($("conversation-fast").disabled, true);
+});
+
+test("legacy Cursor overrides are cleared with an explanation", async t => {
+    const $ = fixtureDOM(t);
+    const invoke = async command => {
+        switch (command) {
+            case "list_chats": return {scope:1,active:1,chats:[{id:1,open:true,title:"Chat"}]};
+            case "conversation_history": return [];
+            case "chat_settings": return {provider:"cursor",model:"same",effort:"high",fast:true,mode:"ask"};
+            case "save_chat_settings": case "native_fixture_status": return null;
+            case "cursor_connected": return true;
+            case "cursor_models": return {account_specific:true,capabilities:{driver:"cursor",model_selection:true},
+                models:[{model:"same",name:"Shared"}]};
+            default: assert.fail(command);
+        }
+    };
+    await setupChatConversation({...setting, invoke})(true);
+    assert.match($("conversation-status").textContent, /Unsupported effort or fast settings were cleared/);
+    assert.equal($("conversation-fast").checked, false);
+    assert.equal($("conversation-effort").value, "");
 });

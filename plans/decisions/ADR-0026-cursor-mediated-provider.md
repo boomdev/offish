@@ -45,7 +45,7 @@ The approval records the account, chat generation, and expected session handle i
 
 The approved prompt is written to the CLI's stdin and then the pipe is closed. The qualified `2026.12.04-3564be9` CLI uses stdin only when the positional prompt is empty and stdin is not a terminal. Newer builds are expected to keep that behavior. Version and model commands do not send a prompt. Document text, chat history, and research excerpts are not process arguments. The stdin write is capped at 4 MiB, which covers the approved document, eight 48 KiB references, the message, follow-up, and research notes after JSON encoding. Credentials are written without following a link and removed after launch failure, cancellation, timeout, and success. Temporary homes used for version checks and model listing are removed as well.
 
-`--list-models` supplies every model the signed-in account can use. The account default stays first. The text catalog does not list effort or fast settings, so those controls stay hidden. A choice the user has already stored is still sent as a bracket override.
+`--list-models` supplies every model the signed-in account can use. The account default stays first. The text catalog does not list effort or fast settings, so those controls stay hidden. DC-25 and [ADR-0030](ADR-0030-provider-contract.md) supersede the earlier exception for stored bracket overrides. Offish drops unsupported saved options with a notice and rejects explicit requests for them. Explicit models must still appear in the signed-in account’s list before dispatch.
 
 Research uses the existing host grant: `search` and `read`, at most six rounds, with the same final JSON as Codex. The approval copy says the turn goes to Cursor using the Cursor account.
 

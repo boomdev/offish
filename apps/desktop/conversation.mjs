@@ -48,6 +48,22 @@ const PROVIDERS = {
 };
 const providerName = value => PROVIDERS[value]?.name ?? "Codex";
 
+// Only advertised options for the current driver can reach the composer.
+export function declaredModels(catalog, driver) {
+    const caps = catalog?.capabilities;
+    if (!caps || caps.driver !== driver || caps.model_selection !== true || !Array.isArray(catalog.models)) return [];
+    return catalog.models.filter(row => typeof row?.model === "string" && row.model.trim()).map(row => {
+        const efforts = caps.effort === true && Array.isArray(row.efforts) ?
+            row.efforts.filter(item => typeof item === "string" && item.length) : [];
+        return {
+            model: row.model, name: typeof row.name === "string" ? row.name : row.model,
+            efforts, default_effort: efforts.includes(row.default_effort) ? row.default_effort : null,
+            fast: caps.fast === true && row.fast === true,
+            image_input: caps.image_input === true && row.image_input === true,
+        };
+    });
+}
+
 export function citationRange(disk, evidence) {
     const {revision, start, end} = evidence;
     if (!revision || disk.revision !== revision || typeof disk.text !== "string" ||
@@ -116,6 +132,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     let connected = false;
     let fixtureStatus = null;
     let models = [];
+    let catalogRequest = 0;
+    let catalogDriver = null;
     const status = message => {
         chat.status = message;
         $("conversation-status").textContent = message;
@@ -172,14 +190,17 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         destination.textContent = cloud ? `Messages and relevant workspace content go to ${cloud.destination}.` : "";
         modelButton.title = `Model settings · ${modelLabel}`;
         modelButton.setAttribute("aria-description", modelLabel);
-        model.disabled = effort.disabled = fast.disabled = locked || accountBusy;
+        const choice = selectedModel();
+        model.disabled = locked || accountBusy || !models.length;
+        effort.disabled = locked || accountBusy || !choice?.efforts.length;
+        fast.disabled = locked || accountBusy || !choice?.fast;
         $("document-review-open").disabled = locked || !cloud || !canSendCloud() || fixtureStatus !== null;
         send.disabled = locked || (cloud && !canSendCloud());
         send.hidden = Boolean(chat.running);
         const retry = $("conversation-cursor-retry");
         retry.hidden = !chat.cursorRetry || Boolean(chat.running) || provider.value !== "cursor";
         retry.disabled = locked || !canSendCloud();
-        $("conversation-model-options").hidden = !cloud || !connected;
+        $("conversation-model-options").hidden = !cloud || !connected || !models.length;
         $("conversation-account").hidden = !cloud || fixtureStatus !== null;
         $("conversation-connect").disabled = locked || accountBusy;
         if (cloud) $("conversation-connect").textContent = connected ? cloud.reconnectLabel : cloud.connectLabel;
@@ -570,8 +591,21 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         return entry;
     }
 
+    function selectedModel() {
+        return catalogDriver === provider.value ? models.find(entry => entry.model === model.value) : null;
+    }
+
+    function requestSettings() {
+        const choice = selectedModel();
+        return {
+            model: choice?.model ?? null,
+            effort: choice?.efforts.includes(effort.value) ? effort.value : null,
+            fast: Boolean(choice?.fast && fast.checked),
+        };
+    }
+
     function updateEffort() {
-        const choice = models.find(entry => entry.model === model.value);
+        const choice = selectedModel();
         const defaults = choice?.default_effort;
         effort.replaceChildren(option("", defaults ? `Default (${defaults})` : "Default"),
             ...(choice?.efforts ?? []).map(value => option(value, value)));
@@ -593,6 +627,11 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
 
     async function loadModels() {
         const current = generation;
+        const driver = provider.value;
+        const owner = chat;
+        const token = ++catalogRequest;
+        const valid = () => token === catalogRequest && current === generation && driver === provider.value && owner === chat;
+        catalogDriver = driver;
         models = [];
         const cloud = PROVIDERS[provider.value];
         model.replaceChildren(option("", cloud?.fallback ?? "Offline"));
@@ -601,25 +640,33 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         if (!cloud || fixtureStatus !== null || !connected) return;
         try {
             const catalog = await invoke(cloud.modelsCommand);
-            if (current !== generation) return;
-            models = catalog.models;
+            if (!valid()) return;
+            models = declaredModels(catalog, driver);
+            if (!models.length) {
+                status("Model options unavailable. Using the provider default.");
+                return;
+            }
             model.replaceChildren(option("", cloud.fallback),
                 ...models.map(entry => option(entry.model, entry.name)));
-            const preferred = chat.controls?.model;
+            const preferred = chat.controls?.provider === driver ? chat.controls.model : null;
             const fallback = models.find(entry => entry.model === cloud.preferredModel)?.model ?? models[0]?.model ?? "";
             model.value = models.some(entry => entry.model === preferred) ? preferred : fallback;
             updateEffort();
             const chosen = models.find(entry => entry.model === model.value);
             const effortOptions = [...(effort.options ?? effort.children ?? [])];
-            if (chosen && chat.controls?.model === model.value) {
+            if (chosen && preferred === model.value) {
                 if (effortOptions.some(entry => entry.value === chat.controls.effort)) {
                     effort.value = chat.controls.effort;
                 }
                 if (chosen.fast) fast.checked = Boolean(chat.controls.fast);
             }
-            if (!catalog.account_specific) status(cloud.catalogNotice);
+            if (preferred && preferred !== model.value) status("Saved model unavailable. Selected " + chosen.name + ".");
+            else if (chosen && preferred === model.value &&
+                ((chat.controls.effort && effort.value !== chat.controls.effort) || (chat.controls.fast && !fast.checked))) {
+                status("This model no longer lists all saved options. Unsupported effort or fast settings were cleared.");
+            } else if (!catalog.account_specific) status(cloud.catalogNotice);
         } catch (error) {
-            if (current === generation) status(String(error));
+            if (valid()) status("Model options unavailable. Using the provider default. " + String(error));
         }
     }
 
@@ -643,12 +690,21 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         render();
         persistSettings();
     };
+    settings.addEventListener("toggle", event => {
+        if (event.newState === "open" && !accountBusy && !busy && PROVIDERS[provider.value] &&
+            (catalogDriver !== provider.value || (connected && !models.length))) provider.onchange();
+    });
+    let providerRequest = 0;
     provider.onchange = async () => {
         const current = generation;
+        const token = ++providerRequest;
+        const valid = () => token === providerRequest && current === generation;
         status("");
         const cloud = PROVIDERS[provider.value];
         if (!cloud) {
             connected = false;
+            accountBusy = false;
+            catalogDriver = null;
             models = [];
             render();
             return;
@@ -658,24 +714,24 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         render();
         try {
             const fixture = await invoke("native_fixture_status");
-            if (current !== generation) return;
+            if (!valid()) return;
             fixtureStatus = fixture;
             connected = false;
             if (fixtureStatus === null) {
                 const available = await invoke(cloud.connectedCommand);
-                if (current !== generation) return;
+                if (!valid()) return;
                 connected = available;
             } else if (!fixtureStatus) {
                 status("This workspace is unavailable in native session fixture mode.");
             }
             await loadModels();
         } catch (error) {
-            if (current === generation) {
+            if (valid()) {
                 connected = false;
                 status(String(error));
             }
         } finally {
-            if (current === generation) {
+            if (valid()) {
                 accountBusy = false;
                 render();
                 if (PROVIDERS[provider.value]) persistSettings();
@@ -695,12 +751,13 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     }
 
     function currentSettings() {
+        const selected = requestSettings();
         return {
             provider: provider.value === "cursor" ? "cursor" : "codex",
             mode: mode.value === "edit" ? "edit" : "ask",
-            model: model.value || "",
-            effort: effort.value || "",
-            fast: Boolean(fast.checked),
+            model: selected.model ?? "",
+            effort: selected.effort ?? "",
+            fast: selected.fast,
         };
     }
 
@@ -849,9 +906,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             const request = {
                 ...composer.requestContent(), selection, mentions: [], provider: provider.value, mode: modeValue,
                 folder: modeValue === "edit" && !selection ? getFolder() : null,
-                settings: cloud ? {
-                    model: model.value || null, effort: effort.value || null, fast: fast.checked,
-                } : {},
+                settings: cloud ? requestSettings() : {},
             };
             if (doc) request.inline.push({kind: "active_document", path: doc.path, base: doc.base});
             const args = {scope, chatId: chat.id, request};
@@ -1194,7 +1249,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         if (chats.get(chat.id) !== chat) return;
         chat.draft = composer.saveDraft();
         chat.controls = {
-            provider: provider.value, mode: mode.value, model: model.value, effort: effort.value, fast: fast.checked,
+            ...currentSettings(), provider: provider.value,
             target,
         };
         chat.scrollTop = $("conversation-history").scrollTop || 0;
@@ -1211,8 +1266,9 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         mode.value = controls?.mode === "edit" ? "edit" : "ask";
         model.value = controls?.model ?? "";
         updateEffort();
-        effort.value = controls?.effort ?? "";
-        fast.checked = controls?.fast ?? false;
+        const choice = selectedModel();
+        effort.value = choice?.efforts.includes(controls?.effort) ? controls.effort : "";
+        fast.checked = Boolean(choice?.fast && controls?.fast);
         target = controls?.target ?? null;
         composer.restoreDraft(chat.draft);
         const transcript = $("conversation-history");
@@ -1229,7 +1285,11 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         if (next.active !== null && !chats.has(next.active)) chats.set(next.active, newChat(next.active));
         mountChat(chats.get(next.active) ?? newChat(null));
         renderChats();
-        if (chat.id === null || chat.loaded) return;
+        if (chat.id === null) return;
+        if (chat.loaded) {
+            if (catalogDriver !== provider.value && PROVIDERS[provider.value]) await provider.onchange();
+            return;
+        }
         const stored = await invoke("conversation_history", {scope, chatId: chat.id});
         if (current !== generation) return;
         chat.history = stored;
@@ -1254,7 +1314,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 if (applied.provider === "codex" || applied.provider === "cursor") provider.value = applied.provider;
                 mode.value = applied.mode;
                 target = applied.target;
-                const needsModels = Boolean(applied.model || applied.effort || applied.fast || applied.provider === "cursor");
+                const needsModels = Boolean((catalogDriver && catalogDriver !== applied.provider) || applied.model || applied.effort || applied.fast || applied.provider === "cursor");
                 if (needsModels) await provider.onchange();
                 else {
                     renderTarget();
@@ -1403,6 +1463,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         connected = false;
         fixtureStatus = null;
         models = [];
+        catalogDriver = null;
         model.replaceChildren(option("", "Pilot default"));
         deletion = null;
         busy = Boolean(enabled);
@@ -1487,11 +1548,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 folder: null,
                 mentions: [],
                 inline: [],
-                settings: {
-                    model: model.value || null,
-                    effort: effort.value || null,
-                    fast: fast.checked,
-                },
+                settings: requestSettings(),
                 pdf_correction: {path, base, page, source_path: sourcePath, source_sha256: sourceSha256},
             };
             const message = await invoke("send_workspace_turn", {scope, chatId: chat.id, request});

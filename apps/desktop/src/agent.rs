@@ -1071,6 +1071,7 @@ impl Conversation {
         history.reconcile_interrupted()?;
         let identity = provider::Instance::new(request.provider, account);
         let model = identity.model(&request.settings);
+        model.validate(&request.settings)?;
         let route = model.instance.route(workspace_access);
         let codex_session_account = route.codex_binding();
         let cursor_disabled = route.cursor_fallback();
@@ -1184,6 +1185,9 @@ impl Conversation {
             return Err(io::Error::other("Finish or cancel the active turn first."));
         }
         self.phase = Phase::Idle;
+        provider::Instance::new(request.provider, None)
+            .model(&request.settings)
+            .validate(&request.settings)?;
         if (request.prompt.trim().is_empty() && request.inline.is_empty())
             || request.prompt.len() > PROMPT_BYTES
             || request.prompt.contains('\0')

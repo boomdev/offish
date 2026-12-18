@@ -80,6 +80,19 @@ for guarantees under test and remaining tasks.
 
 Run the filesystem tests with `cargo test --locked --no-default-features`.
 
+### Choose a chat model
+
+Open **Model settings** in the chat composer. Offish shows the options
+advertised by the current provider and model. Switching models clears effort
+and fast mode. Cursor currently lists model names without those options.
+If the catalog is unavailable, you can still send with the default model.
+Reopen settings to retry discovery.
+
+Offish checks explicit model choices before sending the prompt. Cursor
+queries its model list once per turn with an explicit choice, which can add
+latency. Model settings never grant workspace access. Whole-document Review
+uses separate, default-model sessions.
+
 ### Ask about a large Markdown document
 
 Open the saved Markdown file and choose **Ask** with Codex or Cursor.

@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-24 accepted. DC-25 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-25 accepted. DC-26 (DC-26a) is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -298,3 +298,9 @@ All 110 JavaScript tests and 291 Rust tests passed with 19 Rust tests ignored. S
 ## DC-24 evidence · 18 December 2026
 
 agent/provider.rs now describes the six mediated research tools, model controls, image input, streaming, cancellation, resume, context reporting, branching and steering for each adapter. Driver ceilings narrow per-model advertisements. Both agent/codex.rs and agent/cursor.rs return the same catalog schema. Five focused tests passed including unknown options, offline defaults, account visibility, image support and Cursor ordering. Declared resume support remains subject to session eligibility. DC-25 consumes the declarations.
+
+## DC-25 evidence · 18 December 2026
+
+conversation.mjs filters driver and model options, drops stale responses, clears incompatible controls and explains default-model fallback. agent/provider.rs, agent.rs and workspace/context/history.rs validate requests and saved options. agent/cursor.rs verifies explicit model membership before sending content. This extra lookup may add latency. ADR-0030 supersedes the older Cursor bracket override exception in ADR-0026. The review default is unchanged.
+
+The first full run exposed a legacy fixture passing an encoded binding as a raw subject. Restored its historical hash path and added a separate literal-prefix isolation test. The final locked offline Rust suite passed 296 tests with 19 ignored. Three additional opt-in tests passed for imported DOCX and the installed Codex app-server with a local synthetic relay. The sandboxed Cursor fixture checked listed and unavailable models. All 114 JavaScript tests passed, including unavailable catalogs, stale replies across drivers, changing options and legacy overrides. The isolated Omarchy WebKitGTK test verified both selectors with synthetic catalogs and left the desktop accessibility socket unchanged. Clean npm install, bundle, formatting, diff, cargo check and desktop build passed. System Clippy matched DC-22 warnings. Live accounts and Windows remain unverified. Next is DC-26a.

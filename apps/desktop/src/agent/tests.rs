@@ -7655,23 +7655,43 @@ fn provider_identity_sign_out_seals_prior_transcript() {
     let project = Project::new();
     let history = project.history();
     let (active, _) = history
-        .workspace_followup(Provider::Codex, Some("same"))
+        .scoped_followup(provider::Instance::new(Provider::Codex, Some("same")).route(true))
         .unwrap();
     let mut message = owned_message("identity");
     message.provider = Provider::Codex;
     message.shareable = true;
     message.outcome = Outcome::Complete;
     history.append(message, Some(active)).unwrap();
-    let (signed_out, replay) = history.workspace_followup(Provider::Codex, None).unwrap();
+    let (signed_out, replay) = history
+        .scoped_followup(provider::Instance::new(Provider::Codex, None).route(true))
+        .unwrap();
     assert!(signed_out > active && replay.is_empty());
     let (again, replay) = project
         .history()
-        .workspace_followup(Provider::Codex, Some("same"))
+        .scoped_followup(provider::Instance::new(Provider::Codex, Some("same")).route(true))
         .unwrap();
     assert!(again > signed_out && replay.is_empty());
     let (other, replay) = project
         .history()
-        .workspace_followup(Provider::Cursor, Some("same"))
+        .scoped_followup(provider::Instance::new(Provider::Cursor, Some("same")).route(true))
         .unwrap();
     assert!(other > again && replay.is_empty());
+}
+
+#[test]
+fn literal_provider_prefix_cannot_replay_legacy_native_account() {
+    let project = Project::new();
+    let history = project.history();
+    let (generation, _) = history
+        .workspace_followup(Provider::Codex, Some("native:a"))
+        .unwrap();
+    let mut message = owned_message("legacy-prefix");
+    message.provider = Provider::Codex;
+    message.shareable = true;
+    message.outcome = Outcome::Complete;
+    history.append(message, Some(generation)).unwrap();
+    let raw = provider::Instance::new(Provider::Codex, Some("native:a")).route(false);
+    let (fresh, replay) = history.scoped_followup(raw).unwrap();
+    assert!(fresh > generation && replay.is_empty());
+    assert_eq!(project.history().scoped_followup(raw).unwrap().0, fresh);
 }

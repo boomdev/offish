@@ -236,13 +236,22 @@ pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
     let binary = binary()?;
     let stop = AtomicBool::new(false);
     verify_version(&binary, &stop)?;
+    available_models(accounts, &binary, &material, &stop)
+}
+
+fn available_models(
+    accounts: &auth::AccountStore,
+    binary: &Path,
+    material: &Material,
+    stop: &AtomicBool,
+) -> io::Result<ModelCatalog> {
     let home = TemporaryHome(tempfile_home()?);
     let output = run(
-        &binary,
+        binary,
         &home.0,
-        &material,
+        material,
         &Run::Models,
-        &stop,
+        stop,
         Instant::now() + Duration::from_secs(20),
         None,
         None,
@@ -516,7 +525,17 @@ fn execute(
 ) -> io::Result<Reply> {
     let binary = binary()?;
     verify_version(&binary, stop)?;
-    let material = store.material()?;
+    let mut material = store.material()?;
+    if let Some(model) = model_argument(&input.settings)? {
+        let catalog = available_models(store, &binary, &material, stop)?;
+        if !catalog.models.iter().any(|entry| entry.model == model) {
+            return Err(io::Error::other(
+                "This model is unavailable. Refresh the Cursor model list.",
+            ));
+        }
+        // Discovery can rotate credentials. Recheck the approved binding below.
+        material = store.material()?;
+    }
     let place = input
         .place
         .clone()
@@ -979,45 +998,15 @@ fn contains_secret(reply: &Reply, store: &auth::AccountStore) -> bool {
 }
 
 fn model_argument(settings: &Settings) -> io::Result<Option<String>> {
-    let Some(model) = settings.model.as_deref().filter(|model| !model.is_empty()) else {
-        if settings
-            .effort
-            .as_deref()
-            .is_some_and(|effort| !effort.is_empty())
-            || settings.fast
-        {
-            return Err(io::Error::other(
-                "Choose a Cursor model before setting effort or fast mode.",
-            ));
-        }
-        return Ok(None);
-    };
-    if !valid_model(model) {
+    super::provider::Instance::new(super::Provider::Cursor, None)
+        .model(settings)
+        .validate(settings)?;
+    if settings.model.as_deref().is_some_and(|id| !valid_model(id)) {
         return Err(io::Error::other(
             "This model is unavailable. Refresh the Cursor model list.",
         ));
     }
-    let mut params = Vec::new();
-    if let Some(effort) = settings
-        .effort
-        .as_deref()
-        .filter(|effort| !effort.is_empty())
-    {
-        if !valid_label(effort) {
-            return Err(io::Error::other(
-                "This effort is unavailable. Refresh the Cursor model list.",
-            ));
-        }
-        params.push(format!("effort={effort}"));
-    }
-    if settings.fast {
-        params.push("fast=true".into());
-    }
-    Ok(Some(if params.is_empty() {
-        model.to_owned()
-    } else {
-        format!("{model}[{}]", params.join(","))
-    }))
+    Ok(settings.model.clone())
 }
 
 fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
@@ -2424,14 +2413,6 @@ fn valid_model(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-fn valid_label(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 32
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 fn valid_session(id: &str) -> bool {

@@ -138,7 +138,19 @@ impl ChatSettings {
         }
         plain_setting(&self.model, 128, "model")?;
         plain_setting(&self.effort, 64, "effort")?;
-        Ok(())
+        let driver = if self.provider == "codex" {
+            Provider::Codex
+        } else {
+            Provider::Cursor
+        };
+        let settings = crate::agent::provider::Settings {
+            model: (!self.model.is_empty()).then(|| self.model.clone()),
+            effort: (!self.effort.is_empty()).then(|| self.effort.clone()),
+            fast: self.fast,
+        };
+        crate::agent::provider::Instance::new(driver, None)
+            .model(&settings)
+            .validate(&settings)
     }
 }
 
@@ -561,7 +573,9 @@ impl HistoryStore {
         provider: Provider,
         account: Option<&str>,
     ) -> io::Result<(u64, Vec<FollowUp>)> {
-        self.scoped_followup(crate::agent::provider::Instance::new(provider, account).route(false))
+        // Historical fixtures supply the already encoded account string.
+        let legacy = serde_json::to_vec(&(self.roots_key, provider, account))?;
+        self.bound_followup(provider, account, false, Sha256::digest(legacy).into())
     }
 
     pub(crate) fn scoped_followup(
@@ -576,7 +590,21 @@ impl HistoryStore {
         } else {
             serde_json::to_vec(&(self.roots_key, provider, route.legacy_subject()))?
         };
-        let context: [u8; 32] = Sha256::digest(bytes).into();
+        self.bound_followup(
+            provider,
+            account,
+            cursor_fallback,
+            Sha256::digest(bytes).into(),
+        )
+    }
+
+    fn bound_followup(
+        &self,
+        provider: Provider,
+        account: Option<&str>,
+        cursor_fallback: bool,
+        context: [u8; 32],
+    ) -> io::Result<(u64, Vec<FollowUp>)> {
         let _rollback = self.hold_rollback_for_mutation()?;
         self.with_sessions(|catalog, sessions| {
             let chat = catalog.chat_mut(self.chat_id)?;
