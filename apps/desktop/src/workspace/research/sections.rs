@@ -219,7 +219,7 @@ fn normalize(label: &str) -> String {
 }
 
 // Resolve one hop. Compare complete identifiers so 7.2 cannot select 7.20.
-fn matches_reference(section: &Section, target: &str) -> bool {
+pub(crate) fn matches_reference(section: &Section, target: &str) -> bool {
     let Some(heading) = &section.heading else {
         return false;
     };

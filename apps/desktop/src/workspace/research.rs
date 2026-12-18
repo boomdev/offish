@@ -3,6 +3,7 @@
 mod pages;
 mod sections;
 pub(crate) use pages::{SEARCH_GUIDANCE, SearchQuery};
+pub(crate) use sections::matches_reference;
 pub(crate) use sections::{ResearchRequest, SECTION_GUIDANCE};
 
 use super::search::rules;

@@ -288,3 +288,139 @@ mod runner_tests {
         assert_eq!(job.batches[1].findings.len(), 1);
     }
 }
+
+#[derive(Serialize)]
+pub struct ResultItem {
+    pub finding: Finding,
+    pub batches: Vec<usize>,
+    pub conflict: bool,
+}
+
+#[derive(Serialize)]
+pub struct Summary {
+    pub completed: usize,
+    pub total: usize,
+    pub processed_bytes: usize,
+    pub total_bytes: usize,
+    pub omissions: Vec<(usize, State, Span)>,
+    pub findings: Vec<ResultItem>,
+    pub unresolved: Vec<String>,
+    pub partial: bool,
+    pub resumable: bool,
+}
+
+impl Review {
+    pub fn summarize(&self, text: &str) -> io::Result<Summary> {
+        use std::collections::BTreeSet;
+        let mut findings: Vec<ResultItem> = vec![];
+        let mut references = BTreeSet::new();
+        let mut omissions = vec![];
+        let mut processed_bytes = 0;
+        for (i, b) in self.batches.iter().enumerate() {
+            if b.state != State::Completed {
+                omissions.push((i, b.state.clone(), b.span.clone()));
+                continue;
+            }
+            processed_bytes += b.span.end - b.span.start;
+            for finding in &b.findings {
+                if let Some(target) = &finding.reference {
+                    references.insert(target.to_lowercase());
+                }
+                if let Some(item) = findings.iter_mut().find(|f| f.finding == *finding) {
+                    if !item.batches.contains(&i) {
+                        item.batches.push(i);
+                    }
+                    continue;
+                }
+                let mut conflict = false;
+                for prior in &mut findings {
+                    if prior.finding.quote == finding.quote && prior.finding.note != finding.note {
+                        prior.conflict = true;
+                        conflict = true;
+                    }
+                }
+                findings.push(ResultItem {
+                    finding: finding.clone(),
+                    batches: vec![i],
+                    conflict,
+                });
+            }
+        }
+        let annex = regex::Regex::new(
+            r"(?i)\b(?:annex|appendix|schedule|exhibit)\s+(?:[a-z]|[0-9]+(?:\.[0-9]+)*)\b",
+        )
+        .unwrap();
+        for hit in annex.find_iter(text) {
+            references.insert(
+                hit.as_str()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase(),
+            );
+            if references.len() > 32 {
+                break;
+            }
+        }
+        let mut unresolved = vec![];
+        if references.len() > 32 {
+            unresolved.push("Reference check limited to 32 targets.".into());
+        }
+        let outline = Outline::parse(text, &self.revision)?;
+        for target in references.into_iter().take(32) {
+            let mut matching = outline
+                .sections()
+                .iter()
+                .filter(|s| crate::workspace::research::matches_reference(s, &target));
+            let Some(section) = matching.next() else {
+                unresolved.push(target);
+                continue;
+            };
+            if matching.next().is_some()
+                || omissions
+                    .iter()
+                    .any(|(_, _, s)| s.start < section.span.end && s.end > section.span.start)
+            {
+                unresolved.push(target);
+            }
+        }
+        let total = self.batches.len();
+        Ok(Summary {
+            completed: total - omissions.len(),
+            total,
+            processed_bytes,
+            total_bytes: text.len(),
+            partial: !omissions.is_empty()
+                || !unresolved.is_empty()
+                || findings.iter().any(|f| f.conflict),
+            omissions,
+            findings,
+            unresolved,
+            resumable: self.next_batch().is_some(),
+        })
+    }
+}
+
+#[test]
+fn synthesis_retains_disagreements_and_missing_annex() {
+    let text = "# Clause 1\nSee Annex A.";
+    let mut r = Review::new("x.md".into(), "r".into(), "codex".into(), "id".into(), text).unwrap();
+    assert_eq!(r.summarize(text).unwrap().processed_bytes, 0);
+    r.step(text,&AtomicBool::new(false),|_|Ok(()),|_,_,_|Ok(serde_json::json!({"batch":0,
+        "findings":(["valid","valid","expired"].map(|note|serde_json::json!({"quote":"See Annex A.","note":note})))}).to_string())).unwrap();
+    let result = r.summarize(text).unwrap();
+    assert!(result.partial && result.omissions.is_empty());
+    assert_eq!(result.processed_bytes, text.len());
+    assert_eq!(result.unresolved, ["annex a"]);
+    assert_eq!(result.findings.len(), 2);
+    assert!(
+        result
+            .findings
+            .iter()
+            .all(|f| f.conflict && f.batches == [0])
+    );
+    let text = "# Clause 1\nSee Annex A.\n# Annex A\nDetails";
+    let mut r = Review::new("x.md".into(), "r".into(), "codex".into(), "id".into(), text).unwrap();
+    r.batches[0].state = State::Completed;
+    assert!(!r.summarize(text).unwrap().partial);
+}

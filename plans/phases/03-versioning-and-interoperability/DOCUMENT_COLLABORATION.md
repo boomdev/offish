@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-18 accepted. DC-19 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
+Status · DC-01 through DC-19 accepted. DC-20 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -256,3 +256,7 @@ agent/document_review.rs reserves an attempt before dispatch, verifies batch ide
 ## DC-18 evidence · 18 December 2026
 
 workspace/context/history.rs keeps one optional review in the locked catalog and compares prior state and generation on writes. Resume requires the same account digest, roots, provider, path, revision and partition. Four tests passed including agent/tests.rs restart, retry, stale writer, reset, deletion and isolation cases. DC-19 synthesizes the stored findings.
+
+## DC-19 evidence · 18 December 2026
+
+agent/document_review.rs deduplicates identical findings with batch provenance, preserves different interpretations of the same quote and checks up to 32 targets against workspace/research/sections.rs. Four review tests passed. A missing annex yields partial results even with full processing. This heuristic checks references and possible conflicts, without guaranteeing semantic accuracy. DC-20 connects the first provider.
