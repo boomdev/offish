@@ -1376,3 +1376,54 @@ test("review comments stay local, removable and separate from the active documen
     assert.match(sent[2].prompt,/Revise each selected clause/);
     assert.equal(sent[2].review[0].finding_id,"f");
 });
+
+for (const [source,destination] of [["cursor","codex"],["codex","cursor"]]) {
+    test(source+" to "+destination+" requires consent, preserves cancelled drafts and skips automatic attachments",async t=>{
+        const $=fixtureDOM(t);
+        const sent=[];
+        const declined=[];
+        let context='{"objective":"Review <supplier> terms"}';
+        const invoke=async(command,args)=>{
+            switch(command){
+                case "conversation_history":return [{id:"source",provider:source,prompt:"Objective",answer:"Private answer",outcome:"complete"}];
+                case "native_fixture_status":return null;
+                case "cursor_connected":case "chatgpt_connected":return true;
+                case "cursor_models":case "codex_models":return {models:[]};
+                case "preview_provider_transfer":
+                    assert.deepEqual(args.request.inline,[]);
+                    return {token:"nonce",destination,context,skipped_sources:1};
+                case "decline_provider_transfer":declined.push(args.token);return;
+                case "send_workspace_turn":sent.push(args);throw Error("synthetic stop");
+                default:assert.fail(command);
+            }
+        };
+        await setupConversation({...setting,invoke,getActiveDocument:()=>({path:"private.md",base:"r"})})(true);
+        $("conversation-provider").value=destination;
+        await $("conversation-provider").onchange();
+        $("conversation-prompt").value="What remains?";
+        const choose=async action=>{
+            const before=sent.length;
+            const pending=$("conversation-form").onsubmit({preventDefault(){}});
+            await new Promise(resolve=>setImmediate(resolve));
+            assert.equal($("provider-transfer").open,true);
+            assert.equal($("transfer-preview").textContent,context??"What remains?");
+            assert.equal($("transfer-confirm").hidden,!context);
+            assert.match($("transfer-warning").textContent,/unavailable/);
+            assert.equal(sent.length,before);
+            $("transfer-"+action).click();
+            await pending;
+            assert.equal($("transfer-preview").textContent,"");
+        };
+        await choose("cancel");
+        assert.deepEqual(declined,["nonce"]);
+        assert.equal($("conversation-prompt").value,"What remains?");
+        assert.equal(sent.length,0);
+        await choose("confirm");
+        assert.deepEqual(sent[0].transfer,{token:"nonce",include_context:true});
+        assert.deepEqual(sent[0].request.inline,[]);
+        assert.equal(sent[0].request.prompt,"What remains?");
+        context=null;
+        await choose("fresh");
+        assert.deepEqual(sent[1].transfer,{token:"nonce",include_context:false});
+    });
+}

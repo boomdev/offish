@@ -1,8 +1,7 @@
 //! Host-mediated conversation turns with bounded workspace access.
 pub mod document_review;
 pub(crate) mod provider;
-#[cfg(test)]
-mod transfer;
+pub mod transfer;
 
 use crate::{
     markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap, front_matter_range},
@@ -398,6 +397,8 @@ pub struct Prepared {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     folders: Vec<FolderReference>,
     #[serde(skip)]
+    transfer: bool,
+    #[serde(skip)]
     inline_revisions: Vec<(String, String)>,
     limited: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -750,6 +751,7 @@ pub enum Update {
 
 #[derive(Default)]
 pub struct Conversation {
+    transfer_offer: Option<transfer::Offer>,
     // Exercise the same path with an offline recording adapter.
     #[cfg(test)]
     test_document_retrieval: bool,
@@ -1477,6 +1479,7 @@ impl Conversation {
             files: reader.files,
             document_count,
             folders,
+            transfer: false,
             inline_revisions,
             fixture_access: None,
             pdf_source,
@@ -1729,6 +1732,13 @@ impl Conversation {
                 &message.id,
                 prepared.history_revision,
             )
+        } else if prepared.transfer {
+            history.dispatch_transfer(
+                prepared.provider,
+                &session_account,
+                &message.id,
+                prepared.history_revision,
+            )
         } else {
             history.dispatch_turn(
                 prepared.provider,
@@ -1823,7 +1833,7 @@ impl Conversation {
         let codex_state = codex_session
             .as_ref()
             .map(|session| session.state_dir.clone());
-        let decisions = history.review_decisions()?;
+        let decisions = history.working_decisions()?;
         let working = if prepared.pdf_source.is_some()
             || (decisions.is_empty() && prepared.selection.is_none())
         {

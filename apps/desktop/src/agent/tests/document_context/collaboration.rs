@@ -929,3 +929,154 @@ fn portable_record_uses_open_notes_without_copying_quotes() {
             && !text.contains("Other clause")
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn provider_transfer_requires_fresh_matching_consent() {
+    use crate::agent::{provider::Instance, transfer::preview_fixture};
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    struct Check {
+        context: Option<String>,
+    }
+    impl Adapter for Check {
+        fn start(&self, ctx: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            assert!(
+                ctx.followup.is_empty()
+                    && ctx.working.is_none()
+                    && ctx.selection.is_none()
+                    && ctx.research.is_none()
+            );
+            assert!(
+                ctx.codex_session
+                    .as_ref()
+                    .is_none_or(|s| s.handle.is_none())
+            );
+            assert!(
+                ctx.cursor
+                    .as_ref()
+                    .is_none_or(|a| a.route() == cursor::Route::Fresh)
+            );
+            assert_eq!(ctx.prompt, "What remains?");
+            assert_eq!(ctx.files.len(), usize::from(self.context.is_some()));
+            if let Some(text) = &self.context {
+                assert_eq!(ctx.files[0].text, *text);
+                assert!(
+                    text.contains("Supplier review")
+                        && text.contains("accepted")
+                        && text.contains("Risk Alpha")
+                );
+                assert!(!text.contains("Secret canary") && !text.contains("original-handle"));
+            }
+            Box::new([Event::Answer("Done".into()), Event::Complete].into_iter())
+        }
+    }
+    for (source, target) in [
+        (Provider::Codex, Provider::Cursor),
+        (Provider::Cursor, Provider::Codex),
+    ] {
+        for include in [false, true] {
+            let project = Project::new();
+            let workspace = &project.workspace;
+            let private = &project.private;
+            let h = project.history();
+            let path = project.root().join("brief.md");
+            let body = "Alpha. Secret canary.";
+            let _fixture = cursor_fixture(&project, &path, body.len());
+            let cursor = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
+            let r = seed(&project, source, body, &["Alpha"]);
+            let route = Instance::new(source, Some("fixture")).route(true);
+            let generation = h.scoped_followup(route).unwrap().0;
+            let message = Message {
+                provider: source,
+                id: "previous".into(),
+                prompt: "Supplier review".into(),
+                answer: "Secret canary".into(),
+                references: 1,
+                shareable: false,
+                outcome: Outcome::Complete,
+                sources: vec![],
+            };
+            let account = route.codex_binding().unwrap_or_else(|| "fixture".into());
+            let lease = h
+                .dispatch_turn(source, &account, &message.id, Some(generation))
+                .unwrap();
+            h.append(message.clone(), Some(generation)).unwrap();
+            h.note_provider_handle(source, &account, generation, &message.id, "original-handle")
+                .unwrap();
+            h.finish_turn(&message, false).unwrap();
+            drop(lease);
+            record_review_decision(&h, &message.id, &r.revision, "accepted", &[], &r.path).unwrap();
+            let mut chat = Conversation::default();
+            let make = || {
+                let mut req = request(&project, Route::Ask, "");
+                req.prompt = "What remains?".into();
+                req.provider = target;
+                req.research = None;
+                req
+            };
+            let preview = |chat: &mut Conversation| {
+                preview_fixture(chat, workspace, private, &h, &make(), include)
+            };
+            let prepare = |chat: &mut Conversation, req, consent, old, new| {
+                chat.prepare_transfer(
+                    workspace,
+                    private,
+                    &h,
+                    req,
+                    consent,
+                    crate::agent::transfer::TransferRoute {
+                        source: Some(old),
+                        target: new,
+                        cursor_accounts: &cursor,
+                    },
+                )
+            };
+            let (declined, _) = preview(&mut chat);
+            chat.decline_transfer(&declined.token);
+            assert!(prepare(&mut chat, make(), declined, "fixture", "fixture").is_err());
+            for (old, new) in [("changed", "fixture"), ("fixture", "changed")] {
+                let (consent, _) = preview(&mut chat);
+                assert!(prepare(&mut chat, make(), consent, old, new).is_err());
+            }
+            let (consent, _) = preview(&mut chat);
+            let mut changed = make();
+            changed.prompt = "Another question".into();
+            assert!(prepare(&mut chat, changed, consent, "fixture", "fixture").is_err());
+            let (consent, _) = preview(&mut chat);
+            let req = make();
+            let moved = project.root().join("removed.md");
+            fs::rename(&path, &moved).unwrap();
+            assert!(prepare(&mut chat, req, consent, "fixture", "fixture").is_err());
+            fs::rename(&moved, &path).unwrap();
+            assert_eq!(h.generation().unwrap(), generation);
+            assert_eq!(h.load().unwrap().len(), 1);
+            let (consent, context) = preview(&mut chat);
+            assert!(context.is_some());
+            let prepared = prepare(&mut chat, make(), consent, "fixture", "fixture").unwrap();
+            assert!(prepared.history_revision.unwrap() > generation);
+            chat.approve_with(
+                &prepared.id,
+                workspace,
+                private,
+                &h,
+                &Check {
+                    context: if include { context } else { None },
+                },
+            )
+            .unwrap();
+            let mut update = project.poll(&mut chat, &prepared.id);
+            if matches!(update, Update::Delta { .. }) {
+                update = project.poll(&mut chat, &prepared.id);
+            }
+            assert!(matches!(update, Update::Done { .. }));
+            assert_eq!(h.load().unwrap().len(), 2);
+            assert!(h.working_decisions().unwrap().is_empty());
+            // A second process may already have populated the new generation.
+            let error = h
+                .dispatch_transfer(target, "fixture", "competing", prepared.history_revision)
+                .err()
+                .expect("an occupied destination must reject transfer");
+            assert!(error.to_string().contains("Preview the transfer again"));
+        }
+    }
+}

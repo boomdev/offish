@@ -104,6 +104,19 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     const effort = $("conversation-effort");
     const fast = $("conversation-fast");
     const context = $("context-dialog");
+    const transferDialog = $("provider-transfer");
+    let finishTransfer;
+    transferDialog.addEventListener("close", () => {
+        $("transfer-preview").textContent = "";
+        finishTransfer?.(transferDialog.returnValue);
+        finishTransfer = null;
+    });
+    for (const action of ["cancel", "fresh", "confirm"]) {
+        $("transfer-" + action).onclick = () => {
+            transferDialog.returnValue = action;
+            transferDialog.close();
+        };
+    }
     const resetDialog = $("conversation-reset");
     const resetSessionsDialog = $("provider-sessions-reset");
     const resetSessionsButton = $("provider-sessions-reset-open");
@@ -263,7 +276,9 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         $("conversation-model-current").textContent = cloud && modelLabel !== cloud.name ? `${cloud.name} · ${modelLabel}` : modelLabel;
         const destination = $("conversation-destination");
         destination.hidden = !cloud || fixtureStatus !== null;
-        destination.textContent = cloud ? `Messages and relevant workspace content go to ${cloud.destination}.` : "";
+        destination.textContent = switchingFrom() ?
+            "Switching to " + cloud.name + ". Send a text-only question in Ask to preview what carries over." :
+            cloud ? `Messages and relevant workspace content go to ${cloud.destination}.` : "";
         modelButton.title = `Model settings · ${modelLabel}`;
         modelButton.setAttribute("aria-description", modelLabel);
         const choice = selectedModel();
@@ -300,9 +315,42 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         renderTarget();
     }
 
+    function switchingFrom() {
+        const previous = chat.history.at(-1)?.provider ?? reviewProvider();
+        return PROVIDERS[previous] && previous !== provider.value && PROVIDERS[provider.value] &&
+            fixtureStatus === null ? previous : null;
+    }
+
+    async function confirmTransfer(args, source, current) {
+        const preview = await invoke("preview_provider_transfer", args);
+        const destination = PROVIDERS[args.request.provider];
+        if (current !== generation || preview.destination !== args.request.provider) return null;
+        $("transfer-title").textContent = "Switch from " + PROVIDERS[source].name + " to " + destination.name;
+        $("transfer-details").textContent = destination.destination + " · " +
+            (args.request.settings.model || destination.fallback) + ". " +
+            (preview.context ? "Send just your question or include the context below." :
+                "No eligible context is available from the original account. Only your question can be sent.");
+        $("transfer-warning").textContent = preview.skipped_sources ?
+            "Some saved sources have changed or are unavailable and were excluded." : "";
+        $("transfer-preview").textContent = preview.context ?? args.request.prompt;
+        $("transfer-confirm").hidden = !preview.context;
+        transferDialog.returnValue = "cancel";
+        const decision = await new Promise(resolve => {
+            finishTransfer = resolve;
+            transferDialog.showModal();
+        });
+        if (generation !== current) return null;
+        if (decision !== "fresh" && !(decision === "confirm" && preview.context)) {
+            await invoke("decline_provider_transfer", {scope:args.scope, chatId:args.chatId, token:preview.token});
+            status("Switch cancelled. Nothing sent.");
+            return null;
+        }
+        return {token:preview.token, include_context:decision === "confirm"};
+    }
+
     function askDocument() {
         if (mode.value !== "ask" || !PROVIDERS[provider.value] || fixtureStatus !== null ||
-            chat.id === null || chat.comments.length || composer.mentions().length || composer.selections().length) return null;
+            chat.id === null || switchingFrom() || chat.comments.length || composer.mentions().length || composer.selections().length) return null;
         const doc = getActiveDocument?.();
         return doc && !chat.removedDocuments.has(doc.path) ? doc : null;
     }
@@ -932,6 +980,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         const cloud = PROVIDERS[provider.value];
         if (cloud && !canSendCloud()) return;
         const modeValue = mode.value;
+        const source = switchingFrom();
         const amendment = chat.comments[0]?.amend;
         if (amendment && (composer.selections().length || confirmSelection?.(chat.comments[0]))) {
             return status("Save the document, remove other passages and reopen the review.");
@@ -1006,6 +1055,10 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             if (fixtureStatus === null) {
                 let message;
                 try {
+                    if (source && modeValue === "ask" && !request.inline.length && !request.review) {
+                        args.transfer = await confirmTransfer(args, source, current);
+                        if (!args.transfer || current !== generation) return;
+                    }
                     message = await invoke("send_workspace_turn", args);
                 } catch (error) {
                     if (current === generation) status(`Offish could not prepare the turn. ${error}`);
@@ -1569,7 +1622,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         busy = Boolean(enabled);
         settings.hidePopover();
         library.hidePopover();
-        for (const dialog of [picker, context, confirmDelete, resetDialog, resetSessionsDialog]) {
+        for (const dialog of [picker, context, transferDialog, confirmDelete, resetDialog, resetSessionsDialog]) {
             if (dialog.open) dialog.close();
         }
         $("context-items").replaceChildren();

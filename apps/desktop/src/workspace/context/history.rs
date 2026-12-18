@@ -349,6 +349,21 @@ pub struct HistoryStore {
     roots_key: [u8; 32],
 }
 
+#[derive(PartialEq)]
+enum DispatchKind {
+    Normal,
+    Ephemeral,
+    Transfer,
+}
+
+type DecisionRecord = (String, String, String, Vec<String>);
+
+pub(crate) struct TransferSnapshot {
+    pub stamp: [u8; 32],
+    pub messages: Vec<Message>,
+    pub review: Option<crate::agent::document_review::Review>,
+}
+
 impl HistoryStore {
     pub fn new(path: &Path, workspace: &ActiveWorkspace) -> io::Result<Self> {
         let location = resolved_location(path).ok_or_else(storage_error)?;
@@ -602,20 +617,117 @@ impl HistoryStore {
         &self,
         route: crate::agent::provider::Route<'_>,
     ) -> io::Result<(u64, Vec<FollowUp>)> {
+        self.bound_followup(
+            route.instance.driver,
+            route.instance.subject,
+            route.cursor_fallback(),
+            self.context_key(route)?,
+        )
+    }
+
+    fn context_key(&self, route: crate::agent::provider::Route<'_>) -> io::Result<[u8; 32]> {
         let provider = route.instance.driver;
-        let account = route.instance.subject;
-        let cursor_fallback = route.cursor_fallback();
         let bytes = if route.needs_namespace() {
             serde_json::to_vec(&("offish-route-v2", self.roots_key, route))?
         } else {
             serde_json::to_vec(&(self.roots_key, provider, route.legacy_subject()))?
         };
-        self.bound_followup(
-            provider,
-            account,
-            cursor_fallback,
-            Sha256::digest(bytes).into(),
-        )
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    fn transfer_stamp(&self, chat: &Chat, sessions: &Sessions) -> io::Result<[u8; 32]> {
+        let decisions: Vec<_> = sessions
+            .reviews
+            .iter()
+            .filter(|r| r.chat == self.chat_id)
+            .collect();
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            self.workspace_id,
+            self.roots_key,
+            chat.id,
+            chat.revision,
+            chat.workspace_context,
+            &chat.messages,
+            &chat.document_review,
+            decisions,
+        ))?)
+        .into())
+    }
+
+    pub(crate) fn transfer_snapshot(
+        &self,
+        route: crate::agent::provider::Route<'_>,
+    ) -> io::Result<TransferSnapshot> {
+        let key = self.context_key(route)?;
+        let (_directory, target, _lock) = self.lock()?;
+        let catalog = Self::read(&target)?;
+        let sessions = match &catalog.ledger {
+            LedgerSlot::Ready(s) => s,
+            LedgerSlot::Omitted => &Sessions::empty(),
+            LedgerSlot::Corrupt => return Err(storage_error()),
+        };
+        let chat = catalog.chat(self.chat_id)?;
+        if !chat.open {
+            return Err(missing_chat());
+        }
+        let messages = if chat.workspace_context == Some(key) && route.instance.subject.is_some() {
+            chat.messages
+                .iter()
+                .skip(chat.research_history_start)
+                .filter(|m| m.provider == route.instance.driver)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let review = if let Some(subject) = route.instance.subject {
+            let key = self.review_key(subject)?;
+            chat.document_review
+                .as_ref()
+                .filter(|r| {
+                    r.account == key
+                        && r.provider
+                            == match route.instance.driver {
+                                Provider::Codex => "codex",
+                                Provider::Cursor => "cursor",
+                                _ => "",
+                            }
+                })
+                .cloned()
+        } else {
+            None
+        };
+        Ok(TransferSnapshot {
+            stamp: self.transfer_stamp(chat, sessions)?,
+            messages,
+            review,
+        })
+    }
+
+    /// Check the exact preview snapshot and retire previous bindings atomically.
+    pub(crate) fn start_transfer(
+        &self,
+        stamp: [u8; 32],
+        destination: crate::agent::provider::Route<'_>,
+    ) -> io::Result<u64> {
+        let _turn = self.acquire_turn_lease()?;
+        let _rollback = self.hold_rollback_for_mutation()?;
+        let key = self.context_key(destination)?;
+        self.with_sessions(|catalog, sessions| {
+            let chat = catalog.chat_mut(self.chat_id)?;
+            if !chat.open || self.transfer_stamp(chat, sessions)? != stamp {
+                return Err(io::Error::other(
+                    "Chat changed. Preview the transfer again.",
+                ));
+            }
+            chat.advance_generation()?;
+            chat.workspace_context = Some(key);
+            for message in &mut chat.messages {
+                message.shareable = false;
+            }
+            retire_generation(sessions, self.chat_id, chat.revision);
+            Ok(chat.revision)
+        })
     }
 
     fn bound_followup(
@@ -886,7 +998,17 @@ impl HistoryStore {
         turn: &str,
         generation: Option<u64>,
     ) -> io::Result<TurnLease> {
-        self.dispatch(provider, account, turn, generation, false)
+        self.dispatch(provider, account, turn, generation, DispatchKind::Normal)
+    }
+
+    pub(crate) fn dispatch_transfer(
+        &self,
+        provider: Provider,
+        account: &str,
+        turn: &str,
+        generation: Option<u64>,
+    ) -> io::Result<TurnLease> {
+        self.dispatch(provider, account, turn, generation, DispatchKind::Transfer)
     }
 
     pub(crate) fn dispatch_ephemeral_turn(
@@ -897,7 +1019,7 @@ impl HistoryStore {
         generation: Option<u64>,
     ) -> io::Result<TurnLease> {
         // Record the turn and hold the chat lease without borrowing its resume handle.
-        self.dispatch(provider, account, turn, generation, true)
+        self.dispatch(provider, account, turn, generation, DispatchKind::Ephemeral)
     }
 
     fn dispatch(
@@ -906,8 +1028,9 @@ impl HistoryStore {
         account: &str,
         turn: &str,
         generation: Option<u64>,
-        ephemeral: bool,
+        kind: DispatchKind,
     ) -> io::Result<TurnLease> {
+        let ephemeral = kind == DispatchKind::Ephemeral;
         if !valid_turn(turn) {
             return Err(io::Error::other("This turn was already sent."));
         }
@@ -922,7 +1045,27 @@ impl HistoryStore {
         let account = account_key(account)?;
         let roots = roots_key(&self.roots_key);
         let wrote = self.with_sessions(|catalog, sessions| {
-            let revision = catalog.chat(self.chat_id)?.revision;
+            let chat = catalog.chat(self.chat_id)?;
+            let revision = chat.revision;
+            // Another process could have sent a turn after consent. Never
+            // resume a session that was absent from the preview.
+            if kind == DispatchKind::Transfer
+                && (chat.research_history_start != chat.messages.len()
+                    || sessions.bindings.iter().any(|binding| {
+                        binding_identity(
+                            binding,
+                            self.chat_id,
+                            revision,
+                            provider,
+                            &account,
+                            &roots,
+                        )
+                    }))
+            {
+                return Err(io::Error::other(
+                    "Chat changed. Preview the transfer again.",
+                ));
+            }
             if generation.is_some_and(|expected| expected != revision) {
                 return Err(io::Error::other(
                     "This chat’s history changed. Prepare the message again.",
@@ -1255,15 +1398,29 @@ impl HistoryStore {
         })
     }
 
-    pub(crate) fn review_decisions(
-        &self,
-    ) -> io::Result<Vec<(String, String, String, Vec<String>)>> {
+    pub(crate) fn working_decisions(&self) -> io::Result<Vec<DecisionRecord>> {
+        self.decisions(true)
+    }
+    pub(crate) fn review_decisions(&self) -> io::Result<Vec<DecisionRecord>> {
+        self.decisions(false)
+    }
+
+    fn decisions(&self, scoped: bool) -> io::Result<Vec<DecisionRecord>> {
         self.read_sessions_view(|catalog, sessions| {
-            catalog.chat(self.chat_id)?;
+            let chat = catalog.chat(self.chat_id)?;
             Ok(sessions
                 .reviews
                 .iter()
                 .filter(|review| review.chat == self.chat_id)
+                .filter(|review| {
+                    !scoped
+                        || chat.workspace_context.is_none()
+                        || chat
+                            .messages
+                            .iter()
+                            .skip(chat.research_history_start)
+                            .any(|m| m.id == review.id)
+                })
                 .map(|review| {
                     (
                         review.id.clone(),

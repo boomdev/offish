@@ -243,6 +243,18 @@
     <p id="mention-path" role="status"></p>
     <ul id="mention-entries" aria-label="Files and folders"></ul>
   </dialog>
+  <dialog id="provider-transfer" aria-labelledby="transfer-title" aria-describedby="transfer-details">
+    <h2 id="transfer-title">Switch provider</h2>
+    <p id="transfer-details"></p>
+    <p id="transfer-warning"></p>
+    <pre id="transfer-preview" tabindex="0" aria-label="Outgoing context"></pre>
+    <p>Check for private information before sending. This starts a new session without active files, workspace search or previous provider memory.</p>
+    <div class="entry-buttons">
+      <button id="transfer-cancel" type="button" autofocus>Cancel</button>
+      <button id="transfer-fresh" type="button">Send question only</button>
+      <button id="transfer-confirm" type="button">Send with context</button>
+    </div>
+  </dialog>
   <dialog id="context-dialog" aria-labelledby="context-heading" aria-describedby="context-intro">
     <h2 id="context-heading">Approve conversation context</h2>
     <p id="context-intro"></p>

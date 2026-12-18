@@ -630,11 +630,51 @@ mod desktop {
     }
 
     #[tauri::command]
+    async fn preview_provider_transfer(
+        app: AppHandle,
+        scope: u64,
+        chat_id: u32,
+        request: Request,
+    ) -> Response<offish::agent::transfer::Preview> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<Current>();
+            let (accounts, cursor) = {
+                let current = state.lock().map_err(|_| "Conversation unavailable.")?;
+                (current.accounts.clone(), current.cursor_accounts.clone())
+            };
+            with_conversation(
+                &state,
+                scope,
+                chat_id,
+                |chat, workspace, private, history| {
+                    chat.preview_transfer(workspace, private, history, request, &accounts, &cursor)
+                },
+            )
+        })
+        .await
+        .map_err(|_| "Could not preview the provider switch.")?
+    }
+
+    #[tauri::command]
+    fn decline_provider_transfer(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
+        token: String,
+    ) -> Response<()> {
+        with_conversation(&state, scope, chat_id, |chat, _, _, _| {
+            chat.decline_transfer(&token);
+            Ok(())
+        })
+    }
+
+    #[tauri::command]
     async fn send_workspace_turn(
         app: AppHandle,
         scope: u64,
         chat_id: u32,
         request: Request,
+        transfer: Option<offish::agent::transfer::Consent>,
     ) -> Response<Message> {
         tauri::async_runtime::spawn_blocking(move || {
             let state = app.state::<Current>();
@@ -649,6 +689,16 @@ mod desktop {
                 scope,
                 chat_id,
                 |conversation, workspace, private, history| {
+                    if let Some(consent) = transfer {
+                        return conversation.send_transfer(
+                            workspace,
+                            private,
+                            history,
+                            request,
+                            consent,
+                            (&accounts, &cursor_accounts),
+                        );
+                    }
                     conversation.send_workspace_turn(
                         workspace,
                         private,
@@ -3034,6 +3084,8 @@ mod desktop {
                 saved_document_review,
                 document_review_batch,
                 stop_document_review,
+                preview_provider_transfer,
+                decline_provider_transfer,
                 send_workspace_turn,
                 prepare_agent_turn,
                 approve_agent_turn,

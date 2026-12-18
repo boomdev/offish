@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-30 accepted. DC-31 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-31 accepted. Paused for the provider switching trial before DC-32. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -374,3 +374,9 @@ The review attachment container in web/offish.css reserves 1rem on the scrollbar
 ## DC-30 evidence · 18 December 2026
 
 ADR-0031 and agent/transfer.rs specify the 12 KiB record. Three focused Rust tests passed for credential and tool-log screening, Unicode, whole-entry overflow, priority, private revisions, hidden notes and excluded quotations. The module stays test-only until the DC-31 consent flow is connected. Pattern matching cannot identify every sensitive phrase.
+
+## DC-31 evidence · 18 December 2026
+
+The conversation UI offers Cancel, Send question only and Send with context on a text-only Ask after changing provider. Explicit attachments and edits stay on their ordinary paths. The host checks a single-use preview against both accounts, model settings, chat history and current references. The destination starts a fresh generation without automatic documents, research, previous working decisions or native handles. Local history remains visible. Review the outgoing text for sensitive prose before sharing.
+
+Tests in agent/tests/document_context/collaboration.rs and tests/conversation.test.mjs cover both directions with synthetic providers, cancellation, draft retention, changed accounts, missing sources, changed questions, isolated sessions and an occupied destination. An isolated WebKitGTK keyboard check with simulated IPC passed for Escape and Enter. Passed 309 regular Rust tests with 21 ignored, five additional opt-in integrations and 121 JavaScript tests. The occupied destination assertion also passed a focused rerun. Formatting, diff, bundle, check and native build passed. System Clippy completed with 50 library and 70 test warnings. Live accounts and Windows remain unverified. Trial provider switching before DC-32.
