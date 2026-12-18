@@ -248,6 +248,8 @@ pub struct Saved {
     pub revision: String,
     pub historical: bool,
     pub current_revision: String,
+    // Navigation only. Keep the report and its original offsets immutable.
+    pub locations: std::collections::BTreeMap<String, Vec<super::Evidence>>,
     pub summary: Summary,
 }
 
@@ -279,7 +281,7 @@ pub fn saved(
     }
     history
         .saved_review(provider, &subject)?
-        .reopen(workspace, private)
+        .open_report(workspace, private)
 }
 
 impl StatusChange {
@@ -310,10 +312,27 @@ impl StatusChange {
 }
 
 impl Review {
+    pub(crate) fn open_report(
+        &self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+    ) -> io::Result<Saved> {
+        self.resolve(workspace, private, true)
+    }
+
     pub(crate) fn reopen(
         &self,
         workspace: &ActiveWorkspace,
         private: &[PathBuf],
+    ) -> io::Result<Saved> {
+        self.resolve(workspace, private, false)
+    }
+
+    fn resolve(
+        &self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        navigate: bool,
     ) -> io::Result<Saved> {
         let (_, root, path) = workspace.route(&self.path)?;
         let doc = ContextReader::new(private).selection_document(root, path)?;
@@ -331,12 +350,83 @@ impl Review {
                 ));
             }
         };
-        Ok(Saved {
+        let mut saved = Saved {
             path: self.path.clone(),
             revision: self.revision.clone(),
             historical,
             current_revision: doc.revision,
+            locations: Default::default(),
             summary,
-        })
+        };
+        if !navigate || !historical {
+            return Ok(saved);
+        }
+        let Some(source) = doc.text.as_deref() else {
+            return Ok(saved);
+        };
+        let revision = &saved.current_revision;
+        let mut checkpoints = None;
+        for item in &saved.summary.findings {
+            let [span] = item.evidence.as_slice() else {
+                continue;
+            };
+            if item.ambiguous || span.revision != self.revision {
+                continue;
+            }
+            let quote = &item.finding.quote;
+            let range = if let Some(change) =
+                item.amendments.iter().rev().find(|a| a.state == "accepted")
+            {
+                let history = checkpoints.get_or_insert_with(|| root.review_history(path).ok());
+                history.as_ref().and_then(|history| {
+                    let index = history.checkpoints.iter().position(|c| {
+                        c.operation_id == change.operation
+                            && c.hunk_ids.as_slice() == std::slice::from_ref(&item.id)
+                    })?;
+                    let before = root
+                        .review_preimage(path, history.checkpoints[index].id)
+                        .ok()?;
+                    // The next checkpoint contains the result of this edit only
+                    // when its contents match the recorded acceptance revision.
+                    let next;
+                    let after = if &change.revision == revision {
+                        source
+                    } else {
+                        next = root
+                            .review_preimage(path, history.checkpoints.get(index + 1)?.id)
+                            .ok()?;
+                        if change.revision.rsplit(':').next()
+                            != Some(crate::workspace::checksum(next.as_bytes()).as_str())
+                        {
+                            return None;
+                        }
+                        &next
+                    };
+                    let original = unique_range(&before, quote)?;
+                    let replacement = after
+                        .strip_prefix(&before[..original.start])?
+                        .strip_suffix(&before[original.end..])?;
+                    unique_range(source, replacement)
+                })
+            } else {
+                unique_range(source, quote)
+            };
+            if let Some(range) = range {
+                saved.locations.insert(
+                    item.id.clone(),
+                    vec![super::Evidence {
+                        id: span.id.clone(),
+                        revision: revision.clone(),
+                        start: range.start,
+                        end: range.end,
+                    }],
+                );
+            }
+        }
+        Ok(saved)
     }
+}
+pub(super) fn unique_range(source: &str, quote: &str) -> Option<std::ops::Range<usize>> {
+    let start = source.find(quote)?;
+    (!quote.is_empty() && source.rfind(quote) == Some(start)).then_some(start..start + quote.len())
 }

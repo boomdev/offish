@@ -1204,7 +1204,7 @@ fn snapshot_file(file: &File) -> io::Result<(Stat, Vec<u8>)> {
     Ok((after, bytes))
 }
 
-fn checksum(bytes: &[u8]) -> String {
+pub(crate) fn checksum(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut text = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {

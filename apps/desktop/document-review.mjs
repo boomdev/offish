@@ -10,7 +10,7 @@ export function describeReview(summary) {
     const {completed, total, processed_bytes, total_bytes, partial} = summary;
     const coverage = completed === total ? "Processing complete" : "Processing incomplete";
     return (partial ? "Partial result. " : "") + coverage + ". " +
-        completed + " of " + total + " batches · " + processed_bytes + " of " + total_bytes +
+        completed + " of " + total + " parts · " + processed_bytes + " of " + total_bytes +
         " bytes processed. Findings may be inaccurate or incomplete.";
 }
 
@@ -19,10 +19,10 @@ function report(summary, run, revealCitation, attach, setStatus) {
     host.replaceChildren();
     if (summary.omissions.length) {
         const details = element("details", "");
-        details.append(element("summary", "Omitted batches (" + summary.omissions.length + ")"));
+        details.append(element("summary", "Parts not reviewed (" + summary.omissions.length + ")"));
         const list = element("ul", "");
         for (const [index, state, span] of summary.omissions) {
-            list.append(element("li", "Batch " + (index + 1) + " · " + state +
+            list.append(element("li", "Part " + (index + 1) + " · " + state +
                 " · bytes " + span.start + "–" + (span.end - 1)));
         }
         details.append(list);
@@ -36,19 +36,19 @@ function report(summary, run, revealCitation, attach, setStatus) {
     host.append(all);
     for (const target of summary.unresolved) host.append(element("p", "Unresolved reference · " + target));
     host.append(element("h3", "Findings (" + summary.findings.length + ")"));
+    if (summary.findings.length) host.append(element("p",
+        "Status is your checklist. Leave a finding open to revisit it, dismiss it if it doesn’t apply, or mark it resolved when it’s handled. Status never edits the document."));
     for (const item of summary.findings) {
-        const {finding, batches, conflict} = item;
+        const {finding, conflict} = item;
         const row = element("article", "");
         row.append(element("strong", (conflict ? "Possible conflict · " : "") + finding.note),
-            element("blockquote", finding.quote),
-            element("small", "Source batches " + batches.map(i => i + 1).join(", ") +
-                (finding.reference ? " · " + finding.reference : "")));
-        for (const change of item.amendments ?? []) row.append(element("p", "Amendment · " + change.state));
-        if (item.ambiguous) row.append(element("p", "Quote location ambiguous in one or more batches."));
-        for (const evidence of item.evidence ?? []) {
-            const link = element("button", item.evidence.length > 1 ? "Go to source · byte " + evidence.start : "Go to source");
+            element("blockquote", finding.quote));
+        const locations = run.result.historical
+            ? run.result.locations?.[item.id] ?? []
+            : item.evidence ?? [];
+        for (const [index, evidence] of locations.entries()) {
+            const link = element("button", locations.length > 1 ? "Open " + (index + 1) : "Open");
             link.type = "button";
-            link.disabled = Boolean(run.result.historical);
             link.addEventListener("click", () => {
                 if (run.running) return;
                 byId("document-review").close();
@@ -59,11 +59,19 @@ function report(summary, run, revealCitation, attach, setStatus) {
         const discuss = element("button", "Discuss");
         discuss.type = "button";
         discuss.addEventListener("click", () => { if (!run.running) attach(item); });
-        const amend = element("button", "Propose amendment");
+        const amend = element("button", "Amend");
         amend.type = "button";
-        amend.disabled = Boolean(item.ambiguous || item.evidence?.length !== 1);
+        const accepted = item.amendments?.some(change => change.state === "accepted");
+        amend.disabled = Boolean(item.ambiguous || item.evidence?.length !== 1 ||
+            (run.result.historical && (!locations.length || accepted)));
         amend.addEventListener("click", () => { if (!run.running) attach(item, true); });
-        const label = element("label", "Finding status ");
+        if (!locations.length) {
+            const unavailable = element("button", "Open");
+            unavailable.type = "button";
+            unavailable.disabled = true;
+            row.append(unavailable);
+        }
+        const label = element("label", "Status ");
         const select = element("select", "");
         for (const name of ["Open","Dismissed","Resolved"]) {
             const option = element("option", name);
@@ -74,6 +82,12 @@ function report(summary, run, revealCitation, attach, setStatus) {
         select.addEventListener("change", () => setStatus(item, select));
         label.append(select);
         row.append(discuss, amend, label);
+        if (!locations.length) row.append(element("p",
+            "Offish couldn’t locate this passage uniquely in the saved document. Run Review again to refresh it."));
+        if (finding.reference) row.append(element("p", "Reference · " + finding.reference));
+        for (const change of item.amendments ?? []) {
+            row.append(element("p", "Amendment · " + change.state));
+        }
         host.append(row);
     }
 }
@@ -96,14 +110,14 @@ export function setupDocumentReview({invoke, context, status, savedContext, onSa
         const {path, destination} = run.source;
         disclosure.textContent = path + " · " + destination + " · default model. " +
             "Sends all saved Markdown including front matter in " + summary.total +
-            " batches with up to 512 bytes of overlap. Up to " + (summary.total * 2) +
+            " parts with up to 512 bytes of overlap. Up to " + (summary.total * 2) +
             " requests including retries. Provider usage limits and charges may apply. " +
             "Starting a new review replaces this chat’s saved review. Quotes and findings stay in private chat history until reset or deletion.";
         progress.max = summary.total;
         progress.value = summary.completed;
         notice.textContent = saved ? describeReview(summary) : "Ready. No document text sent yet.";
         if (run.readOnly) disclosure.textContent = path + " · " + destination +
-            (result.historical ? " · Historical review. Only unique, unchanged quotes can be proposed for editing." : " · Saved review");
+            (result.historical ? " · Historical review. Quotes show the original text. Open takes you to the current passage when available." : " · Saved review");
         if (saved) {
             onSaved?.(run.source);
             report(summary, run, revealCitation, (item, amend = false) => {
@@ -162,7 +176,7 @@ export function setupDocumentReview({invoke, context, status, savedContext, onSa
         try {
             do {
                 notice.textContent = action === "inspect" ? "Checking saved document…" :
-                    "Reviewing… " + (action === "start" ? 0 : progress.value) + " of " + progress.max + " batches processed.";
+                    "Reviewing… " + (action === "start" ? 0 : progress.value) + " of " + progress.max + " parts processed.";
                 const result = await batch(run, action);
                 if (session !== run) return;
                 update(run, result);

@@ -678,7 +678,20 @@ dialog::backdrop { background: #0006; }
 #review-report summary { cursor: pointer; margin-block: 1rem; }
 
 #review-comments { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
-#review-comments > div { display:flex; gap:.35rem; align-items:start; padding-block:.35rem; font-size:.87rem; }
-#review-comments label { flex:1; min-width:0; }
-#review-comments textarea { width:100%; box-sizing:border-box; font:inherit; }
+#review-comments > div { display: flow-root; padding-block: .35rem; font-size: .87rem; }
+#review-comments button {
+  float: right;
+  width: 1.5rem;
+  height: 1.5rem;
+  margin-inline-start: .4rem;
+  padding: 0;
+  font-size: 1.15rem;
+  line-height: 1;
+  background: transparent;
+  border-color: transparent;
+}
+#review-comments button:hover { background: var(--hover); }
+#review-comments button:focus-visible { outline-offset: -2px; }
+#review-comments label { display: block; }
+#review-comments textarea { display: block; clear: both; width: 100%; box-sizing: border-box; font: inherit; }
 #review-report button { margin:.3rem; }

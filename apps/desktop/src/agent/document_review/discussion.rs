@@ -121,11 +121,7 @@ pub(crate) fn prepare(
                         "The original clause changed or is ambiguous. Review the current document before editing.",
                     )
                 };
-                let start = source.find(quote).ok_or_else(changed)?;
-                if source.rfind(quote) != Some(start) {
-                    return Err(changed());
-                }
-                start..start + quote.len()
+                super::transport::unique_range(&source, quote).ok_or_else(changed)?
             } else {
                 span.start..span.end
             };

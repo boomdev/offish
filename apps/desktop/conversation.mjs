@@ -173,12 +173,14 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             input.value = entry.comment;
             input.oninput = () => { entry.comment = input.value; };
             label.append(input);
-            row.append(label, chatButton("Remove " + entry.label, "Remove", () => {
+            const remove = chatButton("Remove " + entry.label, "×", () => {
                 chat.comments = chat.comments.filter(c => c !== entry);
                 paintComments();
                 render();
                 prompt.focus();
-            }));
+            });
+            remove.title = "Remove from message";
+            row.append(remove, label);
             host.append(row);
         }
         renderTarget();
@@ -209,7 +211,9 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             mode.onchange();
             paintComments();
             prompt.focus();
-            status(amend ? "Describe your changes or reopen Saved review to add another clause. Review each change before saving." : item.id === "all" ? "Send a question about the saved report. No new document review will run." :
+            // A reopened chat can have a saved provider but no loaded account state yet.
+            if (!connected && !accountBusy && !catalogDriver) provider.onchange();
+            status(amend ? "Send to address the selected findings, or add instructions first. You can review each proposed change." : item.id === "all" ? "Send a question about the saved report. No new document review will run." :
                 "Add your question, or reopen Saved review to include another finding.");
         },
         savedContext() { return {scope,chatId:chat.id,provider:provider.value,destination:PROVIDERS[provider.value]?.destination}; },
@@ -252,7 +256,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         modelButton.disabled = locked;
         const modelName = models.find(entry => entry.model === model.value)?.name;
         const modelLabel = cloud ? modelName ?? (connected ? cloud.fallback : cloud.idle) : "Codex";
-        prompt.placeholder = mode.value === "edit" ? "Describe an edit or a new file." : "Ask a question.";
+        prompt.placeholder = chat.comments[0]?.amend ? "Optional instructions for the amendment" : mode.value === "edit" ? "Describe an edit or a new file." : "Ask a question.";
         mode.textContent = mode.value === "edit" ? "Edit" : "Ask";
         mode.setAttribute("aria-pressed", String(mode.value === "edit"));
         mode.setAttribute("aria-label", mode.value === "edit" ? "Edit mode" : "Ask mode");
@@ -992,6 +996,9 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 folder: modeValue === "edit" && !selection && !amendment ? getFolder() : null,
                 settings: cloud ? requestSettings() : {},
             };
+            if (amendment && !request.prompt.trim()) {
+                request.prompt = "Revise each selected clause to address its review finding. Follow any attached comments and preserve the document’s terminology and style.";
+            }
             if (chat.comments.length) request.review = chat.comments.map(({review_id, finding_id, comment, base}) =>
                 ({review_id, finding_id, comment, base}));
             if (doc) request.inline.push({kind: "active_document", path: doc.path, base: doc.base});

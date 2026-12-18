@@ -352,3 +352,11 @@ Clean npm install and bundle, 117 JavaScript tests, formatting, diff checks, 305
 ### DC-29 trial correction · 18 December 2026
 
 Saved review stretched to the full height of the chat and narrowed the transcript. The button now occupies a normal list entry after the latest message and scrolls with the history. The entry also works in a chat containing only a review. All 117 JavaScript tests and the desktop build passed. Isolated Omarchy WebKitGTK checks with synthetic host replies verified compact height, scrolling and keyboard access with zero and 50 messages.
+
+### DC-29 trial correction · Review actions and current passages · 18 December 2026
+
+Open appears directly below the original quote. Saved reports resolve unchanged unique passages at the current revision. For an accepted amendment, Offish identifies the replacement from its saved checkpoint and the verified result of the edit, including a subsequent checkpoint when available. It keeps the original evidence intact and disables Open when the location cannot be verified. Expired checkpoints, later manual edits, repeated passages and deletions can prevent navigation. The report explains the personal status checklist and hides internal batch numbers.
+
+Amend prepares a draft with optional instructions. Send uses a default request to address the selected findings and respect the document’s terminology and style when the prompt is blank. A compact × removes an attachment. The Omarchy WebKitGTK fixture verified button placement, full-width comment space, keyboard navigation and explicit Send without extra instructions. It caught an uninitialized provider state in reopened chats, now covered by a regression test. The synthetic host captured the request without contacting a live model.
+
+Passed 118 JavaScript tests, 305 regular Rust tests with 21 ignored, and five opt-in integration checks. Formatting, diff, bundle, check and native build passed. System Clippy completed with the existing warning counts. Windows and live models remain unverified. DC-30 remains paused.

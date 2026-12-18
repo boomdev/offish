@@ -123,3 +123,26 @@ test("finding status is local, scoped and reversible on error", async t => {
     assert.equal(select.value,"resolved");
     assert.equal(document.activeElement,select);
 });
+
+test("Open follows the current passage directly below the historical quote", async t => {
+    const get=fixture(t);
+    const evidence={revision:"new",start:7,end:16};
+    const original={revision:"old",start:1,end:3};
+    const finding={note:"risk",quote:"old clause"};
+    let clicked;
+    setupDocumentReview({savedContext:()=>({scope:1,chatId:2,provider:"codex"}),
+        revealCitation:value=>clicked=value, invoke:async()=>({
+            path:"contract.md",historical:true,locations:{a:[evidence]},
+            summary:{completed:1,total:1,processed_bytes:3,total_bytes:3,omissions:[],unresolved:[],
+                findings:["a","b"].map(id=>({id,finding,batches:[0],evidence:[original]}))}
+        })});
+    await get("saved-review").click();
+    const [available,missing]=get("review-report").children.filter(n=>n.tag==="article");
+    assert.equal(available.children[1].textContent,"old clause");
+    assert.equal(available.children[2].textContent,"Open");
+    assert.equal(available.children[4].textContent,"Amend");
+    assert.equal(missing.children[2].disabled,true);
+    assert.ok(!available.children.some(n=>n.textContent.includes("Source batches")));
+    available.children[2].click();
+    assert.deepEqual(clicked,{path:"contract.md",evidence});
+});

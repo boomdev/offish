@@ -535,6 +535,27 @@ fn historical_review_revalidates_remaining_quote_on_both_routes() {
             None,
             &["accepted", "rejected", "historical"],
         );
+        let reopen = || {
+            h.saved_review(
+                if provider == Provider::Codex {
+                    "codex"
+                } else {
+                    "cursor"
+                },
+                "fixture",
+            )
+            .unwrap()
+            .open_report(&project.workspace, &project.private)
+            .unwrap()
+        };
+        let current = reopen();
+        let text = root.read(path).unwrap().text.unwrap();
+        for (i, expected) in ["First term", "Bravo"].iter().enumerate() {
+            let span = &current.locations[&comment(&r, i).finding_id][0];
+            assert_eq!(span.revision, revision);
+            assert_eq!(&text[span.start..span.end], *expected);
+        }
+        assert_eq!(current.summary.findings[0].finding.quote, "Alpha");
         assert!(group(&project, provider, &r, &[1]).is_err());
         let Staged::Edit { proposal, .. } =
             send(&[1], &revision, Some("New term"), &["rejected"]).unwrap()
@@ -547,8 +568,16 @@ fn historical_review_revalidates_remaining_quote_on_both_routes() {
             proposal.hunks[0].edit.from,
             "First term. Goods are inspected. ".len()
         );
+        accept_chat_hunk(&h, root, &proposal, &proposal.hunks[0].id, &r.path).unwrap();
+        let twice = reopen();
+        let text = root.read(path).unwrap().text.unwrap();
+        for (i, expected) in ["First term", "New term"].iter().enumerate() {
+            let span = &twice.locations[&comment(&r, i).finding_id][0];
+            assert_eq!(&text[span.start..span.end], *expected);
+        }
         for body in ["First term. Other.", "Bravo. Bravo."] {
             fs::write(&file, body).unwrap();
+            assert!(!reopen().locations.contains_key(&comment(&r, 1).finding_id));
             let mut req = request(&project, Route::Ask, "");
             req.mode = Mode::Edit;
             req.provider = provider;
