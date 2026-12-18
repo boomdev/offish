@@ -7819,7 +7819,7 @@ fn acp_refuses_edits_without_a_model_before_starting_a_worker() {
             &project.workspace,
             &project.private,
             &project.history(),
-            &acp::OpenCode::live(),
+            &acp::OpenCode::live("fixture"),
         )
         .unwrap();
     let Update::Failed { error, .. } = project.poll(&mut conversation, &prepared.id) else {

@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-33D accepted. DC-33E is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33E accepted. DC-34 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -427,3 +427,9 @@ Passed ten focused Rust checks, 309 regular Rust tests with 21 ignored, five exi
 ## DC-33D evidence · 18 December 2026
 
 Added OpenCode Console device authorization, renewal, dedicated Linux secret entry, reconnection, disconnect and session-only public controls. Live Console returned a device code and the expected pending response. Three focused Rust checks passed, plus a separate isolated GNOME Keyring round trip in a temporary D-Bus session. Passed 127 JS checks, editor build, desktop check, formatting and diff checks. WebKitGTK with synthetic IPC verified the login code, Escape, approval, model selection, Review and Ask. Account-backed dispatch remains blocked until DC-33E. No human authorization or paid requests.
+
+## DC-33E evidence · 18 December 2026
+
+Bound Zen discovery and ACP sessions to the selected Console account and organization. The installed OpenCode 2.5.1 CLI imported a synthetic credential, listed additional models and returned to the public catalog in a fresh sandbox. An isolated GNOME Keyring test verified simulated renewal, reopening in a new process, failed renewal and disconnect. Live verification ended at the pending device challenge. Signed-in catalog access, real token renewal and paid inference remain unverified.
+
+Passed 15 focused Rust checks, 313 regular Rust tests with 24 ignored, five opt-in integrations and 127 JavaScript tests. Formatting, diff, editor bundle, desktop check and native build passed. System Clippy retained 50 library and 70 test warnings.

@@ -389,6 +389,8 @@ pub struct Prepared {
     cursor_approval: Option<cursor::Approval>,
     #[serde(skip)]
     codex_session_account: Option<String>,
+    #[serde(skip)]
+    opencode_subject: Option<String>,
     selection: Option<Captured>,
     creation_folder: Option<creation::Folder>,
     mode: Mode,
@@ -1214,6 +1216,9 @@ impl Conversation {
             prepared.discussion = Some(context);
         }
         prepared.codex_session_account = codex_session_account;
+        if prepared.provider == Provider::Opencode {
+            prepared.opencode_subject = account.map(str::to_owned);
+        }
         self.phase = Phase::AwaitingApproval(prepared.clone());
         if let Some(approval) = cursor {
             prepared.cursor_route = Some(approval.route());
@@ -1500,6 +1505,7 @@ impl Conversation {
             cursor_route: None,
             cursor_approval: None,
             codex_session_account: None,
+            opencode_subject:None,
             selection,
             creation_folder,
             files: reader.files,
@@ -1592,7 +1598,12 @@ impl Conversation {
                     if access.is_some() || native::fixture_switch() {
                         return Err(io::Error::other("OpenCode is unavailable in fixture mode."));
                     }
-                    self.approve_with(id, workspace, private, history, &acp::OpenCode::live())
+                    let subject = prepared
+                        .opencode_subject
+                        .as_deref()
+                        .ok_or_else(|| io::Error::other("Sign in to OpenCode first."))?;
+                    let adapter = acp::OpenCode::live(subject);
+                    self.approve_with(id, workspace, private, history, &adapter)
                 }
                 #[cfg(not(target_os = "linux"))]
                 Err(io::Error::other("OpenCode requires Linux."))

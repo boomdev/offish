@@ -87,8 +87,9 @@ impl Task {
             "opencode" => {
                 let model = self.request.model.as_deref();
                 crate::agent::acp::validate_model(model)?;
-                let adapter = crate::agent::acp::OpenCode::review(model.unwrap());
-                self.process(&crate::agent::acp::subject()?, &adapter, None, stop)
+                let subject = crate::agent::acp::subject()?;
+                let adapter = crate::agent::acp::OpenCode::review(model.unwrap(), &subject);
+                self.process(&subject, &adapter, None, stop)
             }
             "cursor" => {
                 let place = cursor::Place {

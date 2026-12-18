@@ -5,7 +5,19 @@ use super::{
     provider::{ModelCatalog, ModelChoice},
 };
 pub(super) fn subject() -> io::Result<String> {
-    Ok(auth::account(false)?.map_or_else(|| "zen:public".into(), |account| account.subject()))
+    Ok(identity(auth::account(false)?.as_ref()))
+}
+fn identity(account: Option<&auth::Account>) -> String {
+    account.map_or_else(|| "zen:public".into(), auth::Account::subject)
+}
+fn changed() -> io::Error {
+    io::Error::other("OpenCode account changed. Refresh the model list and try again.")
+}
+fn check_subject(expected: &str) -> io::Result<()> {
+    if subject()? != expected {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 pub fn available() -> io::Result<bool> {
@@ -36,12 +48,17 @@ pub(super) fn validate_model(id: Option<&str>) -> io::Result<()> {
 
 pub fn models() -> io::Result<ModelCatalog> {
     available()?;
-    if auth::account(false)?.is_some() {
-        return Err(io::Error::other(
-            "Authenticated OpenCode models are not enabled in this build.",
-        ));
-    }
-    catalog(discover()?, false)
+    let account = auth::account(true)?;
+    let expected = identity(account.as_ref());
+    let mut session = Session::configured(
+        OPENCODE,
+        &AtomicBool::new(false),
+        None,
+        account.is_some(),
+        account.as_ref(),
+    )?;
+    check_subject(&expected)?;
+    catalog(std::mem::take(&mut session.models), account.is_some())
 }
 fn catalog(ids: Vec<String>, authenticated: bool) -> io::Result<ModelCatalog> {
     let choices: Vec<_> = ids
@@ -95,6 +112,8 @@ struct Session {
     deadline: Instant,
     id: String,
     models: Vec<String>,
+    access: Option<String>,
+    expected: Option<String>,
 }
 
 impl Drop for Session {
@@ -106,9 +125,14 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn launch(command: &[&str], model: Option<&str>, network: bool) -> io::Result<Self> {
+    fn launch(
+        command: &[&str],
+        model: Option<&str>,
+        network: bool,
+        account: Option<&auth::Account>,
+    ) -> io::Result<Self> {
         // No workspace, user home or CLI plugins. Only explicit Zen turns
-        // share networking. Discovery and test peers remain offline.
+        // and Console discovery share networking. Test peers remain offline.
         let mut sandbox = Command::new("/usr/bin/bwrap");
         sandbox.env_clear().current_dir("/").args([
             "--unshare-all",
@@ -165,10 +189,7 @@ impl Session {
             sandbox.env("OPENCODE_CONFIG_CONTENT", config.to_string());
         }
         if network {
-            if auth::account(false)?.is_some() {
-                return Err(invalid());
-            }
-            if command != OPENCODE || model.is_none() {
+            if command != OPENCODE || (model.is_none() && account.is_none()) {
                 return Err(invalid());
             }
             sandbox.arg("--share-net");
@@ -182,8 +203,29 @@ impl Session {
                 sandbox.args(["--ro-bind-try", path, path]);
             }
         }
+        let bootstrap = account.map(auth::Account::import).transpose()?;
+        if bootstrap.is_some() {
+            if command != OPENCODE {
+                return Err(invalid());
+            }
+            // A single, newline-framed JSON value precedes the ACP stream.
+            // Import consumes a separate pipe and must succeed before ACP starts.
+            // The fixed shell script never interpolates secrets into argv.
+            sandbox.args([
+                "/bin/sh",
+                "-c",
+                r#"
+                set -eu
+                IFS= read -r entry
+                printf '%s' "$entry" | /usr/bin/opencode auth import --standalone >/dev/null
+                unset entry
+                exec /usr/bin/opencode acp
+            "#,
+            ]);
+        } else {
+            sandbox.args(command);
+        }
         let mut child = sandbox
-            .args(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -199,7 +241,16 @@ impl Session {
             deadline: Instant::now() + Duration::from_secs(if network { 180 } else { 30 }),
             id: String::new(),
             models: vec![],
+            access: account.map(|a| a.access.clone()),
+            expected: if network {
+                Some(identity(account))
+            } else {
+                None
+            },
         };
+        if let Some(bytes) = bootstrap {
+            session.tx.try_send(bytes).map_err(|_| invalid())?;
+        }
         // A peer that stops reading must not block cancellation or timeout.
         thread::Builder::new().spawn(move || {
             for request in requests {
@@ -308,7 +359,7 @@ impl Session {
     }
 
     fn open(command: &[&str], stop: &AtomicBool) -> io::Result<Self> {
-        Self::configured(command, stop, None, false)
+        Self::configured(command, stop, None, false, None)
     }
 
     fn configured(
@@ -316,11 +367,12 @@ impl Session {
         stop: &AtomicBool,
         model: Option<&str>,
         network: bool,
+        account: Option<&auth::Account>,
     ) -> io::Result<Self> {
         if stop.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let mut session = Self::launch(command, model, network)?;
+        let mut session = Self::launch(command, model, network, account)?;
         session.send(
             1,
             "initialize",
@@ -386,6 +438,10 @@ impl Session {
 
     fn prompt_id(&self, text: &str, stop: &AtomicBool, id: u32) -> io::Result<String> {
         self.check(stop)?;
+        if let Some(expected) = &self.expected {
+            check_subject(expected)?;
+            self.check(stop)?;
+        }
         self.send(
             id,
             "session/prompt",
@@ -397,6 +453,13 @@ impl Session {
             if frame.get("id").is_some() {
                 let result = Self::result(frame, id)?;
                 if result["stopReason"] != "end_turn" || answer.trim().is_empty() {
+                    return Err(invalid());
+                }
+                if self
+                    .access
+                    .as_ref()
+                    .is_some_and(|token| answer.contains(token))
+                {
                     return Err(invalid());
                 }
                 return Ok(answer);
@@ -439,22 +502,22 @@ pub fn discover() -> io::Result<Vec<String>> {
 
 /// Live access requires an explicit Zen model.
 pub struct OpenCode {
-    live: bool,
+    expected: Option<String>,
     review_model: Option<String>,
     command: &'static [&'static str],
 }
 
 impl OpenCode {
-    pub(super) fn review(model: &str) -> Self {
+    pub(super) fn review(model: &str, subject: &str) -> Self {
         Self {
             review_model: Some(model.to_owned()),
-            ..Self::live()
+            ..Self::live(subject)
         }
     }
-    pub(super) fn live() -> Self {
+    pub(super) fn live(subject: &str) -> Self {
         Self {
             command: OPENCODE,
-            live: true,
+            expected: Some(subject.to_owned()),
             review_model: None,
         }
     }
@@ -465,7 +528,7 @@ impl Adapter for OpenCode {
             .review_model
             .clone()
             .or_else(|| ctx.settings.model.clone());
-        if self.live
+        if self.expected.is_some()
             && let Err(error) = validate_model(model.as_deref())
         {
             return Box::new(std::iter::once(Event::Failed(error.to_string())));
@@ -478,7 +541,7 @@ impl Adapter for OpenCode {
             .to_string()
         });
         let input = super::cursor::TurnInput::from_context(&ctx);
-        let live = self.live;
+        let expected = self.expected.clone();
         let command = self.command;
         let (worker, done) = super::Worker::pair();
         let (send, events) = mpsc::channel();
@@ -486,19 +549,36 @@ impl Adapter for OpenCode {
         let cancelled = stop.clone();
         thread::spawn(move || {
             let _done = done;
-            let response = Session::configured(command, &cancelled, model.as_deref(), live)
-                .and_then(|s| {
-                    if let Some(text) = review {
-                        return s
-                            .prompt(&text, &cancelled)
-                            .map(|answer| (answer, Event::Complete));
+            let response = (|| {
+                let account = if let Some(expected) = &expected {
+                    let current = auth::account(true)?;
+                    if identity(current.as_ref()) != *expected {
+                        return Err(changed());
                     }
-                    let mut id = 2;
-                    input.exchange(&cancelled, s.deadline, |prompt| {
-                        id += 1;
-                        s.prompt_id(prompt, &cancelled, id)
-                    })
-                });
+                    current
+                } else {
+                    None
+                };
+                Session::configured(
+                    command,
+                    &cancelled,
+                    model.as_deref(),
+                    expected.is_some(),
+                    account.as_ref(),
+                )
+            })()
+            .and_then(|s| {
+                if let Some(text) = review {
+                    return s
+                        .prompt(&text, &cancelled)
+                        .map(|answer| (answer, Event::Complete));
+                }
+                let mut id = 2;
+                input.exchange(&cancelled, s.deadline, |prompt| {
+                    id += 1;
+                    s.prompt_id(prompt, &cancelled, id)
+                })
+            });
             match response {
                 Ok((answer, event)) => {
                     let _ = send.send(Event::Answer(answer));
@@ -539,7 +619,7 @@ impl Drop for Events {
 #[cfg(all(test, feature = "acp-prototype"))]
 pub(super) fn scripted(review: bool) -> OpenCode {
     OpenCode {
-        live: false,
+        expected: None,
         review_model: review.then(|| "fixture/model".into()),
         command: &[
             "/usr/bin/python3",
@@ -554,7 +634,7 @@ pub(super) fn scripted(review: bool) -> OpenCode {
 #[cfg(all(test, feature = "acp-prototype"))]
 pub(super) fn installed_fixture() -> OpenCode {
     OpenCode {
-        live: false,
+        expected: None,
         review_model: None,
         command: &["/usr/bin/python3", "-I", "-c", include_str!("acp/model.py")],
     }
@@ -596,7 +676,7 @@ mod tests {
         let choice = &catalog.models.last().unwrap().model;
         assert!(zen(choice));
         let stop = AtomicBool::new(false);
-        Session::configured(OPENCODE, &stop, Some(choice), false).unwrap();
+        Session::configured(OPENCODE, &stop, Some(choice), false, None).unwrap();
         assert!(validate_model(Some("some-other-provider/model")).is_err());
         assert!(validate_model(Some("opencode/../bad")).is_err());
     }
@@ -614,6 +694,9 @@ mod tests {
     fn contained_peer_and_invalid_actions() {
         let stop = AtomicBool::new(false);
         assert_eq!(fake("ok").prompt("Example", &stop).unwrap(), "Safe answer");
+        let mut echo = fake("ok");
+        echo.access = Some("Safe answer".into());
+        assert!(echo.prompt("Example", &stop).is_err());
         for case in [
             "write",
             "tool_call",

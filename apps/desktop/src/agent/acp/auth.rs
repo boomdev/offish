@@ -78,6 +78,27 @@ impl Account {
             hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
         )
     }
+    // Only the access token travels to the disposable CLI home. Offish alone
+    // redeems the rotating refresh token under its cross-process lock.
+    pub(super) fn import(&self) -> io::Result<Vec<u8>> {
+        if !self.valid() || self.expires <= now() + 200 {
+            return Err(reconnect());
+        }
+        let mut metadata = json!({"server":SERVER,"accountID":self.user});
+        if let Some(org) = &self.org {
+            metadata["orgID"] = json!(org)
+        }
+        let entry = json!([{
+            "id":"cred_offish", "integrationID":"opencode", "active":true, "label":"Offish",
+            "value":{"type":"oauth","methodID":"device","access":self.access,
+                "refresh":"offish-managed","expires":self.expires.checked_mul(1000).ok_or_else(invalid)?,
+                "metadata":metadata}
+        }]);
+        let mut bytes = serde_json::to_vec(&entry)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
     fn valid(&self) -> bool {
         field(&self.user)
             && self.org.as_deref().is_none_or(field)
@@ -164,6 +185,13 @@ pub fn disconnect() -> io::Result<()> {
 // Keep the lock across refresh and replacement. Two processes must never
 // redeem the same refresh token or restore an account after disconnect.
 pub(super) fn account(renew: bool) -> io::Result<Option<Account>> {
+    account_with(renew, |body| post("token", body))
+}
+
+fn account_with(
+    renew: bool,
+    exchange: impl FnOnce(Value) -> io::Result<(u16, Value)>,
+) -> io::Result<Option<Account>> {
     let _guard = lock()?;
     let Some(mut account) = load()? else {
         return if PUBLIC.load(Ordering::Acquire) {
@@ -173,10 +201,9 @@ pub(super) fn account(renew: bool) -> io::Result<Option<Account>> {
         };
     };
     if renew && account.expires <= now() + 240 {
-        let (code, body) = post(
-            "token",
-            json!({"grant_type":"refresh_token","client_id":CLIENT,"refresh_token":account.refresh}),
-        )?;
+        let (code, body) = exchange(json!({
+            "grant_type":"refresh_token","client_id":CLIENT,"refresh_token":account.refresh
+        }))?;
         if code != 200 {
             return Err(reconnect());
         }
@@ -312,8 +339,7 @@ fn verification(uri: &str) -> io::Result<Url> {
     Ok(url)
 }
 
-pub fn begin() -> io::Result<Challenge> {
-    super::available()?;
+fn request_device() -> io::Result<(Device, Url)> {
     let (status, reply) = post(
         "code",
         json!({"client_id":CLIENT,"supports_org_scope":true}),
@@ -333,6 +359,12 @@ pub fn begin() -> io::Result<Challenge> {
     {
         return Err(invalid());
     }
+    Ok((device, url))
+}
+
+pub fn begin() -> io::Result<Challenge> {
+    super::available()?;
+    let (device, url) = request_device()?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let start = Instant::now();
     let interval = Duration::from_secs(device.interval);
@@ -505,6 +537,59 @@ mod tests {
     }
 
     #[test]
+    fn cli_entry_has_no_refresh_token_or_unrelated_credentials() {
+        let mut a = fixture();
+        let data = a.import().unwrap();
+        let payload: Value = serde_json::from_slice(&data).unwrap();
+        let value = &payload[0]["value"];
+        assert_eq!(value["access"], a.access);
+        assert_eq!(value["metadata"]["orgID"], "org");
+        assert_eq!(value["metadata"]["accountID"], "member");
+        assert_eq!(value["methodID"], "device");
+        assert_eq!(value["expires"], a.expires * 1000);
+        assert!(!payload.to_string().contains(&a.refresh));
+        assert_eq!(data.iter().filter(|b| **b == b'\n').count(), 1);
+        a.expires = now() + 10;
+        assert!(a.import().is_err());
+    }
+
+    #[test]
+    #[ignore = "contacts the public Console device endpoint without opening a browser or sending a prompt"]
+    fn live_console_pending_without_browser() {
+        let (device, _) = request_device().unwrap();
+        thread::sleep(Duration::from_secs(device.interval));
+        let (status,reply)=post("token",json!({"grant_type":"urn:ietf:params:oauth:grant-type:device_code","device_code":device.device_code,"client_id":CLIENT})).unwrap();
+        assert_eq!(
+            polling(status, &reply, Duration::from_secs(device.interval)).unwrap(),
+            Duration::from_secs(device.interval)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires OpenCode v2 and bubblewrap, offline synthetic Console credential"]
+    fn installed_console_import_is_disposable() {
+        use super::super::{OPENCODE, Session, discover, zen};
+        let public = discover().unwrap();
+        let stop = AtomicBool::new(false);
+        let account = fixture();
+        let session = Session::configured(OPENCODE, &stop, None, false, Some(&account)).unwrap();
+        assert!(
+            session
+                .models
+                .iter()
+                .any(|id| zen(id) && !public.contains(id))
+        );
+        let args = std::fs::read(format!("/proc/{}/cmdline", session.child.id())).unwrap();
+        let env = std::fs::read(format!("/proc/{}/environ", session.child.id())).unwrap();
+        for bytes in [args, env] {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains(&account.access) && !text.contains(&account.refresh));
+        }
+        drop(session);
+        assert_eq!(public, discover().unwrap());
+    }
+
+    #[test]
     #[ignore = "requires a disposable Secret Service and OFFISH_TEST_KEYRING=isolated"]
     fn isolated_secret_service_roundtrip() {
         assert_eq!(
@@ -512,14 +597,43 @@ mod tests {
             Ok("isolated")
         );
         initialize(PathBuf::from(std::env::var_os("HOME").unwrap()).join("test-store"));
+        if std::env::var_os("OFFISH_REOPEN_TEST").is_some() {
+            let restored = account_with(true, |_| panic!("refresh should be persisted"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.access, "rotated-access");
+            assert_eq!(restored.refresh, "rotated-refresh");
+            assert_eq!(restored.subject(), fixture().subject());
+            return;
+        }
         assert!(!connected().unwrap());
         public().unwrap();
         assert!(account(false).unwrap().is_none());
-        let saved = fixture();
+        let public_subject = super::super::subject().unwrap();
+        let mut saved = fixture();
+        saved.expires = now() + 20;
         save(&saved).unwrap();
-        assert_eq!(account(true).unwrap().unwrap().subject(), saved.subject());
+        assert!(account_with(true, |_| Ok((400, json!({"error":"invalid_grant"})))).is_err());
+        assert!(!PUBLIC.load(Ordering::Acquire));
+        let renewed=account_with(true,|data|{
+            assert_eq!(data["grant_type"],"refresh_token");
+            assert_eq!(data["refresh_token"],saved.refresh);
+            Ok((200,json!({"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600})))
+        }).unwrap().unwrap();
+        assert_eq!(renewed.subject(), saved.subject());
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "isolated_secret_service_roundtrip"])
+                .env("OFFISH_REOPEN_TEST", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(public().is_err());
+        assert!(super::super::check_subject(&public_subject).is_err());
+        super::super::check_subject(&saved.subject()).unwrap();
         disconnect().unwrap();
+        assert!(super::super::check_subject(&saved.subject()).is_err());
         assert!(!connected().unwrap());
         assert!(account(true).is_err());
     }

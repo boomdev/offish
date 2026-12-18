@@ -27,7 +27,7 @@ Enable `acp-prototype` only for local testing. The Linux adapter uses Offish’s
 Run from the repository root with installed OpenCode, Python and bubblewrap on Arch Linux.
 
 ```sh
-cargo test --locked --offline --no-default-features --features acp-prototype --lib -- --include-ignored agent::acp installed_opencode acp_refuses
+cargo test --locked --offline --no-default-features --features acp-prototype --lib -- --include-ignored --skip isolated_secret_service_roundtrip --skip live_console_pending_without_browser agent::acp installed_opencode acp_refuses
 ```
 
 The test-only Python endpoint runs on loopback inside the isolated network. OpenCode 2.5.1 sent the initial prompt for both title generation and answering. Before enabling network access, verify every destination including auxiliary models, control title generation and disclose any additional recipients. The prototype offers no live model, desktop selector, document search, resumption, or switching. Its test endpoint supplies deterministic text and gives no evidence about answer quality.
@@ -71,3 +71,25 @@ disconnect before replacing an identity. A dedicated Linux Secret Service
 entry stores account material. Serialize renewal and replacement with the
 private directory lock. The user must deliberately opt in to anonymous
 models on each application launch.
+
+## Console sessions · DC-33E
+
+The OpenCode 2.5.1 [credential format](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/schema/src/credential.ts)
+and [CLI import](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/cli/src/commands/handlers/auth/import.ts)
+allow a disposable ACP process to use one Console access token. Import one
+active device credential over a private pipe inside the sandbox. Never pass
+tokens in arguments or environment variables. The placeholder refresh field
+cannot renew the session. Offish retains renewal authority in the OS secret
+store and renews early enough to cover the bounded turn. Stop on failure.
+
+Authenticated discovery can contact Console to resolve account settings
+and model policy. Anonymous discovery stays offline. A local digest of the
+Console user ID and organization ID binds review, history and transfer.
+Recheck the identity at worker startup and before each prompt. Rotation
+keeps the identity stable. Switching organization or disconnecting prevents
+subsequent prompts under the former binding. An already sent request cannot
+be recalled by deleting the local credential.
+
+The live pending test requests a short-lived device challenge and checks the
+initial pending state without launching the browser. Run the separate secret
+storage test only in a disposable keyring with OFFISH_TEST_KEYRING=isolated.

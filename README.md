@@ -97,20 +97,29 @@ the selected Zen model for OpenCode.
 ### Use OpenCode on Linux
 
 Install OpenCode v2 and Bubblewrap at `/usr/bin/opencode` and `/usr/bin/bwrap`.
-In the chat composer open **Model settings**, select **OpenCode**, then choose
-a Zen model. **Refresh OpenCode models** repeats local discovery. Model
-availability and usage limits are checked by Zen when you send.
+Use a running Linux Secret Service with `secret-tool`, `curl` and `xdg-open`.
 
-Public models work without a key when capacity permits. For authenticated
-access launch Offish with `OPENCODE_API_KEY` set in its environment. Keep
-the key out of chat, files and command history. Restart Offish to change or
-remove the key. Authenticated requests may incur charges.
+1. Open **Model settings** in the chat composer and select **OpenCode**.
+2. Choose **Continue with OpenCode**. Confirm the displayed device code in
+   your browser and choose the Console organization to use.
+3. Return to Offish and choose a Zen model. Your account limits and any
+   applicable charges apply. The model catalog alone does not guarantee access.
 
-Offish starts OpenCode with a disposable home and no access to the workspace,
-your CLI accounts, plugins or native session history. Offish mediates document
-requests. Zen and its model providers can receive your prompts and approved
-content, including for automatic title generation. Use a synthetic document
-first and check the chosen model’s data policies before sharing sensitive text.
+Offish saves the login in a separate OS secret entry and renews it automatically.
+Use **Reconnect OpenCode** to renew authorization for the same account.
+To change accounts or organizations, first choose **Disconnect OpenCode**.
+Disconnect removes the local login. It does not sign you out of the website
+or change your terminal's OpenCode account.
+
+**Use public models this session** explicitly enables anonymous access until
+disconnect or exit. Anonymous limits apply. Offish no longer reads
+`OPENCODE_API_KEY` from its launch environment.
+
+Offish starts OpenCode with a disposable home and no access to the workspace
+or your regular CLI profile. Offish mediates document requests. Console may
+apply organization policies and settings. Zen and its model providers can
+receive your prompts and approved content, including for automatic title
+generation. Check the chosen model’s data policies before sharing sensitive text.
 
 Chat history is stored locally. Offish supplies bounded recent messages to
 fresh sessions under the same identity. To switch between OpenCode, Codex
