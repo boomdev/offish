@@ -74,12 +74,33 @@ impl Task {
     pub fn run(
         self,
         accounts: &codex::auth::AccountStore,
+        cursor_accounts: &cursor::auth::AccountStore,
         stop: &AtomicBool,
     ) -> io::Result<Progress> {
         match self.request.provider.as_str() {
             "codex" => {
                 let (store, subject) = accounts.bind_turn()?;
                 self.process(&subject, &codex::Codex(store), None, stop)
+            }
+            "cursor" => {
+                let place = cursor::Place {
+                    root: self.history.directory().to_owned(),
+                    workspace: self.history.workspace_id(),
+                    chat: self.history.chat_id(),
+                    generation: self.generation,
+                };
+                let approval =
+                    cursor::Approval::prepare(place, cursor_accounts)?.without_persistence();
+                let subject = approval
+                    .verified_subject()
+                    .ok_or_else(|| io::Error::other("Review requires a verified Cursor identity."))?
+                    .to_owned();
+                self.process(
+                    &subject,
+                    &cursor::Cursor::new(cursor_accounts.clone()),
+                    Some(approval),
+                    stop,
+                )
             }
             _ => Err(io::Error::other("Review provider unavailable.")),
         }

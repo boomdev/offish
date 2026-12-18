@@ -874,6 +874,17 @@ assert not os.path.exists("WORKSPACE_FILE")
 permissions = json.load(open(".cursor/cli.json"))["permissions"]
 assert permissions["allow"] == []
 assert {"Read(*)","Write(*)","Shell(*)","Mcp(*:*)"} <= set(permissions["deny"])
+if payload["request"].startswith("Review batch "):
+    import time
+    assert "--resume" not in sys.argv and not payload.get("conversation_history")
+    before,core = payload["references"]
+    assert len(before["text"].encode()) <= 512 and len(core["text"].encode()) <= 16384
+    i = int(payload["request"].split()[2])
+    if i: assert "FIRST-ONLY" not in str(payload)
+    time.sleep(0.35)
+    result = {"batch":i,"findings":[{"quote":"aaa","note":"check"}]}
+    print(json.dumps({"type":"result","session_id":"disposable","result":json.dumps({"summary":json.dumps(result),"requires_edit":False})}))
+    raise SystemExit
 assert payload["references"] == [] and payload["document"] is None
 if "document_references" not in payload:
     assert "Adjacent clause." not in str(payload) and "Goods are inspected" not in str(payload)
@@ -1262,4 +1273,57 @@ fn imported_docx_first_ask() {
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cursor_document_review_restarts_after_interruption() {
+    use crate::agent::document_review::transport::{Action, Request, Task};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    let project = Project::new();
+    let path = project.root().join("brief.md");
+    let body = format!("FIRST-ONLY{}", "a".repeat(20000));
+    fs::write(&path, &body).unwrap();
+    let _fixture = cursor_fixture(&project, &path, body.len());
+    let accounts = codex::auth::AccountStore::new(project.temp.join("codex-accounts"));
+    let cursor = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
+    let (_, root, relative) = project.workspace.route("root-0/brief.md").unwrap();
+    let revision = root.read(relative).unwrap().revision;
+    let stop = AtomicBool::new(false);
+    let send = |action, binding| {
+        Task::prepare(
+            &project.workspace,
+            &project.private,
+            &project.history(),
+            Request {
+                action,
+                binding,
+                path: "root-0/brief.md".into(),
+                revision: revision.clone(),
+                provider: "cursor".into(),
+            },
+        )
+        .unwrap()
+        .run(&accounts, &cursor, &stop)
+    };
+    let preview = send(Action::Inspect, None).unwrap();
+    let key = Some(preview.binding);
+    assert!(!preview.saved);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            stop.store(true, Ordering::Release);
+        });
+        assert!(send(Action::Start, key.clone()).is_err());
+    });
+    stop.store(false, Ordering::Release);
+    assert_eq!(
+        send(Action::Resume, key.clone()).unwrap().summary.completed,
+        1
+    );
+    let summary = send(Action::Resume, key).unwrap().summary;
+    assert!(!summary.partial);
+    assert_eq!(summary.completed, 2);
+    assert_eq!(summary.findings[0].batches, [0, 1]);
 }

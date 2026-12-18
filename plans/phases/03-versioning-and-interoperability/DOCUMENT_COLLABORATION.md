@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-20 accepted. DC-21 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
+Status · DC-01 through DC-21 accepted. DC-22 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -264,3 +264,7 @@ agent/document_review.rs deduplicates identical findings with batch provenance, 
 ## DC-20 evidence · 18 December 2026
 
 agent/document_review/transport.rs uses the chat lease, account binding and fresh Ask sessions with only preceding context and core text. No research or edit access. The ordinary Codex relay test passed twice within one test using the installed app-server and synthetic replies, without preceding session data. The review and relay suites passed 19 tests with two opt-in tests ignored. Also corrected a transport cap found during integration in agent/codex/relay.rs. Targeted document research can use 12 calls plus a final answer. Ordinary review remains one relay request per batch. DC-21 adds Cursor.
+
+## DC-21 evidence · 18 December 2026
+
+agent/document_review/transport.rs requires a verified Cursor subject, uses disposable storage and waits for worker shutdown. No provider handle can be reused after uncertain cancellation. Six tests passed including agent/tests/document_context.rs through the sandboxed CLI fixture. It interrupted the first request, resumed both batches, checked core and overlap limits and verified that repeated findings retained both sources. DC-22 adds user controls.
