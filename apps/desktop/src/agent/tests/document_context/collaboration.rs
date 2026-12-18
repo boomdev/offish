@@ -301,3 +301,58 @@ fn grouping_refuses_overlap_and_preserves_partial_acceptance() {
         .unwrap();
     assert_eq!(root.read(path).unwrap().text.unwrap(), body);
 }
+
+#[test]
+fn private_finding_status_survives_reload_and_expires_with_chat() {
+    use crate::agent::document_review::{FindingStatus::*, transport::StatusChange};
+    for delete in [false, true] {
+        let project = Project::new();
+        let body = "Alpha Bravo";
+        let seed_review = || {
+            seed(
+                &project,
+                Provider::Codex,
+                body,
+                &["Alpha", "Alpha", "Bravo"],
+            )
+        };
+        let r = seed_review();
+        let change = |status| {
+            StatusChange {
+                review_id: r.id.clone(),
+                finding_id: comment(&r, 0).finding_id,
+                status,
+            }
+            .apply(
+                &project.workspace,
+                &project.private,
+                &project.history(),
+                "codex",
+                "fixture",
+            )
+        };
+        for status in [Dismissed, Open, Resolved] {
+            change(status).unwrap();
+            let saved = project
+                .history()
+                .saved_review("codex", "fixture")
+                .unwrap()
+                .summarize(body)
+                .unwrap();
+            assert_eq!(saved.findings.len(), 2);
+            assert_eq!(saved.findings[0].status, status);
+            assert_eq!(saved.findings[1].status, Open);
+            assert_eq!(saved.completed, saved.total);
+        }
+        let next = seed_review();
+        assert_eq!(next.snapshot.unwrap().findings[0].status, Open);
+        assert!(change(Open).is_err());
+        let h = project.history();
+        if delete {
+            h.delete_at_generation(h.generation().unwrap()).unwrap();
+        } else {
+            h.clear().unwrap();
+        }
+        assert!(h.saved_review("codex", "fixture").is_err());
+    }
+}

@@ -309,6 +309,8 @@ pub struct Evidence {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResultItem {
+    #[serde(default)]
+    pub status: FindingStatus,
     pub id: String,
     pub evidence: Vec<Evidence>,
     pub ambiguous: bool,
@@ -329,6 +331,15 @@ pub struct Summary {
     pub unresolved: Vec<String>,
     pub partial: bool,
     pub resumable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStatus {
+    #[default]
+    Open,
+    Dismissed,
+    Resolved,
 }
 
 impl Review {
@@ -382,7 +393,14 @@ impl Review {
                     }
                 }
                 let id = digest(serde_json::to_vec(&(&review_id, finding))?);
+                let status = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.findings.iter().find(|f| f.id == id))
+                    .map(|f| f.status)
+                    .unwrap_or_default();
                 findings.push(ResultItem {
+                    status,
                     id,
                     evidence: vec![],
                     ambiguous: false,

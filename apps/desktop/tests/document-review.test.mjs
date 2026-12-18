@@ -96,3 +96,30 @@ test("saved report opens without a new provider batch and navigates to the origi
     get("review-report").children.find(n=>n.textContent==="Discuss entire report").click();
     assert.equal(attached,"all");
 });
+
+test("finding status is local, scoped and reversible on error", async t => {
+    const get=fixture(t);
+    const calls=[];
+    const item={id:"f",finding:{note:"risk",quote:"clause"},batches:[0]};
+    setupDocumentReview({savedContext:()=>({scope:1,chatId:2,provider:"codex"}),
+        invoke:async (cmd,args)=>{
+            assert.equal(cmd,"saved_document_review");
+            if(args.change) {
+                calls.push(args.change);
+                if(calls.length>1) throw Error("Review changed");
+            }
+            return {summary:{review_id:"r",completed:1,total:1,processed_bytes:3,total_bytes:3,
+                omissions:[],unresolved:[],findings:[item]}};
+        }});
+    await get("saved-review").click();
+    const row=get("review-report").children.find(n=>n.tag==="article");
+    const select=row.children.find(n=>n.tag==="label").children[0];
+    assert.equal(select.value,"open");
+    select.value="resolved";
+    await select.change();
+    assert.deepEqual(calls[0],{review_id:"r",finding_id:"f",status:"resolved"});
+    select.value="dismissed";
+    await select.change();
+    assert.equal(select.value,"resolved");
+    assert.equal(document.activeElement,select);
+});

@@ -14,7 +14,7 @@ export function describeReview(summary) {
         " bytes processed. Findings may be inaccurate or incomplete.";
 }
 
-function report(summary, run, revealCitation, attach) {
+function report(summary, run, revealCitation, attach, setStatus) {
     const host = byId("review-report");
     host.replaceChildren();
     if (summary.omissions.length) {
@@ -64,7 +64,17 @@ function report(summary, run, revealCitation, attach) {
         amend.type = "button";
         amend.disabled = Boolean(run.result.historical || item.ambiguous || item.evidence?.length !== 1);
         amend.addEventListener("click", () => { if (!run.running) attach(item, true); });
-        row.append(discuss, amend);
+        const label = element("label", "Finding status ");
+        const select = element("select", "");
+        for (const name of ["Open","Dismissed","Resolved"]) {
+            const option = element("option", name);
+            option.value = name.toLowerCase();
+            select.append(option);
+        }
+        select.value = item.status ?? "open";
+        select.addEventListener("change", () => setStatus(item, select));
+        label.append(select);
+        row.append(discuss, amend, label);
         host.append(row);
     }
 }
@@ -100,6 +110,27 @@ export function setupDocumentReview({invoke, context, status, savedContext, onSa
             report(summary, run, revealCitation, (item, amend = false) => {
                 dismiss();
                 onDiscuss?.(summary, item, amend, run.source);
+            }, async (item, select) => {
+                if (run.running || run.saving) {
+                    select.value = item.status ?? "open";
+                    return;
+                }
+                const {scope,chatId,provider} = run.source;
+                const change = {review_id:summary.review_id, finding_id:item.id, status:select.value};
+                run.saving = true;
+                select.disabled = true;
+                try {
+                    await invoke("saved_document_review", {scope, chatId, provider, change});
+                    item.status = change.status;
+                    if (session === run) notice.textContent = "Status saved. " + describeReview(summary);
+                } catch (error) {
+                    select.value = item.status ?? "open";
+                    if (session === run) notice.textContent = String(error);
+                } finally {
+                    run.saving = false;
+                    select.disabled = false;
+                    if (session === run) select.focus();
+                }
             });
         }
     }

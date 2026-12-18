@@ -566,13 +566,16 @@ mod desktop {
         scope: u64,
         chat_id: u32,
         provider: String,
+        change: Option<review::StatusChange>,
     ) -> Response<review::Saved> {
         let (accounts, cursor) = {
             let current = state.lock().map_err(|_| "Conversation unavailable.")?;
             (current.accounts.clone(), current.cursor_accounts.clone())
         };
         with_conversation(&state, scope, chat_id, |_, workspace, private, history| {
-            review::saved(workspace, private, history, &provider, &accounts, &cursor)
+            review::saved(
+                change, workspace, private, history, &provider, &accounts, &cursor,
+            )
         })
     }
 

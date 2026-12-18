@@ -250,7 +250,16 @@ pub struct Saved {
     pub summary: Summary,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusChange {
+    pub review_id: String,
+    pub finding_id: String,
+    pub status: super::FindingStatus,
+}
+
 pub fn saved(
+    change: Option<StatusChange>,
     workspace: &ActiveWorkspace,
     private: &[PathBuf],
     history: &HistoryStore,
@@ -264,9 +273,39 @@ pub fn saved(
             .ok_or_else(|| io::Error::other("Reconnect the original review account."))?,
         _ => return Err(io::Error::other("Invalid review provider.")),
     };
+    if let Some(change) = change {
+        return change.apply(workspace, private, history, provider, &subject);
+    }
     history
         .saved_review(provider, &subject)?
         .reopen(workspace, private)
+}
+
+impl StatusChange {
+    pub(crate) fn apply(
+        self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        history: &HistoryStore,
+        provider: &str,
+        subject: &str,
+    ) -> io::Result<Saved> {
+        let _lease = history.acquire_turn_lease()?;
+        let generation = history.generation()?;
+        let previous = history.saved_review(provider, subject)?;
+        let mut saved = previous.reopen(workspace, private)?;
+        let item = saved
+            .summary
+            .findings
+            .iter_mut()
+            .find(|f| saved.summary.review_id == self.review_id && f.id == self.finding_id)
+            .ok_or_else(|| io::Error::other("Review changed. Reopen the saved review."))?;
+        item.status = self.status;
+        let mut next = previous.clone();
+        next.snapshot = Some(saved.summary.clone());
+        history.save_document_review(generation, Some(&previous), &next)?;
+        Ok(saved)
+    }
 }
 
 impl Review {
