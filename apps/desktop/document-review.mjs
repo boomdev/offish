@@ -28,6 +28,13 @@ function report(summary, run, revealCitation, attach) {
         details.append(list);
         host.append(details);
     }
+    const all = element("button", "Discuss entire report");
+    all.type = "button";
+    all.disabled = Boolean(run.result.historical);
+    all.addEventListener("click", () => {
+        if (!run.running) attach({id:"all", finding:{note:"Entire saved report"}});
+    });
+    host.append(all);
     for (const target of summary.unresolved) host.append(element("p", "Unresolved reference · " + target));
     host.append(element("h3", "Findings (" + summary.findings.length + ")"));
     for (const item of summary.findings) {

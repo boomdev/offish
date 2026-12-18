@@ -80,3 +80,44 @@ fn comments_only_disclose_selected_findings() {
         assert!(resolve(&mut make()).is_err());
     }
 }
+
+#[test]
+fn entire_report_has_coverage_and_never_silently_truncates() {
+    for provider in [Provider::Codex, Provider::Cursor] {
+        let project = Project::new();
+        let body = "Alpha. Private sentinel. Bravo. See Annex Z.";
+        let mut r = seed(&project, provider, body, &["Alpha", "Bravo"]);
+        let send = || {
+            let mut req = request(&project, Route::Ask, "");
+            req.prompt = "Prioritize risks for the supplier".into();
+            req.provider = provider;
+            req.review = vec![Comment {
+                review_id: r.id.clone(),
+                finding_id: "all".into(),
+                comment: "".into(),
+            }];
+            prepare(
+                &mut req,
+                Some("fixture"),
+                &project.workspace,
+                &project.private,
+                &project.history(),
+            )
+        };
+        let (_, file) = send().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&file.text).unwrap();
+        assert_eq!(value["partial"], true);
+        assert!(
+            file.text.contains("annex z")
+                && file.text.contains("Bravo")
+                && !file.text.contains("sentinel")
+        );
+        let summary = r.snapshot.as_mut().unwrap();
+        let item = summary.findings[0].clone();
+        summary.findings = vec![item; 128];
+        let h = project.history();
+        h.save_document_review(h.generation().unwrap(), None, &r)
+            .unwrap();
+        assert!(send().err().unwrap().to_string().contains("Select fewer"));
+    }
+}

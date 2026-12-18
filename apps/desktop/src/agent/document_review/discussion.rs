@@ -71,10 +71,20 @@ pub(crate) fn prepare(
         return Err(stale());
     }
     let summary = saved.summary;
+    let entire = comments.iter().any(|c| c.finding_id == "all");
+    if entire && comments.len() != 1 {
+        return Err(io::Error::other(
+            "Choose the entire report or individual findings.",
+        ));
+    }
     let mut items = Vec::new();
     for c in comments {
         if c.review_id != summary.review_id || c.comment.len() > 1024 {
             return Err(stale());
+        }
+        if entire {
+            items.push(serde_json::json!({"comment":c.comment,"findings":summary.findings,"omissions":summary.omissions,"unresolved":summary.unresolved}));
+            continue;
         }
         let item = summary
             .findings
@@ -83,7 +93,7 @@ pub(crate) fn prepare(
             .ok_or_else(stale)?;
         items.push(serde_json::json!({"finding":item.finding,"comment":c.comment,"batches":item.batches,"ambiguous":item.ambiguous}));
     }
-    let text=serde_json::json!({"partial":summary.partial,"completed":summary.completed,"total":summary.total,"selected":items}).to_string();
+    let text=serde_json::json!({"scope":if entire{"entire report"}else{"selected findings"},"partial":summary.partial,"completed":summary.completed,"total":summary.total,"selected":items}).to_string();
     if text.len() > 32 * 1024 {
         return Err(io::Error::other(
             "Review context too large. Select fewer findings.",

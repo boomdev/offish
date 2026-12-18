@@ -179,6 +179,9 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     }
     const resetReview = setupDocumentReview({invoke, status, revealCitation,
         onDiscuss(summary, item) {
+            if (chat.comments.length && (item.id === "all" || chat.comments.some(c => c.finding_id === "all"))) {
+                return status("Remove the current review attachments before switching between findings and the entire report.");
+            }
             if (chat.comments.length >= 8) return status("Attach at most eight findings.");
             if (!chat.comments.some(c => c.finding_id === item.id && c.review_id === summary.review_id)) {
                 chat.comments.push({review_id:summary.review_id, finding_id:item.id,
@@ -188,7 +191,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             mode.onchange();
             paintComments();
             prompt.focus();
-            status("Add your question, or reopen Saved review to include another finding.");
+            status(item.id === "all" ? "Send a question about the saved report. No new document review will run." :
+                "Add your question, or reopen Saved review to include another finding.");
         },
         savedContext() { return {scope,chatId:chat.id,provider:provider.value,destination:PROVIDERS[provider.value]?.destination}; },
         onSaved(source) {

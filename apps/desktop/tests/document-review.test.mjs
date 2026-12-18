@@ -80,9 +80,9 @@ test("desktop controls have unique IDs across review and proposal dialogs", asyn
 test("saved report opens without a new provider batch and navigates to the original document", async t => {
     const get=fixture(t);
     const evidence={revision:"r",start:0,end:3};
-    let clicked;
+    let clicked, attached;
     setupDocumentReview({context:()=>null,savedContext:()=>({scope:1,chatId:2,provider:"codex"}),
-        revealCitation:s=>clicked=s,invoke:async cmd=>{
+        onDiscuss:(_,item)=>attached=item.id,revealCitation:s=>clicked=s,invoke:async cmd=>{
             assert.equal(cmd,"saved_document_review");
             return {path:"original.md",revision:"r",summary:{completed:1,total:1,processed_bytes:3,total_bytes:3,
                 omissions:[],unresolved:[],findings:[{finding:{quote:"abc",note:"check"},batches:[0],evidence:[evidence]}]}};
@@ -92,4 +92,7 @@ test("saved report opens without a new provider batch and navigates to the origi
     const row=get("review-report").children.find(n=>n.tag==="article");
     row.children.find(n=>n.tag==="button").click();
     assert.deepEqual(clicked,{path:"original.md",evidence});
+    await get("saved-review").click();
+    get("review-report").children.find(n=>n.textContent==="Discuss entire report").click();
+    assert.equal(attached,"all");
 });

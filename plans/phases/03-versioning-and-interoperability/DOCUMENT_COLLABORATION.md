@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-26c accepted. DC-26d is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-26d accepted. DC-27 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -316,3 +316,7 @@ Chat summaries and the saved_document_review command in main.rs use the original
 ## DC-26c evidence · 18 December 2026
 
 The composer and review dialog collect up to eight finding comments alongside the existing inline selection pills. agent/document_review/discussion.rs checks identity, revision and grant scope, and supplies only selected data on Send. Nine focused Rust and 25 conversation tests passed including both driver selections, fabricated IDs, replacement, passage-only disclosure, removal and draft recovery. Provider transport checks follow in DC-29c.
+
+## DC-26d evidence · 18 December 2026
+
+Nine focused Rust tests and 30 conversation and review UI tests passed. Both provider routes exercised with saved fixtures including unresolved references, excluded text and oversize refusal.
