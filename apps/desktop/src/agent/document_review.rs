@@ -311,6 +311,8 @@ pub struct Evidence {
 pub struct ResultItem {
     #[serde(default)]
     pub status: FindingStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amendments: Vec<Amendment>,
     pub id: String,
     pub evidence: Vec<Evidence>,
     pub ambiguous: bool,
@@ -340,6 +342,13 @@ pub enum FindingStatus {
     Open,
     Dismissed,
     Resolved,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Amendment {
+    pub operation: String,
+    pub state: String,
+    pub revision: String,
 }
 
 impl Review {
@@ -393,14 +402,13 @@ impl Review {
                     }
                 }
                 let id = digest(serde_json::to_vec(&(&review_id, finding))?);
-                let status = self
+                let prior = self
                     .snapshot
                     .as_ref()
-                    .and_then(|s| s.findings.iter().find(|f| f.id == id))
-                    .map(|f| f.status)
-                    .unwrap_or_default();
+                    .and_then(|s| s.findings.iter().find(|f| f.id == id));
                 findings.push(ResultItem {
-                    status,
+                    status: prior.map(|f| f.status).unwrap_or_default(),
+                    amendments: prior.map(|f| f.amendments.clone()).unwrap_or_default(),
                     id,
                     evidence: vec![],
                     ambiguous: false,

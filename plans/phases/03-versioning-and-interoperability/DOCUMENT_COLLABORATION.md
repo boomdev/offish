@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-29a accepted. DC-29b is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-29b accepted. DC-29c is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -332,3 +332,7 @@ Three collaboration tests and 30 conversation and review UI tests passed. A larg
 ## DC-29a evidence · 18 December 2026
 
 12 Rust and 31 JS tests passed including duplicate findings, reload and resynthesis, reopening, replacement, reset, deletion, and failed status writes. Status changes use the original account and a chat lease.
+
+## DC-29b evidence · 18 December 2026
+
+13 focused Rust and 31 UI tests passed. Both scripted provider routes reconstructed the chat for each turn, tracked pending, accepted and rejected hunks, then staged only the relocated second clause. Stale drafts, missing quotes and duplicate matches were blocked. Historical navigation stays disabled for original offsets. Pending records describe decisions, not recoverable unsaved preview contents.

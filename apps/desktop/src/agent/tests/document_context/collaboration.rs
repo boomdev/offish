@@ -43,6 +43,7 @@ fn comment(r: &Review, index: usize) -> Comment {
         review_id: r.id.clone(),
         finding_id: r.snapshot.as_ref().unwrap().findings[index].id.clone(),
         comment: "Discuss this".into(),
+        base: Some(r.revision.clone()),
     }
 }
 #[test]
@@ -94,6 +95,7 @@ fn entire_report_has_coverage_and_never_silently_truncates() {
             req.review = vec![Comment {
                 review_id: r.id.clone(),
                 finding_id: "all".into(),
+                base: None,
                 comment: "".into(),
             }];
             prepare(
@@ -354,5 +356,175 @@ fn private_finding_status_survives_reload_and_expires_with_chat() {
             h.clear().unwrap();
         }
         assert!(h.saved_review("codex", "fixture").is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct Script<'a> {
+    provider: Provider,
+    reply: Option<&'a str>,
+    expect: &'a [&'a str],
+}
+
+#[cfg(target_os = "linux")]
+impl Adapter for Script<'_> {
+    fn start(&self, ctx: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        assert!(ctx.research.is_none() && ctx.followup.is_empty());
+        assert_eq!(ctx.files.len(), 1);
+        let file = &ctx.files[0];
+        assert_eq!(file.path, "review.json");
+        assert!(!file.text.contains("Goods are inspected"));
+        for needle in self.expect {
+            assert!(file.text.contains(needle), "Missing {needle}");
+        }
+        assert_eq!(ctx.cursor.is_some(), self.provider == Provider::Cursor);
+        let mut events = vec![Event::Text("Supplier risk".into())];
+        if let Some(reply) = self.reply {
+            let c = ctx.selection.unwrap();
+            events.push(Event::Candidate(SourceEdit {
+                from: c.from,
+                to: c.to,
+                expected: c.text.clone(),
+                replacement: reply.into(),
+            }));
+        } else {
+            events.push(Event::Complete);
+        }
+        Box::new(events.into_iter())
+    }
+}
+#[cfg(target_os = "linux")]
+fn scripted(
+    project: &Project,
+    req: Request,
+    reply: Option<&str>,
+    expect: &[&str],
+) -> Option<Staged> {
+    let provider = req.provider;
+    let mut chat = Conversation::default();
+    let cursor = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
+    let h = project.history();
+    let prepared = chat
+        .prepare_in_chat_with_policy(
+            &project.workspace,
+            &project.private,
+            req,
+            &h,
+            Some(&cursor),
+            true,
+            Some("fixture"),
+        )
+        .unwrap();
+    chat.approve_with(
+        &prepared.id,
+        &project.workspace,
+        &project.private,
+        &h,
+        &Script {
+            provider,
+            reply,
+            expect,
+        },
+    )
+    .unwrap();
+    loop {
+        match project.poll(&mut chat, &prepared.id) {
+            Update::Delta { .. } | Update::Waiting => continue,
+            Update::Done { staged, .. } => return staged,
+            _ => panic!("Turn failed"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn historical_review_revalidates_remaining_quote_on_both_routes() {
+    use crate::workspace::review::Acceptance;
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    for provider in [Provider::Codex, Provider::Cursor] {
+        let project = Project::new();
+        let file = project.root().join("brief.md");
+        let body = "Alpha. Goods are inspected. Bravo.";
+        let _fixture = cursor_fixture(&project, &file, body.len());
+        let r = seed(&project, provider, body, &["Alpha", "Bravo"]);
+        let send = |indices: &[usize], base: &str, reply: Option<&str>, expect: &[&str]| {
+            let mut req = request(&project, Route::Ask, "");
+            req.provider = provider;
+            if reply.is_some() {
+                req.mode = Mode::Edit;
+            }
+            req.review = indices
+                .iter()
+                .map(|&i| Comment {
+                    base: Some(base.into()),
+                    ..comment(&r, i)
+                })
+                .collect();
+            scripted(&project, req, reply, expect)
+        };
+        let Staged::Edit { proposal, .. } = send(
+            &[0, 1],
+            &r.revision,
+            Some(r#"["First term","Second term"]"#),
+            &["Alpha", "Bravo"],
+        )
+        .unwrap() else {
+            panic!()
+        };
+        send(&[0], &r.revision, None, &["pending"]);
+        let (_, root, path) = project.workspace.route(&r.path).unwrap();
+        let h = project.history();
+        let Acceptance::Accepted { revision, .. } =
+            accept_chat_hunk(&h, root, &proposal, &proposal.hunks[0].id, &r.path).unwrap()
+        else {
+            panic!()
+        };
+        record_review_decision(
+            &h,
+            &proposal.operation_id,
+            &revision,
+            "rejected",
+            &[proposal.hunks[1].id.clone()],
+            &r.path,
+        )
+        .unwrap();
+        send(
+            &[0, 1],
+            &revision,
+            None,
+            &["accepted", "rejected", "historical"],
+        );
+        assert!(group(&project, provider, &r, &[1]).is_err());
+        let Staged::Edit { proposal, .. } =
+            send(&[1], &revision, Some("New term"), &["rejected"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(proposal.hunks.len(), 1);
+        assert_eq!(proposal.hunks[0].edit.expected, "Bravo");
+        assert_eq!(
+            proposal.hunks[0].edit.from,
+            "First term. Goods are inspected. ".len()
+        );
+        for body in ["First term. Other.", "Bravo. Bravo."] {
+            fs::write(&file, body).unwrap();
+            let mut req = request(&project, Route::Ask, "");
+            req.mode = Mode::Edit;
+            req.provider = provider;
+            req.review = vec![Comment {
+                base: Some(root.read(path).unwrap().revision),
+                ..comment(&r, 1)
+            }];
+            assert!(
+                prepare(
+                    &mut req,
+                    Some("fixture"),
+                    &project.workspace,
+                    &project.private,
+                    &h
+                )
+                .is_err()
+            );
+        }
     }
 }

@@ -247,6 +247,7 @@ pub struct Saved {
     pub path: String,
     pub revision: String,
     pub historical: bool,
+    pub current_revision: String,
     pub summary: Summary,
 }
 
@@ -334,6 +335,7 @@ impl Review {
             path: self.path.clone(),
             revision: self.revision.clone(),
             historical,
+            current_revision: doc.revision,
             summary,
         })
     }

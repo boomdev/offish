@@ -15,6 +15,7 @@ pub(crate) struct Comment {
     pub review_id: String,
     pub finding_id: String,
     pub comment: String,
+    pub base: Option<String>,
 }
 
 #[derive(Clone)]
@@ -68,14 +69,11 @@ pub(crate) fn prepare(
             .any(|a| !matches!(a, InlineAttachment::Selection { .. }))
     {
         return Err(io::Error::other(
-            "Use Ask with up to eight review findings and selected passages only.",
+            "Discuss up to eight findings or amend up to four clauses without other attachments.",
         ));
     }
     let review = history.saved_review(provider, subject)?;
     let saved = review.reopen(workspace, private)?;
-    if saved.historical {
-        return Err(stale());
-    }
     let summary = saved.summary;
     let entire = comments.iter().any(|c| c.finding_id == "all");
     if entire && (amend || comments.len() != 1) {
@@ -108,15 +106,33 @@ pub(crate) fn prepare(
                 &mut ContextReader::new(private),
                 root,
                 path,
-                Some(&review.revision),
+                Some(&saved.current_revision),
             )?;
             if item.ambiguous
-                || span.revision != revision
-                || source.get(span.start..span.end) != Some(item.finding.quote.as_str())
+                || span.revision != review.revision
+                || c.base.as_ref() != Some(&revision)
             {
                 return Err(stale());
             }
-            let range = SourceMap::new(&source)?.editor_range(span.start..span.end)?;
+            let quote = item.finding.quote.as_str();
+            let bytes = if saved.historical {
+                let changed = || {
+                    io::Error::other(
+                        "The original clause changed or is ambiguous. Review the current document before editing.",
+                    )
+                };
+                let start = source.find(quote).ok_or_else(changed)?;
+                if source.rfind(quote) != Some(start) {
+                    return Err(changed());
+                }
+                start..start + quote.len()
+            } else {
+                span.start..span.end
+            };
+            if source.get(bytes.clone()) != Some(quote) {
+                return Err(stale());
+            }
+            let range = SourceMap::new(&source)?.editor_range(bytes)?;
             let selection = Selection {
                 path: review.path.clone(),
                 base: Some(revision),
@@ -147,9 +163,16 @@ pub(crate) fn prepare(
             }
             targets.push((item.id.clone(), target));
         }
-        items.push(serde_json::json!({"finding":item.finding,"comment":c.comment,"batches":item.batches,"ambiguous":item.ambiguous}));
+        items.push(serde_json::json!({"finding":item,"comment":c.comment}));
     }
-    let text=serde_json::json!({"scope":if entire{"entire report"}else{"selected findings"},"partial":summary.partial,"completed":summary.completed,"total":summary.total,"selected":items}).to_string();
+    let text = serde_json::json!({
+        "historical": saved.historical, "report_revision": review.revision,
+        "current_revision": saved.current_revision,
+        "scope": if entire { "entire report" } else { "selected findings" },
+        "partial": summary.partial, "completed": summary.completed,
+        "total": summary.total, "selected": items
+    })
+    .to_string();
     if text.len() > 32 * 1024 {
         return Err(io::Error::other(
             "Review context too large. Select fewer findings.",
@@ -159,7 +182,7 @@ pub(crate) fn prepare(
     let context = Context {
         targets,
         path: review.path.clone(),
-        revision: review.revision.clone(),
+        revision: saved.current_revision,
         provider: provider.into(),
         subject: subject.into(),
         digest: Sha256::digest(serde_json::to_vec(&review)?).into(),

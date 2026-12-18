@@ -970,8 +970,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 folder: modeValue === "edit" && !selection && !amendment ? getFolder() : null,
                 settings: cloud ? requestSettings() : {},
             };
-            if (chat.comments.length) request.review = chat.comments.map(({review_id, finding_id, comment}) =>
-                ({review_id, finding_id, comment}));
+            if (chat.comments.length) request.review = chat.comments.map(({review_id, finding_id, comment, base}) =>
+                ({review_id, finding_id, comment, base}));
             if (doc) request.inline.push({kind: "active_document", path: doc.path, base: doc.base});
             const args = {scope, chatId: chat.id, request};
             if (fixtureStatus === null) {

@@ -30,7 +30,7 @@ function report(summary, run, revealCitation, attach, setStatus) {
     }
     const all = element("button", "Discuss entire report");
     all.type = "button";
-    all.disabled = Boolean(run.result.historical);
+
     all.addEventListener("click", () => {
         if (!run.running) attach({id:"all", finding:{note:"Entire saved report"}});
     });
@@ -44,6 +44,7 @@ function report(summary, run, revealCitation, attach, setStatus) {
             element("blockquote", finding.quote),
             element("small", "Source batches " + batches.map(i => i + 1).join(", ") +
                 (finding.reference ? " · " + finding.reference : "")));
+        for (const change of item.amendments ?? []) row.append(element("p", "Amendment · " + change.state));
         if (item.ambiguous) row.append(element("p", "Quote location ambiguous in one or more batches."));
         for (const evidence of item.evidence ?? []) {
             const link = element("button", item.evidence.length > 1 ? "Go to source · byte " + evidence.start : "Go to source");
@@ -58,11 +59,11 @@ function report(summary, run, revealCitation, attach, setStatus) {
         }
         const discuss = element("button", "Discuss");
         discuss.type = "button";
-        discuss.disabled = Boolean(run.result.historical);
+
         discuss.addEventListener("click", () => { if (!run.running) attach(item); });
         const amend = element("button", "Propose amendment");
         amend.type = "button";
-        amend.disabled = Boolean(run.result.historical || item.ambiguous || item.evidence?.length !== 1);
+        amend.disabled = Boolean(item.ambiguous || item.evidence?.length !== 1);
         amend.addEventListener("click", () => { if (!run.running) attach(item, true); });
         const label = element("label", "Finding status ");
         const select = element("select", "");
@@ -104,7 +105,7 @@ export function setupDocumentReview({invoke, context, status, savedContext, onSa
         progress.value = summary.completed;
         notice.textContent = saved ? describeReview(summary) : "Ready. No document text sent yet.";
         if (run.readOnly) disclosure.textContent = path + " · " + destination +
-            (result.historical ? " · Historical review. The file has changed." : " · Saved review");
+            (result.historical ? " · Historical review. Only unique, unchanged quotes can be proposed for editing." : " · Saved review");
         if (saved) {
             onSaved?.(run.source);
             report(summary, run, revealCitation, (item, amend = false) => {
@@ -217,7 +218,7 @@ export function setupDocumentReview({invoke, context, status, savedContext, onSa
             const {scope, chatId, provider} = source;
             const result = await invoke("saved_document_review", {scope,chatId,provider});
             if (session !== run) return;
-            Object.assign(source, {path:result.path, revision:result.revision});
+            Object.assign(source, {path:result.path, revision:result.current_revision ?? result.revision});
             update(run, {...result, saved:true});
         } catch (error) {
             if (session === run) notice.textContent = String(error);

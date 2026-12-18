@@ -1198,7 +1198,22 @@ impl HistoryStore {
         // leaves the decision to be reconciled after restart.
         self.stage_review_recovery(staged)?;
         self.with_sessions(|catalog, sessions| {
-            catalog.chat(self.chat_id)?;
+            if let Some(report) = catalog
+                .chat_mut(self.chat_id)?
+                .document_review
+                .as_mut()
+                .and_then(|r| r.snapshot.as_mut())
+            {
+                for finding in &mut report.findings {
+                    if hunks.contains(&finding.id)
+                        && let Some(change) =
+                            finding.amendments.iter_mut().find(|a| a.operation == id)
+                    {
+                        change.state = state.into();
+                        change.revision = revision.into();
+                    }
+                }
+            }
             sessions.reviews.retain(|review| {
                 !(review.chat == self.chat_id && review.id == id && review.hunks == hunks)
             });
@@ -1358,6 +1373,15 @@ impl HistoryStore {
 
     /// Record a terminal turn. A failed resume retires that generation in the same write.
     pub(crate) fn finish_turn(&self, completed: &Message, resume_failed: bool) -> io::Result<bool> {
+        self.finish_with_amendments(completed, resume_failed, &[])
+    }
+
+    pub(crate) fn finish_with_amendments(
+        &self,
+        completed: &Message,
+        resume_failed: bool,
+        amendments: &[(String, String)],
+    ) -> io::Result<bool> {
         if !self.turn_is_local() {
             return Ok(false);
         }
@@ -1373,6 +1397,21 @@ impl HistoryStore {
             let shareable = saved.shareable && completed.shareable && !resume_failed;
             saved.clone_from(completed);
             saved.shareable = shareable;
+            for (id, base) in amendments {
+                let finding = chat
+                    .document_review
+                    .as_mut()
+                    .and_then(|r| r.snapshot.as_mut())
+                    .and_then(|s| s.findings.iter_mut().find(|f| &f.id == id))
+                    .ok_or_else(|| io::Error::other("Review superseded."))?;
+                finding
+                    .amendments
+                    .push(crate::agent::document_review::Amendment {
+                        operation: completed.id.clone(),
+                        state: "pending".into(),
+                        revision: base.clone(),
+                    });
+            }
             if resume_failed {
                 saved.shareable = false;
                 chat.advance_generation()?;

@@ -1182,7 +1182,7 @@ impl Conversation {
             prepared.followup.clear();
             prepared.stored_prompt.push_str(" [Saved review]");
             if context.targets.len() > 1 {
-                prepared.prompt.push_str(&format!("\nFor these {} amendments, encode the replacement field as a JSON array of strings serialized into one string. Supply exactly one new clause per finding.quote in review.json selected order, including the first selection. No surrounding text.",context.targets.len()));
+                prepared.prompt.push_str(&format!("\nFor these {} amendments, encode the replacement field as a JSON array of strings serialized into one string. Supply exactly one new clause per finding.finding.quote in review.json selected order, including the first selection. No surrounding text.",context.targets.len()));
             }
             prepared.discussion = Some(context);
         }
@@ -2197,7 +2197,18 @@ impl Conversation {
         if retire && let Some(path) = turn.codex_state.take() {
             session_state::remove(&path)?;
         }
-        if !history.finish_turn(&turn.message, retire)? {
+        let mut amendments = Vec::new();
+        if matches!(&staged, Some(Staged::Edit { .. }))
+            && let Some(context) = &turn.discussion
+        {
+            amendments.extend(
+                context
+                    .targets
+                    .iter()
+                    .map(|(id, target)| (id.clone(), target.base.clone())),
+            );
+        }
+        if !history.finish_with_amendments(&turn.message, retire, &amendments)? {
             return Ok(Update::Revoked);
         }
         Ok(Update::Done {
