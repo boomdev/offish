@@ -7757,3 +7757,77 @@ fn document_review_saved_entry_checks_chat_account_and_path() {
     h.clear().unwrap();
     assert!(h.saved_review("codex", "a").is_err());
 }
+
+#[cfg(all(feature = "acp-prototype", target_os = "linux"))]
+#[test]
+#[ignore = "requires installed OpenCode, bubblewrap and Python"]
+fn installed_opencode_reads_only_the_approved_passage() {
+    let project = Project::new();
+    let path = project.root().join("private.md");
+    let text = "Thirty days";
+    fs::write(&path, text).unwrap();
+    let mut request = project.request(&[("private.md", false)]);
+    request.prompt = "What notice is required?".into();
+    request.selection = None;
+    request.mode = Mode::Ask;
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare(&project.workspace, &project.private, request)
+        .unwrap();
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &project.history(),
+            &acp::installed_fixture(),
+        )
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
+    loop {
+        assert!(std::time::Instant::now() < deadline);
+        match project.poll(&mut conversation, &prepared.id) {
+            Update::Waiting => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Update::Delta { .. } => continue,
+            Update::Done {
+                message,
+                staged: None,
+            } => {
+                assert!(
+                    matches!(message.outcome, Outcome::Complete),
+                    "{:?}",
+                    serde_json::to_string(&message.outcome).unwrap()
+                );
+                assert_eq!(message.answer, "Notice is thirty days.");
+                break;
+            }
+            _ => panic!("Unexpected ACP proposal or state"),
+        }
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), text);
+}
+
+#[cfg(all(feature = "acp-prototype", target_os = "linux"))]
+#[test]
+fn acp_refuses_edits_before_starting_a_worker() {
+    let project = Project::new();
+    let mut conversation = Conversation::default();
+    let prepared = project.prepare(&mut conversation, &[]);
+    conversation
+        .approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &project.history(),
+            &acp::OpenCode::default(),
+        )
+        .unwrap();
+    let Update::Failed { error, .. } = project.poll(&mut conversation, &prepared.id) else {
+        panic!("Expected an immediate rejection of Edit");
+    };
+    assert!(error.contains("fresh question"));
+    assert_eq!(
+        fs::read_to_string(project.root().join("brief.md")).unwrap(),
+        BRIEF
+    );
+}

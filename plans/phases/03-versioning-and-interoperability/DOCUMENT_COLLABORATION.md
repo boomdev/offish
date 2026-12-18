@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-32 accepted. DC-33 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33 accepted. DC-34 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -384,3 +384,9 @@ Tests in agent/tests/document_context/collaboration.rs and tests/conversation.te
 ## DC-32 evidence · 18 December 2026
 
 User confirmed the provider switching trial passed. [ADR-0032](../../decisions/ADR-0032-opencode-acp.md) records the capability matrix and prototype decision. The opt-in Rust ACP client in apps/desktop/src/agent/acp.rs passed both the local Python fake and installed OpenCode 2.5.1 probes. Verified an attempted write fails on the read-only work mount. Reproduce on Linux with `cargo test --locked --offline --no-default-features --features acp-prototype --lib agent::acp -- --include-ignored`. Requires bubblewrap, system Python and OpenCode. No live model or Windows checks.
+
+## DC-33 evidence · 18 December 2026
+
+The disabled Linux feature acp-prototype implements a read-only Offish Adapter. [ADR-0032](../../decisions/ADR-0032-opencode-acp.md) records limits, reproduction and remaining qualification. Seven focused tests passed including malformed and oversized frames, wrong sessions, unexpected actions, cancellation, read-only containment, Edit rejection, catalog discovery and a synthetic Ask through Offish preparation, approval, installed OpenCode 2.5.1 and polling. The private loopback endpoint checked the question and approved passage and excluded a path and private canary. OpenCode also used the prompt for title generation. No document changes or proposals.
+
+Passed 309 regular Rust tests with 21 ignored, formatting, diff checks, feature-enabled desktop check and default native build. System Clippy retained 50 library and 70 test warnings. No UI changes. No external model, credentials or Windows tests. DC-34 remains the signed-in Codex benchmark.
