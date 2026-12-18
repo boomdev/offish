@@ -56,8 +56,8 @@ pub(crate) fn prepare(
     let subject = account.ok_or_else(stale)?;
     let comments = std::mem::take(&mut request.review);
     let amend = request.mode == Mode::Edit;
-    if (amend
-        && (comments.len() > 4 || !request.inline.is_empty() || comments[0].finding_id == "all"))
+    if comments.is_empty()
+        || (amend && (comments.len() > 4 || !request.inline.is_empty()))
         || comments.len() > 8
         || request.selection.is_some()
         || request.pdf_correction.is_some()
@@ -72,7 +72,7 @@ pub(crate) fn prepare(
             "Discuss up to eight findings or amend up to four clauses without other attachments.",
         ));
     }
-    let review = history.saved_review(provider, subject)?;
+    let mut review = history.saved_review(provider, subject)?;
     let saved = review.reopen(workspace, private)?;
     let summary = saved.summary;
     let entire = comments.iter().any(|c| c.finding_id == "all");
@@ -177,6 +177,14 @@ pub(crate) fn prepare(
         return Err(io::Error::other(
             "Review context too large. Select fewer findings.",
         ));
+    }
+    // A pre-snapshot review can only be reopened at its original revision.
+    // Materialize the verified IDs before a turn records pending hunks.
+    if amend && review.snapshot.is_none() {
+        let _lease = history.acquire_turn_lease()?;
+        let previous = review.clone();
+        review.snapshot = Some(summary);
+        history.save_document_review(history.generation()?, Some(&previous), &review)?;
     }
     request.research = None;
     let context = Context {

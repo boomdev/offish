@@ -2262,3 +2262,50 @@ fn fresh_review_batches_use_ordinary_relay() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) struct ScriptedAmendments;
+
+#[cfg(target_os = "linux")]
+impl Adapter for ScriptedAmendments {
+    fn start(&self, ctx: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        let binary = binary().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        verify_version(&binary, &stop).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let relay=relay::Relay::start_synthetic(relay::Policy::Ordinary,deadline,stop.clone(),Arc::new(|body|{
+            let req:Value=serde_json::from_slice(body).unwrap();
+            let input=req["input"].to_string();
+            assert!(input.contains("review.json") && input.contains("Alpha") && input.contains("Bravo"));
+            assert!(!input.contains("Private sentinel"));
+            Ok(scripted_http(json!({"summary":"Two changes","replacement":r#"["First","Second"]"#,"create":null})))
+        })).unwrap();
+        let reply = turn_with_relay(
+            &binary,
+            "synthetic-token",
+            provider_input(&ctx),
+            ctx.mode,
+            (MODEL.into(), None, "default".into()),
+            &stop,
+            None,
+            |_| {},
+            None,
+            None,
+            &mut NativeProgress::NotStarted,
+            &mut |_| {},
+            &relay,
+            deadline,
+        )
+        .unwrap();
+        let event = candidate_event(
+            ctx.mode,
+            ctx.selection.cloned(),
+            reply.replacement,
+            reply.create,
+            None,
+            reply.capture_id,
+        )
+        .unwrap();
+        Box::new([Event::Answer(reply.summary), event].into_iter())
+    }
+}

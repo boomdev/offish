@@ -161,6 +161,11 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             const row = document.createElement("div");
             const label = document.createElement("label");
             label.textContent = entry.label;
+            if (entry.quote) {
+                const quote = document.createElement("blockquote");
+                quote.textContent = entry.quote;
+                label.append(quote);
+            }
             const input = document.createElement("textarea");
             input.rows = 2;
             input.maxLength = 256;
@@ -171,6 +176,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             row.append(label, chatButton("Remove " + entry.label, "Remove", () => {
                 chat.comments = chat.comments.filter(c => c !== entry);
                 paintComments();
+                render();
                 prompt.focus();
             }));
             host.append(row);
@@ -179,7 +185,11 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     }
     const resetReview = setupDocumentReview({invoke, status, revealCitation,
         onDiscuss(summary, item, amend, source) {
-            if (chat.comments.length && (chat.comments[0].amend !== amend || chat.comments[0].review_id !== summary.review_id)) return status("Remove existing review attachments before proposing an amendment.");
+            const first = chat.comments[0];
+            if (first && (first.amend !== amend || first.review_id !== summary.review_id ||
+                (amend && first.base !== source.revision))) {
+                return status("Remove the current attachments before changing review, revision or mode.");
+            }
             if (chat.comments.length && (item.id === "all" || chat.comments.some(c => c.finding_id === "all"))) {
                 return status("Remove the current review attachments before switching between findings and the entire report.");
             }
@@ -187,9 +197,10 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             if (chat.comments.length >= 8) return status("Attach at most eight findings.");
             if (!chat.comments.some(c => c.finding_id === item.id && c.review_id === summary.review_id)) {
                 chat.comments.push({review_id:summary.review_id, finding_id:item.id,
-                    amend, path:source.path, base:source.revision,
-                    label:(amend ? "Amend · " : "") + item.finding.note, comment:"", provider:provider.value});
+                    amend, path:source.path, base:source.revision, quote:item.finding.quote,
+                    label:(amend ? "Amend · " : "") + source.path + " · " + item.finding.note, comment:"", provider:provider.value});
             }
+            target = null;
             mode.value = amend ? "edit" : "ask";
             mode.onchange();
             paintComments();
@@ -204,12 +215,13 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             render();
         },
         context() {
-        const source = getActiveDocument?.();
-        const cloud = PROVIDERS[provider.value];
-        if (!source?.base || !cloud || fixtureStatus !== null || !connected || !chat.id || pending || chat.running) return null;
-        return {scope, chatId: chat.id, path: source.path, revision: source.base,
-            provider: provider.value, destination: cloud.destination};
-    }});
+            const source = getActiveDocument?.();
+            const cloud = PROVIDERS[provider.value];
+            if (!source?.base || !cloud || fixtureStatus !== null || !connected || !chat.id || pending || chat.running) return null;
+            return {scope, chatId: chat.id, path: source.path, revision: source.base,
+                provider: provider.value, destination: cloud.destination};
+        }
+    });
 
     function render() {
         const empty = chat.id === null;
@@ -230,7 +242,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         resetSessionsButton.disabled = !canResetSessions();
         prompt.readOnly = locked;
         provider.disabled = locked || accountBusy;
-        mode.disabled = locked;
+        mode.disabled = locked || Boolean(chat.comments.length);
         modelButton.disabled = locked;
         const modelName = models.find(entry => entry.model === model.value)?.name;
         const modelLabel = cloud ? modelName ?? (connected ? cloud.fallback : cloud.idle) : "Codex";
@@ -263,7 +275,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         $("conversation-disconnect").disabled = locked || accountBusy;
         prompt.setAttribute("aria-label", cloud?.label ?? "Message to Codex");
         composer.setEditable(!locked);
-        $("conversation-target-open").hidden = mode.value !== "edit" && fixtureStatus !== "editing";
+        $("conversation-target-open").hidden = Boolean(chat.comments.length) ||
+            (mode.value !== "edit" && fixtureStatus !== "editing");
         $("fixture-grants").hidden = provider.value !== "codex" || fixtureStatus !== "editing";
         $("conversation-target-open").disabled = locked;
         $("conversation-target-clear").disabled = locked;

@@ -890,6 +890,13 @@ assert not os.path.exists("WORKSPACE_FILE")
 permissions = json.load(open(".cursor/cli.json"))["permissions"]
 assert permissions["allow"] == []
 assert {"Read(*)","Write(*)","Shell(*)","Mcp(*:*)"} <= set(permissions["deny"])
+if payload["request"].startswith("Amend contract pair"):
+    assert payload["document"] == "Alpha" and "Private sentinel" not in str(payload)
+    ref, = payload["references"]
+    assert ref["path"] == "review.json" and "Bravo" in ref["text"]
+    answer = {"summary":"Two changes", "replacement":json.dumps(["First","Second"]), "create":None}
+    print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps(answer)}))
+    raise SystemExit
 if payload["request"].startswith("Review batch "):
     import time
     assert "--resume" not in sys.argv and not payload.get("conversation_history")

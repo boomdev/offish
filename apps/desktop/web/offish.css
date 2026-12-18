@@ -673,7 +673,7 @@ dialog::backdrop { background: #0006; }
 #document-review { width: min(42rem, calc(100vw - 3rem)); max-height: 82vh; overflow: auto; overflow-wrap: anywhere; }
 #document-review h2 { margin-top: 0; }
 #review-progress { width: 100%; }
-#review-report blockquote { margin: .4rem 0; padding-inline-start: .8rem; border-inline-start: 3px solid var(--line); white-space: pre-wrap; }
+#review-comments blockquote, #review-report blockquote { margin: .4rem 0; padding-inline-start: .8rem; border-inline-start: 3px solid var(--line); white-space: pre-wrap; }
 #review-report article { border-top: 1px solid var(--line); padding-block: .6rem; }
 #review-report summary { cursor: pointer; margin-block: 1rem; }
 

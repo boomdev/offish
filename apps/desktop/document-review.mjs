@@ -30,7 +30,6 @@ function report(summary, run, revealCitation, attach, setStatus) {
     }
     const all = element("button", "Discuss entire report");
     all.type = "button";
-
     all.addEventListener("click", () => {
         if (!run.running) attach({id:"all", finding:{note:"Entire saved report"}});
     });
@@ -59,7 +58,6 @@ function report(summary, run, revealCitation, attach, setStatus) {
         }
         const discuss = element("button", "Discuss");
         discuss.type = "button";
-
         discuss.addEventListener("click", () => { if (!run.running) attach(item); });
         const amend = element("button", "Propose amendment");
         amend.type = "button";

@@ -106,7 +106,7 @@ impl Task {
         }
     }
 
-    fn process(
+    pub(in crate::agent) fn process(
         &self,
         subject: &str,
         adapter: &dyn Adapter,

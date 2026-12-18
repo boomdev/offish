@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-29b accepted. DC-29c is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-29c accepted. Paused for the user trial before DC-30. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -336,3 +336,15 @@ Three collaboration tests and 30 conversation and review UI tests passed. A larg
 ## DC-29b evidence · 18 December 2026
 
 13 focused Rust and 31 UI tests passed. Both scripted provider routes reconstructed the chat for each turn, tracked pending, accepted and rejected hunks, then staged only the relocated second clause. Stale drafts, missing quotes and duplicate matches were blocked. Historical navigation stays disabled for original offsets. Pending records describe decisions, not recoverable unsaved preview contents.
+
+## DC-29c evidence · 18 December 2026
+
+apps/desktop/src/agent/tests/document_context/collaboration.rs runs the synthetic DOCX workflow using both provider routes. Offish imported and saved 85,102 bytes of Markdown including synthetic front matter. Each review read six batches with up to 512 overlap bytes per boundary. All six completed, with zero skipped batches, three seeded findings and one unresolved Annex A reference. The scripted replies produced no extra findings. This tests processing and disclosure, and says nothing about live model recall.
+
+Reconstructing the chat from storage restored the same report, revisions and byte evidence without another provider batch. The supplier question used the saved report. The single-finding and two-passage turns used the selected evidence, comments and explicit excerpts. The provider fixtures checked for the absence of unrelated delivery text and front matter in those requests. Review context is limited to 32 KiB. Existing provider session history may still be available to the provider.
+
+The only saved change was “Give 30 days’ notice.” to “Give 60 days’ notice.” The rejected adjacent clause, unrelated bytes, front matter and source DOCX matched exactly. Reopening restored the resolved, dismissed and open findings. After reopening the dismissed finding, the next proposal targeted only that clause. Pending, rejected and accepted decisions remain distinct from finding status. Additional tests cover changed and ambiguous quotes, legacy reports without stored finding IDs, and grouped replacement transport through the installed Codex app-server with a synthetic local relay and a sandboxed Cursor fixture CLI.
+
+The isolated WebKitGTK keyboard run on Omarchy used simulated host replies. It checked opening Saved review, changing status, returning focus with Escape, navigating to source and back, and drafting an amendment. The desktop accessibility socket was unchanged. During review we exposed the source path and exact quote in each draft, suppressed conflicting edit targets and kept the attachment mode fixed until removal. Adding another amendment still requires reopening Saved review.
+
+Clean npm install and bundle, 117 JavaScript tests, formatting, diff checks, 305 regular Rust tests with 21 ignored, five explicit integration checks, cargo check and the desktop build passed. System Clippy completed with the DC-25 warning counts. Live accounts and Windows remain unverified. Restart coverage reconstructs chat and storage handles, without an interactive app relaunch. The real-world trial is next. Record friction without private document content before DC-30.

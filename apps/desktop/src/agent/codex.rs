@@ -46,7 +46,7 @@ mod session_benchmark;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, target_os = "linux"))]
-pub(super) use tests::ScriptedDocument;
+pub(super) use tests::{ScriptedAmendments, ScriptedDocument};
 
 pub fn check_runtime() -> io::Result<()> {
     verify_version(&binary()?, &AtomicBool::new(false))

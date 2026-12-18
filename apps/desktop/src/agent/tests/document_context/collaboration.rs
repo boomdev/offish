@@ -370,10 +370,38 @@ struct Script<'a> {
 impl Adapter for Script<'_> {
     fn start(&self, ctx: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
         assert!(ctx.research.is_none() && ctx.followup.is_empty());
+        if ctx.prompt.starts_with("Review batch ") {
+            let i: usize = ctx
+                .prompt
+                .split_whitespace()
+                .nth(2)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(ctx.files[0].text.len() <= 512);
+            let core = &ctx.files[1].text;
+            assert!(core.len() <= 16384);
+            let findings: Vec<_> = [NOTICE, "Adjacent clause.", "Supply agreement"]
+                .into_iter()
+                .filter(|q| core.contains(q))
+                .map(|q| serde_json::json!({"quote":q,"note":format!("Risk {q}"),"reference":null}))
+                .collect();
+            let reply = serde_json::json!({"batch":i,"findings":findings});
+            return Box::new([Event::Answer(reply.to_string()), Event::Complete].into_iter());
+        }
         assert_eq!(ctx.files.len(), 1);
         let file = &ctx.files[0];
         assert_eq!(file.path, "review.json");
-        assert!(!file.text.contains("Goods are inspected"));
+        assert!(
+            !file.text.contains("Goods are inspected") && !file.text.contains("Internal sentinel")
+        );
+        assert!(
+            !ctx.prompt.contains("Goods are inspected")
+                && !ctx.prompt.contains("Internal sentinel")
+        );
+        if ctx.prompt.starts_with("Compare passages") {
+            assert!(ctx.prompt.contains(NOTICE) && ctx.prompt.contains("Adjacent clause."));
+        }
         for needle in self.expect {
             assert!(file.text.contains(needle), "Missing {needle}");
         }
@@ -401,6 +429,19 @@ fn scripted(
     expect: &[&str],
 ) -> Option<Staged> {
     let provider = req.provider;
+    dispatch_script(
+        project,
+        req,
+        &Script {
+            provider,
+            reply,
+            expect,
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_script(project: &Project, req: Request, adapter: &dyn Adapter) -> Option<Staged> {
     let mut chat = Conversation::default();
     let cursor = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
     let h = project.history();
@@ -420,16 +461,16 @@ fn scripted(
         &project.workspace,
         &project.private,
         &h,
-        &Script {
-            provider,
-            reply,
-            expect,
-        },
+        adapter,
     )
     .unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(25);
     loop {
+        assert!(Instant::now() < deadline);
         match project.poll(&mut chat, &prepared.id) {
-            Update::Delta { .. } | Update::Waiting => continue,
+            Update::Delta { .. } => continue,
+            Update::Waiting => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Update::Failed { error, .. } => panic!("{error}"),
             Update::Done { staged, .. } => return staged,
             _ => panic!("Turn failed"),
         }
@@ -527,4 +568,311 @@ fn historical_review_revalidates_remaining_quote_on_both_routes() {
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "Omarchy integration requires isolated Pandoc, bubblewrap and the host user bus"]
+fn imported_contract_review_through_decisions() {
+    use crate::agent::document_review::{
+        FindingStatus::*,
+        transport::{Action, Request as BatchRequest, StatusChange, Task},
+    };
+    use crate::{
+        docx::{self, ImportControl},
+        workspace::review::Acceptance,
+    };
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    for provider in [Provider::Codex, Provider::Cursor] {
+        let project = Project::new();
+        let original = docx::tests::contract_docx(NOTICE);
+        let source = project.root().join("contract.docx");
+        fs::write(&source, &original).unwrap();
+        let (_, root, _) = project.workspace.route("root-0/contract.docx").unwrap();
+        let imported =
+            docx::import_docx(root, "contract.docx", "", "review", &ImportControl::new()).unwrap();
+        let relative = &imported.markdown_path;
+        let path = format!("root-0/{relative}");
+        let doc = root.read(relative).unwrap();
+        let body = format!("---\ntitle: Internal sentinel\n---\n{}", doc.text.unwrap());
+        assert!(body.len() > 49152);
+        root.save(relative, &doc.revision, &body).unwrap();
+        let revision = root.read(relative).unwrap().revision;
+        let driver = if provider == Provider::Cursor {
+            "cursor"
+        } else {
+            "codex"
+        };
+        let _fixture = cursor_fixture(&project, &source, body.len());
+        let h = project.history();
+        let batch = |action, binding| {
+            let task = Task::prepare(
+                &project.workspace,
+                &project.private,
+                &h,
+                BatchRequest {
+                    path: path.clone(),
+                    revision: revision.clone(),
+                    provider: driver.into(),
+                    action,
+                    binding,
+                },
+            )
+            .unwrap();
+            let approval = (provider == Provider::Cursor).then(|| {
+                let cursor = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
+                cursor::Approval::prepare(
+                    cursor_place(&project.workspace, &h, h.generation().unwrap()),
+                    &cursor,
+                )
+                .unwrap()
+                .without_persistence()
+            });
+            task.process(
+                "fixture",
+                &Script {
+                    provider,
+                    reply: None,
+                    expect: &[],
+                },
+                approval,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap()
+        };
+        let inspect = batch(Action::Inspect, None);
+        let mut progress = batch(Action::Start, Some(inspect.binding));
+        while progress.summary.resumable {
+            progress = batch(Action::Resume, Some(progress.binding));
+        }
+        assert!(progress.summary.omissions.is_empty());
+        assert_eq!(progress.summary.processed_bytes, body.len());
+        eprintln!(
+            "{driver} {} bytes, {} batches, {} findings, {} unresolved",
+            body.len(),
+            progress.summary.total,
+            progress.summary.findings.len(),
+            progress.summary.unresolved.len()
+        );
+        let reopen = || {
+            project
+                .history()
+                .saved_review(driver, "fixture")
+                .unwrap()
+                .reopen(&project.workspace, &project.private)
+                .unwrap()
+        };
+        let saved = reopen();
+        assert_eq!(saved.summary, progress.summary);
+        let finding = |q: &str| {
+            saved
+                .summary
+                .findings
+                .iter()
+                .find(|f| f.finding.quote == q)
+                .unwrap()
+        };
+        let evidence = &finding(NOTICE).evidence[0];
+        assert_eq!(&body[evidence.start..evidence.end], NOTICE);
+        let mut passages = request(&project, Route::Ask, "");
+        passages.provider = provider;
+        passages.prompt = "Compare passages".into();
+        passages.review = vec![Comment {
+            review_id: saved.summary.review_id.clone(),
+            finding_id: finding(NOTICE).id.clone(),
+            comment: "Is this consistent?".into(),
+            base: None,
+        }];
+        for q in [NOTICE, "Adjacent clause."] {
+            let ev = &finding(q).evidence[0];
+            let range = SourceMap::new(&body)
+                .unwrap()
+                .editor_range(ev.start..ev.end)
+                .unwrap();
+            passages.inline.push(InlineAttachment::Selection {
+                at: passages.prompt.len(),
+                path: path.clone(),
+                base: revision.clone(),
+                from: range.start,
+                to: range.end,
+            });
+        }
+        scripted(&project, passages, None, &["Is this consistent?"]);
+        assert!(!h.load().unwrap().last().unwrap().prompt.contains(NOTICE));
+        let send = |quotes: &[&str], prompt: &str, reply: Option<&str>, expect: &[&str]| {
+            let mut req = request(&project, Route::Ask, "");
+            req.prompt = prompt.into();
+            req.provider = provider;
+            if reply.is_some() {
+                req.mode = Mode::Edit;
+            }
+            req.review = quotes
+                .iter()
+                .map(|q| Comment {
+                    review_id: saved.summary.review_id.clone(),
+                    finding_id: if *q == "all" {
+                        "all".into()
+                    } else {
+                        finding(q).id.clone()
+                    },
+                    comment: format!("Discuss {q}"),
+                    base: Some(reopen().current_revision),
+                })
+                .collect();
+            scripted(&project, req, reply, expect)
+        };
+        send(
+            &["all"],
+            "Which risks should I prioritize as the supplier?",
+            None,
+            &["omissions", "unresolved", "completed", NOTICE],
+        );
+        send(&[NOTICE], "Explain the notice period", None, &[NOTICE]);
+        let other = "Adjacent clause.";
+        let Staged::Edit { proposal, .. } = send(
+            &[NOTICE, other],
+            "Amend both clauses",
+            Some(r#"["Give 60 days’ notice.","Replace adjacent clause."]"#),
+            &["Discuss Adjacent clause.", "Discuss Give 30"],
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let Acceptance::Accepted {
+            revision: base,
+            remaining: Some(next),
+            ..
+        } = accept_chat_hunk(&h, root, &proposal, &finding(NOTICE).id, &path).unwrap()
+        else {
+            panic!()
+        };
+        note_review_decision(
+            &h,
+            &next.operation_id,
+            &base,
+            "rejected",
+            &[finding(other).id.clone()],
+            &path,
+        )
+        .unwrap();
+        let status = |q, status| {
+            StatusChange {
+                review_id: saved.summary.review_id.clone(),
+                finding_id: finding(q).id.clone(),
+                status,
+            }
+            .apply(
+                &project.workspace,
+                &project.private,
+                &project.history(),
+                driver,
+                "fixture",
+            )
+            .unwrap()
+        };
+        status(NOTICE, Resolved);
+        status(other, Dismissed);
+        let historical = reopen();
+        assert!(historical.historical);
+        for state in [Resolved, Dismissed, Open] {
+            assert_eq!(
+                historical
+                    .summary
+                    .findings
+                    .iter()
+                    .filter(|f| f.status == state)
+                    .count(),
+                1
+            );
+        }
+        status(other, Open);
+        send(
+            &["all"],
+            "What remains?",
+            None,
+            &["accepted", "rejected", "resolved", "open"],
+        );
+        let Staged::Edit { proposal, .. } = send(
+            &[other],
+            "Renegotiate only this clause",
+            Some("Revised clause."),
+            &["rejected", "open"],
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(proposal.hunks.len(), 1);
+        assert_eq!(proposal.hunks[0].edit.expected, other);
+        assert_eq!(
+            root.read(relative).unwrap().text.unwrap(),
+            body.replace(NOTICE, "Give 60 days’ notice.")
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "Installed Codex app-server with local relay and sandboxed synthetic Cursor CLI"]
+fn grouped_amendments_cross_both_transports() {
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    for provider in [Provider::Codex, Provider::Cursor] {
+        let project = Project::new();
+        let body = "Alpha. Private sentinel. Bravo.";
+        let file = project.root().join("brief.md");
+        let _fixture = cursor_fixture(&project, &file, body.len());
+        let r = seed(&project, provider, body, &["Alpha", "Bravo"]);
+        let mut req = request(&project, Route::Ask, "");
+        req.mode = Mode::Edit;
+        req.provider = provider;
+        req.prompt = "Amend contract pair".into();
+        req.review = vec![comment(&r, 0), comment(&r, 1)];
+        let adapter: Box<dyn Adapter> = match provider {
+            Provider::Codex => Box::new(codex::ScriptedAmendments),
+            Provider::Cursor => Box::new(cursor::Cursor::new(cursor::auth::AccountStore::new(
+                project.temp.join("cursor-accounts"),
+            ))),
+            _ => unreachable!(),
+        };
+        let Staged::Edit { proposal, .. } = dispatch_script(&project, req, &*adapter).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(proposal.hunks.len(), 2);
+        assert_eq!(proposal.hunks[0].edit.replacement, "First");
+        assert_eq!(proposal.hunks[1].edit.replacement, "Second");
+        assert_eq!(fs::read_to_string(&file).unwrap(), body);
+    }
+}
+
+#[test]
+fn legacy_amendment_materializes_verified_finding_ids() {
+    let project = Project::new();
+    let mut r = seed(&project, Provider::Codex, "Alpha. Bravo.", &["Alpha"]);
+    let mut req = request(&project, Route::Ask, "");
+    req.mode = Mode::Edit;
+    req.provider = Provider::Codex;
+    r.id.clear();
+    r.snapshot = None;
+    let h = project.history();
+    h.save_document_review(h.generation().unwrap(), None, &r)
+        .unwrap();
+    let saved = r.reopen(&project.workspace, &project.private).unwrap();
+    req.review = vec![Comment {
+        review_id: saved.summary.review_id,
+        finding_id: saved.summary.findings[0].id.clone(),
+        comment: "Amend".into(),
+        base: Some(saved.current_revision),
+    }];
+    let (ctx, _) = prepare(
+        &mut req,
+        Some("fixture"),
+        &project.workspace,
+        &project.private,
+        &h,
+    )
+    .unwrap();
+    ctx.revalidate(&h).unwrap();
+    let saved = h.saved_review("codex", "fixture").unwrap();
+    assert_eq!(saved.snapshot.unwrap().findings[0].id, ctx.targets[0].0);
 }
