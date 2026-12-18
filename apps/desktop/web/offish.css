@@ -677,7 +677,12 @@ dialog::backdrop { background: #0006; }
 #review-report article { border-top: 1px solid var(--line); padding-block: .6rem; }
 #review-report summary { cursor: pointer; margin-block: 1rem; }
 
-#review-comments { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
+#review-comments {
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding-inline-end: 1rem; /* Keep the entire attachment clear of overlay scrollbars. */
+}
 #review-comments > div { display: flow-root; padding-block: .35rem; font-size: .87rem; }
 #review-comments button {
   float: right;
