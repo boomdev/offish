@@ -86,6 +86,7 @@ pub struct ChatList {
 
 #[derive(Serialize)]
 pub struct ChatSummary {
+    pub review_provider: Option<String>,
     pub id: u32,
     pub open: bool,
     pub title: String,
@@ -307,6 +308,7 @@ impl Catalog {
                         .filter(|title| !title.is_empty())
                         .unwrap_or_else(|| format!("Chat {}", chat.id));
                     ChatSummary {
+                        review_provider: chat.document_review.as_ref().map(|r| r.provider.clone()),
                         id: chat.id,
                         open: chat.open,
                         title,
@@ -500,6 +502,24 @@ impl HistoryStore {
             roots_key(&self.roots_key),
             account_key(account)?
         ))
+    }
+
+    pub(crate) fn saved_review(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> io::Result<crate::agent::document_review::Review> {
+        let key = self.review_key(subject)?;
+        let (_directory, target, _lock) = self.lock()?;
+        let mut catalog = Self::read(&target)?;
+        catalog
+            .chat_mut(self.chat_id)?
+            .document_review
+            .take()
+            .filter(|r| r.provider == provider && r.account == key)
+            .ok_or_else(|| {
+                io::Error::other("Open the original chat with the account used for this review.")
+            })
     }
 
     pub(crate) fn document_review(

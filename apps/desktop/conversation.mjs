@@ -153,7 +153,14 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         set: value => value ? composer.setText(value) : composer.clear(),
     });
 
-    const resetReview = setupDocumentReview({invoke, status, context() {
+    const resetReview = setupDocumentReview({invoke, status, revealCitation,
+        savedContext() { return {scope,chatId:chat.id,provider:provider.value,destination:PROVIDERS[provider.value]?.destination}; },
+        onSaved(source) {
+            const entry = catalog.chats.find(row => row.id === source.chatId);
+            if (entry) entry.review_provider = source.provider;
+            render();
+        },
+        context() {
         const source = getActiveDocument?.();
         const cloud = PROVIDERS[provider.value];
         if (!source?.base || !cloud || fixtureStatus !== null || !connected || !chat.id || pending || chat.running) return null;
@@ -165,6 +172,10 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         const empty = chat.id === null;
         const locked = empty || busy || Boolean(pending || chat.running);
         const cloud = PROVIDERS[provider.value];
+        const savedProvider = catalog.chats.find(row => row.id === chat.id)?.review_provider;
+        $("saved-review").hidden = !savedProvider;
+        $("saved-review").disabled = locked || accountBusy || provider.value !== savedProvider;
+        if (savedProvider) $("saved-review").textContent = "Saved review · " + PROVIDERS[savedProvider]?.name;
         form.hidden = empty;
         chatBar.hidden = empty;
         emptyChat.hidden = !empty;

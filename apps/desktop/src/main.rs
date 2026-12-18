@@ -561,6 +561,22 @@ mod desktop {
     struct ReviewControl(Mutex<Option<(u64, u32, Arc<AtomicBool>)>>);
 
     #[tauri::command]
+    fn saved_document_review(
+        state: State<'_, Current>,
+        scope: u64,
+        chat_id: u32,
+        provider: String,
+    ) -> Response<review::Saved> {
+        let (accounts, cursor) = {
+            let current = state.lock().map_err(|_| "Conversation unavailable.")?;
+            (current.accounts.clone(), current.cursor_accounts.clone())
+        };
+        with_conversation(&state, scope, chat_id, |_, workspace, private, history| {
+            review::saved(workspace, private, history, &provider, &accounts, &cursor)
+        })
+    }
+
+    #[tauri::command]
     fn stop_document_review(
         control: State<'_, ReviewControl>,
         scope: u64,
@@ -3012,6 +3028,7 @@ mod desktop {
                 chat_settings,
                 save_chat_settings,
                 clear_conversation,
+                saved_document_review,
                 document_review_batch,
                 stop_document_review,
                 send_workspace_turn,

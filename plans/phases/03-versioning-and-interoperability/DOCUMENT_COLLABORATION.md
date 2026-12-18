@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-26a accepted. DC-26b is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-26b accepted. DC-26c is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -308,3 +308,7 @@ The first full run exposed a legacy fixture passing an encoded binding as a raw 
 ## DC-26a evidence · 18 December 2026
 
 agent/document_review.rs and its transport preserve a revision-bound summary with each reservation and completion. Random review identities distinguish replacements. Legacy identity derives from saved metadata. Six document_review tests passed including overlapping matches, multiple batches, Unicode, restart and replacement. Ambiguous quotes stay unlinked.
+
+## DC-26b evidence · 18 December 2026
+
+Chat summaries and the saved_document_review command in main.rs use the original account, provider, chat and workspace. The saved dialog works without the active document, blocks navigation on changed revisions and reuses editor focus return. Seven Rust and 31 focused JavaScript tests passed including moved files, chat isolation, historical results and local reopening.

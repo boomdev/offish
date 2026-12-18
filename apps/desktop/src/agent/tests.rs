@@ -7695,3 +7695,57 @@ fn literal_provider_prefix_cannot_replay_legacy_native_account() {
     assert!(fresh > generation && replay.is_empty());
     assert_eq!(project.history().scoped_followup(raw).unwrap().0, fresh);
 }
+
+#[test]
+fn document_review_saved_entry_checks_chat_account_and_path() {
+    let project = Project::new();
+    let h = project.history();
+    let (_, root, path) = project.workspace.route("root-0/brief.md").unwrap();
+    let doc = root.read(path).unwrap();
+    let mut r = document_review::Review::new(
+        "root-0/brief.md".into(),
+        doc.revision,
+        "codex".into(),
+        h.review_key("a").unwrap(),
+        BRIEF,
+    )
+    .unwrap();
+    r.snapshot = Some(r.summarize(BRIEF).unwrap());
+    h.save_document_review(h.generation().unwrap(), None, &r)
+        .unwrap();
+    assert_eq!(
+        h.list().unwrap().chats[0].review_provider.as_deref(),
+        Some("codex")
+    );
+    assert!(h.saved_review("cursor", "a").is_err());
+    assert!(h.saved_review("codex", "b").is_err());
+    assert!(
+        project
+            .history()
+            .for_chat(99)
+            .saved_review("codex", "a")
+            .is_err()
+    );
+    let saved = project.history().saved_review("codex", "a").unwrap();
+    assert!(
+        !saved
+            .reopen(&project.workspace, &project.private)
+            .unwrap()
+            .historical
+    );
+    fs::write(project.root().join("brief.md"), "changed").unwrap();
+    assert!(
+        saved
+            .reopen(&project.workspace, &project.private)
+            .unwrap()
+            .historical
+    );
+    fs::rename(
+        project.root().join("brief.md"),
+        project.root().join("moved.md"),
+    )
+    .unwrap();
+    assert!(saved.reopen(&project.workspace, &project.private).is_err());
+    h.clear().unwrap();
+    assert!(h.saved_review("codex", "a").is_err());
+}

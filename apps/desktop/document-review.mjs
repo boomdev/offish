@@ -14,7 +14,7 @@ export function describeReview(summary) {
         " bytes processed. Findings may be inaccurate or incomplete.";
 }
 
-function report(summary) {
+function report(summary, run, revealCitation) {
     const host = byId("review-report");
     host.replaceChildren();
     if (summary.omissions.length) {
@@ -30,19 +30,33 @@ function report(summary) {
     }
     for (const target of summary.unresolved) host.append(element("p", "Unresolved reference · " + target));
     host.append(element("h3", "Findings (" + summary.findings.length + ")"));
-    for (const {finding, batches, conflict} of summary.findings) {
+    for (const item of summary.findings) {
+        const {finding, batches, conflict} = item;
         const row = element("article", "");
         row.append(element("strong", (conflict ? "Possible conflict · " : "") + finding.note),
             element("blockquote", finding.quote),
             element("small", "Source batches " + batches.map(i => i + 1).join(", ") +
                 (finding.reference ? " · " + finding.reference : "")));
+        if (item.ambiguous) row.append(element("p", "Quote location ambiguous in one or more batches."));
+        for (const evidence of item.evidence ?? []) {
+            const link = element("button", item.evidence.length > 1 ? "Go to source · byte " + evidence.start : "Go to source");
+            link.type = "button";
+            link.disabled = Boolean(run.result.historical);
+            link.addEventListener("click", () => {
+                if (run.running) return;
+                byId("document-review").close();
+                revealCitation?.({path:run.source.path, evidence}, link);
+            });
+            row.append(link);
+        }
         host.append(row);
     }
 }
 
-export function setupDocumentReview({invoke, context, status}) {
+export function setupDocumentReview({invoke, context, status, savedContext, onSaved, revealCitation}) {
     const dialog = byId("document-review");
     const open = byId("document-review-open");
+    const savedButton = byId("saved-review");
     const start = byId("review-start");
     const resume = byId("review-resume");
     const stop = byId("review-stop");
@@ -63,13 +77,19 @@ export function setupDocumentReview({invoke, context, status}) {
         progress.max = summary.total;
         progress.value = summary.completed;
         notice.textContent = saved ? describeReview(summary) : "Ready. No document text sent yet.";
-        if (saved) report(summary);
+        if (run.readOnly) disclosure.textContent = path + " · " + destination +
+            (result.historical ? " · Historical review. The file has changed." : " · Saved review");
+        if (saved) {
+            onSaved?.(run.source);
+            report(summary, run, revealCitation);
+        }
     }
     function controls(run, running) {
         run.running = running;
         close.disabled = running;
         start.disabled = running || !run.result;
-        resume.hidden = running || !run.result?.saved || !run.result.summary.resumable;
+        start.hidden = Boolean(run.readOnly);
+        resume.hidden = run.readOnly || running || !run.result?.saved || !run.result.summary.resumable;
         stop.hidden = !running;
         stop.disabled = false;
         start.textContent = run.result?.saved ? "Start over" : "Start review";
@@ -127,16 +147,39 @@ export function setupDocumentReview({invoke, context, status}) {
         invoke("stop_document_review", {scope, chatId}).catch(error => status(String(error)));
     }
     function dismiss() {
+        const origin = session?.readOnly ? savedButton : open;
         interrupt();
         session = null;
         if (dialog.open) dialog.close();
         byId("review-report").replaceChildren();
         disclosure.textContent = notice.textContent = "";
-        open.focus();
+        origin.focus();
     }
+    savedButton.addEventListener("click", async () => {
+        byId("review-report").replaceChildren();
+        disclosure.textContent = "";
+        const source = savedContext();
+        const run = session = {source, readOnly:true};
+        dialog.showModal();
+        controls(run, true);
+        notice.textContent = "Opening saved review…";
+        try {
+            const {scope, chatId, provider} = source;
+            const result = await invoke("saved_document_review", {scope,chatId,provider});
+            if (session !== run) return;
+            Object.assign(source, {path:result.path, revision:result.revision});
+            update(run, {...result, saved:true});
+        } catch (error) {
+            if (session === run) notice.textContent = String(error);
+        } finally {
+            if (session === run) controls(run, false);
+        }
+    });
     open.addEventListener("click", () => {
         const source = context();
         if (!source?.revision) return status("Open and save a Markdown document before starting review.");
+        byId("review-report").replaceChildren();
+        disclosure.textContent = "";
         session = {source};
         progress.value = 0;
         dialog.showModal();

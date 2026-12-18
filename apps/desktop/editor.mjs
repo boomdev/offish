@@ -3045,6 +3045,8 @@ let citationReturn;
 document.addEventListener("keydown", event => {
     if (event.key === "Escape" && editor?.hasFocus && citationReturn?.isConnected) {
         event.preventDefault();
+        const dialog = citationReturn.closest("dialog");
+        if (dialog && !dialog.open) dialog.showModal();
         citationReturn.focus();
         citationReturn = null;
     }
@@ -3071,7 +3073,15 @@ const resetConversation = setupConversation({
             citationReturn = button;
             editor.focus();
             status("Showing cited passage. Press Escape to return to the citation.");
-        } catch (error) { report(error); }
+        } catch (error) {
+            report(error);
+            const dialog = button.closest("dialog");
+            if (button.isConnected && dialog && !dialog.open) {
+                dialog.showModal();
+                $("review-status").textContent = String(error);
+                button.focus();
+            }
+        }
     },
     invoke,
     labelForPath: shownPath,

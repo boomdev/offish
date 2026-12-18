@@ -241,3 +241,61 @@ fn dispatch(
     }
     result
 }
+
+#[derive(Serialize)]
+pub struct Saved {
+    pub path: String,
+    pub revision: String,
+    pub historical: bool,
+    pub summary: Summary,
+}
+
+pub fn saved(
+    workspace: &ActiveWorkspace,
+    private: &[PathBuf],
+    history: &HistoryStore,
+    provider: &str,
+    accounts: &codex::auth::AccountStore,
+    cursor_accounts: &cursor::auth::AccountStore,
+) -> io::Result<Saved> {
+    let subject = match provider {
+        "codex" => accounts.bind_turn()?.1,
+        "cursor" => cursor::verified_account(cursor_accounts)?
+            .ok_or_else(|| io::Error::other("Reconnect the original review account."))?,
+        _ => return Err(io::Error::other("Invalid review provider.")),
+    };
+    history
+        .saved_review(provider, &subject)?
+        .reopen(workspace, private)
+}
+
+impl Review {
+    pub(crate) fn reopen(
+        &self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+    ) -> io::Result<Saved> {
+        let (_, root, path) = workspace.route(&self.path)?;
+        let doc = ContextReader::new(private).selection_document(root, path)?;
+        let historical = doc.revision != self.revision;
+        let summary = match &self.snapshot {
+            Some(saved) => saved.clone(),
+            None if !historical => self.summarize(
+                doc.text
+                    .as_deref()
+                    .ok_or_else(|| io::Error::other("Saved Markdown unavailable."))?,
+            )?,
+            None => {
+                return Err(io::Error::other(
+                    "Reopen the original revision for this older report.",
+                ));
+            }
+        };
+        Ok(Saved {
+            path: self.path.clone(),
+            revision: self.revision.clone(),
+            historical,
+            summary,
+        })
+    }
+}
