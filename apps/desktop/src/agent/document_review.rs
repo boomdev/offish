@@ -121,6 +121,10 @@ pub struct Batch {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Review {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Summary>,
     pub path: String,
     pub revision: String,
     pub provider: String,
@@ -145,7 +149,14 @@ impl Review {
                 findings: vec![],
             })
             .collect();
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other("Cannot identify review."))?;
         Ok(Self {
+            id: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            snapshot: None,
             path,
             revision,
             provider,
@@ -289,15 +300,26 @@ mod runner_tests {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Evidence {
+    pub id: String,
+    pub revision: String,
+    pub start: usize,
+    pub end: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResultItem {
+    pub id: String,
+    pub evidence: Vec<Evidence>,
+    pub ambiguous: bool,
     pub finding: Finding,
     pub batches: Vec<usize>,
     pub conflict: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Summary {
+    pub review_id: String,
     pub completed: usize,
     pub total: usize,
     pub processed_bytes: usize,
@@ -311,7 +333,27 @@ pub struct Summary {
 
 impl Review {
     pub fn summarize(&self, text: &str) -> io::Result<Summary> {
+        use sha2::{Digest, Sha256};
+        let digest = |data: Vec<u8>| {
+            Sha256::digest(data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
         use std::collections::BTreeSet;
+        let review_id = if self.id.is_empty() {
+            format!(
+                "legacy-{}",
+                digest(serde_json::to_vec(&(
+                    &self.account,
+                    &self.provider,
+                    &self.path,
+                    &self.revision
+                ))?)
+            )
+        } else {
+            self.id.clone()
+        };
         let mut findings: Vec<ResultItem> = vec![];
         let mut references = BTreeSet::new();
         let mut omissions = vec![];
@@ -339,11 +381,39 @@ impl Review {
                         conflict = true;
                     }
                 }
+                let id = digest(serde_json::to_vec(&(&review_id, finding))?);
                 findings.push(ResultItem {
+                    id,
+                    evidence: vec![],
+                    ambiguous: false,
                     finding: finding.clone(),
                     batches: vec![i],
                     conflict,
                 });
+            }
+        }
+        for item in &mut findings {
+            for &i in &item.batches {
+                let span = &self.batches[i].span;
+                let core = text
+                    .get(span.start..span.end)
+                    .ok_or_else(|| io::Error::other("Review source changed."))?;
+                let q = &item.finding.quote;
+                // Comparing both directions catches overlapping occurrences too.
+                if let Some(at) = core.find(q)
+                    && !q.is_empty()
+                    && core.rfind(q) == Some(at)
+                {
+                    let start = span.start + at;
+                    item.evidence.push(Evidence {
+                        id: format!("{}-{i}", item.id),
+                        revision: self.revision.clone(),
+                        start,
+                        end: start + q.len(),
+                    });
+                } else {
+                    item.ambiguous = true;
+                }
             }
         }
         let annex = regex::Regex::new(
@@ -386,6 +456,7 @@ impl Review {
         }
         let total = self.batches.len();
         Ok(Summary {
+            review_id,
             completed: total - omissions.len(),
             total,
             processed_bytes,
@@ -426,3 +497,50 @@ fn synthesis_retains_disagreements_and_missing_annex() {
 }
 
 pub mod transport;
+
+#[test]
+fn evidence_survives_restart_without_guessing() {
+    let text = format!("😀aaa{}😀", "x".repeat(CORE - 7));
+    let new = || {
+        Review::new(
+            "x.md".into(),
+            "r".into(),
+            "codex".into(),
+            "account".into(),
+            &text,
+        )
+        .unwrap()
+    };
+    let mut r = new();
+    for (i, b) in r.batches.iter_mut().enumerate() {
+        b.state = State::Completed;
+        for q in if i == 0 {
+            vec!["😀", "aa"]
+        } else {
+            vec!["😀"]
+        } {
+            b.findings.push(Finding {
+                quote: q.into(),
+                note: "Risk".into(),
+                reference: None,
+            });
+        }
+    }
+    let s = r.summarize(&text).unwrap();
+    assert_eq!(s.findings[0].evidence.len(), 2);
+    assert_eq!(s.findings[0].evidence[1].start, CORE);
+    assert!(s.findings[1].ambiguous && s.findings[1].evidence.is_empty());
+    assert_ne!(s.review_id, new().id);
+    let mut saved = serde_json::to_value(&r).unwrap();
+    let restored: Review = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(s, restored.summarize(&text).unwrap());
+    saved.as_object_mut().unwrap().remove("id");
+    let legacy: Review = serde_json::from_value(saved).unwrap();
+    assert!(
+        legacy
+            .summarize(&text)
+            .unwrap()
+            .review_id
+            .starts_with("legacy-")
+    );
+}

@@ -149,17 +149,21 @@ impl Task {
             &self.text,
             stop,
             |r| {
+                let mut checkpoint = r.clone();
+                checkpoint.snapshot = Some(r.summarize(&self.text)?);
                 self.history
-                    .save_document_review(self.generation, prior.as_ref(), r)?;
-                reserved = Some(r.clone());
+                    .save_document_review(self.generation, prior.as_ref(), &checkpoint)?;
+                reserved = Some(checkpoint);
                 Ok(())
             },
             |i, before, core| dispatch(adapter, approval, stop, &self.access, i, before, core),
         )?;
+        let summary = job.summarize(&self.text)?;
+        job.snapshot = Some(summary.clone());
         self.history
             .save_document_review(self.generation, reserved.as_ref(), &job)?;
         Ok(Progress {
-            summary: job.summarize(&self.text)?,
+            summary,
             binding,
             saved: true,
         })

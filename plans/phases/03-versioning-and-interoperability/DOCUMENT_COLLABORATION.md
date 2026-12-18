@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-25 accepted. DC-26 (DC-26a) is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-26a accepted. DC-26b is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -304,3 +304,7 @@ agent/provider.rs now describes the six mediated research tools, model controls,
 conversation.mjs filters driver and model options, drops stale responses, clears incompatible controls and explains default-model fallback. agent/provider.rs, agent.rs and workspace/context/history.rs validate requests and saved options. agent/cursor.rs verifies explicit model membership before sending content. This extra lookup may add latency. ADR-0030 supersedes the older Cursor bracket override exception in ADR-0026. The review default is unchanged.
 
 The first full run exposed a legacy fixture passing an encoded binding as a raw subject. Restored its historical hash path and added a separate literal-prefix isolation test. The final locked offline Rust suite passed 296 tests with 19 ignored. Three additional opt-in tests passed for imported DOCX and the installed Codex app-server with a local synthetic relay. The sandboxed Cursor fixture checked listed and unavailable models. All 114 JavaScript tests passed, including unavailable catalogs, stale replies across drivers, changing options and legacy overrides. The isolated Omarchy WebKitGTK test verified both selectors with synthetic catalogs and left the desktop accessibility socket unchanged. Clean npm install, bundle, formatting, diff, cargo check and desktop build passed. System Clippy matched DC-22 warnings. Live accounts and Windows remain unverified. Next is DC-26a.
+
+## DC-26a evidence · 18 December 2026
+
+agent/document_review.rs and its transport preserve a revision-bound summary with each reservation and completion. Random review identities distinguish replacements. Legacy identity derives from saved metadata. Six document_review tests passed including overlapping matches, multiple batches, Unicode, restart and replacement. Ambiguous quotes stay unlinked.
