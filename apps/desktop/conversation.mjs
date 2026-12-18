@@ -183,6 +183,10 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         }
         renderTarget();
     }
+    // Keep the same button and its dialog focus target across transcript rebuilds.
+    const reviewEntry = $("saved-review-entry");
+    const savedReview = $("saved-review");
+    const reviewProvider = () => catalog.chats.find(row => row.id === chat.id)?.review_provider;
     const resetReview = setupDocumentReview({invoke, status, revealCitation,
         onDiscuss(summary, item, amend, source) {
             const first = chat.comments[0];
@@ -211,7 +215,10 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         savedContext() { return {scope,chatId:chat.id,provider:provider.value,destination:PROVIDERS[provider.value]?.destination}; },
         onSaved(source) {
             const entry = catalog.chats.find(row => row.id === source.chatId);
-            if (entry) entry.review_provider = source.provider;
+            if (entry && entry.review_provider !== source.provider) {
+                entry.review_provider = source.provider;
+                if (entry.id === chat.id) renderHistory();
+            }
             render();
         },
         context() {
@@ -227,10 +234,9 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         const empty = chat.id === null;
         const locked = empty || busy || Boolean(pending || chat.running);
         const cloud = PROVIDERS[provider.value];
-        const savedProvider = catalog.chats.find(row => row.id === chat.id)?.review_provider;
-        $("saved-review").hidden = !savedProvider;
-        $("saved-review").disabled = locked || accountBusy || provider.value !== savedProvider;
-        if (savedProvider) $("saved-review").textContent = "Saved review · " + PROVIDERS[savedProvider]?.name;
+        const savedProvider = reviewProvider();
+        savedReview.disabled = locked || accountBusy || provider.value !== savedProvider;
+        if (savedProvider) savedReview.textContent = "Saved review · " + PROVIDERS[savedProvider]?.name;
         form.hidden = empty;
         chatBar.hidden = empty;
         emptyChat.hidden = !empty;
@@ -502,14 +508,17 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     function renderHistory() {
         const list = $("conversation-history");
         if (chat.history.length) noteScroll(list);
-        list.hidden = chat.history.length === 0;
+        const hasReview = Boolean(reviewProvider());
+        list.hidden = !chat.history.length && !hasReview;
         const live = chat.history.at(-1);
-        const row = childAt(list.children, list.children.length - 1);
-        if (live && row?.turnId === live.id && list.children.length === chat.history.length) {
+        const row = childAt(list.children, chat.history.length - 1);
+        if (live && row?.turnId === live.id && list.children.length === chat.history.length + Number(hasReview)) {
             paintHistoryRow(row, live);
             return;
         }
-        list.replaceChildren(...chat.history.map(historyRow));
+        const rows = chat.history.map(historyRow);
+        if (hasReview) rows.push(reviewEntry);
+        list.replaceChildren(...rows);
     }
 
     let pickerGeneration = 0;

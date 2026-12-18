@@ -1347,6 +1347,9 @@ test("review comments stay local, removable and separate from the active documen
     await $("saved-review").click();
     [...$("review-report").querySelector("article").children].find(b=>b.textContent==="Discuss").click();
     assert.equal(sent.length,0);
+    const history = $("conversation-history");
+    assert.equal(history.hidden, false);
+    assert.deepEqual([...history.children], [$("saved-review-entry")]);
     const input=$("review-comments").querySelector("textarea");
     input.value="Why?"; input.oninput();
     await $("conversation-form").onsubmit({preventDefault(){}});

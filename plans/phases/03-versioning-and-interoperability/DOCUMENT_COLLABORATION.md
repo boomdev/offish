@@ -348,3 +348,7 @@ The only saved change was “Give 30 days’ notice.” to “Give 60 days’ no
 The isolated WebKitGTK keyboard run on Omarchy used simulated host replies. It checked opening Saved review, changing status, returning focus with Escape, navigating to source and back, and drafting an amendment. The desktop accessibility socket was unchanged. During review we exposed the source path and exact quote in each draft, suppressed conflicting edit targets and kept the attachment mode fixed until removal. Adding another amendment still requires reopening Saved review.
 
 Clean npm install and bundle, 117 JavaScript tests, formatting, diff checks, 305 regular Rust tests with 21 ignored, five explicit integration checks, cargo check and the desktop build passed. System Clippy completed with the DC-25 warning counts. Live accounts and Windows remain unverified. Restart coverage reconstructs chat and storage handles, without an interactive app relaunch. The real-world trial is next. Record friction without private document content before DC-30.
+
+### DC-29 trial correction · 18 December 2026
+
+Saved review stretched to the full height of the chat and narrowed the transcript. The button now occupies a normal list entry after the latest message and scrolls with the history. The entry also works in a chat containing only a review. All 117 JavaScript tests and the desktop build passed. Isolated Omarchy WebKitGTK checks with synthetic host replies verified compact height, scrolling and keyboard access with zero and 50 messages.
