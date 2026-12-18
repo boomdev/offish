@@ -71,17 +71,33 @@ AI-01, AI-02, NFR-03–NFR-06. Depends on B. Run in order. Keep review opt-in an
 
 ## D · Provider capabilities and collaborative editing
 
-AI-01, AI-02, CHG-01, NFR-03–NFR-06. Depends on B. Follow C in the default sequence. Run in order.
+AI-01, AI-02, CHG-01, NFR-03–NFR-06. Depends on B and C. Run in order. DC-26 and DC-29 are split into separately tested and committed phases below. Apply the five-hour usage-window checks to each lettered row. Complete all children before accepting the parent.
+
+Keep [ADR-0029](../../decisions/ADR-0029-document-review.md) in force. Review remains read-only. Reopening a report, navigating to evidence and changing a finding’s status are local actions. Discuss sends context only when the user submits a message. Amendments use the existing proposal and acceptance flow.
 
 | Phase | A / I / T | Scope and passing evidence |
 |---|---|---|
 | DC-23 | H / M / M | Record provider contract decision. Separate driver, configured account and model identity behind existing bindings. Test collision, sign-out and legacy binding migration without changing credentials. |
 | DC-24 | M / M / M | Declare supported tools, model options, context reporting, streaming, cancellation, resume, branching and steering for existing adapters. Test unknown capabilities and safe defaults. |
 | DC-25 | M / M / M | Drive composer controls and request validation from declarations. Test unsupported options, model changes and honest degraded modes. Keep host policy authoritative. |
-| DC-26 | M / M / M | Attach a comment to a finding or highlighted range using DC-14 evidence. Collect several comments in one prompt. Verify removal, navigation and stale references. |
+| DC-26a | M / M / M | Give the saved review and its findings stable identities. Resolve each quoted passage to DC-14 revision and byte spans within the credited batches. Preserve multiple sources. Test duplicate quotes, ambiguous matches, Unicode, legacy checkpoints and replacement. Never guess a location. |
+| DC-26b | M / M / M | Add a persistent review entry to the originating chat. Reopen the current report after restart or switching documents without rerunning review. Show partial coverage and omissions. Add keyboard-accessible Go to source and focus return. Verify chat and account isolation, stale or moved files, replacement, reset and deletion. |
+| DC-26c | M / M / M | Add Discuss to a finding and attach comments to highlighted ranges. Collect several comments in one editable prompt. Show and remove individual attachments. Test both adapters, stale evidence, draft preservation and zero disclosure before Send. |
+| DC-26d | M / M / M | Add Discuss entire report. Answer follow-ups from saved findings, evidence references, coverage and unresolved issues without reattaching or resending the document. Bound context and disclose omissions. If the report cannot fit, offer an explicit narrower scope. Test prioritization, partial reports, overflow and exclusion of unrelated document text on both adapters. |
 | DC-27 | H / M / H | Translate one finding into an existing revision-checked change proposal for a bounded range in a large document. Test stale base, front matter, unchanged surrounding bytes, rejection and rollback. |
 | DC-28 | M / M / H | Group several non-overlapping proposals using existing review infrastructure. Verify overlap refusal, partial acceptance, concurrent edits and recovery. Preserve existing multi-file gates. |
-| DC-29 | M / M / M | Project accepted, rejected and pending changes into the next turn. Test revising just the remaining clause after restart on both adapters. |
+| DC-29a | M / M / M | Let users mark each finding Open, Dismissed or Resolved and reopen it. Default to Open. Persist status per finding in the private chat. Test restart, duplicate findings, replacement, reset and deletion. Keep finding status independent of proposal acceptance, rejection and processing coverage. |
+| DC-29b | M / M / M | Carry finding statuses and accepted, rejected and pending changes into follow-up discussion. After an accepted edit, preserve the original report as historical evidence. Revalidate remaining passages against the new revision before proposing changes. Block ambiguous or changed targets. Test revising only the remaining clause after restart on both adapters. |
+| DC-29c | M / M / M | Run the contract workflow below with both scripted adapters. Record the saved diff, evidence, disclosures, omissions and restart results. Verify keyboard operation on Omarchy. Record separate gaps for live models and Windows. |
+
+### Contract workflow and checkpoint before DC-30
+
+1. Import a long synthetic DOCX contract, save the Markdown and run Review. Reopen the report from chat after restart without another provider request.
+2. Ask “Which risks should I prioritize as the supplier?” Discuss one finding, navigate to the cited clause and comment on several passages. Check that the report’s coverage limits remain visible and the original document is not resent.
+3. Request two amendments. Accept one, reject the other and save. Mark the first finding resolved, dismiss another and leave one open. Restart, reopen a dismissed finding and negotiate the outstanding clause.
+4. Verify the saved Markdown contains only approved changes, with front matter and unrelated text intact. Confirm stale evidence cannot authorize an edit. Complete the workflow entirely in Offish.
+
+Pause after DC-29 for a real-world user trial before starting DC-30. Record friction and decide what to correct before provider switching work. Keep private contracts out of automated tests and project records.
 
 ## E · Provider continuity and extension
 
