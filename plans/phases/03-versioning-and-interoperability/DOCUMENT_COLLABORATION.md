@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-27 accepted. DC-28 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-28 accepted. DC-29a is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -324,3 +324,7 @@ Nine focused Rust tests and 30 conversation and review UI tests passed. Both pro
 ## DC-27 evidence · 18 December 2026
 
 Three collaboration tests and 30 conversation and review UI tests passed. A large UTF-8 fixture verifies protected front matter, unchanged bytes on discard, stale staging refusal, save and checkpoint restoration.
+
+## DC-28 evidence · 18 December 2026
+
+18 Rust collaboration and proposal tests and 30 JS tests passed. Reversed selections map to source order. Overlap, malformed replies, stale staging and concurrent writes fail closed. Partial acceptance relocates the remaining hunk and checkpoints restore exact bytes. Existing multi-file gates unchanged.

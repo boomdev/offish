@@ -205,3 +205,99 @@ fn amendment_is_bounded_and_reversible() {
         .unwrap();
     assert_eq!(root.read(path).unwrap().text.unwrap(), body);
 }
+
+fn group(
+    project: &Project,
+    provider: Provider,
+    r: &Review,
+    indices: &[usize],
+) -> io::Result<crate::agent::document_review::discussion::Context> {
+    let mut req = request(project, Route::Ask, "");
+    req.mode = Mode::Edit;
+    req.provider = provider;
+    req.review = indices.iter().map(|&i| comment(r, i)).collect();
+    prepare(
+        &mut req,
+        Some("fixture"),
+        &project.workspace,
+        &project.private,
+        &project.history(),
+    )
+    .map(|pair| pair.0)
+}
+
+#[test]
+fn grouping_refuses_overlap_and_preserves_partial_acceptance() {
+    use crate::workspace::review::Acceptance;
+    let project = Project::new();
+    let provider = Provider::Cursor;
+    let body = "Alpha clause. Private. Bravo.";
+    let r = seed(
+        &project,
+        provider,
+        body,
+        &["Alpha", "Alpha clause", "Bravo"],
+    );
+    assert!(group(&project, provider, &r, &[0, 1, 2]).is_err());
+    let index = |q: &str| {
+        r.snapshot
+            .as_ref()
+            .unwrap()
+            .findings
+            .iter()
+            .position(|f| f.finding.quote == q)
+            .unwrap()
+    };
+    let ctx = group(&project, provider, &r, &[index("Bravo"), index("Alpha")]).unwrap();
+    let c = &ctx.targets[0].1;
+    let stage = |value: &str| {
+        ctx.stage(
+            "operation",
+            SourceEdit {
+                from: c.from,
+                to: c.to,
+                expected: c.text.clone(),
+                replacement: value.into(),
+            },
+            &project.workspace,
+            &project.private,
+        )
+    };
+    assert!(stage("invalid").is_err());
+    assert!(stage("[]").is_err());
+    let changes = r#"["B","First"]"#;
+    let Staged::Edit { proposal, .. } = stage(changes).unwrap() else {
+        panic!()
+    };
+    let (_, root, path) = project.workspace.route(&r.path).unwrap();
+    let Acceptance::Accepted {
+        revision,
+        checkpoint_id,
+        remaining: Some(next),
+    } = root
+        .accept_proposal(&proposal, &[proposal.hunks[0].id.clone()])
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(next.hunks[0].edit.from, "First clause. Private. ".len());
+    assert_eq!(
+        root.read(path).unwrap().text.unwrap(),
+        "First clause. Private. Bravo."
+    );
+    assert!(stage(changes).is_err());
+    fs::write(project.root().join("brief.md"), "Concurrent").unwrap();
+    assert!(matches!(
+        root.accept_proposal(&next, &[next.hunks[0].id.clone()])
+            .unwrap(),
+        Acceptance::Conflict { .. }
+    ));
+    fs::write(
+        project.root().join("brief.md"),
+        "First clause. Private. Bravo.",
+    )
+    .unwrap();
+    root.restore_checkpoint(path, &revision, checkpoint_id)
+        .unwrap();
+    assert_eq!(root.read(path).unwrap().text.unwrap(), body);
+}

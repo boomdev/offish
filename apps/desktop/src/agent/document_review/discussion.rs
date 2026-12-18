@@ -2,6 +2,9 @@
 use crate::agent::{
     ActiveWorkspace, HistoryStore, InlineAttachment, Mode, Provider, Request, Snippet,
 };
+use crate::agent::{
+    Captured, ContextReader, PROFILE_VERSION, SourceEdit, SourceEdits, Staged, capture,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{io, path::PathBuf};
@@ -17,6 +20,7 @@ pub(crate) struct Comment {
 #[derive(Clone)]
 pub(crate) struct Context {
     pub path: String,
+    pub(in crate::agent) targets: Vec<(String, Captured)>,
     pub revision: String,
     provider: String,
     subject: String,
@@ -52,7 +56,7 @@ pub(crate) fn prepare(
     let comments = std::mem::take(&mut request.review);
     let amend = request.mode == Mode::Edit;
     if (amend
-        && (comments.len() != 1 || !request.inline.is_empty() || comments[0].finding_id == "all"))
+        && (comments.len() > 4 || !request.inline.is_empty() || comments[0].finding_id == "all"))
         || comments.len() > 8
         || request.selection.is_some()
         || request.pdf_correction.is_some()
@@ -74,12 +78,13 @@ pub(crate) fn prepare(
     }
     let summary = saved.summary;
     let entire = comments.iter().any(|c| c.finding_id == "all");
-    if entire && comments.len() != 1 {
+    if entire && (amend || comments.len() != 1) {
         return Err(io::Error::other(
             "Choose the entire report or individual findings.",
         ));
     }
     let mut items = Vec::new();
+    let mut targets: Vec<(String, Captured)> = Vec::new();
     for c in comments {
         if c.review_id != summary.review_id || c.comment.len() > 1024 {
             return Err(stale());
@@ -94,7 +99,7 @@ pub(crate) fn prepare(
             .find(|f| f.id == c.finding_id)
             .ok_or_else(stale)?;
         if amend {
-            use crate::agent::{ContextReader, Selection, SourceMap, checked_source};
+            use crate::agent::{Selection, SourceMap, checked_source};
             let [span] = item.evidence.as_slice() else {
                 return Err(stale());
             };
@@ -112,12 +117,35 @@ pub(crate) fn prepare(
                 return Err(stale());
             }
             let range = SourceMap::new(&source)?.editor_range(span.start..span.end)?;
-            request.selection = Some(Selection {
+            let selection = Selection {
                 path: review.path.clone(),
                 base: Some(revision),
                 from: Some(range.start),
                 to: Some(range.end),
-            });
+            };
+            let target = capture(
+                workspace,
+                &mut ContextReader::new(private),
+                selection,
+                Mode::Edit,
+            )?;
+            if targets
+                .iter()
+                .any(|(_, t)| t.from < target.to && target.from < t.to)
+            {
+                return Err(io::Error::other(
+                    "Choose distinct, non-overlapping clauses.",
+                ));
+            }
+            if targets.is_empty() {
+                request.selection = Some(Selection {
+                    path: target.path.clone(),
+                    base: Some(target.base.clone()),
+                    from: Some(range.start),
+                    to: Some(range.end),
+                });
+            }
+            targets.push((item.id.clone(), target));
         }
         items.push(serde_json::json!({"finding":item.finding,"comment":c.comment,"batches":item.batches,"ambiguous":item.ambiguous}));
     }
@@ -129,6 +157,7 @@ pub(crate) fn prepare(
     }
     request.research = None;
     let context = Context {
+        targets,
         path: review.path.clone(),
         revision: review.revision.clone(),
         provider: provider.into(),
@@ -143,4 +172,72 @@ pub(crate) fn prepare(
             text,
         },
     ))
+}
+
+impl Context {
+    // The adapter returns its normal bounded replacement field. For a group
+    // only the replacement strings are model-controlled, never the ranges.
+    pub fn stage(
+        &self,
+        id: &str,
+        edit: SourceEdit,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+    ) -> io::Result<Staged> {
+        let invalid = || {
+            io::Error::other("Expected one replacement per selected clause. Try fewer amendments.")
+        };
+        let (_, first) = self.targets.first().ok_or_else(invalid)?;
+        if edit.from != first.from || edit.to != first.to || edit.expected != first.text {
+            return Err(invalid());
+        }
+        let replacements = if self.targets.len() == 1 {
+            vec![edit.replacement]
+        } else {
+            serde_json::from_str::<Vec<String>>(&edit.replacement).map_err(|_| invalid())?
+        };
+        if replacements.len() != self.targets.len() {
+            return Err(invalid());
+        }
+        let mut hunks = Vec::new();
+        for ((key, target), replacement) in self.targets.iter().zip(replacements) {
+            let mut change = SourceEdit {
+                from: target.from,
+                to: target.to,
+                expected: target.text.clone(),
+                replacement,
+            };
+            if target.crlf {
+                change.replacement = change
+                    .replacement
+                    .replace("\r\n", "\n")
+                    .replace('\n', "\r\n");
+            }
+            let (_, change) = target.validate_edit(change, workspace, private)?;
+            hunks.push(crate::agent::Hunk {
+                id: key.clone(),
+                edit: change,
+            });
+        }
+        hunks.sort_by_key(|h| h.edit.from);
+        let source = first.current_source(workspace, private)?;
+        SourceEdits {
+            profile: PROFILE_VERSION,
+            edits: hunks.iter().map(|h| h.edit.clone()).collect(),
+        }
+        .apply(&source, 16 * 1024 * 1024)?;
+        let (_, _, relative) = workspace.route(&self.path)?;
+        Ok(Staged::Edit {
+            path: self.path.clone(),
+            fixture_chat: None,
+            proposal: crate::agent::Proposal {
+                operation_id: id.into(),
+                path: relative.into(),
+                base_revision: self.revision.clone(),
+                profile: PROFILE_VERSION,
+                hunks,
+                source_reference: None,
+            },
+        })
+    }
 }

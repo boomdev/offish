@@ -687,6 +687,7 @@ impl Adapter for Fixture {
 }
 
 struct Running {
+    discussion: Option<document_review::discussion::Context>,
     // Only the live turn keeps its document references usable.
     _document_access: Option<Arc<()>>,
     selection: Option<Captured>,
@@ -1180,6 +1181,9 @@ impl Conversation {
             prepared.files.push(file);
             prepared.followup.clear();
             prepared.stored_prompt.push_str(" [Saved review]");
+            if context.targets.len() > 1 {
+                prepared.prompt.push_str(&format!("\nFor these {} amendments, encode the replacement field as a JSON array of strings serialized into one string. Supply exactly one new clause per finding.quote in review.json selected order, including the first selection. No surrounding text.",context.targets.len()));
+            }
             prepared.discussion = Some(context);
         }
         prepared.codex_session_account = codex_session_account;
@@ -1865,6 +1869,7 @@ impl Conversation {
         let worker = take_published_worker();
         self.phase = Phase::Streaming(Box::new(Running {
             _document_access: document_access,
+            discussion: prepared.discussion,
             selection: prepared.selection,
             creation_folder: prepared.creation_folder,
             pdf_source: prepared.pdf_source,
@@ -2032,7 +2037,12 @@ impl Conversation {
                 }
             }
             Some(Event::Candidate(edit)) if turn.mode == Mode::Edit => {
-                if let Some(reference) = pdf_source.as_ref() {
+                if let Some(context) = &turn.discussion {
+                    match context.stage(id, edit, workspace, private) {
+                        Ok(staged) => Some(staged),
+                        Err(error) => return self.fail(history, error.to_string()),
+                    }
+                } else if let Some(reference) = pdf_source.as_ref() {
                     let Some(selection) = turn.selection.as_ref() else {
                         return self.fail(
                             history,
