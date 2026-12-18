@@ -50,7 +50,9 @@ pub(crate) fn prepare(
     };
     let subject = account.ok_or_else(stale)?;
     let comments = std::mem::take(&mut request.review);
-    if request.mode != Mode::Ask
+    let amend = request.mode == Mode::Edit;
+    if (amend
+        && (comments.len() != 1 || !request.inline.is_empty() || comments[0].finding_id == "all"))
         || comments.len() > 8
         || request.selection.is_some()
         || request.pdf_correction.is_some()
@@ -91,6 +93,32 @@ pub(crate) fn prepare(
             .iter()
             .find(|f| f.id == c.finding_id)
             .ok_or_else(stale)?;
+        if amend {
+            use crate::agent::{ContextReader, Selection, SourceMap, checked_source};
+            let [span] = item.evidence.as_slice() else {
+                return Err(stale());
+            };
+            let (_, root, path) = workspace.route(&review.path)?;
+            let (source, revision) = checked_source(
+                &mut ContextReader::new(private),
+                root,
+                path,
+                Some(&review.revision),
+            )?;
+            if item.ambiguous
+                || span.revision != revision
+                || source.get(span.start..span.end) != Some(item.finding.quote.as_str())
+            {
+                return Err(stale());
+            }
+            let range = SourceMap::new(&source)?.editor_range(span.start..span.end)?;
+            request.selection = Some(Selection {
+                path: review.path.clone(),
+                base: Some(revision),
+                from: Some(range.start),
+                to: Some(range.end),
+            });
+        }
         items.push(serde_json::json!({"finding":item.finding,"comment":c.comment,"batches":item.batches,"ambiguous":item.ambiguous}));
     }
     let text=serde_json::json!({"scope":if entire{"entire report"}else{"selected findings"},"partial":summary.partial,"completed":summary.completed,"total":summary.total,"selected":items}).to_string();

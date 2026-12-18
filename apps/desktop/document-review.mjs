@@ -60,7 +60,11 @@ function report(summary, run, revealCitation, attach) {
         discuss.type = "button";
         discuss.disabled = Boolean(run.result.historical);
         discuss.addEventListener("click", () => { if (!run.running) attach(item); });
-        row.append(discuss);
+        const amend = element("button", "Propose amendment");
+        amend.type = "button";
+        amend.disabled = Boolean(run.result.historical || item.ambiguous || item.evidence?.length !== 1);
+        amend.addEventListener("click", () => { if (!run.running) attach(item, true); });
+        row.append(discuss, amend);
         host.append(row);
     }
 }
@@ -93,9 +97,9 @@ export function setupDocumentReview({invoke, context, status, savedContext, onSa
             (result.historical ? " · Historical review. The file has changed." : " · Saved review");
         if (saved) {
             onSaved?.(run.source);
-            report(summary, run, revealCitation, item => {
+            report(summary, run, revealCitation, (item, amend = false) => {
                 dismiss();
-                onDiscuss?.(summary, item);
+                onDiscuss?.(summary, item, amend, run.source);
             });
         }
     }

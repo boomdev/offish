@@ -121,3 +121,87 @@ fn entire_report_has_coverage_and_never_silently_truncates() {
         assert!(send().err().unwrap().to_string().contains("Select fewer"));
     }
 }
+
+fn amendment(
+    project: &Project,
+    provider: Provider,
+    r: &Review,
+    indices: &[usize],
+) -> io::Result<Captured> {
+    let mut req = request(project, Route::Ask, "");
+    req.mode = Mode::Edit;
+    req.provider = provider;
+    req.review = indices.iter().map(|&i| comment(r, i)).collect();
+    prepare(
+        &mut req,
+        Some("fixture"),
+        &project.workspace,
+        &project.private,
+        &project.history(),
+    )?;
+    capture(
+        &project.workspace,
+        &mut ContextReader::new(&project.private),
+        req.selection.unwrap(),
+        Mode::Edit,
+    )
+}
+#[test]
+fn amendment_is_bounded_and_reversible() {
+    use crate::workspace::review::Acceptance;
+    let project = Project::new();
+    let body = format!(
+        "---\ntitle: Secret\n---\n{} 🌍 Alpha. Bravo.",
+        "More text. ".repeat(6000)
+    );
+    let provider = Provider::Codex;
+    let r = seed(&project, provider, &body, &["Secret", "Alpha"]);
+    let index = |q: &str| {
+        r.snapshot
+            .as_ref()
+            .unwrap()
+            .findings
+            .iter()
+            .position(|f| f.finding.quote == q)
+            .unwrap()
+    };
+    assert!(amendment(&project, provider, &r, &[index("Secret")]).is_err());
+    let c = amendment(&project, provider, &r, &[index("Alpha")]).unwrap();
+    let (_, root, path) = project.workspace.route(&r.path).unwrap();
+    let stage = || {
+        c.stage(
+            "operation",
+            SourceEdit {
+                from: c.from,
+                to: c.to,
+                expected: c.text.clone(),
+                replacement: "Beta".into(),
+            },
+            &project.workspace,
+            &project.private,
+        )
+    };
+    drop(stage().unwrap());
+    assert_eq!(root.read(path).unwrap().text.unwrap(), body);
+    let Staged::Edit { proposal, .. } = stage().unwrap() else {
+        panic!()
+    };
+    let Acceptance::Accepted {
+        revision,
+        checkpoint_id,
+        ..
+    } = root
+        .accept_proposal(&proposal, &["selection".into()])
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        root.read(path).unwrap().text.unwrap(),
+        body.replace("Alpha", "Beta")
+    );
+    assert!(stage().is_err());
+    root.restore_checkpoint(path, &revision, checkpoint_id)
+        .unwrap();
+    assert_eq!(root.read(path).unwrap().text.unwrap(), body);
+}
