@@ -587,6 +587,20 @@ mod tests {
         }
         drop(session);
         assert_eq!(public, discover().unwrap());
+        let session = Session::configured(
+            OPENCODE,
+            &stop,
+            Some("opencode/deepseek-v4.1-flash-free"),
+            false,
+            Some(&account),
+        )
+        .unwrap();
+        assert_eq!(
+            session
+                .prompt("Verify synthetic authorization", &stop)
+                .unwrap(),
+            "verified"
+        );
     }
 
     #[test]

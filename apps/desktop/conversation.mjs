@@ -783,6 +783,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         const valid = () => token === catalogRequest && current === generation && driver === provider.value && owner === chat;
         catalogDriver = driver;
         models = [];
+        $("opencode-access").hidden = true;
         const cloud = PROVIDERS[provider.value];
         model.replaceChildren(option("", cloud?.fallback ?? "Offline"));
         model.value = "";
@@ -795,6 +796,10 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             if (!models.length) {
                 status(driver === "opencode" ? "No OpenCode Zen models available. Reopen settings to retry." : "Model options unavailable. Using the provider default.");
                 return;
+            }
+            if (driver === "opencode") {
+                $("opencode-access").textContent = catalog.account_specific ? "Console connected" : "Public access";
+                $("opencode-access").hidden = false;
             }
             model.replaceChildren(option("", cloud.fallback),
                 ...models.map(entry => option(entry.model, entry.name)));

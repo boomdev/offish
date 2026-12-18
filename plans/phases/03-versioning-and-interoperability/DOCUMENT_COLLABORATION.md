@@ -433,3 +433,9 @@ Added OpenCode Console device authorization, renewal, dedicated Linux secret ent
 Bound Zen discovery and ACP sessions to the selected Console account and organization. The installed OpenCode 2.5.1 CLI imported a synthetic credential, listed additional models and returned to the public catalog in a fresh sandbox. An isolated GNOME Keyring test verified simulated renewal, reopening in a new process, failed renewal and disconnect. Live verification ended at the pending device challenge. Signed-in catalog access, real token renewal and paid inference remain unverified.
 
 Passed 15 focused Rust checks, 313 regular Rust tests with 24 ignored, five opt-in integrations and 127 JavaScript tests. Formatting, diff, editor bundle, desktop check and native build passed. System Clippy retained 50 library and 70 test warnings.
+
+### DC-33E follow-up · Zen free usage limits
+
+The free-limit response previously suggested signing in even with a Console credential. Model settings now show Console or public access, and quota messages distinguish them. When OpenCode starts on another default, Offish explicitly selects the requested advertised model through ACP and checks confirmation before prompting.
+
+OpenCode 2.5.1 sent a synthetic bearer token and the requested deepseek-v4.1-flash-free model to an isolated loopback endpoint. No live account or quota was tested. All 15 focused Rust checks passed. All 127 JavaScript checks passed serially after one unrelated table preview assertion failed in the concurrent run. Bundle, native build, formatting and diff checks passed.

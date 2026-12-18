@@ -219,9 +219,23 @@ impl Session {
                 IFS= read -r entry
                 printf '%s' "$entry" | /usr/bin/opencode auth import --standalone >/dev/null
                 unset entry
-                exec /usr/bin/opencode acp
+                exec "$@"
             "#,
+                "offish",
             ]);
+            #[cfg(test)]
+            let command: &[&str] = if !network && model.is_some() {
+                &[
+                    "/usr/bin/python3",
+                    "-I",
+                    "-c",
+                    include_str!("acp/model.py"),
+                    "console",
+                ]
+            } else {
+                command
+            };
+            sandbox.args(command);
         } else {
             sandbox.args(command);
         }
@@ -330,13 +344,17 @@ impl Session {
         }
     }
 
-    fn result(mut frame: Value, id: u32) -> io::Result<Value> {
+    fn result(mut frame: Value, id: u32, console: bool) -> io::Result<Value> {
         // Never echo raw provider diagnostics or request bodies.
         if frame["id"] == id && frame.get("error").is_some() {
             return Err(io::Error::other(
                 match frame["error"]["data"]["status"].as_u64() {
                     Some(429) if frame["error"]["data"]["errorName"] == "provider.free-limit" => {
-                        "OpenCode Zen free usage limit reached. Sign in to OpenCode Console or wait for the reset."
+                        if console {
+                            "OpenCode Console is connected. Zen’s free usage limit has been reached. Wait for the reset or choose a paid Zen model in Model settings. Charges may apply."
+                        } else {
+                            "OpenCode Zen free usage limit reached in public mode. Wait for the reset or sign in to OpenCode Console for more model options."
+                        }
                     }
                     Some(429) => "OpenCode Zen rate limit reached. Try again later.",
                     Some(401 | 403) => {
@@ -378,7 +396,7 @@ impl Session {
             "initialize",
             json!({"protocolVersion":1,"clientCapabilities":{}}),
         )?;
-        let hello = Self::result(session.receive(stop)?, 1)?;
+        let hello = Self::result(session.receive(stop)?, 1, session.access.is_some())?;
         if hello["protocolVersion"] != 1 || !hello["agentCapabilities"].is_object() {
             return Err(invalid());
         }
@@ -395,7 +413,7 @@ impl Session {
             ));
         }
         session.send(2, "session/new", json!({"cwd":"/work","mcpServers":[]}))?;
-        let opened = Self::result(session.receive(stop)?, 2)?;
+        let opened = Self::result(session.receive(stop)?, 2, session.access.is_some())?;
         session.id = opened["sessionId"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 256)
@@ -406,13 +424,6 @@ impl Session {
                 .iter()
                 .filter(|o| o["category"] == "model" && o["type"] == "select")
             {
-                if let Some(expected) = model
-                    && option["currentValue"] != expected
-                {
-                    return Err(io::Error::other(
-                        "OpenCode changed the selected model. Refresh the catalog.",
-                    ));
-                }
                 if let Some(models) = option["options"].as_array() {
                     session.models.extend(
                         models
@@ -424,10 +435,51 @@ impl Session {
                 }
             }
         }
-        if let Some(expected) = model
-            && !session.models.iter().any(|id| id == expected)
-        {
-            return Err(invalid());
+        if let Some(expected) = model {
+            if !session.models.iter().any(|id| id == expected) {
+                return Err(invalid());
+            }
+            let selected = |response: &Value| {
+                response["configOptions"].as_array().is_some_and(|options| {
+                    options.iter().any(|o| {
+                        o["category"] == "model"
+                            && o["type"] == "select"
+                            && o["currentValue"] == expected
+                    })
+                })
+            };
+            if !selected(&opened) {
+                session.send(
+                    0,
+                    "session/set_config_option",
+                    json!({
+                        "sessionId":session.id, "configId":"model", "value":expected
+                    }),
+                )?;
+                // OpenCode publishes configuration and command updates before the reply.
+                let changed = loop {
+                    let frame = session.receive(stop)?;
+                    if frame.get("id").is_some() {
+                        break Self::result(frame, 0, session.access.is_some())?;
+                    }
+                    if frame["method"] != "session/update"
+                        || frame["params"]["sessionId"] != session.id
+                        || frame.get("error").is_some()
+                        || frame.get("result").is_some()
+                        || !matches!(
+                            frame["params"]["update"]["sessionUpdate"].as_str(),
+                            Some("available_commands_update" | "config_option_update")
+                        )
+                    {
+                        return Err(invalid());
+                    }
+                };
+                if !selected(&changed) {
+                    return Err(io::Error::other(
+                        "OpenCode could not select the requested model. Refresh the catalog.",
+                    ));
+                }
+            }
         }
         Ok(session)
     }
@@ -451,7 +503,7 @@ impl Session {
         loop {
             let frame = self.receive(stop)?;
             if frame.get("id").is_some() {
-                let result = Self::result(frame, id)?;
+                let result = Self::result(frame, id, self.access.is_some())?;
                 if result["stopReason"] != "end_turn" || answer.trim().is_empty() {
                     return Err(invalid());
                 }
@@ -646,15 +698,22 @@ mod tests {
     const FAKE: &str = include_str!("acp/fake.py");
     #[test]
     fn rejects_wrong_reply_ids_and_ambiguous_envelopes() {
-        let error=Session::result(json!({"id":3,"error":{"message":"private","data":{"status":429,"errorName":"provider.free-limit"}}}),3).unwrap_err().to_string();
-        assert!(error.contains("free usage limit") && !error.contains("private"));
+        let frame = json!({"id":3,"error":{"message":"private","data":{"status":429,"errorName":"provider.free-limit"}}});
+        for console in [false, true] {
+            let error = Session::result(frame.clone(), 3, console)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("free usage limit") && !error.contains("private"));
+            assert_eq!(error.contains("sign in"), !console);
+            assert_eq!(error.contains("Console is connected"), console);
+        }
         for frame in [
             json!({"id":2,"result":{}}),
             json!({"id":1,"method":"fs/write_text_file","result":{}}),
             json!({"id":1,"error":{},"result":{}}),
             json!({"id":1,"result":"unstructured"}),
         ] {
-            assert!(Session::result(frame, 1).is_err());
+            assert!(Session::result(frame, 1, false).is_err());
         }
     }
 

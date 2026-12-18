@@ -1481,7 +1481,7 @@ test("OpenCode waits for browser approval and keeps public access explicit", asy
             case "cancel_opencode_login": assert.deepEqual(args,{id:42});finish(false);return;
             case "use_public_opencode": case "disconnect_opencode": return;
             case "opencode_models": return {
-                capabilities:{driver:"opencode",model_selection:true},account_specific:true,
+                capabilities:{driver:"opencode",model_selection:true},account_specific:!calls.includes("use_public_opencode"),
                 models:[{model:"opencode/model"}]
             };
             default: assert.fail(command);
@@ -1507,6 +1507,7 @@ test("OpenCode waits for browser approval and keeps public access explicit", asy
     await connected;
     assert.equal($("opencode-login").open,false);
     assert.equal($("opencode-login-code").textContent,"");
+    assert.equal($("opencode-access").textContent,"Console connected");
     assert.equal($("opencode-public").hidden,true);
     assert.equal($("conversation-connect").textContent,"Reconnect OpenCode");
     assert.equal(calls.at(-1),"opencode_models");
@@ -1516,4 +1517,5 @@ test("OpenCode waits for browser approval and keeps public access explicit", asy
     assert.equal(calls.includes("use_public_opencode"),false);
     await $("opencode-public").click();
     assert.deepEqual(calls.slice(-2),["use_public_opencode","opencode_models"]);
+    assert.equal($("opencode-access").textContent,"Public access");
 });

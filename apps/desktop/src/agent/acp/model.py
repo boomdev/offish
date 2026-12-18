@@ -1,6 +1,7 @@
 """Loopback model for the installed OpenCode test, inside bubblewrap only."""
 import json
 import os
+import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -9,7 +10,11 @@ class Model(BaseHTTPRequestHandler):
     def do_POST(self):
         data = self.rfile.read(int(self.headers["Content-Length"]))
         assert b"UNAPPROVED_CANARY" not in data and b"private.md" not in data
-        if b"Amend contract pair" in data:
+        if sys.argv[1:] == ["console"]:
+            answer = "verified" if self.headers.get("Authorization") == "Bearer access-example" else "missing"
+            if json.loads(data)["model"] != "deepseek-v4.1-flash-free":
+                answer = "unexpected model"
+        elif b"Amend contract pair" in data:
             assert b"Alpha" in data and b"Bravo" in data and b"Private sentinel" not in data
             answer = json.dumps(dict(summary="Two amendments", replacement=json.dumps(["First", "Second"])))
         else:
@@ -36,7 +41,7 @@ if Path.cwd() != Path("/work") or Path.home() != Path("/home/test") or Path("/et
 
 server = HTTPServer(("127.0.0.1", 0), Model)
 config = Path.home() / ".config/opencode"
-config.mkdir(parents=True)
+config.mkdir(parents=True, exist_ok=True)
 provider = dict(
     name="Fixture", env=["FIXTURE_API_KEY"],
     package="@opencode/ai/providers/openai-compatible",
@@ -44,7 +49,10 @@ provider = dict(
     models=dict(notice=dict(name="Notice")),
 )
 with (config / "opencode.json").open("x") as file:
-    json.dump(dict(model="fixture/notice", providers=dict(fixture=provider)), file)
+    if sys.argv[1:] == ["console"]:
+        json.dump(dict(providers=dict(opencode=dict(settings=provider["settings"]))), file)
+    else:
+        json.dump(dict(model="fixture/notice", providers=dict(fixture=provider)), file)
 os.environ["FIXTURE_API_KEY"] = "dummy"
 if os.fork():
     server.server_close()
