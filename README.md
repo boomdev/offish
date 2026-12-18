@@ -84,18 +84,42 @@ Run the filesystem tests with `cargo test --locked --no-default-features`.
 
 Open **Model settings** in the chat composer. Offish shows the options
 advertised by the current provider and model. Switching models clears effort
-and fast mode. Cursor currently lists model names without those options.
-If the catalog is unavailable, you can still send with the default model.
+and fast mode. Cursor and OpenCode currently list model names without those options.
+If the catalog is unavailable, Codex and Cursor can still use their defaults.
 Reopen settings to retry discovery.
 
 Offish checks explicit model choices before sending the prompt. Cursor
 queries its model list once per turn with an explicit choice, which can add
 latency. Model settings never grant workspace access. Whole-document Review
-uses separate, default-model sessions.
+uses separate sessions with the provider default for Codex and Cursor and
+the selected Zen model for OpenCode.
+
+### Use OpenCode on Linux
+
+Install OpenCode v2 and Bubblewrap at `/usr/bin/opencode` and `/usr/bin/bwrap`.
+In the chat composer open **Model settings**, select **OpenCode**, then choose
+a Zen model. **Refresh OpenCode models** repeats local discovery. Model
+availability and usage limits are checked by Zen when you send.
+
+Public models work without a key when capacity permits. For authenticated
+access launch Offish with `OPENCODE_API_KEY` set in its environment. Keep
+the key out of chat, files and command history. Restart Offish to change or
+remove the key. Authenticated requests may incur charges.
+
+Offish starts OpenCode with a disposable home and no access to the workspace,
+your CLI accounts, plugins or native session history. Offish mediates document
+requests. Zen and its model providers can receive your prompts and approved
+content, including for automatic title generation. Use a synthetic document
+first and check the chosen model’s data policies before sharing sensitive text.
+
+Chat history is stored locally. Offish supplies bounded recent messages to
+fresh sessions under the same identity. To switch between OpenCode, Codex
+and Cursor, select the new provider and send a text-only **Ask**. Review the
+preview and choose **Send with context**, **Send question only** or **Cancel**.
 
 ### Ask about a large Markdown document
 
-Open the saved Markdown file and choose **Ask** with Codex or Cursor.
+Open the saved Markdown file and choose **Ask** with Codex, Cursor or OpenCode.
 Check the **Reading** label above the message box, then ask about a clause
 or section. Switching tabs changes the document. Save unsaved work or
 choose **Remove** to ask without attaching it. Offish remembers removal
@@ -132,10 +156,10 @@ may have line labels only.
 
 ### Review a whole document
 
-Open and save a Markdown document, connect Codex or Cursor, then choose
+Open and save a Markdown document, select a connected provider, then choose
 **Review** beside Ask. Check the destination and request count before
 choosing **Start review**. This sends the entire saved file, including
-front matter, to the provider’s default model in fresh sessions. Each
+front matter, to the displayed destination in fresh sessions. Each
 batch contains up to 16 KiB plus 512 bytes of preceding context. Reviews
 are limited to 128 batches, with two attempts per batch. Charges may apply.
 
@@ -148,7 +172,8 @@ Clearing or deleting the chat removes its local checkpoint and findings.
 Check the quoted evidence and unresolved references. A fully processed
 document can still have a partial result. The model can miss important
 clauses and Offish checks at most 32 reference targets. Review makes no
-changes to the file.
+changes to the file. Choose **Amend** on a finding and send with optional
+instructions. Review each proposed edit before accepting it.
 
 ### Recover from a failed question
 

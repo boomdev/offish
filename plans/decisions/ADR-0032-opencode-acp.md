@@ -37,3 +37,24 @@ The test-only Python endpoint runs on loopback inside the isolated network. Open
 The requested Linux desktop integration supersedes the prototype-only restriction above. The feature flag retains isolated developer tests. The default build can launch the system OpenCode v2 CLI for an explicitly selected OpenCode Zen model. No other OpenCode integrations, plugins, CLI home, credentials database or session files are imported. The process receives only the optional OPENCODE_API_KEY from Offish's launch environment. Its hash scopes saved context. Public access has its own identity. An API key enables potentially billable models and must be rotated by restarting Offish.
 
 Only live turns share the network, as with the Cursor CLI. This trusts the installed CLI and its routing to Zen, including any title request. It does not enforce an endpoint allowlist. Deny OpenCode tools via V2 permissions, reject tool events, mount system runtimes and TLS roots read-only and use a disposable home and empty read-only working directory. Discovery stays offline. A selected model must match the new session's effective model before sending. No silent fallback at dispatch. Never put credentials in the WebView, logs, command arguments or chat. Windows remains unqualified.
+
+## Review, amendments and provider switching
+
+Desktop Ask and Edit use the same bounded JSON requests, validation and proposal
+conversion as the Cursor adapter. OpenCode has no native workspace grant. Each
+turn starts a new ACP session, with at most four prior shareable turns and 8 KiB
+of local follow-up for the same identity. Research continues inside that session.
+Review batches each start fresh with the model named in the disclosure.
+The host validates the result against the saved source and applies changes only
+after approval. The adapter buffers the final answer and does not display internal
+thoughts or native tool output.
+
+Transfer follows ADR-0031 using the latest message provider, falling back to
+the saved review provider in a review-only chat. The approved record never
+contains native session handles or account identifiers. The destination model
+and provider identities remain bound to the preview.
+
+Run the DC-33 test command above with the additional filters
+`opencode_document opencode_amendment provider_transfer` to cover the desktop
+integration. The installed CLI test uses a local model fixture. Desktop network
+availability and model quality depend on the chosen Zen service.

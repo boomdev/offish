@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-33B accepted. DC-33C is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33C accepted. DC-34 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -408,3 +408,9 @@ Added OpenCode selection, key-scoped chat identity, isolated model discovery, ex
 ## DC-33B evidence · 18 December 2026
 
 Enabled active Markdown, bounded host research, discussion and fresh review batches. A scripted ACP peer requested a late range of a 52 KiB agreement via a document reference, produced a source and completed a multi-batch review. The saved report was restricted to the original identity. Eight focused Rust checks, 122 JavaScript tests including active-document and review controls, formatting, bundle, desktop check and diff passed. Real Zen review quality remains unverified.
+
+## DC-33C evidence · 18 December 2026
+
+OpenCode shares Offish’s validated proposal conversion. The installed CLI with a synthetic loopback model produced two amendments, left the file unchanged before approval and applied only the selected hunk. Reopening preserved chat and review history. Different identities had no automatic replay. All six transfer directions passed simulated consent, isolation and change checks. Public Zen returned 429 during DC-33A. Paid accounts, live answer quality and Windows remain unverified. README covers launch and selection.
+
+Passed ten focused Rust checks, 309 regular Rust tests with 21 ignored, five existing opt-in integrations and 126 JavaScript tests. The isolated Linux WebKitGTK keyboard check with simulated IPC verified dropdown selection, model disclosure in Review and Ask dispatch. Formatting, diff, bundle, check and native build passed. System Clippy retained 50 library and 70 test warnings. DC-34 remains the signed-in Codex benchmark.

@@ -11,7 +11,9 @@ fn seed(project: &Project, provider: Provider, body: &str, quotes: &[&str]) -> R
     let mut r = Review::new(
         "root-0/brief.md".into(),
         root.read(path).unwrap().revision,
-        if provider == Provider::Cursor {
+        if provider == Provider::Opencode {
+            "opencode"
+        } else if provider == Provider::Cursor {
             "cursor"
         } else {
             "codex"
@@ -974,6 +976,10 @@ fn provider_transfer_requires_fresh_matching_consent() {
     for (source, target) in [
         (Provider::Codex, Provider::Cursor),
         (Provider::Cursor, Provider::Codex),
+        (Provider::Cursor, Provider::Opencode),
+        (Provider::Opencode, Provider::Cursor),
+        (Provider::Codex, Provider::Opencode),
+        (Provider::Opencode, Provider::Codex),
     ] {
         for include in [false, true] {
             let project = Project::new();
@@ -1012,6 +1018,9 @@ fn provider_transfer_requires_fresh_matching_consent() {
                 let mut req = request(&project, Route::Ask, "");
                 req.prompt = "What remains?".into();
                 req.provider = target;
+                if target == Provider::Opencode {
+                    req.settings.model = Some("opencode/example".into());
+                }
                 req.research = None;
                 req
             };
@@ -1080,4 +1089,58 @@ fn provider_transfer_requires_fresh_matching_consent() {
             assert!(error.to_string().contains("Preview the transfer again"));
         }
     }
+}
+
+#[cfg(all(feature = "acp-prototype", target_os = "linux"))]
+#[test]
+#[ignore = "requires installed OpenCode, bubblewrap and Python"]
+fn opencode_amendment_acceptance_and_scoped_history() {
+    let project = Project::new();
+    let provider = Provider::Opencode;
+    let body = "Alpha. Private sentinel. Bravo.";
+    let r = seed(&project, provider, body, &["Alpha", "Bravo"]);
+    let mut req = request(&project, Route::Ask, "");
+    req.mode = Mode::Edit;
+    req.provider = provider;
+    req.prompt = "Amend contract pair".into();
+    req.review = vec![comment(&r, 0), comment(&r, 1)];
+    let Staged::Edit { proposal, .. } =
+        dispatch_script(&project, req, &acp::installed_fixture()).unwrap()
+    else {
+        panic!()
+    };
+    let file = project.root().join("brief.md");
+    assert_eq!(fs::read_to_string(&file).unwrap(), body);
+    assert_eq!(proposal.hunks.len(), 2);
+    let (_, root, _) = project.workspace.route(&r.path).unwrap();
+    let h = project.history();
+    assert!(matches!(
+        accept_chat_hunk(&h, root, &proposal, &proposal.hunks[0].id, &r.path).unwrap(),
+        Acceptance::Accepted { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "First. Private sentinel. Bravo."
+    );
+    let reopened = project.history();
+    assert!(
+        reopened
+            .saved_review("opencode", "fixture")
+            .unwrap()
+            .open_report(&project.workspace, &project.private)
+            .unwrap()
+            .historical
+    );
+    let route = |subject| provider::Instance::new(provider, Some(subject)).route(true);
+    let (_, turns) = reopened.scoped_followup(route("fixture")).unwrap();
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].prompt.contains("Amend contract pair"));
+    assert!(
+        reopened
+            .scoped_followup(route("different"))
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    assert_eq!(reopened.load().unwrap().len(), 1);
 }

@@ -251,14 +251,6 @@ fn expired() -> io::Error {
     io::Error::other("The chat, account, or referenced document changed. Preview the switch again.")
 }
 
-fn other(driver: Provider) -> io::Result<Provider> {
-    match driver {
-        Provider::Codex => Ok(Provider::Cursor),
-        Provider::Cursor => Ok(Provider::Codex),
-        _ => Err(expired()),
-    }
-}
-
 pub(super) struct TransferRoute<'a> {
     pub source: Option<&'a str>,
     pub target: &'a str,
@@ -268,6 +260,8 @@ pub(super) struct TransferRoute<'a> {
 struct Accounts {
     codex: Option<(codex::auth::AccountStore, String)>,
     cursor: Option<String>,
+    #[cfg(target_os = "linux")]
+    opencode: String,
 }
 impl Accounts {
     fn load(
@@ -275,6 +269,8 @@ impl Accounts {
         cursor_accounts: &cursor::auth::AccountStore,
     ) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            opencode: super::acp::subject(),
             codex: accounts.bind_turn().ok(),
             cursor: cursor::verified_account(cursor_accounts).ok().flatten(),
         }
@@ -283,6 +279,8 @@ impl Accounts {
         match driver {
             Provider::Codex => self.codex.as_ref().map(|(_, s)| s.as_str()),
             Provider::Cursor => self.cursor.as_deref(),
+            #[cfg(target_os = "linux")]
+            Provider::Opencode => Some(self.opencode.as_str()),
             _ => None,
         }
     }
@@ -310,7 +308,17 @@ impl Plan {
                 "Use a text-only question to transfer context.",
             ));
         }
-        let driver = other(request.provider)?;
+        let driver = history.transfer_source()?;
+        if driver == request.provider
+            || driver == Provider::Offline
+            || request.provider == Provider::Offline
+        {
+            return Err(expired());
+        }
+        #[cfg(target_os = "linux")]
+        if request.provider == Provider::Opencode {
+            super::acp::validate_model(request.settings.model.as_deref())?;
+        }
         let target = Instance::new(request.provider, Some(destination));
         target
             .model(&request.settings)
@@ -446,7 +454,7 @@ impl Conversation {
         let destination = identities.subject(request.provider).ok_or_else(|| {
             io::Error::other("Connect a verified destination account to switch providers.")
         })?;
-        let source = identities.subject(other(request.provider)?);
+        let source = identities.subject(history.transfer_source()?);
         Plan::build(workspace, private, history, &request, source, destination)?
             .preview(self, request.provider)
     }
@@ -473,7 +481,7 @@ impl Conversation {
         let (accounts, cursor_accounts) = stores;
         let identities = Accounts::load(accounts, cursor_accounts);
         let target = identities.subject(request.provider).ok_or_else(expired)?;
-        let source = identities.subject(other(request.provider)?);
+        let source = identities.subject(history.transfer_source()?);
         let prepared = self.prepare_transfer(
             workspace,
             private,

@@ -8,14 +8,19 @@ from pathlib import Path
 class Model(BaseHTTPRequestHandler):
     def do_POST(self):
         data = self.rfile.read(int(self.headers["Content-Length"]))
-        assert b"Thirty days" in data and b"What notice is required?" in data
         assert b"UNAPPROVED_CANARY" not in data and b"private.md" not in data
+        if b"Amend contract pair" in data:
+            assert b"Alpha" in data and b"Bravo" in data and b"Private sentinel" not in data
+            answer = json.dumps(dict(summary="Two amendments", replacement=json.dumps(["First", "Second"])))
+        else:
+            assert b"Thirty days" in data and b"What notice is required?" in data
+            answer = "Notice is thirty days."
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         for delta, reason in [
-            ({"role": "assistant", "content": "Notice "}, None),
-            ({"content": "is thirty days."}, None),
+            ({"role": "assistant", "content": answer[:5]}, None),
+            ({"content": answer[5:]}, None),
             ({}, "stop"),
         ]:
             event = dict(

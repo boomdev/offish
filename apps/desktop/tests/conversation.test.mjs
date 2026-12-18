@@ -1377,7 +1377,8 @@ test("review comments stay local, removable and separate from the active documen
     assert.equal(sent[2].review[0].finding_id,"f");
 });
 
-for (const [source,destination] of [["cursor","codex"],["codex","cursor"]]) {
+for (const [source,destination] of [["cursor","codex"],["codex","cursor"],["opencode","codex"],
+    ["opencode","cursor"],["codex","opencode"],["cursor","opencode"]]) {
     test(source+" to "+destination+" requires consent, preserves cancelled drafts and skips automatic attachments",async t=>{
         const $=fixtureDOM(t);
         const sent=[];
@@ -1389,6 +1390,8 @@ for (const [source,destination] of [["cursor","codex"],["codex","cursor"]]) {
                 case "native_fixture_status":return null;
                 case "cursor_connected":case "chatgpt_connected":return true;
                 case "cursor_models":case "codex_models":return {models:[]};
+                case "opencode_connected":return true;
+                case "opencode_models":return {capabilities:{driver:"opencode",model_selection:true},models:[{model:"opencode/example"}]};
                 case "preview_provider_transfer":
                     assert.deepEqual(args.request.inline,[]);
                     return {token:"nonce",destination,context,skipped_sources:1};
@@ -1438,7 +1441,7 @@ test("OpenCode discovers Zen models and sends the selected model without Codex o
             case "chatgpt_connected": return false;
             case "opencode_connected": return true;
             case "opencode_models": return {
-                capabilities: {driver:"opencode",model_selection:true},
+                capabilities: {driver:"opencode",model_selection:true}, account_specific:true,
                 models: ["a","b"].map(name => ({model:"opencode/"+name,name})),
             };
             case "send_workspace_turn": sent.push(args.request); throw Error("synthetic stop");
@@ -1450,6 +1453,7 @@ test("OpenCode discovers Zen models and sends the selected model without Codex o
     await $("conversation-provider").onchange();
     assert.equal($("conversation-disconnect").hidden,true);
     const model = $("conversation-model");
+    assert.equal($("conversation-send").disabled,true);
     model.value = "opencode/b";
     model.onchange();
     $("conversation-prompt").value = "What notice is required?";

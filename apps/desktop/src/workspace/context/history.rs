@@ -657,6 +657,25 @@ impl HistoryStore {
         .into())
     }
 
+    pub(crate) fn transfer_source(&self) -> io::Result<Provider> {
+        let (_directory, target, _lock) = self.lock()?;
+        let catalog = Self::read(&target)?;
+        let chat = catalog.chat(self.chat_id)?;
+        if let Some(message) = chat.messages.last() {
+            return Ok(message.provider);
+        }
+        match chat
+            .document_review
+            .as_ref()
+            .map(|review| review.provider.as_str())
+        {
+            Some("opencode") => Ok(Provider::Opencode),
+            Some("codex") => Ok(Provider::Codex),
+            Some("cursor") => Ok(Provider::Cursor),
+            _ => Err(missing_chat()),
+        }
+    }
+
     pub(crate) fn transfer_snapshot(
         &self,
         route: crate::agent::provider::Route<'_>,
@@ -693,6 +712,7 @@ impl HistoryStore {
                             == match route.instance.driver {
                                 Provider::Codex => "codex",
                                 Provider::Cursor => "cursor",
+                                Provider::Opencode => "opencode",
                                 _ => "",
                             }
                 })

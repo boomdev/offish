@@ -786,14 +786,16 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             if (!valid()) return;
             models = declaredModels(catalog, driver);
             if (!models.length) {
-                status("Model options unavailable. Using the provider default.");
+                status(driver === "opencode" ? "No OpenCode Zen models available. Refresh OpenCode models." : "Model options unavailable. Using the provider default.");
                 return;
             }
-            model.replaceChildren(...(driver === "opencode" ? [] : [option("", cloud.fallback)]),
+            model.replaceChildren(option("", cloud.fallback),
                 ...models.map(entry => option(entry.model, entry.name)));
             const preferred = chat.controls?.provider === driver ? chat.controls.model : null;
             const fallback = models.find(entry => entry.model === cloud.preferredModel)?.model ?? models[0]?.model ?? "";
-            model.value = models.some(entry => entry.model === preferred) ? preferred : fallback;
+            // A missing saved Zen model must never silently select another paid model.
+            const needsChoice = driver === "opencode" && (preferred || catalog.account_specific);
+            model.value = models.some(entry => entry.model === preferred) ? preferred : needsChoice ? "" : fallback;
             updateEffort();
             const chosen = models.find(entry => entry.model === model.value);
             const effortOptions = [...(effort.options ?? effort.children ?? [])];
@@ -803,7 +805,9 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 }
                 if (chosen.fast) fast.checked = Boolean(chat.controls.fast);
             }
-            if (preferred && preferred !== model.value) status("Saved model unavailable. Selected " + chosen.name + ".");
+            if (driver === "opencode" && !chosen) status((preferred ? "Saved model unavailable. " : "") +
+                "Choose a Zen model before sending. Usage may incur charges.");
+            else if (preferred && preferred !== model.value) status("Saved model unavailable. Selected " + chosen.name + ".");
             else if (chosen && preferred === model.value &&
                 ((chat.controls.effort && effort.value !== chat.controls.effort) || (chat.controls.fast && !fast.checked))) {
                 status("This model no longer lists all saved options. Unsupported effort or fast settings were cleared.");

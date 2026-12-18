@@ -7809,7 +7809,7 @@ fn installed_opencode_reads_only_the_approved_passage() {
 
 #[cfg(all(feature = "acp-prototype", target_os = "linux"))]
 #[test]
-fn acp_refuses_edits_before_starting_a_worker() {
+fn acp_refuses_edits_without_a_model_before_starting_a_worker() {
     let project = Project::new();
     let mut conversation = Conversation::default();
     let prepared = project.prepare(&mut conversation, &[]);
@@ -7819,13 +7819,13 @@ fn acp_refuses_edits_before_starting_a_worker() {
             &project.workspace,
             &project.private,
             &project.history(),
-            &acp::OpenCode::default(),
+            &acp::OpenCode::live(),
         )
         .unwrap();
     let Update::Failed { error, .. } = project.poll(&mut conversation, &prepared.id) else {
         panic!("Expected an immediate rejection of Edit");
     };
-    assert!(error.contains("fresh question"));
+    assert!(error.contains("Zen model"));
     assert_eq!(
         fs::read_to_string(project.root().join("brief.md")).unwrap(),
         BRIEF

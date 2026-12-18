@@ -75,7 +75,7 @@ pub fn models() -> io::Result<ModelCatalog> {
         api_key().is_some(),
     ))
 }
-use super::{Adapter, Event, Mode, ProviderContext};
+use super::{Adapter, Event, ProviderContext};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -339,6 +339,18 @@ impl Session {
         if hello["protocolVersion"] != 1 || !hello["agentCapabilities"].is_object() {
             return Err(invalid());
         }
+        // V1 uses a different permissions schema. Never disclose a prompt
+        // through a CLI that does not implement the V2 configuration.
+        if command == OPENCODE
+            && (hello["agentInfo"]["name"] != "OpenCode"
+                || !hello["agentInfo"]["version"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("2.")))
+        {
+            return Err(io::Error::other(
+                "Install OpenCode v2 to use this provider.",
+            ));
+        }
         session.send(2, "session/new", json!({"cwd":"/work","mcpServers":[]}))?;
         let opened = Self::result(session.receive(stop)?, 2)?;
         session.id = opened["sessionId"]
@@ -437,7 +449,7 @@ pub fn discover() -> io::Result<Vec<String>> {
     ))
 }
 
-/// Live access requires an explicit model. Default construction stays offline.
+/// Live access requires an explicit Zen model.
 pub struct OpenCode {
     live: bool,
     review_model: Option<String>,
@@ -459,66 +471,25 @@ impl OpenCode {
         }
     }
 }
-impl Default for OpenCode {
-    fn default() -> Self {
-        Self {
-            command: OPENCODE,
-            live: false,
-            review_model: None,
-        }
-    }
-}
-
-fn approved_text(ctx: &ProviderContext<'_>) -> io::Result<String> {
-    if ctx.mode != Mode::Ask
-        || ctx.prompt.trim().is_empty()
-        || ctx.prompt.len() > super::PROMPT_BYTES
-        || ctx.files.len() > 1
-        || ctx
-            .files
-            .first()
-            .is_some_and(|f| f.text.len() > super::DOCUMENT_BYTES)
-        || ctx.selection.is_some()
-        || ctx.creation_folder.is_some()
-        || ctx.working.is_some()
-        || !ctx.folders.is_empty()
-        || ctx.research.is_some()
-        || ctx.native.is_some()
-        || ctx.cursor.is_some()
-        || ctx.codex_session.is_some()
-        || !ctx.research_followup.is_empty()
-        || ctx.pdf_page.is_some()
-        || ctx.settings.fast
-        || ctx.settings.effort.is_some()
-    {
-        return Err(io::Error::other(
-            "OpenCode supports a fresh question with at most one approved passage.",
-        ));
-    }
-    let data = json!({"question":ctx.prompt,"history":ctx.followup,"passage":ctx.files.first().map(|f|&f.text)});
-    Ok(format!(
-        "Answer in plain text from the supplied data only. Do not use tools.\n{data}"
-    ))
-}
-
 impl Adapter for OpenCode {
     fn start(&self, ctx: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
-        let mediated = ctx.research.is_some() && ctx.mode == Mode::Ask;
-        let input = mediated.then(|| super::cursor::TurnInput::from_context(&ctx));
-        let text = match if mediated {
-            Ok(String::new())
-        } else if self.review_model.is_some() {
-            Ok(json!({"request":ctx.prompt,"references":ctx.files,"format":"Return the batch object directly. No summary wrapper, Markdown or tools."}).to_string())
-        } else {
-            approved_text(&ctx)
-        } {
-            Ok(text) => text,
-            Err(error) => return Box::new(std::iter::once(Event::Failed(error.to_string()))),
-        };
         let model = self
             .review_model
             .clone()
             .or_else(|| ctx.settings.model.clone());
+        if self.live
+            && let Err(error) = validate_model(model.as_deref())
+        {
+            return Box::new(std::iter::once(Event::Failed(error.to_string())));
+        }
+        let review = self.review_model.as_ref().map(|_| {
+            json!({
+                "request":ctx.prompt, "references":ctx.files,
+                "format":"Return the batch object directly. No summary wrapper, Markdown or tools."
+            })
+            .to_string()
+        });
+        let input = super::cursor::TurnInput::from_context(&ctx);
         let live = self.live;
         let command = self.command;
         let (worker, done) = super::Worker::pair();
@@ -529,20 +500,21 @@ impl Adapter for OpenCode {
             let _done = done;
             let response = Session::configured(command, &cancelled, model.as_deref(), live)
                 .and_then(|s| {
-                    if let Some(input) = input {
-                        let mut id = 2;
-                        input.ask(&cancelled, s.deadline, |prompt| {
-                            id += 1;
-                            s.prompt_id(prompt, &cancelled, id)
-                        })
-                    } else {
-                        s.prompt(&text, &cancelled)
+                    if let Some(text) = review {
+                        return s
+                            .prompt(&text, &cancelled)
+                            .map(|answer| (answer, Event::Complete));
                     }
+                    let mut id = 2;
+                    input.exchange(&cancelled, s.deadline, |prompt| {
+                        id += 1;
+                        s.prompt_id(prompt, &cancelled, id)
+                    })
                 });
             match response {
-                Ok(answer) => {
+                Ok((answer, event)) => {
                     let _ = send.send(Event::Answer(answer));
-                    let _ = send.send(Event::Complete);
+                    let _ = send.send(event);
                 }
                 Err(error) => {
                     let _ = send.send(Event::Failed(error.to_string()));

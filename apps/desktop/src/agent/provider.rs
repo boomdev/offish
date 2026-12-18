@@ -254,7 +254,12 @@ fn capability_defaults_and_catalog_limits() {
         image_input: true,
         fast_tier: Some("priority".into()),
     };
-    for driver in [Provider::Offline, Provider::Cursor, Provider::Codex] {
+    for driver in [
+        Provider::Offline,
+        Provider::Cursor,
+        Provider::Codex,
+        Provider::Opencode,
+    ] {
         let catalog = ModelCatalog::new(driver, vec![choice()], true);
         let wire = serde_json::to_value(&catalog).unwrap();
         let caps = &wire["capabilities"];
@@ -262,7 +267,10 @@ fn capability_defaults_and_catalog_limits() {
         for key in ["branching", "steering", "context_reporting", "unknown"] {
             assert!(!caps[key].as_bool().unwrap_or(false));
         }
-        for key in ["streaming", "cancellation", "resume", "model_selection"] {
+        for key in ["streaming", "resume"] {
+            assert_eq!(caps[key], cloud && driver != Provider::Opencode);
+        }
+        for key in ["cancellation", "model_selection"] {
             assert_eq!(caps[key], cloud);
         }
         assert_eq!(

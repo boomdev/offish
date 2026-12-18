@@ -335,42 +335,11 @@ impl Adapter for Cursor {
                         "Cursor returned a reply Offish could not show.",
                     ));
                 }
-                let text = codex::reply_text(input.mode, reply.requires_edit, reply.summary);
                 if let Some(session) = reply.session.clone() {
                     send.send(Event::Bound(session)).map_err(|_| cancelled())?;
                 }
+                let (text, event) = input.resolve(reply)?;
                 send.send(Event::Answer(text)).map_err(|_| cancelled())?;
-                let event = if let Some(changes) = reply.changes {
-                    Event::Group(changes)
-                } else {
-                    let capture = input.research.as_ref().and_then(|grant| {
-                        let mut grant = grant.lock().ok()?;
-                        if let Some(id) = &reply.capture_id
-                            && let Some(chosen) = grant
-                                .group_captures
-                                .iter()
-                                .find(|capture| &capture.id == id)
-                                .cloned()
-                        {
-                            grant.capture = Some(chosen);
-                        }
-                        grant.capture.as_ref().map(|capture| Chosen {
-                            id: capture.id.clone(),
-                            from: capture.from,
-                            to: capture.to,
-                            text: capture.text.clone(),
-                            crlf: capture.crlf,
-                        })
-                    });
-                    proposal(
-                        input.mode,
-                        input.selection.as_ref(),
-                        reply.replacement,
-                        reply.create,
-                        capture,
-                        reply.capture_id,
-                    )?
-                };
                 send.send(event).map_err(|_| cancelled())
             })();
             if let Some(trace) = &trace {
@@ -476,33 +445,84 @@ impl TurnInput {
         }
     }
 
+    fn resolve(&self, reply: Reply) -> io::Result<(String, Event)> {
+        let text = codex::reply_text(self.mode, reply.requires_edit, reply.summary);
+        let event = if let Some(changes) = reply.changes {
+            Event::Group(changes)
+        } else {
+            let capture = self.research.as_ref().and_then(|grant| {
+                let mut grant = grant.lock().ok()?;
+                if let Some(id) = &reply.capture_id
+                    && let Some(chosen) = grant
+                        .group_captures
+                        .iter()
+                        .find(|capture| &capture.id == id)
+                        .cloned()
+                {
+                    grant.capture = Some(chosen);
+                }
+                grant.capture.as_ref().map(|capture| Chosen {
+                    id: capture.id.clone(),
+                    from: capture.from,
+                    to: capture.to,
+                    text: capture.text.clone(),
+                    crlf: capture.crlf,
+                })
+            });
+            proposal(
+                self.mode,
+                self.selection.as_ref(),
+                reply.replacement,
+                reply.create,
+                capture,
+                reply.capture_id,
+            )?
+        };
+        Ok((text, event))
+    }
+
     // OpenCode uses the same host-mediated JSON exchange. Native tools,
     // handles, process control and credentials stay separate.
     #[cfg(target_os = "linux")]
-    pub(super) fn ask(
-        &self,
+    pub(super) fn exchange(
+        mut self,
         stop: &AtomicBool,
         deadline: Instant,
         mut send: impl FnMut(&str) -> io::Result<String>,
-    ) -> io::Result<String> {
+    ) -> io::Result<(String, Event)> {
+        let find_target = self
+            .research
+            .as_ref()
+            .and_then(|grant| grant.lock().ok())
+            .is_some_and(|grant| grant.find_target);
         let mut notes = Vec::new();
+        // Keep a standalone approved passage anonymous. File and folder
+        // references used for navigation stay associated with their grants.
+        let anonymous = self.research.is_none()
+            && self.mode == Mode::Ask
+            && self.files.as_array().is_some_and(|v| v.len() == 1)
+            && !matches!(
+                self.files[0]["path"].as_str(),
+                Some("context.json" | "review.json")
+            );
+        if anonymous {
+            self.files = json!([{"text":self.files[0]["text"]}]);
+        }
         for step in 0..=usize::from(crate::workspace::research::DOCUMENT_CALLS) {
             check(stop, deadline)?;
-            let prompt = prompt_for(self, step == 0, false, &notes)?;
+            let prompt = prompt_for(&self, step == 0, find_target, &notes)?;
             let text = send(&prompt)?;
-            let reply = interpret(&text, self.mode, false)
+            let reply = interpret(&text, self.mode, find_target && self.folder.is_none())
                 .map_err(|_| io::Error::other("OpenCode returned an invalid answer."))?;
-            if let Some(note) = research_note(self, &reply, step, stop, deadline)? {
+            if let Some(note) = research_note(&self, &reply, step, stop, deadline)? {
                 // ACP keeps this session only until the current turn finishes.
                 notes.clear();
                 notes.push(note);
                 continue;
             }
-            return Ok(codex::reply_text(
-                self.mode,
-                reply.requires_edit,
-                reply.summary,
-            ));
+            return self
+                .resolve(reply)
+                .map_err(|_| io::Error::other("OpenCode proposed an unsupported change."));
         }
         Err(crate::workspace::research::exhausted("research"))
     }
