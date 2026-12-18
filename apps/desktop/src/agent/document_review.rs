@@ -84,3 +84,207 @@ mod tests {
         assert!(partition(&"a".repeat(CORE * LIMIT + 1), "r").is_err());
     }
 }
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Finding {
+    pub quote: String,
+    pub note: String,
+    pub reference: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    batch: usize,
+    findings: Vec<Finding>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Pending,
+    Completed,
+    Failed,
+    Skipped,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Batch {
+    pub span: Span,
+    pub state: State,
+    pub attempts: u8,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Review {
+    pub path: String,
+    pub revision: String,
+    pub provider: String,
+    pub account: String,
+    pub batches: Vec<Batch>,
+}
+
+impl Review {
+    pub fn new(
+        path: String,
+        revision: String,
+        provider: String,
+        account: String,
+        text: &str,
+    ) -> io::Result<Self> {
+        let batches = partition(text, &revision)?
+            .into_iter()
+            .map(|span| Batch {
+                span,
+                state: State::Pending,
+                attempts: 0,
+                findings: vec![],
+            })
+            .collect();
+        Ok(Self {
+            path,
+            revision,
+            provider,
+            account,
+            batches,
+        })
+    }
+
+    pub fn next_batch(&self) -> Option<usize> {
+        self.batches
+            .iter()
+            .position(|b| matches!(b.state, State::Pending | State::Failed) && b.attempts < 2)
+    }
+
+    /// Drive exactly one request. Persist the conservative failure state first
+    /// so even a crash after sending consumes an attempt.
+    pub fn step(
+        &mut self,
+        text: &str,
+        stop: &AtomicBool,
+        reserve: impl FnOnce(&Self) -> io::Result<()>,
+        send: impl FnOnce(usize, &str, &str) -> io::Result<String>,
+    ) -> io::Result<()> {
+        let cancelled = || {
+            if stop.load(Ordering::Acquire) {
+                Err(io::Error::other("Review stopped."))
+            } else {
+                Ok(())
+            }
+        };
+        cancelled()?;
+        let i = self
+            .next_batch()
+            .ok_or_else(|| io::Error::other("No remaining review batches."))?;
+        let batch = &mut self.batches[i];
+        let s = &batch.span;
+        let invalid =
+            || io::Error::other("Invalid review batch or response. No coverage credited.");
+        let context = text.get(s.context..s.start).ok_or_else(invalid)?;
+        let core = text.get(s.start..s.end).ok_or_else(invalid)?;
+        batch.attempts += 1;
+        batch.state = if batch.attempts == 2 {
+            State::Skipped
+        } else {
+            State::Failed
+        };
+        reserve(self)?;
+        cancelled()?;
+        let raw = send(i, context, core)?;
+        cancelled()?;
+        if raw.len() > 8192 {
+            return Err(invalid());
+        }
+        let reply: Reply = serde_json::from_str(&raw).map_err(|_| invalid())?;
+        if reply.batch != i
+            || reply.findings.len() > 3
+            || reply.findings.iter().any(|f| {
+                f.quote.trim().is_empty()
+                    || f.quote.len() > 256
+                    || !core.contains(&f.quote)
+                    || f.note.trim().is_empty()
+                    || f.note.len() > 512
+                    || f.reference
+                        .as_ref()
+                        .is_some_and(|r| r.trim().is_empty() || r.len() > 128)
+            })
+        {
+            return Err(invalid());
+        }
+        let batch = &mut self.batches[i];
+        batch.findings = reply.findings;
+        batch.state = State::Completed;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+    #[test]
+    fn serial_review() {
+        let text = "a".repeat(CORE * 2 + 10);
+        let mut job =
+            Review::new("x.md".into(), "r".into(), "codex".into(), "a".into(), &text).unwrap();
+        let stop = AtomicBool::new(false);
+        for bad in [
+            "{}",
+            r#"{"batch":0,"findings":[{"quote":"invented","note":"n"}]}"#,
+        ] {
+            assert!(
+                job.step(
+                    &text,
+                    &stop,
+                    |_| Ok(()),
+                    |i, _, _| {
+                        assert_eq!(i, 0);
+                        Ok(bad.into())
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(job.batches[0].state, State::Skipped);
+        assert!(
+            job.step(
+                &text,
+                &stop,
+                |_| Ok(()),
+                |i, _, _| {
+                    assert_eq!(i, 1);
+                    stop.store(true, Ordering::Release);
+                    Ok("{}".into())
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(job.batches[1].state, State::Failed);
+        assert!(
+            job.step(&text, &stop, |_| panic!(), |_, _, _| panic!())
+                .is_err()
+        );
+        stop.store(false, Ordering::Release);
+        for expected in [1, 2] {
+            job.step(
+                &text,
+                &stop,
+                |_| Ok(()),
+                |i, before, core| {
+                    assert_eq!(i, expected);
+                    assert!(before.len() <= OVERLAP && core.len() <= CORE);
+                    Ok(
+                        serde_json::json!({"batch":i,"findings":[{"quote":"a","note":"n"}]})
+                            .to_string(),
+                    )
+                },
+            )
+            .unwrap();
+        }
+        assert!(job.next_batch().is_none());
+        assert_eq!(job.batches[1].findings.len(), 1);
+    }
+}

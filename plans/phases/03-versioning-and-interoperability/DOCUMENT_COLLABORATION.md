@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-16 accepted. DC-17 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
+Status · DC-01 through DC-17 accepted. DC-18 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -248,3 +248,7 @@ conversation.mjs and editor.mjs render native buttons, check saved revision and 
 ## DC-16 evidence · 18 December 2026
 
 ADR-0029 and agent/document_review.rs define disclosure, cost, retention and deterministic partitioning. The exact_partition test passed for Unicode, CRLF, front matter, a long table, an annex and rejected sizes. Overlap is context only. DC-17 implements serial processing.
+
+## DC-17 evidence · 18 December 2026
+
+agent/document_review.rs reserves an attempt before dispatch, verifies batch identity, output bounds and quotes within the core, and checks cancellation before and after the provider. Both document_review tests passed including malformed responses, two-attempt exhaustion, cancellation and serial continuation. DC-18 persists reservations.
