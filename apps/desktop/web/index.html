@@ -198,6 +198,7 @@
         <div id="composer-tooltip" role="tooltip" hidden></div>
         <div id="conversation-toolbar">
           <button id="conversation-mode" type="button" value="ask" aria-pressed="false" aria-label="Ask mode">Ask</button>
+          <button id="document-review-open" type="button" title="Review the entire saved Markdown document">Review</button>
           <button id="conversation-model-open" type="button" popovertarget="conversation-settings"
             aria-haspopup="dialog" aria-label="Model settings" title="Model settings">
             <span id="conversation-model-current">Codex</span>
@@ -262,6 +263,19 @@
       <button id="context-deny" type="button" autofocus>Cancel</button>
       <button id="context-approve" type="button">Approve and send</button>
     </div>
+  </dialog>
+  <dialog id="document-review" aria-labelledby="document-review-title" aria-describedby="review-disclosure">
+    <h2 id="document-review-title">Review saved document</h2>
+    <p id="review-disclosure"></p>
+    <progress id="review-progress" aria-label="Batches processed" value="0" max="1"></progress>
+    <p id="review-status" role="status"></p>
+    <div class="entry-buttons">
+      <button id="document-review-close" type="button" autofocus>Close</button>
+      <button id="review-start" type="button" disabled>Start review</button>
+      <button id="review-resume" type="button" hidden>Resume</button>
+      <button id="review-stop" type="button" hidden>Stop</button>
+    </div>
+    <div id="review-report"></div>
   </dialog>
   <dialog id="conversation-delete" aria-labelledby="conversation-delete-title">
     <form method="dialog">

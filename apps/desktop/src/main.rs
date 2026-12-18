@@ -9,6 +9,7 @@ mod desktop {
     use gtk::{gdk, glib::Propagation, prelude::*};
     use offish::agent::codex::auth::AccountStore;
     use offish::agent::cursor::auth::AccountStore as CursorAccountStore;
+    use offish::agent::document_review::transport as review;
     use offish::agent::{
         Conversation, CreationReceipt, FixtureAccess, FixtureScope, Prepared, Request, Update,
     };
@@ -30,6 +31,7 @@ mod desktop {
     use offish::workspaces::{
         ActiveWorkspace, CatalogStore, MarkdownPreview, SavedWorkspace, canonical_roots,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::{
         collections::{HashMap, HashSet},
         io,
@@ -553,6 +555,59 @@ mod desktop {
             chat: history.chat_id(),
             generation: history.generation()?,
         })
+    }
+
+    #[derive(Default)]
+    struct ReviewControl(Mutex<Option<(u64, u32, Arc<AtomicBool>)>>);
+
+    #[tauri::command]
+    fn stop_document_review(
+        control: State<'_, ReviewControl>,
+        scope: u64,
+        chat_id: u32,
+    ) -> Response<()> {
+        let running = control.0.lock().map_err(|_| "Review unavailable.")?;
+        if let Some((workspace, chat, stop)) = running.as_ref()
+            && (*workspace, *chat) == (scope, chat_id)
+        {
+            stop.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    async fn document_review_batch(
+        app: AppHandle,
+        scope: u64,
+        chat_id: u32,
+        request: review::Request,
+    ) -> Response<review::Progress> {
+        let control = app.state::<ReviewControl>();
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut running = control.0.lock().map_err(|_| "Review unavailable.")?;
+            if running.is_some() {
+                return Err("Another review batch is running.".into());
+            }
+            *running = Some((scope, chat_id, stop.clone()));
+        }
+        let handle = app.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let state = handle.state::<Current>();
+            let (accounts, cursor) = {
+                let current = state.lock().map_err(|_| "Conversation unavailable.")?;
+                (current.accounts.clone(), current.cursor_accounts.clone())
+            };
+            let task =
+                with_conversation(&state, scope, chat_id, |_, workspace, private, history| {
+                    review::Task::prepare(workspace, private, history, request)
+                })?;
+            task.run(&accounts, &cursor, &stop)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        *control.0.lock().map_err(|_| "Review unavailable.")? = None;
+        result.map_err(|_| "Review worker stopped.")?
     }
 
     #[tauri::command]
@@ -2902,6 +2957,7 @@ mod desktop {
                     }
                 }
                 app.manage(Mutex::new(current));
+                app.manage(ReviewControl::default());
                 if let Some(window) = app.get_webview_window("main") {
                     register_tab_shortcuts(window)?;
                 }
@@ -2956,6 +3012,8 @@ mod desktop {
                 chat_settings,
                 save_chat_settings,
                 clear_conversation,
+                document_review_batch,
+                stop_document_review,
                 send_workspace_turn,
                 prepare_agent_turn,
                 approve_agent_turn,

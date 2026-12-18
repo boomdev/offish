@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-21 accepted. DC-22 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
+Status · DC-01 through DC-22 accepted. DC-23 is next. Current Codex session used for DC-13 onward by request, model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -268,3 +268,9 @@ agent/document_review/transport.rs uses the chat lease, account binding and fres
 ## DC-21 evidence · 18 December 2026
 
 agent/document_review/transport.rs requires a verified Cursor subject, uses disposable storage and waits for worker shutdown. No provider handle can be reused after uncertain cancellation. Six tests passed including agent/tests/document_context.rs through the sandboxed CLI fixture. It interrupted the first request, resumed both batches, checked core and overlap limits and verified that repeated findings retained both sources. DC-22 adds user controls.
+
+## DC-22 evidence · 18 December 2026
+
+The desktop Review dialog in document-review.mjs, conversation.mjs and web/index.html uses src/main.rs commands for inspection, one batch and cancellation. The disclosure identifies the destination, default model, full source scope, maximum requests and replacement of prior progress. Results separate processed bytes from omissions, unresolved references and possible conflicts. See README and ADR-0029.
+
+All 110 JavaScript tests and 291 Rust tests passed with 19 Rust tests ignored. Separate opt-in checks passed for the installed Codex app-server with a synthetic relay and the six Pandoc import cases. The Cursor interruption fixture ran in the regular suite. Clean npm installation, editor bundle, Rust formatting, check, locked offline build and diff checks passed. System Clippy matched the existing warnings. A native Omarchy WebKitGTK smoke test using synthetic IPC and keyboard input found a duplicate proposal control ID. After correction it passed citation opening, Escape focus return, review on both provider selections and partial versus complete processing. tests/document-review.test.mjs covers consent, stop, resume, focus and unique IDs. Windows and live model accuracy remain untested. DC-23 is next.

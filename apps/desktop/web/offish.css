@@ -669,3 +669,10 @@ dialog::backdrop { background: #0006; }
 #import-folder-dialog { width: min(32rem, calc(100% - 2rem)); }
 #import-folder-list { max-height: 40vh; overflow-y: auto; margin: .5rem 0; padding: 0; list-style: none; }
 #import-folder-list button { width: 100%; text-align: left; }
+
+#document-review { width: min(42rem, calc(100vw - 3rem)); max-height: 82vh; overflow: auto; overflow-wrap: anywhere; }
+#document-review h2 { margin-top: 0; }
+#review-progress { width: 100%; }
+#review-report blockquote { margin: .4rem 0; padding-inline-start: .8rem; border-inline-start: 3px solid var(--line); white-space: pre-wrap; }
+#review-report article { border-top: 1px solid var(--line); padding-block: .6rem; }
+#review-report summary { cursor: pointer; margin-block: 1rem; }

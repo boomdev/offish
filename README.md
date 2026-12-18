@@ -112,6 +112,33 @@ reference read rechecks access and file identity, size and timestamps. Offish re
 may cover only part of the document. Check the cited passages before
 relying on a conclusion about the entire file.
 
+Choose **Source** under a cited answer to highlight the saved passage.
+**Read** opens a retrieved passage the answer did not explicitly cite.
+Press Escape in the editor to return. Older messages and discovery results
+may have line labels only.
+
+### Review a whole document
+
+Open and save a Markdown document, connect Codex or Cursor, then choose
+**Review** beside Ask. Check the destination and request count before
+choosing **Start review**. This sends the entire saved file, including
+front matter, to the provider’s default model in fresh sessions. Each
+batch contains up to 16 KiB plus 512 bytes of preceding context. Reviews
+are limited to 128 batches, with two attempts per batch. Charges may apply.
+
+**Stop** or Escape interrupts processing. Reopen Review in the same chat
+with the same account and unchanged file to **Resume**. An interrupted
+attempt counts toward the limit. The omissions list gives the batch states
+and byte ranges. Starting over replaces the chat’s previous review.
+Clearing or deleting the chat removes its local checkpoint and findings.
+
+Check the quoted evidence and unresolved references. A fully processed
+document can still have a partial result. The model can miss important
+clauses and Offish checks at most 32 reference targets. Review makes no
+changes to the file.
+
+### Recover from a failed question
+
 If a question fails, check the message above the composer.
 
 - **Offish could not prepare the turn** means the draft is still available.

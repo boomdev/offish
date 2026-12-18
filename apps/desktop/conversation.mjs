@@ -1,5 +1,6 @@
 // Conversation UI. Offish owns workspace reads and proposal review.
 
+import { setupDocumentReview } from "./document-review.mjs";
 import { createComposer } from "./composer.mjs";
 import { fillFormatted } from "./history-format.mjs";
 import { icon } from "./icons.mjs";
@@ -134,6 +135,14 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         set: value => value ? composer.setText(value) : composer.clear(),
     });
 
+    const resetReview = setupDocumentReview({invoke, status, context() {
+        const source = getActiveDocument?.();
+        const cloud = PROVIDERS[provider.value];
+        if (!source?.base || !cloud || fixtureStatus !== null || !connected || !chat.id || pending || chat.running) return null;
+        return {scope, chatId: chat.id, path: source.path, revision: source.base,
+            provider: provider.value, destination: cloud.destination};
+    }});
+
     function render() {
         const empty = chat.id === null;
         const locked = empty || busy || Boolean(pending || chat.running);
@@ -164,6 +173,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         modelButton.title = `Model settings · ${modelLabel}`;
         modelButton.setAttribute("aria-description", modelLabel);
         model.disabled = effort.disabled = fast.disabled = locked || accountBusy;
+        $("document-review-open").disabled = locked || !cloud || !canSendCloud() || fixtureStatus !== null;
         send.disabled = locked || (cloud && !canSendCloud());
         send.hidden = Boolean(chat.running);
         const retry = $("conversation-cursor-retry");
@@ -1382,6 +1392,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     });
 
     async function reset(enabled, workspaceId) {
+        resetReview();
         const current = ++generation;
         listing++;
         scope = undefined;

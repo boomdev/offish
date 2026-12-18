@@ -46,6 +46,12 @@ Outline and lookup pages return up to 16 entries within 8 KiB. Each title is lim
 
 Lookup resolves a single heading title or identifier within the referenced document. The provider can supply a trail of visited section starts to identify a cycle. The host checks those starts against the current outline and never follows links automatically. A repeated identifier stays ambiguous across pages. A missing heading is inconclusive about ordinary paragraphs. Use scoped search when needed. Outline data and matches confer no edit permission.
 
+## DC-13 through DC-15 · Reuse and evidence
+
+A grant with large document references permits twelve calls and one retained snapshot up to 8 MiB. Other grants keep five calls. The Codex document relay permits a final answer after those calls. The existing aggregate disk and reply caps remain. The first read verifies the revision. Reuse requires fresh workspace authorization, the same file identity, size, modification time and change time. Filesystems that hide same-size changes within timestamp granularity may serve the original snapshot until the turn ends.
+
+Only exact nonempty document and section ranges issue citable evidence. Resolve provider citation markers against this turn’s grant. Persist the returned byte span and revision with the answer. Reject foreign markers and verify the saved file and open editor before highlighting. Discovery results remain informational. [Whole-document review](ADR-0029-document-review.md) has separate opt-in disclosure and retention.
+
 ## Compatibility and rollout
 
 - [ADR-0009](ADR-0009-conversation-modes-and-settings.md) retains Ask and Edit semantics, model settings, metadata protection, 48 KiB captured-document and edit limits, and explicit change review. DC-08 extends saved Ask context to a removable reference. The 48 KiB capture limit does not constrain the size of the source behind a quote or reference.
