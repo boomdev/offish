@@ -153,7 +153,43 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         set: value => value ? composer.setText(value) : composer.clear(),
     });
 
+    function paintComments() {
+        const host = $("review-comments");
+        host.replaceChildren();
+        host.hidden = !chat.comments.length;
+        for (const entry of chat.comments) {
+            const row = document.createElement("div");
+            const label = document.createElement("label");
+            label.textContent = entry.label;
+            const input = document.createElement("textarea");
+            input.rows = 2;
+            input.maxLength = 256;
+            input.placeholder = "Optional comment";
+            input.value = entry.comment;
+            input.oninput = () => { entry.comment = input.value; };
+            label.append(input);
+            row.append(label, chatButton("Remove " + entry.label, "Remove", () => {
+                chat.comments = chat.comments.filter(c => c !== entry);
+                paintComments();
+                prompt.focus();
+            }));
+            host.append(row);
+        }
+        renderTarget();
+    }
     const resetReview = setupDocumentReview({invoke, status, revealCitation,
+        onDiscuss(summary, item) {
+            if (chat.comments.length >= 8) return status("Attach at most eight findings.");
+            if (!chat.comments.some(c => c.finding_id === item.id && c.review_id === summary.review_id)) {
+                chat.comments.push({review_id:summary.review_id, finding_id:item.id,
+                    label:item.finding.note, comment:"", provider:provider.value});
+            }
+            mode.value = "ask";
+            mode.onchange();
+            paintComments();
+            prompt.focus();
+            status("Add your question, or reopen Saved review to include another finding.");
+        },
         savedContext() { return {scope,chatId:chat.id,provider:provider.value,destination:PROVIDERS[provider.value]?.destination}; },
         onSaved(source) {
             const entry = catalog.chats.find(row => row.id === source.chatId);
@@ -236,7 +272,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
 
     function askDocument() {
         if (mode.value !== "ask" || !PROVIDERS[provider.value] || fixtureStatus !== null ||
-            chat.id === null || composer.mentions().length || composer.selections().length) return null;
+            chat.id === null || chat.comments.length || composer.mentions().length || composer.selections().length) return null;
         const doc = getActiveDocument?.();
         return doc && !chat.removedDocuments.has(doc.path) ? doc : null;
     }
@@ -863,6 +899,10 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         const cloud = PROVIDERS[provider.value];
         if (cloud && !canSendCloud()) return;
         const modeValue = mode.value;
+        if (chat.comments.length && (modeValue !== "ask" || composer.mentions().length ||
+            chat.comments.some(c => c.provider !== provider.value))) {
+            return status("Discuss findings in Ask with their original provider and no file mentions.");
+        }
         const doc = askDocument();
         if (doc && !doc.base) {
             renderTarget();
@@ -919,6 +959,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 folder: modeValue === "edit" && !selection ? getFolder() : null,
                 settings: cloud ? requestSettings() : {},
             };
+            if (chat.comments.length) request.review = chat.comments.map(({review_id, finding_id, comment}) =>
+                ({review_id, finding_id, comment}));
             if (doc) request.inline.push({kind: "active_document", path: doc.path, base: doc.base});
             const args = {scope, chatId: chat.id, request};
             if (fixtureStatus === null) {
@@ -991,12 +1033,14 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     $("conversation-cursor-retry").onclick = () => {
         if ($("conversation-cursor-retry").disabled || $("conversation-cursor-retry").hidden) return;
         const content = composer.requestContent();
-        if (content.prompt.trim() || content.inline.length) {
+        if (chat.comments.length || content.prompt.trim() || content.inline.length) {
             status("Clear your draft before retrying the previous message.");
             return;
         }
         const retry = chat.cursorRetry;
         composer.restoreDraft(retry.draft);
+        chat.comments = retry.comments;
+        paintComments();
         mode.value = retry.mode;
         target = retry.target;
         renderTarget();
@@ -1097,7 +1141,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         if (editPath) onEditApproved(editPath);
         chat.running = message;
         chat.cursorRetry = message.provider === "cursor" ? {
-            draft: composer.saveDraft(), mode: mode.value, target, doc,
+            draft: composer.saveDraft(), comments:chat.comments, mode: mode.value, target, doc,
         } : null;
         chat.staged = null;
         chat.history = [...chat.history, message].slice(-HISTORY_LIMIT);
@@ -1109,6 +1153,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 renderChats();
             }
         }
+        chat.comments = [];
+        paintComments();
         prompt.value = "";
         clearTarget();
         status(`Waiting for ${providerName(message.provider)}…`);
@@ -1192,7 +1238,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     $("conversation-review").onclick = showStaged;
 
     function newChat(id) {
-        return {id, removedDocuments: new Set(), history: [], running: null, cursorRetry: null, staged: null, status: "", loaded: false,
+        return {id, comments:[], removedDocuments: new Set(), history: [], running: null, cursorRetry: null, staged: null, status: "", loaded: false,
             draft: null, controls: null, preferencesLoaded: false, preferencesDirty: false};
     }
 
@@ -1282,6 +1328,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         fast.checked = Boolean(choice?.fast && controls?.fast);
         target = controls?.target ?? null;
         composer.restoreDraft(chat.draft);
+        paintComments();
         const transcript = $("conversation-history");
         transcript.replaceChildren();
         renderHistory();
@@ -1424,6 +1471,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             const next = await invoke("clear_conversation", {scope, chatId: owner.id});
             if (current !== generation) return;
             owner.history = [];
+            owner.comments = [];
+            paintComments();
             owner.staged = owner.cursorRetry = null;
             owner.status = "";
             await applyCatalog(next, current);

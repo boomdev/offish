@@ -14,7 +14,7 @@ export function describeReview(summary) {
         " bytes processed. Findings may be inaccurate or incomplete.";
 }
 
-function report(summary, run, revealCitation) {
+function report(summary, run, revealCitation, attach) {
     const host = byId("review-report");
     host.replaceChildren();
     if (summary.omissions.length) {
@@ -49,11 +49,16 @@ function report(summary, run, revealCitation) {
             });
             row.append(link);
         }
+        const discuss = element("button", "Discuss");
+        discuss.type = "button";
+        discuss.disabled = Boolean(run.result.historical);
+        discuss.addEventListener("click", () => { if (!run.running) attach(item); });
+        row.append(discuss);
         host.append(row);
     }
 }
 
-export function setupDocumentReview({invoke, context, status, savedContext, onSaved, revealCitation}) {
+export function setupDocumentReview({invoke, context, status, savedContext, onSaved, revealCitation, onDiscuss}) {
     const dialog = byId("document-review");
     const open = byId("document-review-open");
     const savedButton = byId("saved-review");
@@ -81,7 +86,10 @@ export function setupDocumentReview({invoke, context, status, savedContext, onSa
             (result.historical ? " · Historical review. The file has changed." : " · Saved review");
         if (saved) {
             onSaved?.(run.source);
-            report(summary, run, revealCitation);
+            report(summary, run, revealCitation, item => {
+                dismiss();
+                onDiscuss?.(summary, item);
+            });
         }
     }
     function controls(run, running) {

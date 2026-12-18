@@ -1343,3 +1343,5 @@ fn cursor_document_review_restarts_after_interruption() {
     assert_eq!(summary.completed, 2);
     assert_eq!(summary.findings[0].batches, [0, 1]);
 }
+
+mod collaboration;

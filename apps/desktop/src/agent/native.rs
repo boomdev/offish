@@ -657,6 +657,7 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
             settings: super::provider::Settings::default(),
             mentions: Vec::new(),
             inline: Vec::new(),
+            review: Vec::new(),
             research: None,
             pdf_correction: None,
         },

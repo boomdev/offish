@@ -544,3 +544,5 @@ fn evidence_survives_restart_without_guessing() {
             .starts_with("legacy-")
     );
 }
+
+pub(crate) mod discussion;

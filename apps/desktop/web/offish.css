@@ -676,3 +676,9 @@ dialog::backdrop { background: #0006; }
 #review-report blockquote { margin: .4rem 0; padding-inline-start: .8rem; border-inline-start: 3px solid var(--line); white-space: pre-wrap; }
 #review-report article { border-top: 1px solid var(--line); padding-block: .6rem; }
 #review-report summary { cursor: pointer; margin-block: 1rem; }
+
+#review-comments { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
+#review-comments > div { display:flex; gap:.35rem; align-items:start; padding-block:.35rem; font-size:.87rem; }
+#review-comments label { flex:1; min-width:0; }
+#review-comments textarea { width:100%; box-sizing:border-box; font:inherit; }
+#review-report button { margin:.3rem; }

@@ -291,6 +291,8 @@ pub struct Request {
     #[serde(default)]
     inline: Vec<InlineAttachment>,
     #[serde(default)]
+    review: Vec<document_review::discussion::Comment>,
+    #[serde(default)]
     research: Option<ResearchChoice>,
     #[serde(default)]
     pdf_correction: Option<PdfCorrectionRequest>,
@@ -370,6 +372,8 @@ pub struct Prepared {
     prompt: String,
     #[serde(skip)]
     stored_prompt: String,
+    #[serde(skip)]
+    discussion: Option<document_review::discussion::Context>,
     #[serde(skip)]
     history_revision: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1058,7 +1062,7 @@ impl Conversation {
         &mut self,
         workspace: &ActiveWorkspace,
         private: &[PathBuf],
-        request: Request,
+        mut request: Request,
         history: &HistoryStore,
         cursor_accounts: Option<&cursor::auth::AccountStore>,
         workspace_access: bool,
@@ -1072,7 +1076,23 @@ impl Conversation {
         let identity = provider::Instance::new(request.provider, account);
         let model = identity.model(&request.settings);
         model.validate(&request.settings)?;
-        let route = model.instance.route(workspace_access);
+        let discussion = if request.review.is_empty() {
+            None
+        } else {
+            if !workspace_access {
+                return Err(io::Error::other(
+                    "Discuss findings in the original workspace chat.",
+                ));
+            }
+            Some(document_review::discussion::prepare(
+                &mut request,
+                account,
+                workspace,
+                private,
+                history,
+            )?)
+        };
+        let route = identity.route(workspace_access);
         let codex_session_account = route.codex_binding();
         let cursor_disabled = route.cursor_fallback();
         let (mut generation, mut followup) = if workspace_access {
@@ -1153,6 +1173,15 @@ impl Conversation {
             self.clear_turn();
             return Err(error);
         }
+        if let Some((context, file)) = discussion {
+            prepared
+                .inline_revisions
+                .push((context.path.clone(), context.revision.clone()));
+            prepared.files.push(file);
+            prepared.followup.clear();
+            prepared.stored_prompt.push_str(" [Saved review]");
+            prepared.discussion = Some(context);
+        }
         prepared.codex_session_account = codex_session_account;
         self.phase = Phase::AwaitingApproval(prepared.clone());
         if let Some(approval) = cursor {
@@ -1185,6 +1214,9 @@ impl Conversation {
             return Err(io::Error::other("Finish or cancel the active turn first."));
         }
         self.phase = Phase::Idle;
+        if !request.review.is_empty() {
+            return Err(io::Error::other("Review context requires a saved chat."));
+        }
         provider::Instance::new(request.provider, None)
             .model(&request.settings)
             .validate(&request.settings)?;
@@ -1427,6 +1459,7 @@ impl Conversation {
             id: format!("{}-{time}-{serial}", std::process::id()),
             prompt,
             stored_prompt,
+            discussion:None,
             history_revision,
             followup,
             continuity: None,
@@ -1708,6 +1741,9 @@ impl Conversation {
                 return Err(error);
             }
         };
+        if let Some(context) = &prepared.discussion {
+            context.revalidate(history)?;
+        }
         if let Some(approval) = &prepared.cursor_approval
             && let Some(generation) = prepared.history_revision
         {

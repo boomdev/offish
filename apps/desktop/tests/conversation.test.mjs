@@ -75,6 +75,7 @@ function fixtureDOM(t, frames = []) {
                 this.append(...children);
             },
             addEventListener(type, action) { handlers.set(type, action); },
+            click() { return this.onclick ? this.onclick() : handlers.get("click")?.(); },
             hidePopover() { this.open = false; },
             showModal() { this.open = true; },
             close() {
@@ -1321,4 +1322,37 @@ test("legacy Cursor overrides are cleared with an explanation", async t => {
     assert.match($("conversation-status").textContent, /Unsupported effort or fast settings were cleared/);
     assert.equal($("conversation-fast").checked, false);
     assert.equal($("conversation-effort").value, "");
+});
+
+test("review comments stay local, removable and separate from the active document", async t => {
+    const $ = fixtureDOM(t);
+    const sent=[];
+    const invoke=async (command,args)=>{
+        switch(command){
+            case "conversation_history":return [];
+            case "native_fixture_status":return null;
+            case "chatgpt_connected":return true;
+            case "codex_models":return {models:[]};
+            case "saved_document_review":return {path:"old.md",revision:"r",summary:{
+                review_id:"report",completed:1,total:1,processed_bytes:3,total_bytes:3,
+                omissions:[],unresolved:[],findings:[{id:"f",finding:{note:"risk",quote:"abc"},batches:[0]}]}};
+            case "send_workspace_turn":sent.push(args.request);throw new Error("stale");
+            default:assert.fail(command);
+        }
+    };
+    await setupConversation({...setting,invoke,getActiveDocument:()=>({path:"other.md",base:"b"})})(true);
+    $("conversation-provider").value="codex";
+    await $("conversation-provider").onchange();
+    $("conversation-prompt").value="Existing draft";
+    await $("saved-review").click();
+    $("review-report").querySelector("article").querySelector("button").click();
+    assert.equal(sent.length,0);
+    const input=$("review-comments").querySelector("textarea");
+    input.value="Why?"; input.oninput();
+    await $("conversation-form").onsubmit({preventDefault(){}});
+    assert.deepEqual(sent[0].review,[{review_id:"report",finding_id:"f",comment:"Why?"}]);
+    assert.deepEqual(sent[0].inline,[]);
+    assert.equal($("conversation-prompt").value,"Existing draft");
+    $("review-comments").querySelector("button").click();
+    assert.ok($("review-comments").hidden);
 });

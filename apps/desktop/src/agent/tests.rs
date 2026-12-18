@@ -192,6 +192,7 @@ impl Project {
             .unwrap();
         Request {
             inline: Vec::new(),
+            review: Vec::new(),
             provider: Provider::Offline,
             prompt: PROMPT.into(),
             mode: Mode::Edit,
@@ -807,6 +808,7 @@ fn explicit_context_is_the_only_material_the_provider_receives() {
 
     let ask = Request {
         inline: Vec::new(),
+        review: Vec::new(),
         provider: Provider::Offline,
         prompt: "What is the schedule?".into(),
         mode: Mode::Ask,
@@ -1705,6 +1707,7 @@ fn native_request(prompt: &str) -> Request {
         settings: crate::agent::provider::Settings::default(),
         mentions: Vec::new(),
         inline: Vec::new(),
+        review: Vec::new(),
         research: None,
         pdf_correction: None,
     }
@@ -3078,6 +3081,7 @@ fn cursor_cancel_survives_exit_before_the_marker() {
 fn project_cursor_request() -> Request {
     Request {
         inline: Vec::new(),
+        review: Vec::new(),
         provider: Provider::Cursor,
         prompt: String::new(),
         mode: Mode::Ask,
@@ -4253,6 +4257,7 @@ fn provider_session_ledger_blocks_replay_and_rollback_keeps_chats() {
 fn plain_request(prompt: &str) -> Request {
     Request {
         inline: Vec::new(),
+        review: Vec::new(),
         provider: Provider::Offline,
         prompt: prompt.into(),
         mode: Mode::Ask,
@@ -7030,6 +7035,7 @@ fn pdf_correction_end_to_end_stages_host_provenance_accepts_checkpoint_and_resto
         settings: crate::agent::provider::Settings::default(),
         mentions: Vec::new(),
         inline: Vec::new(),
+        review: Vec::new(),
         research: None,
         pdf_correction: Some(pdf_request_from_preview(&project, &routed, 2)),
     };
@@ -7184,6 +7190,7 @@ fn pdf_correction_rejects_out_of_range_structural_tampered_and_keeps_noop_unstag
         settings: crate::agent::provider::Settings::default(),
         mentions: Vec::new(),
         inline: Vec::new(),
+        review: Vec::new(),
         research: None,
         pdf_correction: Some(pdf_request_from_preview(&project, &routed, 2)),
     };
@@ -7202,6 +7209,7 @@ fn pdf_correction_rejects_out_of_range_structural_tampered_and_keeps_noop_unstag
         settings: crate::agent::provider::Settings::default(),
         mentions: Vec::new(),
         inline: Vec::new(),
+        review: Vec::new(),
         research: None,
         pdf_correction: Some(pdf_request_from_preview(&project, &routed, 2)),
     };
@@ -7418,7 +7426,7 @@ fn p3_t05_signed_in_mixed_pdf_correction_reject_accept_restore() {
                 fast: false,
             },
             mentions: Vec::new(),
-            inline: Vec::new(),
+            inline: Vec::new(),review:Vec::new(),
             research: None,
             pdf_correction: Some(pdf_request_from_preview(&project, &routed, 3)),
         };
