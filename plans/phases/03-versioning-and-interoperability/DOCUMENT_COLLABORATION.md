@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-23 accepted. DC-24 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-24 accepted. DC-25 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -294,3 +294,7 @@ All 110 JavaScript tests and 291 Rust tests passed with 19 Rust tests ignored. S
 ## DC-23 evidence · 18 December 2026
 
 [ADR-0030](../../decisions/ADR-0030-provider-contract.md), agent/provider.rs, agent.rs and workspace/context/history.rs separate the driver, configured subject, session route and model settings. Existing credential and ledger formats are unchanged. Colliding literal subjects and Cursor fallback receive a distinct context key and may start fresh. Eight focused tests passed for identity, sign-out transitions, workspace and account isolation, legacy Cursor migration, unknown identity, PDF dispatch and session lifecycle. Sign-out was simulated locally. DC-24 declares capabilities.
+
+## DC-24 evidence · 18 December 2026
+
+agent/provider.rs now describes the six mediated research tools, model controls, image input, streaming, cancellation, resume, context reporting, branching and steering for each adapter. Driver ceilings narrow per-model advertisements. Both agent/codex.rs and agent/cursor.rs return the same catalog schema. Five focused tests passed including unknown options, offline defaults, account visibility, image support and Cursor ordering. Declared resume support remains subject to session eligibility. DC-25 consumes the declarations.

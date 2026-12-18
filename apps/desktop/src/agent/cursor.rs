@@ -228,20 +228,8 @@ pub(super) fn verified_account(store: &auth::AccountStore) -> io::Result<Option<
     Ok(auth::persistent_identity(&subject).then_some(subject))
 }
 
-#[derive(Serialize)]
-pub struct ModelChoice {
-    model: String,
-    name: String,
-    efforts: Vec<String>,
-    default_effort: Option<String>,
-    fast: bool,
-}
-
-#[derive(Serialize)]
-pub struct ModelCatalog {
-    models: Vec<ModelChoice>,
-    account_specific: bool,
-}
+pub use super::provider::ModelCatalog;
+use super::provider::ModelChoice;
 
 pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
     let material = accounts.material()?;
@@ -273,10 +261,7 @@ pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
             "Cursor did not list any models for this account.",
         ));
     }
-    Ok(ModelCatalog {
-        models,
-        account_specific: true,
-    })
+    Ok(ModelCatalog::new(super::Provider::Cursor, models, true))
 }
 
 pub(super) struct Cursor {
@@ -2332,6 +2317,8 @@ fn parse_models(text: &str) -> Vec<ModelChoice> {
                 efforts: Vec::new(),
                 default_effort: None,
                 fast: false,
+                image_input: false,
+                fast_tier: None,
             },
         ));
     }

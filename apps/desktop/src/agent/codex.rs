@@ -9,7 +9,7 @@ use super::{
     Adapter, EDIT_MODE_GUIDANCE, Event, GroupCandidate, Mode, ProviderContext, REPLACEMENT_BYTES,
 };
 use crate::markdown::SourceEdit;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env,
@@ -54,23 +54,8 @@ pub fn check_runtime() -> io::Result<()> {
 
 use super::provider::Settings;
 
-#[derive(Serialize)]
-pub struct ModelChoice {
-    model: String,
-    name: String,
-    efforts: Vec<String>,
-    default_effort: Option<String>,
-    fast: bool,
-    image_input: bool,
-    #[serde(skip)]
-    fast_tier: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct ModelCatalog {
-    models: Vec<ModelChoice>,
-    account_specific: bool,
-}
+pub use super::provider::ModelCatalog;
+use super::provider::ModelChoice;
 
 pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
     let token = accounts.access_token()?;
@@ -92,10 +77,11 @@ fn available_models(binary: &Path, token: &str, stop: &AtomicBool) -> io::Result
     server
         .send(json!({"id":2,"method":"model/list","params":{"limit":100,"includeHidden":false}}))?;
     let catalog = server.result(2)?;
-    Ok(ModelCatalog {
-        models: choices(account.as_ref(), &catalog),
-        account_specific: account.is_some(),
-    })
+    Ok(ModelCatalog::new(
+        super::Provider::Codex,
+        choices(account.as_ref(), &catalog),
+        account.is_some(),
+    ))
 }
 
 fn choices(account: Option<&Value>, capabilities: &Value) -> Vec<ModelChoice> {

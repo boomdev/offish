@@ -88,6 +88,101 @@ impl Route<'_> {
     }
 }
 
+/// Describes the maximum supported surface. A grant can only narrow it.
+#[derive(Serialize)]
+pub(crate) struct Capabilities {
+    pub driver: Provider,
+    pub tools: &'static [&'static str],
+    pub model_selection: bool,
+    pub effort: bool,
+    pub fast: bool,
+    pub image_input: bool,
+    pub context_reporting: bool,
+    pub streaming: bool,
+    pub cancellation: bool,
+    pub resume: bool,
+    pub branching: bool,
+    pub steering: bool,
+}
+
+const RESEARCH: &[&str] = &[
+    "search_text",
+    "read_excerpt",
+    "read_document",
+    "document_outline",
+    "read_section",
+    "lookup_reference",
+];
+
+impl Capabilities {
+    pub fn for_driver(driver: Provider) -> Self {
+        let cloud = matches!(driver, Provider::Codex | Provider::Cursor);
+        let codex = driver == Provider::Codex;
+        Self {
+            driver,
+            tools: if cloud { RESEARCH } else { &[] },
+            model_selection: cloud,
+            effort: codex,
+            fast: codex,
+            image_input: codex && cfg!(target_os = "linux"),
+            context_reporting: false,
+            streaming: cloud,
+            cancellation: cloud,
+            resume: cloud,
+            branching: false,
+            steering: false,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ModelChoice {
+    pub(crate) model: String,
+    pub(crate) name: String,
+    pub(crate) efforts: Vec<String>,
+    pub(crate) default_effort: Option<String>,
+    pub(crate) fast: bool,
+    pub(crate) image_input: bool,
+    #[serde(skip)]
+    pub(crate) fast_tier: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ModelCatalog {
+    pub(crate) models: Vec<ModelChoice>,
+    account_specific: bool,
+    capabilities: Capabilities,
+}
+
+impl ModelCatalog {
+    pub(crate) fn new(
+        driver: Provider,
+        mut models: Vec<ModelChoice>,
+        account_specific: bool,
+    ) -> Self {
+        let capabilities = Capabilities::for_driver(driver);
+        if !capabilities.model_selection {
+            models.clear()
+        }
+        for model in &mut models {
+            if !capabilities.effort {
+                model.efforts.clear();
+                model.default_effort = None;
+            }
+            model.fast &= capabilities.fast && model.fast_tier.is_some();
+            if !model.fast {
+                model.fast_tier = None
+            }
+            model.image_input &= capabilities.image_input;
+        }
+        Self {
+            models,
+            account_specific,
+            capabilities,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,4 +212,54 @@ mod tests {
         assert_eq!(native.legacy_subject(), raw.legacy_subject());
         assert!(!native.needs_namespace() && raw.needs_namespace());
     }
+}
+
+#[test]
+fn capability_defaults_and_catalog_limits() {
+    use serde_json::json;
+    let choice = || ModelChoice {
+        model: "same".into(),
+        name: "Sample".into(),
+        efforts: vec!["high".into()],
+        default_effort: Some("high".into()),
+        fast: true,
+        image_input: true,
+        fast_tier: Some("priority".into()),
+    };
+    for driver in [Provider::Offline, Provider::Cursor, Provider::Codex] {
+        let catalog = ModelCatalog::new(driver, vec![choice()], true);
+        let wire = serde_json::to_value(&catalog).unwrap();
+        let caps = &wire["capabilities"];
+        let cloud = driver != Provider::Offline;
+        for key in ["branching", "steering", "context_reporting", "unknown"] {
+            assert!(!caps[key].as_bool().unwrap_or(false));
+        }
+        for key in ["streaming", "cancellation", "resume", "model_selection"] {
+            assert_eq!(caps[key], cloud);
+        }
+        assert_eq!(
+            caps["tools"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("read_section")),
+            cloud
+        );
+        assert!(!caps["tools"].as_array().unwrap().contains(&json!("shell")));
+        if cloud {
+            let m = &wire["models"][0];
+            assert!(m.get("fast_tier").is_none());
+            assert_eq!(m["fast"], driver == Provider::Codex);
+            assert_eq!(
+                m["efforts"].as_array().unwrap().len(),
+                usize::from(driver == Provider::Codex)
+            );
+            assert_eq!(
+                m["image_input"],
+                driver == Provider::Codex && cfg!(target_os = "linux")
+            );
+        } else {
+            assert!(catalog.models.is_empty())
+        }
+    }
+    assert!(serde_json::from_value::<Provider>(json!("unknown")).is_err());
 }
