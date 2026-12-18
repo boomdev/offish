@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-33A accepted. DC-33B is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33B accepted. DC-33C is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -404,3 +404,7 @@ Passed 309 regular Rust tests with 21 ignored, formatting, diff checks, feature-
 ## DC-33A evidence · 18 December 2026
 
 Added OpenCode selection, key-scoped chat identity, isolated model discovery, explicit model validation and live Ask. Public synthetic arithmetic reached Zen and returned HTTP 429 for the free usage limit. No paid or personal data checks. Added a sanitized limit message. Seven focused Rust checks, 122 JavaScript tests, bundle, formatting, desktop check, diff and isolated WebKitGTK keyboard send with simulated IPC passed. See ADR-0032 for authentication and network boundaries.
+
+## DC-33B evidence · 18 December 2026
+
+Enabled active Markdown, bounded host research, discussion and fresh review batches. A scripted ACP peer requested a late range of a 52 KiB agreement via a document reference, produced a source and completed a multi-batch review. The saved report was restricted to the original identity. Eight focused Rust checks, 122 JavaScript tests including active-document and review controls, formatting, bundle, desktop check and diff passed. Real Zen review quality remains unverified.

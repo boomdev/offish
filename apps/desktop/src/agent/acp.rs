@@ -378,9 +378,13 @@ impl Session {
     }
 
     fn prompt(&self, text: &str, stop: &AtomicBool) -> io::Result<String> {
+        self.prompt_id(text, stop, 3)
+    }
+
+    fn prompt_id(&self, text: &str, stop: &AtomicBool, id: u32) -> io::Result<String> {
         self.check(stop)?;
         self.send(
-            3,
+            id,
             "session/prompt",
             json!({"sessionId":self.id,"prompt":[{"type":"text","text":text}]}),
         )?;
@@ -388,7 +392,7 @@ impl Session {
         loop {
             let frame = self.receive(stop)?;
             if frame.get("id").is_some() {
-                let result = Self::result(frame, 3)?;
+                let result = Self::result(frame, id)?;
                 if result["stopReason"] != "end_turn" || answer.trim().is_empty() {
                     return Err(invalid());
                 }
@@ -408,7 +412,7 @@ impl Session {
             match update["sessionUpdate"].as_str() {
                 Some("agent_message_chunk") if update["content"]["type"] == "text" => {
                     let chunk = update["content"]["text"].as_str().ok_or_else(invalid)?;
-                    if answer.len() + chunk.len() > 4096 {
+                    if answer.len() + chunk.len() > 128 * 1024 {
                         return Err(invalid());
                     }
                     answer.push_str(chunk);
@@ -436,14 +440,22 @@ pub fn discover() -> io::Result<Vec<String>> {
 /// Live access requires an explicit model. Default construction stays offline.
 pub struct OpenCode {
     live: bool,
+    review_model: Option<String>,
     command: &'static [&'static str],
 }
 
 impl OpenCode {
+    pub(super) fn review(model: &str) -> Self {
+        Self {
+            review_model: Some(model.to_owned()),
+            ..Self::live()
+        }
+    }
     pub(super) fn live() -> Self {
         Self {
             command: OPENCODE,
             live: true,
+            review_model: None,
         }
     }
 }
@@ -452,6 +464,7 @@ impl Default for OpenCode {
         Self {
             command: OPENCODE,
             live: false,
+            review_model: None,
         }
     }
 }
@@ -490,11 +503,22 @@ fn approved_text(ctx: &ProviderContext<'_>) -> io::Result<String> {
 
 impl Adapter for OpenCode {
     fn start(&self, ctx: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
-        let text = match approved_text(&ctx) {
+        let mediated = ctx.research.is_some() && ctx.mode == Mode::Ask;
+        let input = mediated.then(|| super::cursor::TurnInput::from_context(&ctx));
+        let text = match if mediated {
+            Ok(String::new())
+        } else if self.review_model.is_some() {
+            Ok(json!({"request":ctx.prompt,"references":ctx.files,"format":"Return the batch object directly. No summary wrapper, Markdown or tools."}).to_string())
+        } else {
+            approved_text(&ctx)
+        } {
             Ok(text) => text,
             Err(error) => return Box::new(std::iter::once(Event::Failed(error.to_string()))),
         };
-        let model = ctx.settings.model.clone();
+        let model = self
+            .review_model
+            .clone()
+            .or_else(|| ctx.settings.model.clone());
         let live = self.live;
         let command = self.command;
         let (worker, done) = super::Worker::pair();
@@ -504,7 +528,17 @@ impl Adapter for OpenCode {
         thread::spawn(move || {
             let _done = done;
             let response = Session::configured(command, &cancelled, model.as_deref(), live)
-                .and_then(|s| s.prompt(&text, &cancelled));
+                .and_then(|s| {
+                    if let Some(input) = input {
+                        let mut id = 2;
+                        input.ask(&cancelled, s.deadline, |prompt| {
+                            id += 1;
+                            s.prompt_id(prompt, &cancelled, id)
+                        })
+                    } else {
+                        s.prompt(&text, &cancelled)
+                    }
+                });
             match response {
                 Ok(answer) => {
                     let _ = send.send(Event::Answer(answer));
@@ -542,15 +576,31 @@ impl Drop for Events {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "acp-prototype"))]
+pub(super) fn scripted(review: bool) -> OpenCode {
+    OpenCode {
+        live: false,
+        review_model: review.then(|| "fixture/model".into()),
+        command: &[
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            include_str!("acp/fake.py"),
+            "document",
+        ],
+    }
+}
+
+#[cfg(all(test, feature = "acp-prototype"))]
 pub(super) fn installed_fixture() -> OpenCode {
     OpenCode {
         live: false,
+        review_model: None,
         command: &["/usr/bin/python3", "-I", "-c", include_str!("acp/model.py")],
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "acp-prototype"))]
 mod tests {
     use super::*;
     const FAKE: &str = include_str!("acp/fake.py");

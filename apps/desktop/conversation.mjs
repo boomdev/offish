@@ -256,7 +256,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             const cloud = PROVIDERS[provider.value];
             if (!source?.base || !cloud || fixtureStatus !== null || !connected || !chat.id || pending || chat.running) return null;
             return {scope, chatId: chat.id, path: source.path, revision: source.base,
-                provider: provider.value, destination: cloud.destination};
+                provider: provider.value, model: provider.value === "opencode" ? selectedModel()?.model : undefined,
+                destination: cloud.destination};
         }
     });
 
@@ -298,7 +299,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         model.disabled = locked || accountBusy || !models.length;
         effort.disabled = locked || accountBusy || !choice?.efforts.length;
         fast.disabled = locked || accountBusy || !choice?.fast;
-        $("document-review-open").disabled = provider.value === "opencode" || locked || !cloud || !canSendCloud() || fixtureStatus !== null;
+        $("document-review-open").disabled = locked || !cloud || !canSendCloud() || fixtureStatus !== null;
         send.disabled = locked || (cloud && !canSendCloud());
         send.hidden = Boolean(chat.running);
         const retry = $("conversation-cursor-retry");
@@ -362,7 +363,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     }
 
     function askDocument() {
-        if (provider.value === "opencode" || mode.value !== "ask" || !PROVIDERS[provider.value] || fixtureStatus !== null ||
+        if (mode.value !== "ask" || !PROVIDERS[provider.value] || fixtureStatus !== null ||
             chat.id === null || switchingFrom() || chat.comments.length || composer.mentions().length || composer.selections().length) return null;
         const doc = getActiveDocument?.();
         return doc && !chat.removedDocuments.has(doc.path) ? doc : null;

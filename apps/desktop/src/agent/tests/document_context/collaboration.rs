@@ -644,6 +644,7 @@ fn imported_contract_review_through_decisions() {
                     revision: revision.clone(),
                     provider: driver.into(),
                     action,
+                    model: None,
                     binding,
                 },
             )

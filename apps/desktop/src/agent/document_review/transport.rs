@@ -21,6 +21,7 @@ pub struct Request {
     pub path: String,
     pub revision: String,
     pub provider: String,
+    pub model: Option<String>,
     pub action: Action,
     pub binding: Option<String>,
 }
@@ -82,6 +83,13 @@ impl Task {
                 let (store, subject) = accounts.bind_turn()?;
                 self.process(&subject, &codex::Codex(store), None, stop)
             }
+            #[cfg(target_os = "linux")]
+            "opencode" => {
+                let model = self.request.model.as_deref();
+                crate::agent::acp::validate_model(model)?;
+                let adapter = crate::agent::acp::OpenCode::review(model.unwrap());
+                self.process(&crate::agent::acp::subject(), &adapter, None, stop)
+            }
             "cursor" => {
                 let place = cursor::Place {
                     root: self.history.directory().to_owned(),
@@ -116,7 +124,10 @@ impl Task {
         let _lease = self.history.acquire_turn_lease()?;
         let req = &self.request;
         let key = self.history.review_key(subject)?;
-        let binding = format!("{}-{}", key, self.generation);
+        let mut binding = format!("{}-{}", key, self.generation);
+        if req.provider == "opencode" {
+            binding.push_str(req.model.as_deref().unwrap_or_default());
+        }
         let fresh = Review::new(
             req.path.clone(),
             req.revision.clone(),
@@ -272,6 +283,8 @@ pub fn saved(
 ) -> io::Result<Saved> {
     let subject = match provider {
         "codex" => accounts.bind_turn()?.1,
+        #[cfg(target_os = "linux")]
+        "opencode" => crate::agent::acp::subject(),
         "cursor" => cursor::verified_account(cursor_accounts)?
             .ok_or_else(|| io::Error::other("Reconnect the original review account."))?,
         _ => return Err(io::Error::other("Invalid review provider.")),

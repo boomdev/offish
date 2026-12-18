@@ -131,7 +131,7 @@ export function setupDocumentReview({invoke, context, status, savedContext, onSa
         const {summary, saved} = result;
         run.result = result;
         const {path, destination} = run.source;
-        disclosure.textContent = path + " · " + destination + " · default model. " +
+        disclosure.textContent = path + " · " + destination + " · " + (run.source.model || "default model") + ". " +
             "Sends all saved Markdown including front matter in " + summary.total +
             " parts with up to 512 bytes of overlap. Up to " + (summary.total * 2) +
             " requests including retries. Provider usage limits and charges may apply. " +
@@ -180,11 +180,11 @@ export function setupDocumentReview({invoke, context, status, savedContext, onSa
     async function batch(run, action) {
         const {scope, chatId, provider, path, revision} = run.source;
         const now = context();
-        if (!now || ["scope","chatId","provider","path","revision"].some(k => now[k] !== run.source[k])) {
+        if (!now || ["scope","chatId","provider","model","path","revision"].some(k => now[k] !== run.source[k])) {
             throw new Error("Review context changed. Reopen the saved document.");
         }
         return invoke("document_review_batch", {scope, chatId, request: {
-            path, revision, provider, action, binding: run.result?.binding ?? null,
+            path, revision, provider, ...(run.source.model ? {model:run.source.model} : {}), action, binding: run.result?.binding ?? null,
         }});
     }
     async function execute(action) {

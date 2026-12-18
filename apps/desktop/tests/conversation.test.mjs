@@ -1445,7 +1445,7 @@ test("OpenCode discovers Zen models and sends the selected model without Codex o
             default: assert.fail(command);
         }
     };
-    await setupConversation({...setting,invoke})(true);
+    await setupConversation({...setting,invoke,getActiveDocument:()=>({path:"brief.md",base:"saved"})})(true);
     $("conversation-provider").value = "opencode";
     await $("conversation-provider").onchange();
     assert.equal($("conversation-disconnect").hidden,true);
@@ -1455,5 +1455,7 @@ test("OpenCode discovers Zen models and sends the selected model without Codex o
     $("conversation-prompt").value = "What notice is required?";
     await $("conversation-form").onsubmit({preventDefault(){}});
     assert.equal(sent[0].provider,"opencode");
+    assert.equal($("document-review-open").disabled,false);
+    assert.deepEqual(sent[0].inline,[{kind:"active_document",path:"brief.md",base:"saved"}]);
     assert.deepEqual(sent[0].settings,{model:"opencode/b",effort:null,fast:false});
 });

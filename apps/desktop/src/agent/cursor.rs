@@ -289,36 +289,7 @@ impl Cursor {
 
 impl Adapter for Cursor {
     fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
-        let input = TurnInput {
-            prompt: context.prompt.to_owned(),
-            followup: context.followup.to_vec(),
-            document: context.selection.map(|selection| selection.text.clone()),
-            document_scope: context.selection.map(|selection| {
-                match (selection.whole, context.mode) {
-                    (false, _) => "selection",
-                    (true, Mode::Ask) => "whole document",
-                    (true, Mode::Edit) => "whole editable body",
-                }
-                .to_owned()
-            }),
-            folder: context.creation_folder.map(|folder| folder.label.clone()),
-            files: serde_json::to_value(context.files).unwrap_or(json!([])),
-            folders: serde_json::to_value(context.folders).unwrap_or(json!([])),
-            mode: context.mode,
-            settings: context.settings.clone(),
-            research: context.research.clone(),
-            selection: context.selection.map(|selection| SelectionSnap {
-                from: selection.from,
-                to: selection.to,
-                text: selection.text.clone(),
-                crlf: selection.crlf,
-            }),
-            place: context
-                .cursor
-                .as_ref()
-                .map(|approval| approval.place.clone()),
-            working: context.working.cloned(),
-        };
+        let input = TurnInput::from_context(&context);
         let approval = context.cursor;
         let store = self.accounts.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -455,7 +426,7 @@ impl Drop for Events {
     }
 }
 
-struct TurnInput {
+pub(super) struct TurnInput {
     prompt: String,
     followup: Vec<crate::workspace::context::history::FollowUp>,
     document: Option<String>,
@@ -469,6 +440,72 @@ struct TurnInput {
     selection: Option<SelectionSnap>,
     place: Option<Place>,
     working: Option<super::WorkingNote>,
+}
+
+impl TurnInput {
+    pub(super) fn from_context(context: &ProviderContext<'_>) -> Self {
+        Self {
+            prompt: context.prompt.to_owned(),
+            followup: context.followup.to_vec(),
+            document: context.selection.map(|selection| selection.text.clone()),
+            document_scope: context.selection.map(|selection| {
+                match (selection.whole, context.mode) {
+                    (false, _) => "selection",
+                    (true, Mode::Ask) => "whole document",
+                    (true, Mode::Edit) => "whole editable body",
+                }
+                .to_owned()
+            }),
+            folder: context.creation_folder.map(|folder| folder.label.clone()),
+            files: serde_json::to_value(context.files).unwrap_or(json!([])),
+            folders: serde_json::to_value(context.folders).unwrap_or(json!([])),
+            mode: context.mode,
+            settings: context.settings.clone(),
+            research: context.research.clone(),
+            selection: context.selection.map(|selection| SelectionSnap {
+                from: selection.from,
+                to: selection.to,
+                text: selection.text.clone(),
+                crlf: selection.crlf,
+            }),
+            place: context
+                .cursor
+                .as_ref()
+                .map(|approval| approval.place.clone()),
+            working: context.working.cloned(),
+        }
+    }
+
+    // OpenCode uses the same host-mediated JSON exchange. Native tools,
+    // handles, process control and credentials stay separate.
+    #[cfg(target_os = "linux")]
+    pub(super) fn ask(
+        &self,
+        stop: &AtomicBool,
+        deadline: Instant,
+        mut send: impl FnMut(&str) -> io::Result<String>,
+    ) -> io::Result<String> {
+        let mut notes = Vec::new();
+        for step in 0..=usize::from(crate::workspace::research::DOCUMENT_CALLS) {
+            check(stop, deadline)?;
+            let prompt = prompt_for(self, step == 0, false, &notes)?;
+            let text = send(&prompt)?;
+            let reply = interpret(&text, self.mode, false)
+                .map_err(|_| io::Error::other("OpenCode returned an invalid answer."))?;
+            if let Some(note) = research_note(self, &reply, step, stop, deadline)? {
+                // ACP keeps this session only until the current turn finishes.
+                notes.clear();
+                notes.push(note);
+                continue;
+            }
+            return Ok(codex::reply_text(
+                self.mode,
+                reply.requires_edit,
+                reply.summary,
+            ));
+        }
+        Err(crate::workspace::research::exhausted("research"))
+    }
 }
 
 struct SelectionSnap {

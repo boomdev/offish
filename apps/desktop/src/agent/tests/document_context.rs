@@ -1321,6 +1321,7 @@ fn cursor_document_review_restarts_after_interruption() {
             &project.history(),
             Request {
                 action,
+                model: None,
                 binding,
                 path: "root-0/brief.md".into(),
                 revision: revision.clone(),
@@ -1352,3 +1353,98 @@ fn cursor_document_review_restarts_after_interruption() {
 }
 
 mod collaboration;
+
+#[cfg(all(feature = "acp-prototype", target_os = "linux"))]
+#[test]
+#[ignore = "requires Linux bubblewrap and Python"]
+fn opencode_document_access_and_review() {
+    use crate::agent::document_review::transport::{Action, Request as Batch, Task};
+    let project = Project::new();
+    let body = contract(52 * 1024);
+    fs::write(project.root().join("brief.md"), &body).unwrap();
+    let h = project.history();
+    let mut req = request(&project, Route::Mention, &body);
+    req.provider = Provider::Opencode;
+    let mut chat = Conversation::default();
+    let prepared = chat
+        .prepare_in_chat_with_policy(
+            &project.workspace,
+            &project.private,
+            req,
+            &h,
+            None,
+            true,
+            Some("fixture"),
+        )
+        .unwrap();
+    chat.approve_with(
+        &prepared.id,
+        &project.workspace,
+        &project.private,
+        &h,
+        &acp::scripted(false),
+    )
+    .unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(12);
+    loop {
+        assert!(Instant::now() < deadline);
+        match project.poll(&mut chat, &prepared.id) {
+            Update::Waiting | Update::Delta { .. } => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Update::Done {
+                message,
+                staged: None,
+            } => {
+                assert_eq!(message.answer, NOTICE);
+                assert_eq!(message.sources.len(), 1);
+                assert!(message.sources[0].line > 1000);
+                break;
+            }
+            Update::Failed { error, .. } => panic!("{error}"),
+            _ => panic!("Unexpected proposal"),
+        }
+    }
+    let (_, root, path) = project.workspace.route("root-0/brief.md").unwrap();
+    let revision = root.read(path).unwrap().revision;
+    let batch = |action, binding| {
+        let task = Task::prepare(
+            &project.workspace,
+            &project.private,
+            &h,
+            Batch {
+                path: "root-0/brief.md".into(),
+                revision: revision.clone(),
+                provider: "opencode".into(),
+                model: Some("fixture/model".into()),
+                action,
+                binding,
+            },
+        )
+        .unwrap();
+        task.process(
+            "fixture",
+            &acp::scripted(true),
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+    let inspect = batch(Action::Inspect, None);
+    let mut progress = batch(Action::Start, Some(inspect.binding));
+    for _ in 0..progress.summary.total {
+        if !progress.summary.resumable {
+            break;
+        }
+        progress = batch(Action::Resume, Some(progress.binding));
+    }
+    assert!(progress.summary.total > 1);
+    assert_eq!(progress.summary.total, progress.summary.completed);
+    assert_eq!(progress.summary.findings.len(), 1);
+    assert!(h.saved_review("opencode", "fixture").is_ok());
+    assert!(h.saved_review("opencode", "foreign").is_err());
+    assert_eq!(
+        fs::read_to_string(project.root().join("brief.md")).unwrap(),
+        body
+    );
+}

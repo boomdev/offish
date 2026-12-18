@@ -18,7 +18,7 @@ assert hello["params"] == dict(protocolVersion=1, clientCapabilities={})
 reply(hello, protocolVersion=1, agentCapabilities={})
 session = receive("session/new")
 assert session["params"] == dict(cwd="/work", mcpServers=[])
-option = dict(category="model", type="select", options=[dict(value="fixture/model")])
+option = dict(currentValue="fixture/model", category="model", type="select", options=[dict(value="fixture/model")])
 reply(session, sessionId="fresh", configOptions=[option])
 
 if len(sys.argv) > 1:
@@ -43,7 +43,33 @@ if len(sys.argv) > 1:
         print(json.dumps(dict(jsonrpc="2.0", method="session/update", params=params)), flush=True)
 
     scenario = sys.argv[1]
-    if scenario == "malformed":
+    if scenario == "document":
+        def answer(data):
+            update = dict(sessionUpdate="agent_message_chunk",
+                          content=dict(type="text", text=json.dumps(data)))
+            print(json.dumps(dict(jsonrpc="2.0", method="session/update",
+                                  params=dict(sessionId="fresh", update=update))), flush=True)
+
+        def content(turn):
+            return json.loads(turn["params"]["prompt"][0]["text"])
+
+        body = content(request)
+        notice = "Give 30 days’ notice."
+        if body["request"].startswith("Review batch "):
+            index = int(body["request"].split()[2])
+            core = body["references"][1]["text"]
+            finding = dict(quote=notice, note="Short notice", reference=None)
+            answer(dict(batch=index, findings=[finding] if notice in core else []))
+        else:
+            doc = body["document_references"][0]
+            assert notice not in str(body) and doc["bytes"] > 49152
+            answer(dict(research=dict(tool="read_document", id=doc["id"],
+                                      start=doc["bytes"] - 128, end=doc["bytes"])))
+            reply(request, stopReason="end_turn")
+            request = receive("session/prompt")
+            assert notice in str(content(request)["research_results"])
+            answer(dict(summary=notice, requires_edit=False))
+    elif scenario == "malformed":
         print("{")
     elif scenario == "large":
         print(" " * 262144)

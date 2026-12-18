@@ -144,7 +144,11 @@ impl Capabilities {
         let codex = driver == Provider::Codex;
         Self {
             driver,
-            tools: if cloud { RESEARCH } else { &[] },
+            tools: if cloud || driver == Provider::Opencode {
+                RESEARCH
+            } else {
+                &[]
+            },
             model_selection: cloud || driver == Provider::Opencode,
             effort: codex,
             fast: codex,

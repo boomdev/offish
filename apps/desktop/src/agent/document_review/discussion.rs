@@ -51,6 +51,7 @@ pub(crate) fn prepare(
     let provider = match request.provider {
         Provider::Codex => "codex",
         Provider::Cursor => "cursor",
+        Provider::Opencode => "opencode",
         _ => return Err(stale()),
     };
     let subject = account.ok_or_else(stale)?;

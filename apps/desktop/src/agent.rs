@@ -1007,7 +1007,10 @@ impl Conversation {
         };
         if request.pdf_correction.is_some() {
             request.research = None;
-        } else if matches!(provider, Provider::Codex | Provider::Cursor) {
+        } else if matches!(
+            provider,
+            Provider::Codex | Provider::Cursor | Provider::Opencode
+        ) {
             request.research = Some(ResearchChoice {
                 scope: "workspace".into(),
                 folder: None,
@@ -1418,7 +1421,10 @@ impl Conversation {
                 Ok::<_, io::Error>(grant)
             })
             .transpose()?;
-        let supports_documents = matches!(request.provider, Provider::Codex | Provider::Cursor);
+        let supports_documents = matches!(
+            request.provider,
+            Provider::Codex | Provider::Cursor | Provider::Opencode
+        );
         #[cfg(test)]
         let supports_documents = supports_documents || self.test_document_retrieval;
         reader.allow_markdown_references =
