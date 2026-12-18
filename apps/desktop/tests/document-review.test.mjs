@@ -11,7 +11,7 @@ function fixture(t) {
             showModal() {this.open = true;}, close(){this.open = false;},
             focus() {document.activeElement = this;},
             append(...items) {this.children.push(...items);},
-            replaceChildren() {this.children = [];}};
+            replaceChildren(...items) {this.children = items;}};
     }
     const get = id => {
         if (!nodes.has(id)) nodes.set(id, createElement("button"));
@@ -97,31 +97,59 @@ test("saved report opens without a new provider batch and navigates to the origi
     assert.equal(attached,"all");
 });
 
-test("finding status is local, scoped and reversible on error", async t => {
+test("Hide persists, Restore returns a finding to its original position, and failed saves keep it visible", async t => {
     const get=fixture(t);
     const calls=[];
-    const item={id:"f",finding:{note:"risk",quote:"clause"},batches:[0]};
+    const items=["first","second"].map(id=>({id,finding:{note:id,quote:"clause"}}));
     setupDocumentReview({savedContext:()=>({scope:1,chatId:2,provider:"codex"}),
         invoke:async (cmd,args)=>{
             assert.equal(cmd,"saved_document_review");
             if(args.change) {
                 calls.push(args.change);
-                if(calls.length>1) throw Error("Review changed");
+                if(calls.length>2) throw Error("Review changed");
+                items[0].status=args.change.status;
             }
             return {summary:{review_id:"r",completed:1,total:1,processed_bytes:3,total_bytes:3,
-                omissions:[],unresolved:[],findings:[item]}};
+                omissions:[],unresolved:[],findings:structuredClone(items)}};
         }});
+    const host=get("review-report");
+    const visible=()=>host.children.filter(n=>n.tag==="article");
+    const hidden=()=>host.children.find(n=>n.tag==="details");
+    const action=(row,name)=>row.children.find(n=>n.textContent===name);
     await get("saved-review").click();
-    const row=get("review-report").children.find(n=>n.tag==="article");
-    const select=row.children.find(n=>n.tag==="label").children[0];
-    assert.equal(select.value,"open");
-    select.value="resolved";
-    await select.change();
-    assert.deepEqual(calls[0],{review_id:"r",finding_id:"f",status:"resolved"});
-    select.value="dismissed";
-    await select.change();
-    assert.equal(select.value,"resolved");
-    assert.equal(document.activeElement,select);
+    assert.equal(hidden().hidden,true);
+    await action(visible()[0],"Hide").click();
+    assert.deepEqual(calls[0],{review_id:"r",finding_id:"first",status:"hidden"});
+    assert.equal(visible().length,1);
+    assert.equal(visible()[0].children[0].textContent,"second");
+    get("document-review-close").click();
+    await get("saved-review").click();
+    assert.equal(hidden().children[0].textContent,"Hidden findings (1)");
+    assert.equal(visible().length,1);
+    hidden().open=true;
+    await action(hidden().children[1],"Restore").click();
+    assert.equal(calls[1].status,"open");
+    assert.equal(hidden().hidden,true);
+    assert.equal(visible()[0].children[0].textContent,"first");
+    await action(visible()[0],"Hide").click();
+    assert.equal(visible().length,2);
+    assert.match(get("review-status").textContent,/Review changed/);
+});
+
+test("older dismissed and resolved findings remain available even with no visible findings", async t => {
+    const get=fixture(t);
+    setupDocumentReview({savedContext:()=>({scope:1,chatId:2,provider:"codex"}),
+        invoke:async()=>({summary:{review_id:"r",completed:1,total:1,processed_bytes:3,total_bytes:3,
+            omissions:[],unresolved:[],findings:["dismissed","resolved"].map(status=>({
+                status,id:status,finding:{note:status,quote:"clause"}
+            }))}})});
+    await get("saved-review").click();
+    const host=get("review-report");
+    assert.equal(host.children.some(n=>n.tag==="article"),false);
+    const hidden=host.children.find(n=>n.tag==="details");
+    assert.equal(hidden.hidden,false);
+    assert.equal(hidden.children[0].textContent,"Hidden findings (2)");
+    assert.equal(hidden.children.length,3);
 });
 
 test("Open follows the current passage directly below the historical quote", async t => {

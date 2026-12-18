@@ -333,7 +333,7 @@ fn private_finding_status_survives_reload_and_expires_with_chat() {
                 "fixture",
             )
         };
-        for status in [Dismissed, Open, Resolved] {
+        for status in [Hidden, Open, Dismissed, Open, Resolved] {
             change(status).unwrap();
             let saved = project
                 .history()

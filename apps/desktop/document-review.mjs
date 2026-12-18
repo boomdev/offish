@@ -14,7 +14,7 @@ export function describeReview(summary) {
         " bytes processed. Findings may be inaccurate or incomplete.";
 }
 
-function report(summary, run, revealCitation, attach, setStatus) {
+function report(summary, run, revealCitation, attach, saveVisibility) {
     const host = byId("review-report");
     host.replaceChildren();
     if (summary.omissions.length) {
@@ -34,11 +34,28 @@ function report(summary, run, revealCitation, attach, setStatus) {
         if (!run.running) attach({id:"all", finding:{note:"Entire saved report"}});
     });
     host.append(all);
+    const scopeNote = element("small", "Includes hidden findings.");
+    host.append(scopeNote);
     for (const target of summary.unresolved) host.append(element("p", "Unresolved reference · " + target));
-    host.append(element("h3", "Findings (" + summary.findings.length + ")"));
-    if (summary.findings.length) host.append(element("p",
-        "Status is your checklist. Leave a finding open to revisit it, dismiss it if it doesn’t apply, or mark it resolved when it’s handled. Status never edits the document."));
-    for (const item of summary.findings) {
+    const heading = element("h3", "");
+    const hidden = element("details", "");
+    const toggle = element("summary", "");
+    const rows = [];
+    const introduction = [...host.children];
+    // Earlier reports used Dismissed and Resolved for findings set aside.
+    const isHidden = item => ["hidden", "dismissed", "resolved"].includes(item.status);
+    function arrange() {
+        const visible = rows.filter(entry => !isHidden(entry.item));
+        const archived = rows.filter(entry => isHidden(entry.item));
+        heading.textContent = "Findings (" + visible.length + ")";
+        toggle.textContent = "Hidden findings (" + archived.length + ")";
+        scopeNote.hidden = hidden.hidden = !archived.length;
+        if (!archived.length) hidden.open = false;
+        hidden.replaceChildren(toggle, ...archived.map(entry => entry.row));
+        host.replaceChildren(...introduction, heading, ...visible.map(entry => entry.row), hidden);
+        return visible;
+    }
+    for (const [index, item] of summary.findings.entries()) {
         const {finding, conflict} = item;
         const row = element("article", "");
         row.append(element("strong", (conflict ? "Possible conflict · " : "") + finding.note),
@@ -46,8 +63,8 @@ function report(summary, run, revealCitation, attach, setStatus) {
         const locations = run.result.historical
             ? run.result.locations?.[item.id] ?? []
             : item.evidence ?? [];
-        for (const [index, evidence] of locations.entries()) {
-            const link = element("button", locations.length > 1 ? "Open " + (index + 1) : "Open");
+        for (const [locationIndex, evidence] of locations.entries()) {
+            const link = element("button", locations.length > 1 ? "Open " + (locationIndex + 1) : "Open");
             link.type = "button";
             link.addEventListener("click", () => {
                 if (run.running) return;
@@ -71,25 +88,31 @@ function report(summary, run, revealCitation, attach, setStatus) {
             unavailable.disabled = true;
             row.append(unavailable);
         }
-        const label = element("label", "Status ");
-        const select = element("select", "");
-        for (const name of ["Open","Dismissed","Resolved"]) {
-            const option = element("option", name);
-            option.value = name.toLowerCase();
-            select.append(option);
-        }
-        select.value = item.status ?? "open";
-        select.addEventListener("change", () => setStatus(item, select));
-        label.append(select);
-        row.append(discuss, amend, label);
+        const action = element("button", isHidden(item) ? "Restore" : "Hide");
+        action.type = "button";
+        action.addEventListener("click", async () => {
+            if (run.running || run.saving) return;
+            const restoring = isHidden(item);
+            action.disabled = true;
+            const saved = await saveVisibility(item, restoring ? "open" : "hidden");
+            action.disabled = false;
+            if (!saved) return;
+            action.textContent = restoring ? "Hide" : "Restore";
+            if (!restoring) hidden.open = false;
+            const visible = arrange();
+            const next = visible.find(entry => entry.index > index) ?? visible.at(-1);
+            (restoring ? discuss : next?.discuss ?? toggle).focus();
+        });
+        row.append(discuss, amend, action);
         if (!locations.length) row.append(element("p",
             "Offish couldn’t locate this passage uniquely in the saved document. Run Review again to refresh it."));
         if (finding.reference) row.append(element("p", "Reference · " + finding.reference));
         for (const change of item.amendments ?? []) {
             row.append(element("p", "Amendment · " + change.state));
         }
-        host.append(row);
+        rows.push({index, item, row, discuss});
     }
+    arrange();
 }
 
 export function setupDocumentReview({invoke, context, status, savedContext, onSaved, revealCitation, onDiscuss}) {
@@ -123,26 +146,21 @@ export function setupDocumentReview({invoke, context, status, savedContext, onSa
             report(summary, run, revealCitation, (item, amend = false) => {
                 dismiss();
                 onDiscuss?.(summary, item, amend, run.source);
-            }, async (item, select) => {
-                if (run.running || run.saving) {
-                    select.value = item.status ?? "open";
-                    return;
-                }
+            }, async (item, status) => {
                 const {scope,chatId,provider} = run.source;
-                const change = {review_id:summary.review_id, finding_id:item.id, status:select.value};
+                const change = {review_id:summary.review_id, finding_id:item.id, status};
                 run.saving = true;
-                select.disabled = true;
                 try {
                     await invoke("saved_document_review", {scope, chatId, provider, change});
-                    item.status = change.status;
-                    if (session === run) notice.textContent = "Status saved. " + describeReview(summary);
+                    if (session !== run || run.result !== result) return false;
+                    item.status = status;
+                    notice.textContent = describeReview(summary);
+                    return true;
                 } catch (error) {
-                    select.value = item.status ?? "open";
                     if (session === run) notice.textContent = String(error);
+                    return false;
                 } finally {
                     run.saving = false;
-                    select.disabled = false;
-                    if (session === run) select.focus();
                 }
             });
         }

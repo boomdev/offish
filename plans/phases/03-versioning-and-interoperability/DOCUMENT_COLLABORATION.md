@@ -360,3 +360,9 @@ Open appears directly below the original quote. Saved reports resolve unchanged 
 Amend prepares a draft with optional instructions. Send uses a default request to address the selected findings and respect the document’s terminology and style when the prompt is blank. A compact × removes an attachment. The Omarchy WebKitGTK fixture verified button placement, full-width comment space, keyboard navigation and explicit Send without extra instructions. It caught an uninitialized provider state in reopened chats, now covered by a regression test. The synthetic host captured the request without contacting a live model.
 
 Passed 118 JavaScript tests, 305 regular Rust tests with 21 ignored, and five opt-in integration checks. Formatting, diff, bundle, check and native build passed. System Clippy completed with the existing warning counts. Windows and live models remain unverified. DC-30 remains paused.
+
+### DC-29 trial correction · Hide and restore findings · 18 December 2026
+
+Hide replaces the status selector. Hidden findings are saved with the private report and can be inspected in a collapsed section at the bottom. Restore returns them to their original order. Previous Dismissed and Resolved entries appear there too. Discuss entire report still includes hidden findings, as disclosed alongside the button. Visibility changes do not edit the document or affect proposal decisions.
+
+The isolated Omarchy WebKitGTK keyboard check verified hiding the only finding, reopening, expanding the hidden section, restoring, navigating and preparing an amendment. The suite passed 119 JavaScript tests, 305 regular Rust tests with 21 ignored, and five opt-in integrations. Formatting, diff, bundle, check and native build passed. System Clippy retained the existing warning counts. DC-30 remains paused.

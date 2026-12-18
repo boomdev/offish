@@ -340,6 +340,7 @@ pub struct Summary {
 pub enum FindingStatus {
     #[default]
     Open,
+    Hidden,
     Dismissed,
     Resolved,
 }
