@@ -1,0 +1,23 @@
+version: 1
+data:
+  A1: "Annual budget"
+  B2: 2026
+  items[3]{row,A,B,C}:
+    5,"Desk",2,150
+    6,"Chair",4,50
+    7,"Monitor",3,250
+  A9: "Total"
+formulas:
+  D5: "=B5*C5"
+  D6: "=B6*C6"
+  D7: "=B7*C7"
+  D9: "=SUM(D5:D7)"
+layout:
+  merges[1]: "A1:D1"
+  styles:
+    A1:
+      bold: true
+      fontSize: 18
+    D9:
+      bold: true
+      background: "#E2F0D9"

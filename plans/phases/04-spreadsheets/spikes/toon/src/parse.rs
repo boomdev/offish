@@ -1,0 +1,991 @@
+use std::collections::{BTreeMap, HashSet};
+
+use serde_json::Value;
+use toon_format::{DecodeOptions, ToonError, decode};
+
+use crate::address::{Address, MergeRange};
+use crate::error::{Error, Result};
+use crate::formula::validate_formula;
+use crate::token::{Primitive, Span, parse_key, parse_row_cells, parse_value};
+
+pub const BUDGET_SHEET: &str = include_str!("../../../fixtures/budget.sheet");
+
+const INDENT: usize = 2;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DataValue {
+    Text(String),
+    Number(f64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CellKind {
+    Data(DataValue),
+    Formula(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell {
+    pub address: Address,
+    pub kind: CellKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Sheet {
+    pub source_len: usize,
+    pub cells: BTreeMap<Address, Cell>,
+    pub merges: Vec<MergeRange>,
+    pub styles: Value,
+}
+
+impl Sheet {
+    pub fn cell(&self, address: &str) -> Result<&Cell> {
+        let address = Address::parse(address)?;
+        self.cells.get(&address).ok_or_else(|| {
+            Error::address(address.to_a1(), "no populated source entry at this address")
+        })
+    }
+}
+
+pub fn parse_sheet(source: &str) -> Result<Sheet> {
+    let decoded = decode_strict(source)?;
+    let scanned = scan_source(source)?;
+    validate_schema(&decoded, &scanned, source.len())
+}
+
+fn decode_strict(source: &str) -> Result<Value> {
+    decode::<Value>(source, &DecodeOptions::default()).map_err(toon_error)
+}
+
+fn toon_error(error: ToonError) -> Error {
+    match error {
+        ToonError::ParseError {
+            line,
+            column,
+            message,
+            ..
+        } => Error::new(format!("line {line}, column {column}"), message),
+        other => Error::new("toon", other.to_string()),
+    }
+}
+
+#[derive(Debug)]
+struct Scan {
+    version: Option<(Primitive, usize)>,
+    cells: Vec<ScannedCell>,
+    merges: Vec<MergeRange>,
+    seen_data: bool,
+    seen_formulas: bool,
+    seen_layout: bool,
+}
+
+#[derive(Debug)]
+struct ScannedCell {
+    address: Address,
+    kind: CellKind,
+    span: Span,
+    line: usize,
+}
+
+struct Line<'a> {
+    number: usize,
+    start: usize,
+    raw: &'a str,
+}
+
+fn scan_source(source: &str) -> Result<Scan> {
+    let lines = split_lines(source)?;
+    let mut scan = Scan {
+        version: None,
+        cells: Vec::new(),
+        merges: Vec::new(),
+        seen_data: false,
+        seen_formulas: false,
+        seen_layout: false,
+    };
+    let mut i = 0;
+    let mut seen_keys = HashSet::new();
+    while i < lines.len() {
+        let line = &lines[i];
+        if is_ignorable(line.raw) {
+            i += 1;
+            continue;
+        }
+        let depth = indent_depth(line)?;
+        if depth != 0 {
+            return Err(Error::line(
+                line.number,
+                "root fields must start at depth 0",
+            ));
+        }
+        let content = strip_indent(line.raw, 0)?;
+        let (key, key_end) = parse_key(content, line.number)?;
+        if !seen_keys.insert(key.clone()) {
+            return Err(Error::line(line.number, format!("duplicate key {key}")));
+        }
+        let after_key = content[key_end..].trim_start_matches(' ');
+        if let Some(rest) = after_key.strip_prefix('[') {
+            return Err(Error::line(
+                line.number,
+                format!("unsupported root header for key {key}: [{rest}"),
+            ));
+        }
+        let Some(rest) = after_key.strip_prefix(':') else {
+            return Err(Error::line(line.number, "expected ':' after key"));
+        };
+        match key.as_str() {
+            "version" => {
+                if !rest.trim().is_empty() {
+                    let (value, _, _) = parse_value(rest, slice_offset(line, rest)?, line.number)?;
+                    scan.version = Some((value, line.number));
+                    i += 1;
+                } else {
+                    return Err(Error::line(line.number, "version must be the number 1"));
+                }
+            }
+            "data" => {
+                if scan.seen_data {
+                    return Err(Error::line(line.number, "duplicate key data"));
+                }
+                scan.seen_data = true;
+                if !rest.trim().is_empty() {
+                    return Err(Error::line(line.number, "data must be a nested object"));
+                }
+                i = scan_data(&lines, i + 1, &mut scan)?;
+            }
+            "formulas" => {
+                if scan.seen_formulas {
+                    return Err(Error::line(line.number, "duplicate key formulas"));
+                }
+                scan.seen_formulas = true;
+                if !rest.trim().is_empty() {
+                    return Err(Error::line(line.number, "formulas must be a nested object"));
+                }
+                i = scan_formulas(&lines, i + 1, &mut scan)?;
+            }
+            "layout" => {
+                if scan.seen_layout {
+                    return Err(Error::line(line.number, "duplicate key layout"));
+                }
+                scan.seen_layout = true;
+                if !rest.trim().is_empty() {
+                    return Err(Error::line(line.number, "layout must be a nested object"));
+                }
+                i = scan_layout(&lines, i + 1, &mut scan)?;
+            }
+            other => {
+                return Err(Error::line(
+                    line.number,
+                    format!("unknown top-level field {other}"),
+                ));
+            }
+        }
+    }
+    Ok(scan)
+}
+
+fn scan_data(lines: &[Line<'_>], mut i: usize, scan: &mut Scan) -> Result<usize> {
+    let mut seen = HashSet::new();
+    while i < lines.len() {
+        let line = &lines[i];
+        if is_ignorable(line.raw) {
+            i += 1;
+            continue;
+        }
+        let depth = indent_depth(line)?;
+        if depth < 1 {
+            break;
+        }
+        if depth != 1 {
+            return Err(Error::line(line.number, "data entries must be at depth 1"));
+        }
+        let content = strip_indent(line.raw, 1)?;
+        let (key, key_end) = parse_key(content, line.number)?;
+        if !seen.insert(key.clone()) {
+            return Err(Error::line(line.number, format!("duplicate key {key}")));
+        }
+        let after_key = &content[key_end..];
+        if after_key.trim_start_matches(' ').starts_with('[') {
+            i = scan_table(lines, i, &key, scan)?;
+            continue;
+        }
+        let Some(rest) = after_key.trim_start_matches(' ').strip_prefix(':') else {
+            return Err(Error::line(line.number, "expected ':' after data key"));
+        };
+        let address = Address::parse(&key).map_err(|_| {
+            Error::line(
+                line.number,
+                format!("data key {key} is neither an upper-case A1 address nor a table header"),
+            )
+        })?;
+        if rest.trim().is_empty() {
+            return Err(Error::address(
+                address.to_a1(),
+                "standalone cells must be primitive values",
+            ));
+        }
+        let (value, span, _) = parse_value(rest, slice_offset(line, rest)?, line.number)?;
+        let kind = data_kind(address, value)?;
+        scan.cells.push(ScannedCell {
+            address,
+            kind,
+            span,
+            line: line.number,
+        });
+        i += 1;
+    }
+    Ok(i)
+}
+
+fn scan_table(
+    lines: &[Line<'_>],
+    header_index: usize,
+    name: &str,
+    scan: &mut Scan,
+) -> Result<usize> {
+    let line = &lines[header_index];
+    let content = strip_indent(line.raw, 1)?;
+    let header = parse_table_header(content, line.number)?;
+    if header.name != name {
+        return Err(Error::line(line.number, "table header name mismatch"));
+    }
+    if header.columns.first().map(String::as_str) != Some("row") {
+        return Err(Error::line(
+            line.number,
+            format!("table {name} must start with a row field"),
+        ));
+    }
+    if header.columns.len() < 2 {
+        return Err(Error::line(
+            line.number,
+            format!("table {name} must declare at least one spreadsheet column"),
+        ));
+    }
+    let mut columns = Vec::new();
+    let mut seen_columns = HashSet::new();
+    for column_name in header.columns.iter().skip(1) {
+        if !seen_columns.insert(column_name.clone()) {
+            return Err(Error::line(
+                line.number,
+                format!("duplicate column {column_name} in table {name}"),
+            ));
+        }
+        let column = crate::address::column_index(column_name).map_err(|reason| {
+            Error::line(
+                line.number,
+                format!("invalid table column {column_name}: {reason}"),
+            )
+        })?;
+        columns.push(column);
+    }
+
+    let mut i = header_index + 1;
+    let mut rows = 0usize;
+    let mut seen_rows = HashSet::new();
+    while i < lines.len() {
+        if rows == header.count {
+            break;
+        }
+        let row_line = &lines[i];
+        if is_comment(row_line.raw) {
+            i += 1;
+            continue;
+        }
+        if is_blank(row_line.raw) {
+            return Err(Error::line(
+                row_line.number,
+                format!("blank line inside table {name}"),
+            ));
+        }
+        let depth = indent_depth(row_line)?;
+        if depth < 2 {
+            break;
+        }
+        if depth != 2 {
+            return Err(Error::line(
+                row_line.number,
+                format!("table {name} rows must be at depth 2"),
+            ));
+        }
+        let content = strip_indent(row_line.raw, 2)?;
+        let cells = parse_row_cells(content, slice_offset(row_line, content)?, row_line.number)?;
+        if cells.len() != header.columns.len() {
+            return Err(Error::line(
+                row_line.number,
+                format!(
+                    "table {name} row width {} does not match {} columns",
+                    cells.len(),
+                    header.columns.len()
+                ),
+            ));
+        }
+        let row_number = match &cells[0].0 {
+            Primitive::Number(n)
+                if n.fract() == 0.0 && *n >= 1.0 && *n <= f64::from(crate::address::MAX_ROW) =>
+            {
+                *n as u32
+            }
+            _ => {
+                return Err(Error::line(
+                    row_line.number,
+                    format!("table {name} row field must be a positive integer"),
+                ));
+            }
+        };
+        if !seen_rows.insert(row_number) {
+            return Err(Error::line(
+                row_line.number,
+                format!("duplicate row {row_number} in table {name}"),
+            ));
+        }
+        for (offset, column) in columns.iter().enumerate() {
+            let (value, span) = &cells[offset + 1];
+            if matches!(value, Primitive::Null) {
+                continue;
+            }
+            let address = Address::new(*column, row_number)?;
+            let kind = data_kind(address, value.clone())?;
+            scan.cells.push(ScannedCell {
+                address,
+                kind,
+                span: *span,
+                line: row_line.number,
+            });
+        }
+        rows += 1;
+        i += 1;
+    }
+    if rows != header.count {
+        return Err(Error::line(
+            line.number,
+            format!(
+                "table {name} declared {} rows but found {rows}",
+                header.count
+            ),
+        ));
+    }
+    Ok(i)
+}
+
+struct TableHeader {
+    name: String,
+    count: usize,
+    columns: Vec<String>,
+}
+
+fn parse_table_header(content: &str, line: usize) -> Result<TableHeader> {
+    let (name, key_end) = parse_key(content, line)?;
+    let rest = content[key_end..].trim_start_matches(' ');
+    let Some(after_bracket) = rest.strip_prefix('[') else {
+        return Err(Error::line(line, "expected table header"));
+    };
+    let Some(close) = after_bracket.find(']') else {
+        return Err(Error::line(line, "unclosed table length"));
+    };
+    let count_text = &after_bracket[..close];
+    if count_text.contains('\t') || count_text.contains('|') {
+        return Err(Error::line(
+            line,
+            "this experiment supports the default comma delimiter only",
+        ));
+    }
+    if count_text.is_empty() || (count_text.starts_with('0') && count_text != "0") {
+        return Err(Error::line(line, "invalid table length"));
+    }
+    let count: usize = count_text
+        .parse()
+        .map_err(|_| Error::line(line, "invalid table length"))?;
+    let after_len = &after_bracket[close + 1..];
+    let Some(fields) = after_len.strip_prefix('{') else {
+        return Err(Error::line(line, "named tables must declare a field list"));
+    };
+    let Some(end_fields) = fields.find('}') else {
+        return Err(Error::line(line, "unclosed table field list"));
+    };
+    let field_text = &fields[..end_fields];
+    if field_text.contains('{') {
+        return Err(Error::line(
+            line,
+            "nested table field groups are outside the supported subset",
+        ));
+    }
+    let columns = split_fields(field_text, line)?;
+    let after = fields[end_fields + 1..].trim_start_matches(' ');
+    if after != ":" {
+        if after.starts_with(':') && !after[1..].trim().is_empty() {
+            return Err(Error::line(
+                line,
+                "table header must not carry inline values",
+            ));
+        }
+        return Err(Error::line(line, "table header must end with ':'"));
+    }
+    Ok(TableHeader {
+        name,
+        count,
+        columns,
+    })
+}
+
+fn split_fields(field_text: &str, line: usize) -> Result<Vec<String>> {
+    if field_text.is_empty() {
+        return Err(Error::line(line, "table field list must not be empty"));
+    }
+    let mut fields = Vec::new();
+    for part in field_text.split(',') {
+        let name = part.trim_matches(' ');
+        if name.is_empty() {
+            return Err(Error::line(line, "empty table field name"));
+        }
+        if name.starts_with('"') {
+            let (decoded, end) = parse_key(name, line)?;
+            if end != name.len() {
+                return Err(Error::line(line, "invalid quoted table field"));
+            }
+            fields.push(decoded);
+        } else {
+            fields.push(name.to_string());
+        }
+    }
+    Ok(fields)
+}
+
+fn scan_formulas(lines: &[Line<'_>], mut i: usize, scan: &mut Scan) -> Result<usize> {
+    let mut seen = HashSet::new();
+    while i < lines.len() {
+        let line = &lines[i];
+        if is_ignorable(line.raw) {
+            i += 1;
+            continue;
+        }
+        let depth = indent_depth(line)?;
+        if depth < 1 {
+            break;
+        }
+        if depth != 1 {
+            return Err(Error::line(
+                line.number,
+                "formula entries must be at depth 1",
+            ));
+        }
+        let content = strip_indent(line.raw, 1)?;
+        let (key, key_end) = parse_key(content, line.number)?;
+        if !seen.insert(key.clone()) {
+            return Err(Error::line(line.number, format!("duplicate key {key}")));
+        }
+        let address = Address::parse(&key)?;
+        let rest = content[key_end..].trim_start_matches(' ');
+        let Some(value_text) = rest.strip_prefix(':') else {
+            return Err(Error::line(
+                line.number,
+                "expected ':' after formula address",
+            ));
+        };
+        let (value, span, _) =
+            parse_value(value_text, slice_offset(line, value_text)?, line.number)?;
+        let Primitive::String(formula) = value else {
+            return Err(Error::address(
+                address.to_a1(),
+                "formula values must be strings",
+            ));
+        };
+        validate_formula(&address.to_a1(), &formula)?;
+        scan.cells.push(ScannedCell {
+            address,
+            kind: CellKind::Formula(formula),
+            span,
+            line: line.number,
+        });
+        i += 1;
+    }
+    Ok(i)
+}
+
+fn scan_layout(lines: &[Line<'_>], mut i: usize, scan: &mut Scan) -> Result<usize> {
+    let mut seen = HashSet::new();
+    while i < lines.len() {
+        let line = &lines[i];
+        if is_ignorable(line.raw) {
+            i += 1;
+            continue;
+        }
+        let depth = indent_depth(line)?;
+        if depth < 1 {
+            break;
+        }
+        if depth != 1 {
+            return Err(Error::line(
+                line.number,
+                "layout entries must be at depth 1",
+            ));
+        }
+        let content = strip_indent(line.raw, 1)?;
+        let (key, key_end) = parse_key(content, line.number)?;
+        if !seen.insert(key.clone()) {
+            return Err(Error::line(line.number, format!("duplicate key {key}")));
+        }
+        match key.as_str() {
+            "merges" => {
+                i = scan_merges(lines, i, scan)?;
+            }
+            "styles" => {
+                let rest = content[key_end..].trim_start_matches(' ');
+                if rest != ":" {
+                    return Err(Error::line(line.number, "styles must be a nested object"));
+                }
+                i = skip_subtree(lines, i + 1, 1)?;
+            }
+            other => {
+                return Err(Error::line(
+                    line.number,
+                    format!("unknown layout field {other}"),
+                ));
+            }
+        }
+    }
+    Ok(i)
+}
+
+fn scan_merges(lines: &[Line<'_>], header_index: usize, scan: &mut Scan) -> Result<usize> {
+    let line = &lines[header_index];
+    let content = strip_indent(line.raw, 1)?;
+    let (_key, key_end) = parse_key(content, line.number)?;
+    let rest = content[key_end..].trim_start_matches(' ');
+    if rest == ":" || rest.starts_with(": ") && rest[1..].trim() == "[]" {
+        return Ok(header_index + 1);
+    }
+    let Some(after_bracket) = rest.strip_prefix('[') else {
+        return Err(Error::line(
+            line.number,
+            "merges must be an inline primitive array",
+        ));
+    };
+    let Some(close) = after_bracket.find(']') else {
+        return Err(Error::line(line.number, "unclosed merges length"));
+    };
+    let count: usize = after_bracket[..close]
+        .parse()
+        .map_err(|_| Error::line(line.number, "invalid merges length"))?;
+    let after = after_bracket[close + 1..].trim_start_matches(' ');
+    let Some(values) = after.strip_prefix(':') else {
+        return Err(Error::line(line.number, "merges header must end with ':'"));
+    };
+    if values.trim().is_empty() {
+        return Err(Error::line(
+            line.number,
+            "this experiment supports inline merge arrays only",
+        ));
+    }
+    let values = values.trim_start_matches(' ');
+    let cells = parse_row_cells(values, slice_offset(line, values)?, line.number)?;
+    if cells.len() != count {
+        return Err(Error::line(
+            line.number,
+            format!("merges declared {count} entries but found {}", cells.len()),
+        ));
+    }
+    for (value, _) in cells {
+        let Primitive::String(range) = value else {
+            return Err(Error::line(line.number, "merge ranges must be strings"));
+        };
+        scan.merges.push(MergeRange::parse(&range)?);
+    }
+    Ok(header_index + 1)
+}
+
+fn skip_subtree(lines: &[Line<'_>], mut i: usize, parent_depth: usize) -> Result<usize> {
+    while i < lines.len() {
+        let line = &lines[i];
+        if is_ignorable(line.raw) {
+            i += 1;
+            continue;
+        }
+        let depth = indent_depth(line)?;
+        if depth <= parent_depth {
+            break;
+        }
+        i += 1;
+    }
+    Ok(i)
+}
+
+fn validate_schema(decoded: &Value, scanned: &Scan, source_len: usize) -> Result<Sheet> {
+    let object = decoded
+        .as_object()
+        .ok_or_else(|| Error::new("document", "sheet must be a TOON object"))?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "version" | "data" | "formulas" | "layout") {
+            return Err(Error::new(key, format!("unknown top-level field {key}")));
+        }
+    }
+    let version = object
+        .get("version")
+        .ok_or_else(|| Error::new("version", "missing version"))?;
+    match version {
+        Value::Number(n) if n.as_u64() == Some(1) || n.as_f64() == Some(1.0) => {}
+        Value::Number(n) => {
+            return Err(Error::new(
+                "version",
+                format!("unsupported version {n}; refusing to rewrite"),
+            ));
+        }
+        other => {
+            return Err(Error::new(
+                "version",
+                format!("version must be the number 1, found {other}"),
+            ));
+        }
+    }
+    if let Some((Primitive::Number(n), line)) = &scanned.version {
+        if *n != 1.0 {
+            return Err(Error::line(
+                *line,
+                format!("unsupported version {n}; refusing to rewrite"),
+            ));
+        }
+    } else {
+        return Err(Error::new("version", "missing version"));
+    }
+
+    let mut occupied: BTreeMap<Address, ScannedCell> = BTreeMap::new();
+    for cell in &scanned.cells {
+        if occupied.contains_key(&cell.address) {
+            return Err(Error::address(
+                cell.address.to_a1(),
+                format!(
+                    "address is defined more than once, including line {}",
+                    cell.line
+                ),
+            ));
+        }
+        occupied.insert(
+            cell.address,
+            ScannedCell {
+                address: cell.address,
+                kind: cell.kind.clone(),
+                span: cell.span,
+                line: cell.line,
+            },
+        );
+    }
+
+    cross_check_decoded(decoded, &occupied)?;
+
+    let merges = decoded_merges(decoded)?;
+    if merges != scanned.merges {
+        // Compare as parsed ranges; decoder order should match source order.
+        if merges.len() != scanned.merges.len()
+            || merges
+                .iter()
+                .zip(scanned.merges.iter())
+                .any(|(a, b)| a != b)
+        {
+            return Err(Error::new(
+                "layout.merges",
+                "scanner and decoder disagree on merge ranges",
+            ));
+        }
+    }
+    for (i, merge) in merges.iter().enumerate() {
+        for other in merges.iter().skip(i + 1) {
+            if merge.overlaps(*other) {
+                return Err(Error::new(
+                    format!("{}:{}", merge.start.to_a1(), merge.end.to_a1()),
+                    "overlapping merge ranges",
+                ));
+            }
+        }
+        for address in occupied.keys() {
+            if merge.contains(*address) && *address != merge.start {
+                return Err(Error::address(
+                    address.to_a1(),
+                    format!(
+                        "merge {}:{} occupies a non-anchor cell",
+                        merge.start.to_a1(),
+                        merge.end.to_a1()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let styles = decoded
+        .get("layout")
+        .and_then(|layout| layout.get("styles"))
+        .cloned()
+        .unwrap_or(Value::Object(Default::default()));
+
+    let cells = occupied
+        .into_iter()
+        .map(|(address, cell)| {
+            (
+                address,
+                Cell {
+                    address,
+                    kind: cell.kind,
+                    span: cell.span,
+                },
+            )
+        })
+        .collect();
+
+    Ok(Sheet {
+        source_len,
+        cells,
+        merges,
+        styles,
+    })
+}
+
+fn decoded_merges(decoded: &Value) -> Result<Vec<MergeRange>> {
+    let Some(layout) = decoded.get("layout") else {
+        return Ok(Vec::new());
+    };
+    let Some(merges) = layout.get("merges") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = merges.as_array() else {
+        return Err(Error::new("layout.merges", "merges must be an array"));
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .ok_or_else(|| Error::new("layout.merges", "merge ranges must be strings"))
+                .and_then(MergeRange::parse)
+        })
+        .collect()
+}
+
+fn cross_check_decoded(decoded: &Value, occupied: &BTreeMap<Address, ScannedCell>) -> Result<()> {
+    let mut expected: BTreeMap<Address, CellKind> = BTreeMap::new();
+    if let Some(data) = decoded.get("data") {
+        let object = data
+            .as_object()
+            .ok_or_else(|| Error::new("data", "data must be an object"))?;
+        for (key, value) in object {
+            if let Ok(address) = Address::parse(key) {
+                if let Some(kind) = decoded_data_kind(address, value)? {
+                    expected.insert(address, kind);
+                }
+                continue;
+            }
+            let rows = value
+                .as_array()
+                .ok_or_else(|| Error::new(key, "named data blocks must be tabular arrays"))?;
+            for row in rows {
+                let row_obj = row
+                    .as_object()
+                    .ok_or_else(|| Error::new(key, "table rows must be objects"))?;
+                let row_number = row_obj
+                    .get("row")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| Error::new(key, "table row field must be a positive integer"))?;
+                for (column_name, cell) in row_obj {
+                    if column_name == "row" {
+                        continue;
+                    }
+                    if cell.is_null() {
+                        continue;
+                    }
+                    let column = crate::address::column_index(column_name).map_err(|reason| {
+                        Error::new(key, format!("invalid table column {column_name}: {reason}"))
+                    })?;
+                    let address = Address::new(column, row_number as u32)?;
+                    let kind = decoded_data_kind(address, cell)?.ok_or_else(|| {
+                        Error::address(address.to_a1(), "table cell could not be typed")
+                    })?;
+                    if expected.insert(address, kind).is_some() {
+                        return Err(Error::address(
+                            address.to_a1(),
+                            "address is defined more than once",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(formulas) = decoded.get("formulas") {
+        let object = formulas
+            .as_object()
+            .ok_or_else(|| Error::new("formulas", "formulas must be an object"))?;
+        for (key, value) in object {
+            let address = Address::parse(key)?;
+            let formula = value
+                .as_str()
+                .ok_or_else(|| Error::address(address.to_a1(), "formula values must be strings"))?;
+            validate_formula(&address.to_a1(), formula)?;
+            if expected
+                .insert(address, CellKind::Formula(formula.to_string()))
+                .is_some()
+            {
+                return Err(Error::address(
+                    address.to_a1(),
+                    "address is defined more than once",
+                ));
+            }
+        }
+    }
+    if expected.len() != occupied.len() {
+        return Err(Error::new(
+            "document",
+            "scanner and decoder disagree on populated cells",
+        ));
+    }
+    for (address, kind) in expected {
+        let scanned = occupied
+            .get(&address)
+            .ok_or_else(|| Error::address(address.to_a1(), "scanner missed a decoded cell"))?;
+        if !kinds_equal(&kind, &scanned.kind) {
+            return Err(Error::address(
+                address.to_a1(),
+                "scanner and decoder disagree on cell value",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decoded_data_kind(address: Address, value: &Value) -> Result<Option<CellKind>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(CellKind::Data(DataValue::Text(s.clone())))),
+        Value::Number(n) => {
+            let number = n
+                .as_f64()
+                .ok_or_else(|| Error::address(address.to_a1(), "number is not finite"))?;
+            if !number.is_finite() {
+                return Err(Error::address(address.to_a1(), "numbers must be finite"));
+            }
+            Ok(Some(CellKind::Data(DataValue::Number(number))))
+        }
+        Value::Bool(_) => Err(Error::address(
+            address.to_a1(),
+            "boolean cell values are outside the supported subset",
+        )),
+        _ => Err(Error::address(
+            address.to_a1(),
+            "cell values must be strings, numbers or table nulls",
+        )),
+    }
+}
+
+fn data_kind(address: Address, value: Primitive) -> Result<CellKind> {
+    match value {
+        Primitive::String(s) => Ok(CellKind::Data(DataValue::Text(s))),
+        Primitive::Number(n) => Ok(CellKind::Data(DataValue::Number(n))),
+        Primitive::Null => Err(Error::address(
+            address.to_a1(),
+            "standalone null is not a populated cell; omit the address or use a table null",
+        )),
+        Primitive::Bool(_) => Err(Error::address(
+            address.to_a1(),
+            "boolean cell values are outside the supported subset",
+        )),
+    }
+}
+
+fn kinds_equal(left: &CellKind, right: &CellKind) -> bool {
+    match (left, right) {
+        (CellKind::Formula(a), CellKind::Formula(b)) => a == b,
+        (CellKind::Data(DataValue::Text(a)), CellKind::Data(DataValue::Text(b))) => a == b,
+        (CellKind::Data(DataValue::Number(a)), CellKind::Data(DataValue::Number(b))) => a == b,
+        _ => false,
+    }
+}
+
+fn split_lines(source: &str) -> Result<Vec<Line<'_>>> {
+    let mut lines = Vec::new();
+    let bytes = source.as_bytes();
+    let mut start = 0;
+    if source.starts_with('\u{feff}') {
+        start = '\u{feff}'.len_utf8();
+    }
+    let mut number = 1;
+    let mut i = start;
+    while i <= bytes.len() {
+        if i == bytes.len() {
+            if start < bytes.len() || source.is_empty() || number == 1 {
+                let raw = &source[start..];
+                if !(raw.is_empty() && !lines.is_empty()) {
+                    lines.push(Line { number, start, raw });
+                }
+            }
+            break;
+        }
+        if bytes[i] == b'\n' {
+            let mut end = i;
+            if end > start && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            lines.push(Line {
+                number,
+                start,
+                raw: &source[start..end],
+            });
+            number += 1;
+            i += 1;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(lines)
+}
+
+fn indent_depth(line: &Line<'_>) -> Result<usize> {
+    let mut spaces = 0;
+    for b in line.raw.bytes() {
+        match b {
+            b' ' => spaces += 1,
+            b'\t' => {
+                return Err(Error::line(
+                    line.number,
+                    "tabs are not allowed in indentation",
+                ));
+            }
+            _ => break,
+        }
+    }
+    if spaces % INDENT != 0 {
+        return Err(Error::line(
+            line.number,
+            "indentation must be a multiple of 2 spaces",
+        ));
+    }
+    Ok(spaces / INDENT)
+}
+
+fn strip_indent(raw: &str, depth: usize) -> Result<&str> {
+    let prefix = depth * INDENT;
+    if raw.len() < prefix || !raw.as_bytes()[..prefix].iter().all(|b| *b == b' ') {
+        return Err(Error::new("indent", "invalid indentation"));
+    }
+    Ok(raw[prefix..].trim_end_matches(' '))
+}
+
+fn slice_offset(line: &Line<'_>, slice: &str) -> Result<usize> {
+    let raw_start = line.raw.as_ptr() as usize;
+    let slice_start = slice.as_ptr() as usize;
+    let raw_end = raw_start + line.raw.len();
+    if slice_start < raw_start || slice_start + slice.len() > raw_end {
+        return Err(Error::line(
+            line.number,
+            "source slice is not inside the original line",
+        ));
+    }
+    Ok(line.start + (slice_start - raw_start))
+}
+
+fn is_blank(raw: &str) -> bool {
+    raw.chars().all(|c| c == ' ')
+}
+
+fn is_comment(raw: &str) -> bool {
+    raw.trim_start_matches(' ').starts_with('#') && !raw.starts_with('\t')
+}
+
+fn is_ignorable(raw: &str) -> bool {
+    is_blank(raw) || is_comment(raw)
+}

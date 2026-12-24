@@ -1,0 +1,24 @@
+version: 1
+data:
+  A1: "Good"
+  B1: 3
+  ratings[4]{row,A,B,D}:
+    2,2,"Great",100
+    3,3,"Good",60
+    4,4,"OK",40
+    8,null,"002",null
+  A8: "Total"
+  F8: ""
+  F9: "=D1"
+formulas:
+  D1: "=B1*D3"
+  D8: "=SUM(D2:D4)"
+layout:
+  merges[3]: "B1:C1","A5:A7","A9:B10"
+  styles:
+    D1:
+      background: "#243447"
+      color: "#FFFFFF"
+      bold: true
+      align: right
+      numberFormat: "0.00"

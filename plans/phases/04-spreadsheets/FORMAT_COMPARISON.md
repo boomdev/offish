@@ -1,8 +1,10 @@
 # Spreadsheet source format comparison
 
-**P4-01 · Research recommendation** · [First slice](PLAN.md) · SHEET-01, NFR-02/03/06
+**P4-01 · Initial comparison before the TOON proposal** · [First slice](PLAN.md) · SHEET-01, NFR-02/03/06
 
-Keep one UTF-8 `.sheet.json` file with explicit cell addresses and typed formula objects for the small-sheet prototype. Use the readable [budget](fixtures/budget.sheet.json) layout in Source. For AI reads, Offish can omit whitespace or return a rectangular table with its origin when that is cheaper. Preserve exact cell types and formulas, full-sheet access and the original source on disk. A request to inspect source should return source.
+The [accepted feasibility experiment](PLAN.md) evaluated a hybrid TOON file. The [Rust test](spikes/toon/tests/experiment.rs) generates the same dense data using an explicit row field and unquoted `item-0` style labels. That file took 296,615 bytes and 146,929 tokens with `o200k_base`, compared with 224,920 tokens for compact sparse JSON and 107,925 for YAML plus tagged CSV. The TOON and JSON budget examples contain different data, so only the dense fixtures are directly comparable.
+
+**Historical recommendation, superseded by [ADR-0034](../../decisions/ADR-0034-spreadsheet-format.md).** Keep one UTF-8 `.sheet.json` file with explicit cell addresses and typed formula objects for the small-sheet prototype. Use the readable [budget](fixtures/budget.sheet.json) layout in Source. For AI reads, Offish can omit whitespace or return a rectangular table with its origin when that is cheaper. Preserve exact cell types and formulas, full-sheet access and the original source on disk. A request to inspect source should return source.
 
 ## IronCalc's role
 

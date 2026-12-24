@@ -1,0 +1,13 @@
+[package]
+name = "offish-toon-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "P4-01 feasibility experiment: source-preserving TOON spreadsheet edits"
+
+[workspace]
+
+[dependencies]
+ironcalc_base = "=0.9.1"
+serde_json = { version = "1", features = ["preserve_order"] }
+toon-format = { version = "=0.7.0", default-features = false }
