@@ -43,7 +43,45 @@ impl Trace {
         launch: Option<(usize, Option<usize>)>,
     ) {
         let (step, history_entries) = launch.unzip();
-        let row = json!({
+        self.emit(
+            event,
+            resume,
+            json!({"step":step,"history_entries":history_entries.flatten()}),
+        );
+    }
+
+    pub(super) fn reply(
+        &self,
+        reply: &super::ReplyStream,
+        step: usize,
+        resume: bool,
+        included: usize,
+    ) {
+        let result = reply.result.as_deref().unwrap_or_default();
+        let body = super::strip_fence(result);
+        let (values, offset) = super::value_count(body);
+        self.emit(
+            "reply",
+            resume,
+            json!({
+                "step":step+1,"frames":reply.frames,"assistant_frames":reply.assistant_frames,
+                "result_frames":reply.result_frames,"conflict":reply.conflicting_results,
+                "bytes":result.len(),"values":values,"parsed_bytes":offset,
+                "fenced":result.trim().starts_with("```"), "inline_documents":included
+            }),
+        );
+    }
+
+    pub(super) fn research(&self, step: usize, resume: bool, activity: &Research) {
+        self.emit(
+            "research",
+            resume,
+            json!({"step":step+1,"dispatch":activity}),
+        );
+    }
+
+    fn emit(&self, event: &'static str, resume: bool, mut row: serde_json::Value) {
+        let meta = json!({
             "version": 1,
             "time_unix_ms": now_ms(),
             "platform": std::env::consts::OS,
@@ -51,15 +89,66 @@ impl Trace {
             "attempt": self.attempt,
             "event": event,
             "route": if resume { "resume" } else { "fresh" },
-            "step": step,
-            "history_entries": history_entries.flatten(),
         });
+        row.as_object_mut()
+            .unwrap()
+            .extend(meta.as_object().unwrap().clone());
         if let Err(error) = append(&self.directory, format!("{row}\n").as_bytes()) {
             eprintln!(
                 "Offish provider debug log write failed ({:?}).",
                 error.kind()
             );
         }
+    }
+}
+
+// Keep only known operations and numeric offsets. Provider requests, IDs,
+// paths, queries, excerpts and arbitrary response fields never enter the log.
+#[derive(serde::Serialize)]
+pub(super) struct Research {
+    operation: &'static str,
+    requested: [Option<usize>; 3],
+    start: Option<u64>,
+    end: Option<u64>,
+    more: bool,
+}
+
+impl Research {
+    pub(super) fn record(request: &super::ResearchRequest, note: &str) -> Self {
+        use super::ResearchRequest::*;
+        let (operation, requested) = match request {
+            SearchText(_) => ("Search", [None; 3]),
+            ReadExcerpt {
+                start_line,
+                end_line,
+                offset,
+                ..
+            } => ("Excerpt", [Some(*start_line), Some(*end_line), *offset]),
+            ReadDocument { start, end, .. } => ("Document", [Some(*start), Some(*end), None]),
+            DocumentOutline { from, .. } => ("Headings only", [*from, None, None]),
+            ReadSection { start, offset, .. } => ("Section", [Some(*start), None, *offset]),
+            LookupReference { from, .. } => ("Reference lookup", [*from, None, None]),
+        };
+        let result = serde_json::from_str::<serde_json::Value>(note).unwrap_or_default();
+        Self {
+            operation,
+            requested,
+            start: result["start"].as_u64(),
+            end: result["end"].as_u64(),
+            more: !result["next"].is_null() || result["truncated"] == true,
+        }
+    }
+
+    pub(super) fn label(&self) -> String {
+        let range = match (self.start, self.end) {
+            (Some(start), Some(end)) => format!(" · bytes {start}–{end}"),
+            _ => String::new(),
+        };
+        format!(
+            "Offish tools · {}{range}{}",
+            self.operation,
+            if self.more { " · more available" } else { "" }
+        )
     }
 }
 

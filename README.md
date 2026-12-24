@@ -142,6 +142,18 @@ Markdown and plain-text files stay available through saved references.
 Codex Ask and Edit also receive complete files explicitly attached with
 `@` when they fit the initial request. The automatic **Reading** reference
 uses excerpts for files over 48 KiB.
+
+For a large contract in Cursor, start a **new chat** and attach the saved
+file with `@`. Use **Ask**, or choose **Edit** and leave the edit target
+empty to request a separate comments file. Offish can send the full
+attachment once if the complete encoded prompt fits Cursor’s 4 MiB stdin
+limit in Offish. Other large files and resumed sessions use saved references.
+The chat status distinguishes full delivery, heading lookups and returned
+byte ranges. Delivery does not establish that the model read every clause.
+A full attachment may use more tokens or exceed the model’s context window.
+Set `OFFISH_CURSOR_REFERENCE_ONLY=1` before launch to keep the previous
+large-file behavior.
+
 For example, ask “Read Clause 7.2 and check its reference to Annex A.”
 With a large file reference, the provider can request the outline, look up
 a heading or clause number, and read a section up to the next heading.
@@ -175,7 +187,8 @@ For a separate report, choose **Edit**, leave the edit target empty and
 ask for the review in a new Markdown file. For example, “Review contract.md
 against comments.txt and put the outstanding issues in review.md.”
 Check the proposed file before choosing **Accept**. Rejecting the
-proposal leaves the workspace unchanged.
+proposal leaves the workspace unchanged. If a large source reference
+changes while you review a new file, request an updated proposal.
 
 Choose **Source** under a cited answer to highlight the saved passage.
 Markdown citations open in **Source** view so you can select the exact text.

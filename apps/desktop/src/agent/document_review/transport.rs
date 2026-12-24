@@ -221,6 +221,7 @@ fn dispatch(
         settings: &crate::agent::provider::Settings::default(),
         files: &files,
         codex_documents: Vec::new(),
+        cursor_documents: Vec::new(),
         folders: &[],
         research: None,
         native: None,

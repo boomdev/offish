@@ -401,7 +401,7 @@ pub struct Prepared {
     #[serde(skip)]
     document_count: usize,
     #[serde(skip)]
-    explicit_codex_documents: bool,
+    explicit_documents: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     folders: Vec<FolderReference>,
     #[serde(skip)]
@@ -492,6 +492,7 @@ struct ProviderContext<'a> {
     settings: &'a provider::Settings,
     files: &'a [Snippet],
     codex_documents: Vec<(String, String)>,
+    cursor_documents: Vec<(String, String)>,
     folders: &'a [FolderReference],
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
     native: Option<native::Turn>,
@@ -563,6 +564,7 @@ fn take_published_worker() -> Option<Worker> {
 
 enum Event {
     Usage(TokenUsage),
+    Activity(String),
     Pending,
     Complete,
     Text(String),
@@ -748,6 +750,8 @@ pub enum Staged {
 pub enum Update {
     Waiting,
     Delta {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        activity: Option<String>,
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         usage: Option<TokenUsage>,
@@ -1520,12 +1524,15 @@ impl Conversation {
             codex_session_account: None,
             opencode_subject:None,
             selection,
-            creation_folder,
             files: reader.files,
             document_count,
-            explicit_codex_documents: workspace_access
-                && request.provider == Provider::Codex
+            explicit_documents: workspace_access
+                && (request.provider == Provider::Codex
+                    || (request.provider == Provider::Cursor
+                        && (request.mode == Mode::Ask || creation_folder.is_some())
+                        && cursor::inline_enabled()))
                 && active_base.is_none(),
+            creation_folder,
             folders,
             transfer: false,
             inline_revisions,
@@ -1543,7 +1550,7 @@ impl Conversation {
                             ""
                         };
                         format!(
-                            "Cursor may receive excerpts it chooses from {} for this turn.{choice} Destination: Cursor using your Cursor account.",
+                            "Cursor may receive explicitly attached files and excerpts it chooses from {} for this turn.{choice} Destination: Cursor using your Cursor account.",
                             grant.label
                         )
                     }
@@ -1694,7 +1701,7 @@ impl Conversation {
         };
         let mut pdf_page_turn = None;
         let mut document_access = None;
-        let mut codex_documents = Vec::new();
+        let mut inline_documents = Vec::new();
         if let Err(error) = (|| {
             if let Some(pdf_source) = &prepared.pdf_source {
                 let selection = prepared
@@ -1737,7 +1744,13 @@ impl Conversation {
                 if !grant.documents.is_empty() {
                     document_access = Some(grant.activate_documents());
                 }
-                let mut inline_room = codex::MAX_ATTACHMENT_BYTES;
+                let mut inline_room = match prepared.provider {
+                    Provider::Cursor if prepared.cursor_route != Some(cursor::Route::Resume) => {
+                        cursor::PROMPT_LIMIT
+                    }
+                    Provider::Codex => codex::MAX_ATTACHMENT_BYTES,
+                    _ => 0,
+                };
                 for reference in &grant.documents {
                     let source = &reference.source;
                     let (_, root, relative) = workspace.route(&source.path)?;
@@ -1750,12 +1763,12 @@ impl Conversation {
                             "The document changed. Prepare the context again.",
                         ));
                     }
-                    if prepared.explicit_codex_documents
+                    if prepared.explicit_documents
                         && !prepared.transfer
                         && text.len() <= inline_room
                     {
                         inline_room -= text.len();
-                        codex_documents.push((reference.id.clone(), text));
+                        inline_documents.push((reference.id.clone(), text));
                     }
                 }
             }
@@ -1938,6 +1951,11 @@ impl Conversation {
             .as_ref()
             .filter(|approval| approval.persisting())
             .map(|approval| approval.place().clone());
+        let (codex_documents, cursor_documents) = if prepared.provider == Provider::Cursor {
+            (Vec::new(), inline_documents)
+        } else {
+            (inline_documents, Vec::new())
+        };
         let stream = adapter.start(ProviderContext {
             prompt: &prepared.prompt,
             followup: &prepared.followup,
@@ -1948,6 +1966,7 @@ impl Conversation {
             settings: &prepared.settings,
             files: &prepared.files,
             codex_documents,
+            cursor_documents,
             folders: &prepared.folders,
             research: self.grant.clone(),
             native: native.clone(),
@@ -2062,6 +2081,13 @@ impl Conversation {
                     });
                     continue;
                 }
+                Event::Activity(activity) if preview.is_empty() => {
+                    return Ok(Update::Delta {
+                        text: String::new(),
+                        usage: turn.message.usage,
+                        activity: Some(activity),
+                    });
+                }
                 Event::Text(text) => {
                     let room = 4096usize.saturating_sub(preview.len());
                     if room == 0 {
@@ -2101,6 +2127,7 @@ impl Conversation {
             if turn.message.answer.len().saturating_add(preview.len()) <= 4096 {
                 turn.message.answer.push_str(&preview);
                 return Ok(Update::Delta {
+                    activity: None,
                     text: preview,
                     usage: turn.message.usage,
                 });
@@ -2109,6 +2136,7 @@ impl Conversation {
         }
         if terminal.is_none() && !exhausted && usage_changed {
             return Ok(Update::Delta {
+                activity: None,
                 text: String::new(),
                 usage: turn.message.usage,
             });
@@ -2215,7 +2243,15 @@ impl Conversation {
                     .as_ref()
                     .ok_or_else(|| io::Error::other("Choose a workspace folder for the new file."))
                     .and_then(|folder| {
-                        creation::Pending::stage(workspace, private, folder, id, candidate)
+                        let mut pending =
+                            creation::Pending::stage(workspace, private, folder, id, candidate)?;
+                        if let Some(grant) = &turn.research {
+                            let grant = grant
+                                .lock()
+                                .map_err(|_| io::Error::other("The research grant has expired."))?;
+                            pending.bind_sources(workspace, private, &grant)?;
+                        }
+                        Ok(pending)
                     });
                 match result {
                     Ok(pending) => {

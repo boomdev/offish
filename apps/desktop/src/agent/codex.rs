@@ -43,6 +43,8 @@ const EXECUTABLE: &str = "codex";
 const EXECUTABLE: &str = "codex.exe";
 
 #[cfg(all(test, target_os = "linux"))]
+mod pilot;
+#[cfg(all(test, target_os = "linux"))]
 mod session_benchmark;
 #[cfg(test)]
 mod tests;
@@ -672,6 +674,16 @@ fn sandbox_in(
     relay: Option<&relay::Relay>,
     state: Option<&Path>,
 ) -> io::Result<Command> {
+    sandbox_with_mounts(binary, relay, state, |_| {})
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_with_mounts(
+    binary: &Path,
+    relay: Option<&relay::Relay>,
+    state: Option<&Path>,
+    mount: impl FnOnce(&mut Command),
+) -> io::Result<Command> {
     let ca = [
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/pki/tls/certs/ca-bundle.crt",
@@ -742,6 +754,7 @@ fn sandbox_in(
     if let Some(state) = state {
         command.arg("--bind").arg(state).arg("/tmp/codex");
     }
+    mount(&mut command);
     command.args(["--remount-ro", "/", "--", executable]);
     Ok(command)
 }
@@ -818,6 +831,8 @@ fn supported_version(line: &[u8]) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
+    #[cfg(all(test, target_os = "linux"))]
+    citations: Option<Vec<pilot::Quote>>,
     summary: String,
     requires_edit: Option<bool>,
     replacement: Option<String>,
@@ -2170,6 +2185,13 @@ fn finish_turn(
             continue;
         }
         let same_turn = params["turnId"].as_str() == Some(turn_id.as_str());
+        #[cfg(all(test, target_os = "linux"))]
+        if same_turn
+            && let Some(activity) = &mut server.pilot
+            && activity.observe(&frame, server.usage_tx.as_ref())?
+        {
+            continue;
+        }
         if same_turn
             && server.native_compaction
             && matches!(
@@ -2279,6 +2301,10 @@ fn finish_turn(
                 }
                 let reply: Reply = serde_json::from_str(&final_text.ok_or_else(protocol_error)?)
                     .map_err(|_| protocol_error())?;
+                #[cfg(all(test, target_os = "linux"))]
+                if server.pilot.is_some() != reply.citations.is_some() {
+                    return Err(protocol_error());
+                }
                 if reply.summary.len() > SUMMARY_LIMIT
                     || reply
                         .replacement
@@ -2377,6 +2403,8 @@ struct Transport<'a> {
     turn_id: Option<String>,
     native_compaction: bool,
     usage_tx: Option<mpsc::Sender<Event>>,
+    #[cfg(all(test, target_os = "linux"))]
+    pilot: Option<pilot::Activity>,
     #[cfg(test)]
     benchmark_usage: Option<Value>,
 }
@@ -2400,12 +2428,22 @@ impl<'a> Transport<'a> {
             turn_id: None,
             native_compaction: false,
             usage_tx: None,
+            #[cfg(all(test, target_os = "linux"))]
+            pilot: None,
             #[cfg(test)]
             benchmark_usage: None,
         })
     }
 
     fn wait(&self) -> io::Result<()> {
+        #[cfg(all(test, target_os = "linux"))]
+        if self
+            .pilot
+            .as_ref()
+            .is_some_and(|p| p.access.strong_count() == 0)
+        {
+            return Err(cancelled());
+        }
         check(self.stop)?;
         if Instant::now() >= self.deadline {
             return Err(io::Error::other("Codex timed out."));

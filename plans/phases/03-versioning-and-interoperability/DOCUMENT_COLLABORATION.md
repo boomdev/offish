@@ -6,6 +6,8 @@ Owner · Codex for analysis, implementation, tests, independent review, fixes an
 
 [Phase 3](PLAN.md) · [Master requirements](../../MASTER_PLAN.md) · [Workspace access](WORKSPACE_AI_ACCESS.md) · [Provider sessions](AI_PROVIDER_SESSIONS.md)
 
+The [native harness pilot](NATIVE_HARNESSES.md#implementation-evidence) runs alongside DC-34 through DC-36 under [ADR-0035](../../decisions/ADR-0035-native-harness-pilot.md). Fresh Cursor attachment delivery and reviewed creation checks are implemented. Linux Codex native tools are limited to an offline qualification runner. Windows and live provider qualification remain open.
+
 ## Product outcome
 
 Open an imported contract, ask a question without preparing excerpts, inspect the evidence, review the entire document when requested, then negotiate individual changes in the same chat. Keep accepted Markdown authoritative. A partial search must never appear as an exhaustive review.

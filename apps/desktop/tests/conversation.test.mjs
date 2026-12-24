@@ -150,10 +150,11 @@ test("history boxes prompts and scrolls after layout for a new turn and streamed
 
     list.scrollTop = 0;
     t.mock.timers.tick(400);
-    delta.resolve({type: "delta", text: "New reply", usage: {session: 12345, last: 412, window: 64000}});
+    delta.resolve({type: "delta", text: "New reply", activity: "Offish tools · Headings only", usage: {session: 12345, last: 412, window: 64000}});
     await delta.promise;
     await Promise.resolve();
     assert.equal(list.scrollTop, 0);
+    assert.equal($("conversation-status").textContent, "Offish tools · Headings only");
     assert.equal(lastChild(list.children).children[1].textContent, "New reply");
     assert.equal(lastChild(lastChild(list.children).children).textContent, "Streaming · 12,345 session tokens · 412 tokens in last request · 64,000 token context window");
     list.scrollHeight = 400;
@@ -573,7 +574,7 @@ test("Cursor retry sends the previous user draft without a context approval", as
             case "conversation_history": return [];
             case "cursor_connected": return true;
             case "native_fixture_status": return null;
-            case "cursor_models": return {capabilities: {driver:"cursor",model_selection:true}, account_specific: true, models: [
+            case "cursor_models": return {capabilities: {driver:"cursor",model_selection:true,workspace:{native_reads:false}}, account_specific: true, models: [
                 {model: "grok-4.7", name: "Grok 4.7", efforts: [], default_effort: null, fast: false},
             ]};
             case "send_workspace_turn":
@@ -593,6 +594,8 @@ test("Cursor retry sends the previous user draft without a context approval", as
     $("conversation-provider").value = "cursor";
     await $("conversation-provider").onchange();
     assert.equal($("conversation-model-current").textContent, "Cursor · Grok 4.7");
+    assert.equal($("workspace-tool-route").hidden, false);
+    assert.match($("workspace-tool-route").textContent, /Offish tools/);
     assert.equal($("conversation-connect").textContent, "Reconnect Cursor");
     assert.equal($("conversation-effort-label").hidden, true);
     assert.equal($("conversation-fast-label").hidden, true);

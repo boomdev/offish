@@ -1011,7 +1011,7 @@ fn codex_first_ask(
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
+fn cursor_workspace_includes_explicit_attachments_once_and_preserves_research() {
     let _guard = cursor::ENV_LOCK.lock().unwrap();
     let project = Project::new();
     let path = project.root().join("brief.md");
@@ -1031,8 +1031,18 @@ fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
         path: "root-0/short.md".into(),
         directory: false,
     });
+    let mut inline = request(&project, Route::Ask, "");
+    inline.provider = Provider::Cursor;
+    inline.prompt = "inline".into();
+    inline.inline.push(InlineAttachment::File {
+        at: 6,
+        path: "root-0/brief.md".into(),
+        directory: false,
+    });
+    cursor_ask(&project, inline, "", None);
     cursor_ask(&project, short, "", None);
     for (prompt, expected) in [
+        ("conflict", "conflicting final"),
         ("ask", ""),
         ("sections", ""),
         ("unlisted", "This model is unavailable"),
@@ -1066,7 +1076,127 @@ fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
         });
         cursor_ask(&project, req, expected, Some("root-0/brief.md"));
     }
+    let log = fs::read_to_string(
+        project
+            .history()
+            .directory()
+            .join("provider-sessions.debug.ndjson"),
+    )
+    .unwrap();
+    for secret in [
+        NOTICE,
+        "fixture-session",
+        "brief.md",
+        "private diagnostic",
+        "Adjacent clause.",
+    ] {
+        assert!(!log.contains(secret));
+    }
+    let rows = log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        rows.iter().any(|r| r["result_frames"] == 2
+            && r["inline_documents"] == 1
+            && r["conflict"] == false)
+    );
+    assert!(rows.iter().any(|r| r["conflict"] == true));
+    assert!(rows.iter().any(|r| r["dispatch"]["end"] == body.len()));
+    for row in rows.iter().filter(|r| r["values"] == 2) {
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r["attempt"] == row["attempt"] && r["event"] == "research")
+        );
+    }
+    assert!(rows.iter().any(|r| r["values"] == 2));
     assert_eq!(fs::read_to_string(&path).unwrap(), body);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cursor_comments_require_acceptance_and_current_attachment() {
+    use std::time::Duration;
+    let _guard = cursor::ENV_LOCK.lock().unwrap();
+    for decision in ["reject", "accept", "stale"] {
+        let project = Project::new();
+        let path = project.root().join("brief.md");
+        let body = contract(1024 * 1024);
+        fs::write(&path, &body).unwrap();
+        let _fixture = cursor_fixture(&project, &path, body.len());
+        let mut req = request(&project, Route::Ask, "");
+        req.provider = Provider::Cursor;
+        req.mode = Mode::Edit;
+        req.prompt = "comments".into();
+        req.inline.push(InlineAttachment::File {
+            at: req.prompt.len(),
+            path: "root-0/brief.md".into(),
+            directory: false,
+        });
+        let mut chat = Conversation::default();
+        let message = chat
+            .send_workspace_turn(
+                &project.workspace,
+                &project.private,
+                req,
+                &project.history(),
+                &codex::auth::AccountStore::new(project.temp.join("codex-accounts")),
+                &cursor::auth::AccountStore::new(project.temp.join("cursor-accounts")),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let comments = project.root().join("Comments.md");
+        let mut sent = false;
+        loop {
+            assert!(Instant::now() < deadline);
+            assert!(!comments.exists());
+            match project.poll(&mut chat, &message.id) {
+                Update::Waiting => std::thread::sleep(Duration::from_millis(10)),
+                Update::Delta { activity, .. } => {
+                    sent |= activity.is_some_and(|s| s.contains("Sending 1 of 1"))
+                }
+                Update::Done {
+                    staged: Some(Staged::Create { path, text, .. }),
+                    ..
+                } => {
+                    assert_eq!(path, "root-0/Comments.md");
+                    assert_eq!(text, NOTICE);
+                    break;
+                }
+                Update::Failed { error, .. } => panic!("{error}"),
+                _ => panic!("expected a creation preview"),
+            }
+        }
+        assert!(sent);
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        if decision == "stale" {
+            fs::write(&path, "Changed by the user").unwrap();
+        }
+        let result = chat.resolve_creation(
+            &message.id,
+            decision != "reject",
+            &project.workspace,
+            &project.private,
+        );
+        if decision == "stale" {
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("referenced document changed")
+            );
+            chat.resolve_creation(&message.id, false, &project.workspace, &project.private)
+                .unwrap();
+        } else {
+            assert_eq!(result.unwrap().is_some(), decision == "accept");
+        }
+        assert_eq!(comments.exists(), decision == "accept");
+        if comments.exists() {
+            assert_eq!(fs::read_to_string(comments).unwrap(), NOTICE);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1119,6 +1249,27 @@ if "document_references" not in payload:
     print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps({"summary":clause,"requires_edit":False})}))
     raise SystemExit
 doc, = payload["document_references"]
+text = doc.pop("text", None)
+if payload.get("research_results") or "--resume" in sys.argv:
+    assert text is None
+if payload["request"].startswith("comments"):
+    assert "--resume" not in sys.argv and not payload.get("research_results")
+    assert len(text.encode()) == EXPECTED_BYTES and "Adjacent clause." in text
+    clause = text.split("Annex A")[1].strip().splitlines()[0]
+    reply = {"summary":"Comments ready","create":{"path":"Comments.md","text":clause},"replacement":None}
+    print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps(reply)}))
+    raise SystemExit
+if payload["request"].startswith("inline"):
+    assert len(text.encode()) == EXPECTED_BYTES and "Adjacent clause." in text
+    clause = text.split("Annex A")[1].strip().splitlines()[0]
+    frame = json.dumps({"type":"result","session_id":"fixture-session","result":clause})
+    print(frame)
+    print(frame)
+    raise SystemExit
+if payload["request"].startswith("conflict"):
+    for v in ("one","two"):
+        print(json.dumps({"type":"result","session_id":"fixture-session","result":v}))
+    raise SystemExit
 assert set(doc) == {"label","bytes","id"} and doc["bytes"] == EXPECTED_BYTES
 assert "read_document" in payload["instructions"]
 assert "Goods are inspected" not in str({k:v for k,v in payload.items() if k != "research_results"})

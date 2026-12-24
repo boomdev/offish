@@ -333,6 +333,7 @@ h2 { font-size: .9rem; }
 .conversation-codeblock { white-space: pre-wrap; }
 #conversation-model-open { flex: 1; min-width: 0; text-align: start; }
 #conversation-model-current { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#workspace-tool-route:not([hidden]) { display: block; max-width: 32ch; margin-bottom: .6rem; white-space: normal; }
 #conversation-settings label:not([hidden]) { display: block; }
 #conversation-settings select { display: block; width: 100%; margin-block: .2rem .55rem; font: inherit; }
 #conversation-account { margin-top: .55rem; }

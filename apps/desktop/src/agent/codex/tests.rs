@@ -596,7 +596,7 @@ fn sse(events: &[(&str, Value)]) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn code_mode_call(call_id: &str, javascript: &str) -> Vec<u8> {
+pub(super) fn code_mode_call(call_id: &str, javascript: &str) -> Vec<u8> {
     let response_id = format!("resp_{call_id}");
     let item = json!({
         "type": "custom_tool_call", "id": format!("ctc_{call_id}"), "call_id": call_id,
@@ -1393,6 +1393,7 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         settings: &settings,
         files: &files,
         codex_documents: Vec::new(),
+        cursor_documents: Vec::new(),
         folders: &[],
         research: None,
         native: None,

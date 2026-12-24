@@ -87,6 +87,8 @@ pub(super) struct Pending {
     pub(super) path: String,
     pub(super) text: String,
     pub(super) parent: (u64, u64),
+    sources: Vec<(String, String)>,
+    access: Option<std::sync::Weak<()>>,
 }
 
 #[derive(Serialize)]
@@ -132,7 +134,50 @@ impl Pending {
             path,
             text: candidate.text,
             parent: identity(&crate::platform::stat(&directory)?),
+            sources: vec![],
+            access: None,
         })
+    }
+
+    // Bind only revision metadata. Never retain the reference text or a live
+    // research grant with a pending creation.
+    pub(super) fn bind_sources(
+        &mut self,
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        grant: &crate::workspace::research::Grant,
+    ) -> io::Result<()> {
+        if !grant.documents.is_empty() {
+            grant.revalidate(workspace)?;
+            self.access = Some(workspace.root_access());
+            self.sources = grant
+                .documents
+                .iter()
+                .map(|doc| (doc.source.path.clone(), doc.source.revision.clone()))
+                .collect();
+            self.check_sources(workspace, private)?;
+        }
+        Ok(())
+    }
+
+    fn check_sources(&self, workspace: &ActiveWorkspace, private: &[PathBuf]) -> io::Result<()> {
+        if let Some(access) = &self.access {
+            if access.strong_count() == 0 || !access.ptr_eq(&workspace.root_access()) {
+                return Err(io::Error::other(
+                    "The workspace changed. Request the file again.",
+                ));
+            }
+            let mut reader = ContextReader::new(private);
+            for (path, revision) in &self.sources {
+                let (_, root, relative) = workspace.route(path)?;
+                if reader.reference_document(root, relative)?.revision != *revision {
+                    return Err(io::Error::other(
+                        "A referenced document changed. Request the file again.",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn accept(
@@ -151,7 +196,8 @@ impl Pending {
         };
         let (root, directory, name) = current_parent()?;
         let (revision, warning) = root.publish_markdown(&directory, &name, &self.text, || {
-            current_parent().map(|_| ())
+            current_parent()?;
+            self.check_sources(workspace, private)
         })?;
         let created = Created {
             path: self.path.clone(),

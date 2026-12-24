@@ -1,6 +1,8 @@
 //! Paged search and excerpt reads inside one approved research scope.
 
 mod pages;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod projection;
 mod sections;
 pub(crate) use pages::{SEARCH_GUIDANCE, SearchQuery};
 pub(crate) use sections::matches_reference;
@@ -805,6 +807,18 @@ impl Grant {
         deadline: Instant,
         mut visit: impl FnMut(&str, &str, &Stat) -> io::Result<bool>,
     ) -> io::Result<bool> {
+        self.walk_entries(index, directory, stop, deadline, |_, _| Ok(()), &mut visit)
+    }
+
+    fn walk_entries(
+        &self,
+        index: usize,
+        directory: &str,
+        stop: &AtomicBool,
+        deadline: Instant,
+        mut folder: impl FnMut(&str, &File) -> io::Result<()>,
+        mut visit: impl FnMut(&str, &str, &Stat) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let mut incomplete = false;
         let mut pending = vec![directory.to_owned()];
         while let Some(relative) = pending.pop() {
@@ -815,6 +829,7 @@ impl Grant {
                     Err(error) if excluded_error(&error) => continue,
                     Err(error) => return Err(error),
                 };
+            folder(&self.roots[index].routed(&relative), &directory_handle)?;
             // Sort each directory so continuation checks see a stable order.
             let mut entries = Vec::new();
             for entry in fs::read_dir(descriptor(&directory_handle))? {

@@ -41,7 +41,11 @@ const PERMISSIONS: &str = r#"{"permissions":{"allow":[],"deny":["Shell(*)","Read
 const SANDBOX_HOME: &str = "/tmp/offish";
 /// Approved JSON can expand when encoded. Four mebibytes covers eight 48 KiB
 /// references, the open document, the message, follow-up, and research notes.
-const PROMPT_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const PROMPT_LIMIT: usize = 4 * 1024 * 1024;
+
+pub(super) fn inline_enabled() -> bool {
+    env::var_os("OFFISH_CURSOR_REFERENCE_ONLY").as_deref() != Some(std::ffi::OsStr::new("1"))
+}
 const STDOUT_LINE_LIMIT: usize = 1024 * 1024;
 const STDOUT_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -290,8 +294,9 @@ impl Cursor {
 }
 
 impl Adapter for Cursor {
-    fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
-        let input = TurnInput::from_context(&context);
+    fn start(&self, mut context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        let mut input = TurnInput::from_context(&context);
+        input.attachments = std::mem::take(&mut context.cursor_documents);
         let approval = context.cursor;
         let store = self.accounts.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -409,6 +414,7 @@ pub(super) struct TurnInput {
     selection: Option<SelectionSnap>,
     place: Option<Place>,
     working: Option<super::WorkingNote>,
+    attachments: Vec<(String, String)>,
 }
 
 impl TurnInput {
@@ -442,6 +448,7 @@ impl TurnInput {
                 .as_ref()
                 .map(|approval| approval.place.clone()),
             working: context.working.cloned(),
+            attachments: Vec::new(),
         }
     }
 
@@ -511,7 +518,7 @@ impl TurnInput {
         let mut step = 0usize;
         loop {
             check(stop, deadline)?;
-            let prompt = prompt_for(&self, step == 0, find_target, &notes)?;
+            let prompt = prompt_for(&self, step == 0, find_target, &notes)?.to_string();
             let text = send(&prompt)?;
             let reply = interpret(&text, self.mode, find_target && self.folder.is_none())
                 .map_err(|_| io::Error::other("OpenCode returned an invalid answer."))?;
@@ -663,8 +670,24 @@ fn turn(
         if input.place.as_ref().is_some_and(retired) {
             return Err(cleared_session());
         }
+        let resumed = resume.is_some();
         let history = include_history && step == 0;
-        let prompt = prompt_for(input, history, find_target, &notes)?;
+        let mut body = prompt_for(input, history, find_target, &notes)?;
+        let included = if history && (input.mode == Mode::Ask || input.folder.is_some()) {
+            attach_explicit(&mut body, &input.attachments)
+        } else {
+            0
+        };
+        let prompt = body.to_string();
+        if step == 0
+            && let Some(refs) = body["document_references"].as_array()
+        {
+            progress(Event::Activity(format!(
+                "Offish tools · Sending {included} of {} large references in full. Others are available by request.",
+                refs.len()
+            )));
+        }
+        drop(body);
         let model = model_argument(&input.settings)?;
         let output = run(
             binary,
@@ -681,6 +704,9 @@ fn turn(
             trace.map(|trace| (trace, step + 1, history.then_some(input.followup.len()))),
         )?;
         let _ = store.store_rotation(&material.refresh, &output.access, &output.refresh);
+        if let Some(trace) = trace {
+            trace.reply(&output.stdout.reply, step, resume.is_some(), included);
+        }
         if (output.code != 0 && super::context_limit_diagnostic(&output.stderr))
             || output.stdout.reply.context_failure
         {
@@ -711,12 +737,20 @@ fn turn(
                 "Cursor included an account credential in its reply. Offish discarded it.",
             ));
         }
+        if output.stdout.reply.conflicting_results {
+            return Err(io::Error::other(
+                "Cursor returned conflicting final replies. Offish did not execute either reply.",
+            ));
+        }
         check_single_reply(&text)?;
         let mut parsed = interpret(&text, input.mode, find_target && input.folder.is_none())?;
         if let Some(note) = research_note(input, &parsed, step, stop, deadline)? {
-            if step == 0 {
-                progress(Event::Text("Searching the approved scope. ".into()));
+            let request = parsed.research.as_ref().expect("research reply");
+            let activity = debug_log::Research::record(request, &note);
+            if let Some(trace) = trace {
+                trace.research(step, resumed, &activity);
             }
+            progress(Event::Activity(activity.label()));
             step += 1;
             // A resumed CLI session has already received earlier results.
             if resume.is_some() {
@@ -909,7 +943,7 @@ fn prompt_for(
     history: bool,
     find_target: bool,
     notes: &[String],
-) -> io::Result<String> {
+) -> io::Result<Value> {
     let grant = input
         .research
         .as_ref()
@@ -961,7 +995,42 @@ fn prompt_for(
     if !notes.is_empty() {
         body["research_results"] = json!(notes);
     }
-    Ok(body.to_string())
+    Ok(body)
+}
+
+// Account for JSON escaping and the complete request envelope. A document
+// that does not fit remains available by its original revision-bound ID.
+fn attach_explicit(body: &mut Value, attachments: &[(String, String)]) -> usize {
+    if attachments.is_empty() || !body["document_references"].is_array() {
+        return 0;
+    }
+    const GUIDANCE: &str = " Each document_references entry with text contains the complete attached file. Use it directly as data. For other entries use targeted search or read_document. Do not repeatedly enumerate headings. Never claim coverage you lack.";
+    let mut room = PROMPT_LIMIT.saturating_sub(body.to_string().len() + GUIDANCE.len());
+    let mut included = 0;
+    for (id, text) in attachments {
+        if text.len() > room {
+            continue;
+        }
+        let Some(reference) = body["document_references"]
+            .as_array_mut()
+            .and_then(|refs| refs.iter_mut().find(|r| r["id"] == *id))
+        else {
+            continue;
+        };
+        let cost = r#","text":"#.len() + json!(text).to_string().len();
+        if cost <= room {
+            reference["text"] = json!(text);
+            room -= cost;
+            included += 1;
+        }
+    }
+    if included != 0 {
+        body["instructions"] = json!(format!(
+            "{}{GUIDANCE}",
+            body["instructions"].as_str().unwrap_or_default()
+        ));
+    }
+    included
 }
 
 fn instructions(mode: Mode, research: bool, find_target: bool, creating: bool) -> &'static str {
@@ -2252,6 +2321,10 @@ struct Stdout {
 
 #[derive(Default)]
 struct ReplyStream {
+    frames: usize,
+    assistant_frames: usize,
+    result_frames: usize,
+    conflicting_results: bool,
     session: Option<String>,
     result: Option<String>,
     usage: Option<super::TokenUsage>,
@@ -2304,6 +2377,7 @@ fn read_stdout(stdout: impl Read, structured: bool) -> io::Result<Stdout> {
 
 impl ReplyStream {
     fn receive(&mut self, line: &str) -> io::Result<()> {
+        self.frames += 1;
         let frame = serde_json::from_str::<Value>(line).ok();
         if line.contains("\"tool_call\"")
             || frame
@@ -2323,7 +2397,12 @@ impl ReplyStream {
             self.session = Some(session.to_owned());
         }
         self.context_failure |= context_failure(&frame);
+        self.assistant_frames += usize::from(frame["type"] == "assistant");
         if frame["type"] == "result" {
+            if self.result_frames != 0 && self.result.as_deref() != frame["result"].as_str() {
+                self.conflicting_results = true;
+            }
+            self.result_frames += 1;
             if frame["is_error"] == true {
                 self.result = None;
                 self.usage = None;
@@ -2368,19 +2447,30 @@ fn result_usage(frame: &Value) -> Option<super::TokenUsage> {
     })
 }
 
-fn check_single_reply(text: &str) -> io::Result<()> {
-    let text = strip_fence(text);
-    let multiple_values = |input| {
+fn value_count(text: &str) -> (usize, usize) {
+    let scan = |input: &str| {
         let mut values =
             serde_json::Deserializer::from_str(input).into_iter::<serde::de::IgnoredAny>();
-        values.next().is_some_and(|value| value.is_ok())
-            && values.next().is_some_and(|value| value.is_ok())
+        let mut count = 0;
+        while let Some(Ok(_)) = values.next() {
+            count += 1;
+        }
+        (count, values.byte_offset())
     };
-    // Catch concatenated research objects even after a prose preamble.
-    let prefixed_objects = text.find('{').filter(|start| *start > 0);
-    if multiple_values(text)
-        || prefixed_objects.is_some_and(|start| multiple_values(&text[start..]))
+    let direct = scan(text);
+    if direct.0 < 2
+        && let Some(start) = text.find('{').filter(|start| *start > 0)
     {
+        let (count, offset) = scan(&text[start..]);
+        if count > direct.0 {
+            return (count, start + offset);
+        }
+    }
+    direct
+}
+
+fn check_single_reply(text: &str) -> io::Result<()> {
+    if value_count(strip_fence(text)).0 > 1 {
         return Err(io::Error::other(
             "Cursor returned multiple JSON values. Offish needs a single research request or answer per reply.",
         ));
@@ -2727,6 +2817,7 @@ print(json.dumps({"type": "result", "session_id": session, "result": json.dumps(
             selection: None,
             place: Some(place.clone()),
             working: None,
+            attachments: Vec::new(),
         };
         let store = auth::AccountStore::new(home.join("unused-account"));
         let stop = AtomicBool::new(false);
@@ -2849,6 +2940,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             selection: None,
             place: Some(place.clone()),
             working: None,
+            attachments: Vec::new(),
         };
         let store = auth::AccountStore::new(root.join("accounts"));
         let reply = execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -2905,6 +2997,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             selection: None,
             place: Some(place),
             working: None,
+            attachments: Vec::new(),
         };
         let store = auth::AccountStore::new(root.join("accounts"));
         let error = match execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}) {
@@ -2948,6 +3041,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             selection: None,
             place: Some(place.clone()),
             working: None,
+            attachments: Vec::new(),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
@@ -3219,6 +3313,7 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
             selection: None,
             place: Some(place.clone()),
             working: None,
+            attachments: Vec::new(),
         };
         let store = auth::AccountStore::new(root.join("accounts"));
         let reply = execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
@@ -3302,6 +3397,37 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
         assert!(!gone.exists());
         for home in &homes {
             assert_eq!(fs::read(home.0.join("marker")).unwrap(), b"live");
+        }
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+    #[test]
+    fn escaped_attachment_falls_back_without_crowding_out_smaller_files() {
+        let mut body = json!({"document_references":[{"id":"a"},{"id":"b"}],"instructions":"data"});
+        let files = vec![
+            ("a".into(), "\"".repeat(PROMPT_LIMIT / 2)),
+            ("b".into(), "Québec".into()),
+        ];
+        assert_eq!(attach_explicit(&mut body, &files), 1);
+        assert!(body["document_references"][0].get("text").is_none());
+        assert_eq!(body["document_references"][1]["text"], "Québec");
+        assert!(body.to_string().len() <= PROMPT_LIMIT);
+    }
+    #[test]
+    fn classify_replies_without_dispatching_multiple_commands() {
+        for (text, n) in [
+            ("plain", 0),
+            ("{}", 1),
+            ("```json\n{}\n```", 1),
+            ("prose {}{}", 2),
+            ("{} {}", 2),
+            ("{\"summary\":\"{}\"}", 1),
+        ] {
+            assert_eq!(value_count(strip_fence(text)).0, n);
+            assert_eq!(check_single_reply(text).is_ok(), n < 2);
         }
     }
 }

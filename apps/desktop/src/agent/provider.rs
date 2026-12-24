@@ -112,11 +112,36 @@ impl Route<'_> {
     }
 }
 
+// A successful login or a provider's advertised shell is insufficient.
+// Only a runner qualified for this build can advertise native workspace tools.
+#[derive(Serialize, Default)]
+pub(crate) struct WorkspaceTools {
+    pub native_reads: bool,
+    pub private_writes: bool,
+    pub isolated_commands: bool,
+    pub native_events: bool,
+    pub native_resume: bool,
+}
+
+impl WorkspaceTools {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn offline_pilot(edit: bool) -> Self {
+        Self {
+            native_reads: true,
+            private_writes: edit,
+            isolated_commands: true,
+            native_events: true,
+            native_resume: false,
+        }
+    }
+}
+
 /// Describes the maximum supported surface. A grant can only narrow it.
 #[derive(Serialize)]
 pub(crate) struct Capabilities {
     pub driver: Provider,
     pub tools: &'static [&'static str],
+    pub workspace: WorkspaceTools,
     pub model_selection: bool,
     pub effort: bool,
     pub fast: bool,
@@ -144,6 +169,7 @@ impl Capabilities {
         let codex = driver == Provider::Codex;
         Self {
             driver,
+            workspace: WorkspaceTools::default(),
             tools: if cloud || driver == Provider::Opencode {
                 RESEARCH
             } else {
@@ -267,6 +293,13 @@ fn capability_defaults_and_catalog_limits() {
         assert_eq!(
             caps["context_reporting"],
             matches!(driver, Provider::Codex | Provider::Opencode)
+        );
+        assert!(
+            caps["workspace"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|v| v == false)
         );
         for key in ["branching", "steering", "unknown"] {
             assert!(!caps[key].as_bool().unwrap_or(false));

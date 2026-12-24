@@ -799,6 +799,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         catalogDriver = driver;
         models = [];
         $("opencode-access").hidden = true;
+        $("workspace-tool-route").hidden = true;
         const cloud = PROVIDERS[provider.value];
         model.replaceChildren(option("", cloud?.fallback ?? "Offline"));
         model.value = "";
@@ -808,6 +809,13 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             const catalog = await invoke(cloud.modelsCommand);
             if (!valid()) return;
             models = declaredModels(catalog, driver);
+            const route = $("workspace-tool-route");
+            if (catalog.capabilities?.driver === driver && catalog.capabilities.workspace) {
+                route.textContent = catalog.capabilities.workspace.native_reads === true
+                    ? "Native workspace · Tools use a private copy. Changes require review."
+                    : "Offish tools · Native file access is unavailable. Offish handles workspace searches and reads.";
+                route.hidden = false;
+            }
             if (!models.length) {
                 status(driver === "opencode" ? "No OpenCode Zen models available. Reopen settings to retry." : "Model options unavailable. Using the provider default.");
                 return;
@@ -1280,6 +1288,10 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 if (update.type === "waiting" || update.type === "delta") {
                     if (update.type === "delta") {
                         message.answer += update.text;
+                        if (update.activity) {
+                            owner.status = update.activity;
+                            if (owner === chat) status(update.activity);
+                        }
                         if (update.usage) message.usage = update.usage;
                         if (owner === chat) renderHistory();
                     }
