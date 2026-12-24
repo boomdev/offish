@@ -1,5 +1,5 @@
-//! Approved turns through the Cursor CLI. The CLI sees an empty directory and
-//! the text Offish already approved. It does not see the workspace.
+//! Approved turns through the Cursor CLI. Offish sends approved text and runs
+//! the CLI in an empty working directory. Windows retains user filesystem access.
 
 pub mod auth;
 mod debug_log;
@@ -42,6 +42,8 @@ const SANDBOX_HOME: &str = "/tmp/offish";
 /// Approved JSON can expand when encoded. Four mebibytes covers eight 48 KiB
 /// references, the open document, the message, follow-up, and research notes.
 const PROMPT_LIMIT: usize = 4 * 1024 * 1024;
+const STDOUT_LINE_LIMIT: usize = 1024 * 1024;
+const STDOUT_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
 
 #[cfg(test)]
 pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -264,7 +266,7 @@ fn available_models(
             "Cursor could not list models for this account.",
         )));
     }
-    let models = parse_models(&output.lines.join("\n"));
+    let models = parse_models(&output.stdout.text);
     if models.is_empty() {
         return Err(io::Error::other(
             "Cursor did not list any models for this account.",
@@ -330,7 +332,7 @@ impl Adapter for Cursor {
                 )?;
                 if contains_secret(&reply, &store) {
                     return Err(io::Error::other(
-                        "Cursor returned a reply Offish could not show.",
+                        "Cursor included an account credential in its reply. Offish discarded it.",
                     ));
                 }
                 if let Some(session) = reply.session.clone() {
@@ -564,7 +566,7 @@ enum Run {
 }
 
 struct RunOutput {
-    lines: Vec<String>,
+    stdout: Stdout,
     code: i32,
     stderr: String,
     access: String,
@@ -680,7 +682,7 @@ fn turn(
         )?;
         let _ = store.store_rotation(&material.refresh, &output.access, &output.refresh);
         if (output.code != 0 && super::context_limit_diagnostic(&output.stderr))
-            || output.lines.iter().any(|line| context_failure(line))
+            || output.stdout.reply.context_failure
         {
             return Err(super::context_limit_error("Cursor"));
         }
@@ -691,31 +693,25 @@ fn turn(
                 "Cursor stopped before it answered.",
             )));
         }
-        if let Some(session) = session_from(&output.lines) {
+        if let Some(session) = output.stdout.reply.session {
             if resume.as_ref().is_some_and(|expected| expected != &session) {
                 return Err(io::Error::other("Cursor returned a different session."));
             }
             resume = Some(session);
         }
-        if output
-            .lines
-            .iter()
-            .any(|line| line.contains("\"tool_call\""))
-        {
-            return Err(io::Error::other(
-                "Cursor tried to use a tool. Offish only sends approved text.",
-            ));
-        }
-        if let Some(usage) = result_usage(&output.lines) {
+        if let Some(usage) = output.stdout.reply.usage {
             progress(Event::Usage(usage));
         }
-        let text = answer_text(&output.lines)
-            .ok_or_else(|| io::Error::other("Cursor stopped before it answered."))?;
+        let text =
+            output.stdout.reply.result.ok_or_else(|| {
+                io::Error::other("Cursor stopped before it returned a final reply.")
+            })?;
         if text.contains(&material.token) {
             return Err(io::Error::other(
-                "Cursor returned a reply Offish could not show.",
+                "Cursor included an account credential in its reply. Offish discarded it.",
             ));
         }
+        check_single_reply(&text)?;
         let mut parsed = interpret(&text, input.mode, find_target && input.folder.is_none())?;
         if let Some(note) = research_note(input, &parsed, step, stop, deadline)? {
             if step == 0 {
@@ -1098,7 +1094,7 @@ fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
         None,
         None,
     )?;
-    let reported = output.lines.join("\n");
+    let reported = output.stdout.text;
     if output.code == 0 && supported_cli(&reported) {
         return Ok(());
     }
@@ -1202,8 +1198,8 @@ fn run(
         }
     }
     prepare_home(home)?;
-    // Windows stages credentials inside the AppContainer. The host copy would
-    // survive copy-back, which skips only the container file.
+    // Windows stages credentials in the private job directory and skips that
+    // file during copy-back to the persistent home.
     #[cfg(not(windows))]
     let _staged = stage_auth(home, material)?;
     let mut process = match launch(binary, home, material, run) {
@@ -1223,93 +1219,66 @@ fn run(
         ));
     };
     let (send, recv) = mpsc::channel();
+    let structured = matches!(run, Run::Prompt { .. });
     let mut reader = Some(thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if send.send(line).is_err() {
-                break;
-            }
-        }
+        let _ = send.send(read_stdout(stdout, structured));
     }));
-    let mut lines = Vec::new();
-    let mut output_error = None;
-    loop {
-        if let Some(error) = stop_or_deadline(stop, deadline, place) {
-            let _ = release(&mut process, &mut writer, &mut reader);
-            return Err(error);
-        }
-        if let Some(error) = writer.poll_error() {
-            let _ = release(&mut process, &mut writer, &mut reader);
-            return Err(error);
-        }
-        match recv.recv_timeout(Duration::from_millis(50)) {
-            Ok(Ok(line)) => {
-                if line.len() > 1024 * 1024 || lines.len() == 10_000 {
-                    let _ = release(&mut process, &mut writer, &mut reader);
+    let finished = (|| {
+        let mut drain_until = None;
+        let stdout = loop {
+            if let Some(error) = stop_or_deadline(stop, deadline, place) {
+                return Err(error);
+            }
+            if let Some(error) = writer.poll_error() {
+                return Err(error);
+            }
+            match recv.recv_timeout(Duration::from_millis(50)) {
+                Ok(stdout) => break stdout?,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(io::Error::other(
-                        "Cursor returned a reply Offish could not show.",
+                        "Cursor's output reader stopped unexpectedly.",
                     ));
                 }
-                lines.push(line);
-            }
-            Ok(Err(error)) => {
-                output_error = Some(error);
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if process.try_wait()?.is_some() {
-                    let drain_until = deadline.min(Instant::now() + Duration::from_secs(2));
-                    loop {
-                        if Instant::now() >= drain_until || stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        match recv.recv_timeout(Duration::from_millis(50)) {
-                            Ok(Ok(line)) if line.len() <= 1024 * 1024 && lines.len() < 10_000 => {
-                                lines.push(line);
-                            }
-                            Ok(Err(error)) => {
-                                output_error = Some(error);
-                                break;
-                            }
-                            Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if drain_until.is_some_and(|until| Instant::now() >= until) {
+                        return Err(io::Error::other(
+                            "Cursor closed without finishing its output.",
+                        ));
                     }
-                    break;
+                    if drain_until.is_none() && process.try_wait()?.is_some() {
+                        drain_until = Some(Instant::now() + Duration::from_secs(2));
+                    }
                 }
             }
-        }
-    }
-    let code = loop {
-        if let Some(error) = stop_or_deadline(stop, deadline, place) {
-            let _ = release(&mut process, &mut writer, &mut reader);
-            return Err(error);
-        }
-        if let Some(error) = writer.poll_error() {
-            let _ = release(&mut process, &mut writer, &mut reader);
-            return Err(error);
-        }
-        if let Some(code) = process.try_wait()? {
-            break code;
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-    let stderr = redact(&process.stderr_text(), &material.token);
-    let (access, refresh) = process
-        .rotated()
-        .unwrap_or_else(|| (material.token.clone(), material.refresh.clone()));
+        };
+        let code = loop {
+            if let Some(error) = stop_or_deadline(stop, deadline, place) {
+                return Err(error);
+            }
+            if let Some(error) = writer.poll_error() {
+                return Err(error);
+            }
+            if let Some(code) = process.try_wait()? {
+                break code;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let stderr = redact(&process.stderr_text(), &material.token);
+        let (access, refresh) = process
+            .rotated()
+            .unwrap_or_else(|| (material.token.clone(), material.refresh.clone()));
+        Ok(RunOutput {
+            stdout,
+            code,
+            stderr,
+            access,
+            refresh,
+        })
+    })();
     let write = release(&mut process, &mut writer, &mut reader);
-    if let Some(error) = output_error {
-        return Err(error);
-    }
+    let output = finished?;
     write?;
-    Ok(RunOutput {
-        lines,
-        code,
-        stderr,
-        access,
-        refresh,
-    })
+    Ok(output)
 }
 
 fn stop_or_deadline(
@@ -2274,26 +2243,105 @@ fn remove_tree(path: &Path) -> io::Result<()> {
     fs::remove_dir(path)
 }
 
-fn session_from(lines: &[String]) -> Option<String> {
-    for line in lines.iter().rev() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let session = value
-            .get("session_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if valid_session(session) {
-            return Some(session.to_owned());
-        }
-    }
-    None
+#[derive(Default)]
+struct Stdout {
+    // Version and model discovery use plain text.
+    text: String,
+    reply: ReplyStream,
 }
 
-fn context_failure(line: &str) -> bool {
-    let Ok(frame) = serde_json::from_str::<Value>(line) else {
-        return false;
-    };
+#[derive(Default)]
+struct ReplyStream {
+    session: Option<String>,
+    result: Option<String>,
+    usage: Option<super::TokenUsage>,
+    context_failure: bool,
+}
+
+fn read_stdout(stdout: impl Read, structured: bool) -> io::Result<Stdout> {
+    let mut reader = BufReader::new(stdout.take((STDOUT_TOTAL_LIMIT + 1) as u64));
+    let mut output = Stdout::default();
+    let mut bytes = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // Bound allocation even if the child never emits a newline.
+        let read = (&mut reader)
+            .take((STDOUT_LINE_LIMIT + 2) as u64)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(output);
+        }
+        let payload = match line.strip_suffix(b"\n") {
+            Some(payload) => payload.strip_suffix(b"\r").unwrap_or(payload),
+            None => &line,
+        };
+        if payload.len() > STDOUT_LINE_LIMIT {
+            return Err(io::Error::other(
+                "Cursor wrote an output line over 1 MiB. Try narrowing the request. If Cursor attempted direct file access, ask it to use Offish research.",
+            ));
+        }
+        bytes += read;
+        // Inspect complete events at the boundary so a tool call still gets
+        // the tool refusal. A line cut off by the total cap is incomplete.
+        if bytes <= STDOUT_TOTAL_LIMIT || line.ends_with(b"\n") {
+            let payload = std::str::from_utf8(payload)
+                .map_err(|_| io::Error::other("Cursor wrote output that was not valid UTF-8."))?;
+            if structured {
+                output.reply.receive(payload)?;
+            } else {
+                output.text.push_str(payload);
+                output.text.push('\n');
+            }
+        }
+        if bytes > STDOUT_TOTAL_LIMIT {
+            return Err(io::Error::other(
+                "Cursor wrote more than 64 MiB of output. Try narrowing the request.",
+            ));
+        }
+    }
+}
+
+impl ReplyStream {
+    fn receive(&mut self, line: &str) -> io::Result<()> {
+        let frame = serde_json::from_str::<Value>(line).ok();
+        if line.contains("\"tool_call\"")
+            || frame
+                .as_ref()
+                .is_some_and(|frame| frame["type"] == "tool_call")
+        {
+            return Err(io::Error::other(
+                "Cursor tried to use a tool. Offish only sends approved text.",
+            ));
+        }
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+        if let Some(session) = frame["session_id"].as_str().filter(|id| valid_session(id))
+            && self.session.as_deref() != Some(session)
+        {
+            self.session = Some(session.to_owned());
+        }
+        self.context_failure |= context_failure(&frame);
+        if frame["type"] == "result" {
+            if frame["is_error"] == true {
+                self.result = None;
+                self.usage = None;
+            } else {
+                self.result = frame["result"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned);
+                self.usage = result_usage(&frame);
+            }
+        }
+        // Only a result is authoritative. Assistant events may be deltas
+        // followed by a full flush, with no reliable boundary for fallback.
+        Ok(())
+    }
+}
+
+fn context_failure(frame: &Value) -> bool {
     if frame["type"] != "error" && !(frame["type"] == "result" && frame["is_error"] == true) {
         return false;
     }
@@ -2309,12 +2357,7 @@ fn context_failure(line: &str) -> bool {
     .any(|value| value.as_str().is_some_and(super::context_limit_diagnostic))
 }
 
-fn result_usage(lines: &[String]) -> Option<super::TokenUsage> {
-    let frame = lines
-        .iter()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|frame| frame["type"] == "result" && frame["is_error"] != true)?;
+fn result_usage(frame: &Value) -> Option<super::TokenUsage> {
     let usage = &frame["usage"];
     let last = usage["totalTokens"]
         .as_u64()
@@ -2325,41 +2368,24 @@ fn result_usage(lines: &[String]) -> Option<super::TokenUsage> {
     })
 }
 
-fn answer_text(lines: &[String]) -> Option<String> {
-    let mut assistant = String::new();
-    let mut result = None;
-    for line in lines {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        match value.get("type").and_then(Value::as_str) {
-            Some("result") => {
-                if let Some(text) = value.get("result").and_then(Value::as_str) {
-                    result = Some(text.to_owned());
-                }
-            }
-            Some("assistant") => {
-                if let Some(text) = assistant_delta(&value) {
-                    assistant.push_str(&text);
-                }
-            }
-            _ => {}
-        }
+fn check_single_reply(text: &str) -> io::Result<()> {
+    let text = strip_fence(text);
+    let multiple_values = |input| {
+        let mut values =
+            serde_json::Deserializer::from_str(input).into_iter::<serde::de::IgnoredAny>();
+        values.next().is_some_and(|value| value.is_ok())
+            && values.next().is_some_and(|value| value.is_ok())
+    };
+    // Catch concatenated research objects even after a prose preamble.
+    let prefixed_objects = text.find('{').filter(|start| *start > 0);
+    if multiple_values(text)
+        || prefixed_objects.is_some_and(|start| multiple_values(&text[start..]))
+    {
+        return Err(io::Error::other(
+            "Cursor returned multiple JSON values. Offish needs a single research request or answer per reply.",
+        ));
     }
-    result
-        .filter(|text| !text.is_empty())
-        .or_else(|| (!assistant.is_empty()).then_some(assistant))
-}
-
-fn assistant_delta(value: &Value) -> Option<String> {
-    let content = value.pointer("/message/content")?.as_array()?;
-    let mut text = String::new();
-    for part in content {
-        if part.get("type").and_then(Value::as_str) == Some("text") {
-            text.push_str(part.get("text").and_then(Value::as_str).unwrap_or(""));
-        }
-    }
-    (!text.is_empty()).then_some(text)
+    Ok(())
 }
 
 fn parse_models(text: &str) -> Vec<ModelChoice> {
@@ -2535,10 +2561,10 @@ mod tests {
             json!({"type":"assistant","message":"maximum context length"}),
             json!({"type":"error","message":"request rate limit exceeded"}),
         ] {
-            assert!(!context_failure(&line.to_string()));
+            assert!(!context_failure(&line));
         }
         assert!(context_failure(
-            &json!({"type":"error","error":{"code":"context_length_exceeded"}}).to_string()
+            &json!({"type":"error","error":{"code":"context_length_exceeded"}})
         ));
     }
 
@@ -2559,19 +2585,22 @@ mod tests {
 
     #[test]
     fn cursor_usage_comes_only_from_successful_result_metadata() {
+        let mut reply = ReplyStream::default();
         for field in ["totalTokens", "total_tokens"] {
             let frame = json!({"type":"result","usage":{(field): 1234}});
-            assert_eq!(result_usage(&[frame.to_string()]).unwrap().last, Some(1234));
+            reply.receive(&frame.to_string()).unwrap();
+            assert_eq!(reply.usage.as_ref().unwrap().last, Some(1234));
         }
         let usage = json!({"totalTokens": 999});
-        assert!(
-            result_usage(&[
-                json!({"type":"assistant","usage":usage}).to_string(),
-                json!({"type":"result","is_error":true,"usage":usage}).to_string(),
-                json!({"type":"result","result":usage.to_string()}).to_string(),
-            ])
-            .is_none()
-        );
+        for frame in [
+            json!({"type":"result","result":usage.to_string()}),
+            json!({"type":"assistant","usage":usage}),
+            json!({"type":"result","is_error":true,"usage":usage}),
+        ] {
+            reply.receive(&frame.to_string()).unwrap();
+            assert!(reply.usage.is_none());
+        }
+        assert!(reply.result.is_none());
     }
 
     #[test]

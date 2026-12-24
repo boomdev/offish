@@ -1018,6 +1018,20 @@ fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
     let body = contract(1024 * 1024);
     fs::write(&path, &body).unwrap();
     let _fixture = cursor_fixture(&project, &path, body.len());
+    fs::write(
+        project.root().join("short.md"),
+        format!("# Notice\n\n{NOTICE}\n"),
+    )
+    .unwrap();
+    let mut short = request(&project, Route::Ask, "");
+    short.provider = Provider::Cursor;
+    short.prompt = "short".into();
+    short.inline.push(InlineAttachment::File {
+        at: short.prompt.len(),
+        path: "root-0/short.md".into(),
+        directory: false,
+    });
+    cursor_ask(&project, short, "", None);
     for (prompt, expected) in [
         ("ask", ""),
         ("sections", ""),
@@ -1027,6 +1041,10 @@ fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
         ("many", ""),
         ("context", "Cursor reached its context limit"),
         ("direct", "tried to use a tool"),
+        ("combined", "multiple JSON values"),
+        ("combined-prefixed", "multiple JSON values"),
+        ("partial-only", "before it returned a final reply"),
+        ("stdout-total", "more than 64 MiB"),
     ] {
         let mut req = request(&project, Route::Ask, "");
         req.provider = Provider::Cursor;
@@ -1070,6 +1088,12 @@ assert not os.path.exists("WORKSPACE_FILE")
 permissions = json.load(open(".cursor/cli.json"))["permissions"]
 assert permissions["allow"] == []
 assert {"Read(*)","Write(*)","Shell(*)","Mcp(*:*)"} <= set(permissions["deny"])
+if payload["request"].startswith("short"):
+    assert "document_references" not in payload and "research_results" not in payload
+    ref, = payload["references"]
+    clause = ref["text"].splitlines()[-1]
+    print(json.dumps({"type":"result","session_id":"fixture-session","result":clause}))
+    raise SystemExit
 if payload["request"].startswith("Amend contract pair"):
     assert payload["document"] == "Alpha" and "Private sentinel" not in str(payload)
     ref, = payload["references"]
@@ -1120,13 +1144,31 @@ if mode == "sections":
         section = json.loads(notes[0])
         assert section["next"] is None and section["text"].startswith("## Annex A")
         clause = section["text"].splitlines()[1]
-        print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps({"summary":clause,"requires_edit":False})}))
+        answer = json.dumps({"summary":clause,"requires_edit":False})
+        print(json.dumps({"type":"system","subtype":"init","session_id":"fixture-session"}))
+        thinking = json.dumps({"type":"thinking","subtype":"delta","text":"Thinking"})
+        for _ in range(12000):
+            print(thinking)
+        for text in (answer[:20], answer[20:], answer):
+            print(json.dumps({"type":"assistant","message":{"content":[{"type":"text","text":text}]}}))
+        print(json.dumps({"type":"result","result":answer}))
         raise SystemExit
 elif mode == "context":
     print(json.dumps({"type":"result","is_error":True,"result":"context_length_exceeded private diagnostic"}))
     raise SystemExit
 elif mode == "direct":
     print(json.dumps({"type":"tool_call","tool":"Shell"}))
+elif mode in ("combined", "combined-prefixed"):
+    result = "Here are the requested details: " if mode == "combined-prefixed" else ""
+    result += json.dumps({"research":args}) + json.dumps({"summary":"Do not display","requires_edit":False})
+    print(json.dumps({"type":"result","session_id":"fixture-session","result":result}))
+    raise SystemExit
+elif mode == "partial-only":
+    print(json.dumps({"type":"assistant","message":{"content":[{"type":"text","text":"Do not display"}]}}))
+    raise SystemExit
+elif mode == "stdout-total":
+    for _ in range(65):
+        print(" " * (1024 * 1024 - 1))
     raise SystemExit
 elif mode == "foreign":
     args["id"] = "root-0/brief.md"
@@ -1226,8 +1268,9 @@ fn cursor_ask(project: &Project, req: Request, expected: &str, source: Option<&s
                 }
                 break;
             }
-            Update::Failed { error, .. } => {
+            Update::Failed { error, message } => {
                 assert!(!error.contains("private diagnostic"));
+                assert!(message.answer.is_empty());
                 assert!(
                     !expected.is_empty() && error.contains(expected),
                     "{prompt}: {error}"

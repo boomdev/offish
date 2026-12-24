@@ -139,6 +139,7 @@ Depends on A–E. AI-01, AI-02, IO-01, CHG-01, NFR-02–NFR-06. Keep each route 
 | Phase | A / I / T | Scope and passing evidence |
 |---|---|---|
 | DC-33F | H / H / H | AI-01, AI-02, CHG-01, NFR-04. Remove cumulative research quotas across provider routes, preserve cancellation and review, verify continuations beyond prior limits and display provider usage when available. Evaluate native read-only access against exclusions. |
+| DC-33G | M / M / M | AI-01, NFR-04. Bound Cursor stdout by bytes and keep only reply metadata. Verify large referenced Ask turns, tool refusal, malformed replies and session recovery with synthetic fixtures. Track Windows runtime evidence separately. |
 | DC-34 | M / M / M | Run the benchmark below on Omarchy with the signed-in Codex product provider using authorized synthetic data. Record model, build, results and gaps. |
 | DC-35 | M / M / M | Repeat with the Cursor product provider and verify consented switching. Track parity gaps separately. |
 | DC-36 | M / M / H | Run integrated regression and recovery checks, review containment and document rollout switches, downgrade behavior and platform gaps. Require evidence before enabling each qualified path. |
@@ -477,3 +478,11 @@ Accepted for workspace Ask and Edit under [ADR-0033](../../decisions/ADR-0033-wo
 - Linux checks passed with 128 Node tests, 287 Rust library tests, 11 Markdown tests and 25 workspace tests. The default offline test invocation skipped 26 opt-in checks. Five Linux integration checks and the scripted OpenCode check passed separately. The frontend and desktop builds, default and ACP checks, formatting, Clippy with warnings and diff whitespace checks passed.
 
 No live provider prompts, paid benchmarks, real user documents or Windows runtime checks were used. Provider context and request limits, editor file support, the workspace timeout and separate Review and change contracts remain. Older native Codex sessions may need a fresh chat for the new tool schema. DC-34 and DC-35 retain the live quality and performance benchmarks.
+
+## DC-33G evidence · 24 December 2026
+
+The shared Cursor reader now keeps only session and reply metadata for a prompt. It limits each stdout line to 1 MiB and total stdout to 64 MiB per invocation. A final result is required. Multiple JSON values, direct tool events and oversized output fail with distinct errors. Offish continues to supply referenced document data through mediated research.
+
+On Linux, the scripted CLI answered after outline, lookup and section reads on a synthetic 1 MiB Markdown file. The resumed prompt carried only the latest research note. The final invocation emitted 12,000 thinking events, assistant deltas, a full assistant flush and one result. Offish displayed the answer once. The short inline control and refusal cases passed. A valid result followed by an oversized line left the answer empty, sent one request and required a fresh session on the next approved send.
+
+Passed 323 Rust tests with 26 ignored on the host user bus, 129 JavaScript tests, the editor and native builds, formatting and diff checks. The current Codex session was used. Model and effort switching were unavailable. Windows runtime confirmation with a signed-in Cursor account remains open. All fixtures and recorded evidence used synthetic data.

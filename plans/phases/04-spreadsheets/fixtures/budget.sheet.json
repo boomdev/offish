@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "cells": {
+    "A1": "Item",
+    "B1": "Quantity",
+    "C1": "Unit price",
+    "D1": "Total",
+    "A2": "Desk",
+    "B2": 2,
+    "C2": 150,
+    "D2": { "formula": "=B2*C2" },
+    "A3": "Chair",
+    "B3": 4,
+    "C3": 50,
+    "D3": { "formula": "=B3*C3" },
+    "A4": "Total",
+    "D4": { "formula": "=SUM(D2:D3)" }
+  }
+}

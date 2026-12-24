@@ -3502,7 +3502,9 @@ resume = "--resume" in sys.argv
 with open("calls.jsonl", "a") as log:
     print(json.dumps({"resume": resume, "payload": payload}), file=log)
 if resume:
-    raise SystemExit(2)
+    print(json.dumps({"type": "result", "session_id": "sess-old", "result": "Do not display"}))
+    print("x" * (1024 * 1024 + 1))
+    raise SystemExit
 reply = json.dumps({"summary": "Saved response.", "requires_edit": False})
 session = "sess-new" if payload.get("request") == "Use your memory." else "sess-old"
 print(json.dumps({"type": "result", "session_id": session, "result": reply}))
@@ -3621,7 +3623,8 @@ print(json.dumps({"type": "result", "session_id": session, "result": reply}))
     let message = approve(&mut conversation, &resumed).unwrap();
     assert!(matches!(
         poll(&mut conversation, message),
-        Update::Failed { .. }
+        Update::Failed { error, message }
+            if error.contains("output line over 1 MiB") && message.answer.is_empty()
     ));
     let logged = calls();
     assert_eq!(
