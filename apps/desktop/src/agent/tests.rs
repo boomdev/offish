@@ -344,7 +344,7 @@ fn approved_snapshot_is_immutable_and_stages_an_exact_review_edit() {
         .approve(&prepared.id, &project.workspace, &project.private, &history)
         .unwrap();
     let mut answer = String::new();
-    let Update::Delta { text } = project.poll(&mut conversation, &prepared.id) else {
+    let Update::Delta { text, .. } = project.poll(&mut conversation, &prepared.id) else {
         panic!("expected the coalesced preview");
     };
     answer.push_str(&text);
@@ -1333,6 +1333,7 @@ impl Adapter for Listed {
 impl Clone for Event {
     fn clone(&self) -> Self {
         match self {
+            Event::Usage(usage) => Event::Usage(*usage),
             Event::Pending => Event::Pending,
             Event::Complete => Event::Complete,
             Event::Text(text) => Event::Text(text.clone()),
@@ -1378,7 +1379,7 @@ fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() 
         )
         .unwrap();
     match project.poll(&mut conversation, &prepared.id) {
-        Update::Delta { text } => assert_eq!(text, "Partial summary"),
+        Update::Delta { text, .. } => assert_eq!(text, "Partial summary"),
         _ => panic!("expected the preview before completion"),
     }
     match project.poll(&mut conversation, &prepared.id) {
@@ -1413,7 +1414,7 @@ fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() 
         )
         .unwrap();
     match project.poll(&mut conversation, &prepared.id) {
-        Update::Delta { text } => assert!(!text.contains("STAGED-ONLY")),
+        Update::Delta { text, .. } => assert!(!text.contains("STAGED-ONLY")),
         _ => panic!("expected a summary preview"),
     }
     match project.poll(&mut conversation, &prepared.id) {
@@ -1463,7 +1464,7 @@ fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() 
         if early {
             assert!(matches!(first, Update::Waiting));
         } else {
-            assert!(matches!(first, Update::Delta { text } if text == "seen"));
+            assert!(matches!(first, Update::Delta { text, .. } if text == "seen"));
         }
         let cancelled = conversation
             .cancel(&prepared.id, &history)
@@ -2179,6 +2180,7 @@ fn native_session_resumes_after_offish_restarts() {
         history
             .append(
                 Message {
+                    usage: None,
                     provider: Provider::Codex,
                     id: format!("filler-{index}"),
                     prompt: format!("{} filler {index}", harness.replay_marker),
@@ -3450,6 +3452,7 @@ fn stale_chat_retirement_cannot_clear_or_delete_a_successor() {
     current
         .append(
             Message {
+                usage: None,
                 id: "new-turn".into(),
                 prompt: "Keep this turn.".into(),
                 answer: "Saved.".into(),
@@ -3744,6 +3747,7 @@ payload = json.load(sys.stdin)
 assert payload['references'] == []
 assert payload['document'] is None
 notes = payload.get('research_results', [])
+assert len(notes) <= 1
 assert 'PRIVATE-CANARY' not in str(notes)
 request = payload['request']
 if request == 'hold':
@@ -3755,22 +3759,34 @@ elif request == 'pages':
     args = {'tool':'search_text','query':'grace period','case_sensitive':False}
     if not notes:
         result = {'research':args}
-    elif len(notes) == 1:
+    elif 'next cursor' in notes[0]:
         assert notes[0].count('Grace Period') == 8
         args['cursor'] = notes[0].split('[next cursor=')[1].split(']')[0]
         result = {'research':args}
     else:
-        assert 'root-1/terms.md:9-9' in notes[1] and 'next cursor' not in notes[1]
+        assert 'root-1/terms.md:9-9' in notes[0] and 'next cursor' not in notes[0]
         result = {'summary':'Nine matches','requires_edit':False}
+elif request == 'review':
+    read = dict(tool='read_excerpt', path='root-1/contract.md', start_line=1, end_line=2)
+    if not notes:
+        result = {'research': dict(tool='search_text', query='contract.md')}
+    elif '[path match]' in notes[0]:
+        assert read['path'] in notes[0]
+        result = {'research': read}
+    elif '[next offset=' in notes[0]:
+        read['offset'] = int(notes[0].rsplit('[next offset=', 1)[1][:-1])
+        result = {'research': read}
+    else:
+        assert notes[0].endswith('Notice is 60 days.')
+        result = {'summary':'Report ready', 'create':{'path':'root-0/review.md', 'text':'# Review\n\n'+notes[0].splitlines()[-1]+'\n'}}
 elif request == 'create':
     result = {'summary': 'Draft', 'create': {'path': 'root-1/new.md', 'text': '# New\n'}}
 elif request == 'group':
-    if len(notes) < 2:
+    if not notes or "capture_id=capture-1" in notes[0]:
         path = ['root-1/agenda.md', 'root-0/brief.md'][len(notes)]
         result = {'research': {'tool': 'read_excerpt', 'path': path, 'start_line': 1, 'end_line': 1000000}}
     else:
-        assert 'capture_id=capture-1' in notes[0]
-        assert 'capture_id=capture-2' in notes[1]
+        assert 'capture_id=capture-2' in notes[0]
         result = {'summary': 'Dependent updates', 'changes': [
             {'capture_id': 'capture-1', 'replacement': '# Group agenda\n'},
             {'capture_id': 'capture-2', 'replacement': '# Group brief\n'},
@@ -3779,15 +3795,15 @@ elif request == 'group':
 elif not notes:
     assert payload['workspace_routes'][1]['path'] == 'root-1'
     result = {'research': {'tool': 'search_text', 'query': 'agenda.md'}}
-elif len(notes) == 1:
+elif '[path match]' in notes[0]:
     assert 'root-1/agenda.md' in notes[0]
     result = {'research': {'tool': 'read_excerpt', 'path': 'root-1/agenda.md', 'start_line': 1,
                            'end_line': 1 if request == 'ask' else 1000000}}
 elif request == 'ask':
-    assert '# Agenda' in notes[1]
+    assert '# Agenda' in notes[0]
     result = {'summary': 'Found the agenda', 'requires_edit': False}
 else:
-    assert 'capture_id=capture-2' in notes[1]
+    assert 'capture_id=capture-2' in notes[0]
     result = {'summary': 'Revision', 'replacement': '# Agenda\n\nUpdated plan.\n', 'capture_id': 'capture-2'}
 print(json.dumps({'type': 'result', 'session_id': 'workspace-session', 'result': json.dumps(result)}))
 "#).unwrap();
@@ -3957,6 +3973,29 @@ print(json.dumps({'type': 'result', 'session_id': 'workspace-session', 'result':
     assert_eq!(fs::read_to_string(&existing).unwrap(), "# Group agenda\n");
     assert!(second.join("group.md").exists());
 
+    // Discover the unmentioned contract and page through its long first line.
+    let contract = format!("{}\nNotice is 60 days.", "x".repeat(128 * 1024));
+    let source = second.join("contract.md");
+    let report = project.root().join("review.md");
+    fs::write(&source, &contract).unwrap();
+    let review = send(&mut conversation, Mode::Edit, "review");
+    let (answer, Some(Staged::Create { id, path, .. })) = finish(&mut conversation, &review.id)
+    else {
+        panic!("expected a report proposal");
+    };
+    assert!(answer.sources.len() > 16);
+    assert_eq!(path, "root-0/review.md");
+    assert!(!report.exists());
+    conversation
+        .resolve_creation(&id, true, &project.workspace, &project.private)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&report).unwrap(),
+        "# Review\n\nNotice is 60 days.\n"
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), contract);
+
     let held = send(&mut conversation, Mode::Ask, "hold");
     assert!(matches!(
         conversation
@@ -3988,6 +4027,7 @@ fn workspace_context_resumes_only_in_the_same_chat_provider_account_and_roots() 
         .unwrap();
     assert!(followup.is_empty());
     let message = Message {
+        usage: None,
         id: "turn".into(),
         provider: Provider::Codex,
         prompt: "Topic".into(),
@@ -4056,6 +4096,7 @@ fn codex_folder_rechecks_only_use_completed_prompts_in_the_current_generation() 
         history
             .append(
                 Message {
+                    usage: None,
                     id: id.into(),
                     provider,
                     prompt: prompt.into(),
@@ -4098,6 +4139,7 @@ fn provider_session_ledger_blocks_replay_and_rollback_keeps_chats() {
     history
         .append(
             Message {
+                usage: None,
                 id: "turn-one".into(),
                 provider: Provider::Cursor,
                 prompt: "Visible question".into(),
@@ -4368,6 +4410,7 @@ fn a_live_turn_survives_another_process_until_the_owner_dies() {
             .is_err()
     );
     let late = Message {
+        usage: None,
         provider: Provider::Offline,
         id: old,
         prompt: "Hold this turn.".into(),
@@ -4839,6 +4882,7 @@ fn review_decisions_reach_the_next_provider_turn() {
 
 fn owned_message(id: &str) -> Message {
     Message {
+        usage: None,
         provider: Provider::Offline,
         id: id.into(),
         prompt: "Revise.".into(),

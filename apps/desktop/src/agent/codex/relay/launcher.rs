@@ -1,6 +1,6 @@
 // Runs inside the turn's private network namespace. Codex speaks HTTP to
 // loopback. The only path out is the per-turn socket mounted by Offish.
-// OFFISH_RELAY_ACCEPTS is the host policy: one request, or six for research.
+mod limits;
 
 use std::io::{self, copy};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -9,11 +9,7 @@ use std::process::Command;
 use std::thread;
 
 fn main() -> io::Result<()> {
-    let accepts = match std::env::var("OFFISH_RELAY_ACCEPTS").as_deref() {
-        Ok("1") => 1,
-        Ok("6") => 6,
-        _ => return Err(io::Error::other("invalid relay policy")),
-    };
+    let policy = limits::Policy::parse(&std::env::var("OFFISH_RELAY_ACCEPTS").unwrap_or_default())?;
     let listener = TcpListener::bind("127.0.0.1:17931")?;
     // A separate process keeps forwarding after exec. Bubblewrap reaps
     // the namespace when the app-server exits or the host cancels it.
@@ -23,9 +19,9 @@ fn main() -> io::Result<()> {
     match unsafe { fork() } {
         -1 => Err(io::Error::last_os_error()),
         0 => {
-            for _ in 0..accepts {
+            loop {
                 let (client, _) = listener.accept()?;
-                if forward(client).is_err() {
+                if forward(client).is_err() || policy == limits::Policy::Ordinary {
                     break;
                 }
             }

@@ -63,6 +63,14 @@ if len(sys.argv) > 1:
         else:
             doc = body["document_references"][0]
             assert notice not in str(body) and doc["bytes"] > 49152
+            for step in range(15):
+                answer(dict(research=dict(tool="read_document", id=doc["id"], start=0, end=1)))
+                reply(request, stopReason="end_turn")
+                request = receive("session/prompt")
+                assert len(content(request)["research_results"]) == 1
+            usage = dict(sessionUpdate="usage_update", used=420, size=8192)
+            print(json.dumps(dict(jsonrpc="2.0", method="session/update",
+                                  params=dict(sessionId="fresh", update=usage))), flush=True)
             answer(dict(research=dict(tool="read_document", id=doc["id"],
                                       start=doc["bytes"] - 128, end=doc["bytes"])))
             reply(request, stopReason="end_turn")

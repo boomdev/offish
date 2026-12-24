@@ -324,10 +324,8 @@ impl Adapter for Cursor {
                     &approved,
                     &worker_stop,
                     trace.as_ref(),
-                    &mut |text| {
-                        if !text.is_empty() {
-                            let _ = send.send(Event::Text(text.to_owned()));
-                        }
+                    &mut |event| {
+                        let _ = send.send(event);
                     },
                 )?;
                 if contains_secret(&reply, &store) {
@@ -508,7 +506,8 @@ impl TurnInput {
         if anonymous {
             self.files = json!([{"text":self.files[0]["text"]}]);
         }
-        for step in 0..=usize::from(crate::workspace::research::DOCUMENT_CALLS) {
+        let mut step = 0usize;
+        loop {
             check(stop, deadline)?;
             let prompt = prompt_for(&self, step == 0, find_target, &notes)?;
             let text = send(&prompt)?;
@@ -516,6 +515,7 @@ impl TurnInput {
                 .map_err(|_| io::Error::other("OpenCode returned an invalid answer."))?;
             if let Some(note) = research_note(&self, &reply, step, stop, deadline)? {
                 // ACP keeps this session only until the current turn finishes.
+                step += 1;
                 notes.clear();
                 notes.push(note);
                 continue;
@@ -524,7 +524,6 @@ impl TurnInput {
                 .resolve(reply)
                 .map_err(|_| io::Error::other("OpenCode proposed an unsupported change."));
         }
-        Err(crate::workspace::research::exhausted("research"))
     }
 }
 
@@ -578,7 +577,7 @@ fn execute(
     approved: &Approval,
     stop: &AtomicBool,
     trace: Option<&Trace>,
-    progress: &mut dyn FnMut(&str),
+    progress: &mut dyn FnMut(Event),
 ) -> io::Result<Reply> {
     let binary = binary()?;
     verify_version(&binary, stop)?;
@@ -597,7 +596,12 @@ fn execute(
         .place
         .clone()
         .ok_or_else(|| io::Error::other("Cursor has no private session directory."))?;
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now()
+        + if input.research.is_some() {
+            super::WORKSPACE_TIMEOUT
+        } else {
+            Duration::from_secs(120)
+        };
     let _writer = acquire_writer(&place, stop, deadline)?;
     approved.require_same(Approval::snapshot(place.clone(), material.binding())?)?;
     if !approved.persistent {
@@ -641,7 +645,7 @@ fn turn(
     stop: &AtomicBool,
     deadline: Instant,
     trace: Option<&Trace>,
-    progress: &mut dyn FnMut(&str),
+    progress: &mut dyn FnMut(Event),
 ) -> io::Result<Reply> {
     let find_target = input
         .research
@@ -651,7 +655,8 @@ fn turn(
     let include_history = resume.is_none();
     let mut resume = resume;
     let mut notes = Vec::new();
-    for step in 0..=usize::from(crate::workspace::research::DOCUMENT_CALLS) {
+    let mut step = 0usize;
+    loop {
         check(stop, deadline)?;
         if input.place.as_ref().is_some_and(retired) {
             return Err(cleared_session());
@@ -701,6 +706,9 @@ fn turn(
                 "Cursor tried to use a tool. Offish only sends approved text.",
             ));
         }
+        if let Some(usage) = result_usage(&output.lines) {
+            progress(Event::Usage(usage));
+        }
         let text = answer_text(&output.lines)
             .ok_or_else(|| io::Error::other("Cursor stopped before it answered."))?;
         if text.contains(&material.token) {
@@ -710,7 +718,14 @@ fn turn(
         }
         let mut parsed = interpret(&text, input.mode, find_target && input.folder.is_none())?;
         if let Some(note) = research_note(input, &parsed, step, stop, deadline)? {
-            progress("Searching the approved scope. ");
+            if step == 0 {
+                progress(Event::Text("Searching the approved scope. ".into()));
+            }
+            step += 1;
+            // A resumed CLI session has already received earlier results.
+            if resume.is_some() {
+                notes.clear();
+            }
             notes.push(note);
             continue;
         }
@@ -724,7 +739,6 @@ fn turn(
         parsed.session = saved;
         return Ok(parsed);
     }
-    Err(crate::workspace::research::exhausted("research"))
 }
 
 fn research_note(
@@ -2295,6 +2309,22 @@ fn context_failure(line: &str) -> bool {
     .any(|value| value.as_str().is_some_and(super::context_limit_diagnostic))
 }
 
+fn result_usage(lines: &[String]) -> Option<super::TokenUsage> {
+    let frame = lines
+        .iter()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|frame| frame["type"] == "result" && frame["is_error"] != true)?;
+    let usage = &frame["usage"];
+    let last = usage["totalTokens"]
+        .as_u64()
+        .or_else(|| usage["total_tokens"].as_u64())?;
+    Some(super::TokenUsage {
+        last: Some(last),
+        ..Default::default()
+    })
+}
+
 fn answer_text(lines: &[String]) -> Option<String> {
     let mut assistant = String::new();
     let mut result = None;
@@ -2520,7 +2550,28 @@ mod tests {
         progress: &mut dyn FnMut(&str),
     ) -> io::Result<Reply> {
         let approved = Approval::prepare(input.place.clone().unwrap(), store)?;
-        execute(store, input, &approved, stop, None, progress)
+        execute(store, input, &approved, stop, None, &mut |event| {
+            if let Event::Text(text) = event {
+                progress(&text)
+            }
+        })
+    }
+
+    #[test]
+    fn cursor_usage_comes_only_from_successful_result_metadata() {
+        for field in ["totalTokens", "total_tokens"] {
+            let frame = json!({"type":"result","usage":{(field): 1234}});
+            assert_eq!(result_usage(&[frame.to_string()]).unwrap().last, Some(1234));
+        }
+        let usage = json!({"totalTokens": 999});
+        assert!(
+            result_usage(&[
+                json!({"type":"assistant","usage":usage}).to_string(),
+                json!({"type":"result","is_error":true,"usage":usage}).to_string(),
+                json!({"type":"result","result":usage.to_string()}).to_string(),
+            ])
+            .is_none()
+        );
     }
 
     #[test]

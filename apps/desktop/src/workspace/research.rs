@@ -1,4 +1,4 @@
-//! Bounded search and excerpt reads inside one approved research scope.
+//! Paged search and excerpt reads inside one approved research scope.
 
 mod pages;
 mod sections;
@@ -19,23 +19,18 @@ use std::{
     time::Instant,
 };
 
-pub(crate) const DOCUMENT_CALLS: u8 = 12;
 struct Snapshot {
     path: String,
     stat: Stat,
     text: std::sync::Arc<String>,
 }
 
-const VISITS: usize = 2_000;
-const DISK: u64 = 8 * 1024 * 1024;
 const RESULT: usize = 8 * 1024;
-const TOTAL: usize = 64 * 1024;
+
 const QUERY: usize = 256;
 
-pub(crate) fn exhausted(budget: &str) -> io::Error {
-    io::Error::other(format!(
-        "The {budget} budget is exhausted. Coverage may be incomplete. Ask about one section or attach a passage."
-    ))
+fn page_error() -> io::Error {
+    io::Error::other("A single research entry cannot fit in a response page.")
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -79,7 +74,7 @@ pub(crate) struct DocumentReference {
     pub label: String,
     pub bytes: u64,
     #[serde(skip)]
-    pub(crate) source: super::context::MarkdownSource,
+    pub(crate) source: super::context::TextSource,
 }
 
 pub struct Grant {
@@ -94,14 +89,11 @@ pub struct Grant {
     routes: Vec<RouteLabel>,
     pub find_target: bool,
     pub(crate) explicit_capture: bool,
-    calls: u8,
+
     snapshot: Option<Snapshot>,
-    recent_ranges: Vec<(String, usize, usize)>,
-    visited: usize,
-    disk: u64,
-    result_bytes: usize,
-    seen_calls: Vec<String>,
+    seen_calls: std::collections::HashSet<String>,
     search_pages: Vec<pages::Continuation>,
+    excerpt_pages: std::collections::HashMap<(String, usize, usize, usize), String>,
     pub sources: Vec<SourceRef>,
     pub capture: Option<Capture>,
     pub(crate) group_captures: Vec<Capture>,
@@ -168,14 +160,11 @@ impl Grant {
             routes: Vec::new(),
             find_target,
             explicit_capture: false,
-            calls: 0,
+
             snapshot: None,
-            recent_ranges: Vec::new(),
-            visited: 0,
-            disk: 0,
-            result_bytes: 0,
-            seen_calls: Vec::new(),
+            seen_calls: Default::default(),
             search_pages: Vec::new(),
+            excerpt_pages: Default::default(),
             sources: Vec::new(),
             capture: None,
             group_captures: Vec::new(),
@@ -219,18 +208,10 @@ impl Grant {
     pub(crate) fn bind_document(
         &mut self,
         workspace: &ActiveWorkspace,
-        source: super::context::MarkdownSource,
+        source: super::context::TextSource,
     ) -> io::Result<()> {
         use ring::rand::{SecureRandom, SystemRandom};
         self.check_routed_path(&source.path)?;
-        // Until DC-13 each read validates the entire saved snapshot. Allow at
-        // least one validation per named document within a fresh grant.
-        let bound_bytes: u64 = self.documents.iter().map(|doc| doc.bytes).sum();
-        if source.bytes > DISK.saturating_sub(bound_bytes) {
-            return Err(io::Error::other(
-                "These Markdown references exceed the 8 MiB research budget. Attach fewer files or select a passage.",
-            ));
-        }
         let mut random = [0u8; 16];
         SystemRandom::new()
             .fill(&mut random)
@@ -330,7 +311,14 @@ impl Grant {
         if matches.next().is_some() {
             return None;
         }
-        let listing = self.list_directory(&directory, stop, deadline).ok()?;
+        let listing = self
+            .search(
+                "offish-folder-list",
+                &format!("{directory}/"),
+                stop,
+                deadline,
+            )
+            .ok()?;
         // A single saved text file can answer a question about what the folder
         // contains without requiring a second provider tool call.
         let mut files = listing.lines().skip(1).filter_map(|line| {
@@ -343,7 +331,7 @@ impl Grant {
                 .filter(|path| supported_text(path))
                 .map(str::to_owned)
         });
-        if !listing.ends_with("[truncated]")
+        if !listing.contains("\n[next cursor=")
             && let Some(file) = files.next()
             && files.next().is_none()
             && let Ok(excerpt) = self.read("offish-folder-preview", &file, 1, 16, stop, deadline)
@@ -351,69 +339,6 @@ impl Grant {
             return Some(format!("{listing}\n{excerpt}"));
         }
         Some(listing)
-    }
-
-    fn list_directory(
-        &mut self,
-        directory: &str,
-        stop: &AtomicBool,
-        deadline: Instant,
-    ) -> io::Result<String> {
-        let (index, relative) = match self.roots.iter().position(|root| root.route() == directory) {
-            Some(index) => (index, String::new()),
-            None => self.locate(directory)?,
-        };
-        let (handle, _) = self.open_scope(index, &relative, true, stop, deadline)?;
-        let mut reply = format!("Visible saved entries in {directory}:\n");
-        let mut listed = 0;
-        let mut truncated = false;
-        for entry in fs::read_dir(descriptor(&handle))? {
-            self.ready(stop, deadline)?;
-            if self.visited >= VISITS {
-                truncated = true;
-                break;
-            }
-            self.visited += 1;
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str().filter(|name| visible(name)) else {
-                continue;
-            };
-            let kind = entry.file_type()?;
-            if !kind.is_dir() && !kind.is_file() {
-                continue;
-            }
-            let path = if relative.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{relative}/{name}")
-            };
-            let child = match self.open_scope(index, &path, kind.is_dir(), stop, deadline) {
-                Ok((child, _)) => child,
-                Err(error) if excluded_error(&error) => continue,
-                Err(error) => return Err(error),
-            };
-            if kind.is_file() && platform::stat(&child)?.nlink() != 1 {
-                continue;
-            }
-            let item = serde_json::json!({
-                "path": self.roots[index].routed(&path),
-                "kind": if kind.is_dir() { "folder" } else { "file" }
-            });
-            let row = format!("{item}\n");
-            if listed == 24 || reply.len() + row.len() + 32 > RESULT {
-                truncated = true;
-                break;
-            }
-            reply.push_str(&row);
-            listed += 1;
-        }
-        if truncated {
-            reply.push_str("[truncated]");
-        } else if listed == 0 {
-            reply.push_str("No visible saved entries.");
-        }
-        self.bounded_reply(reply)
     }
 
     pub(crate) fn activate_documents(&mut self) -> std::sync::Arc<()> {
@@ -424,13 +349,13 @@ impl Grant {
 
     fn document_access(&self, stop: &AtomicBool, deadline: Instant) -> io::Result<()> {
         self.ready(stop, deadline)?;
-        if self.turn_access.strong_count() == 0 || self.root_access.strong_count() == 0 {
+        if self.turn_access.strong_count() == 0 {
             return Err(changed());
         }
         Ok(())
     }
 
-    /// Both adapters may request a corrected offset with a fresh budgeted call.
+    /// A provider may request a corrected offset with a fresh call ID.
     /// All other failures terminate the turn without provider-visible file details.
     pub(crate) fn document_reply(
         &mut self,
@@ -445,7 +370,7 @@ impl Grant {
                 if error.kind() == io::ErrorKind::InvalidInput
                     && self.documents.iter().any(|doc| doc.id == id) =>
             {
-                let note = self.bounded_reply("Invalid byte range. Choose UTF-8 and CRLF boundaries within the document size.".into())?;
+                let note = "Invalid byte range. Choose UTF-8 and CRLF boundaries within the document size.".into();
                 Ok((false, note))
             }
             result => result.map(|text| (true, text)),
@@ -453,7 +378,7 @@ impl Grant {
     }
 
     /// Read a half-open UTF-8 byte range from this turn's opaque document ID.
-    /// The serialized reply, including escapes and metadata, shares the research budget.
+    /// Each serialized page includes its own continuation and evidence.
     pub fn read_document(
         &mut self,
         call_id: &str,
@@ -474,11 +399,6 @@ impl Grant {
                 "Invalid document byte range.",
             ));
         }
-        let key = (id.to_owned(), range.start, range.end);
-        if self.recent_ranges.iter().filter(|r| **r == key).count() >= 4 {
-            return Err(exhausted("repeated range"));
-        }
-        self.recent_ranges.push(key);
         let text = self.document_text(index, stop, deadline)?;
         self.range_reply(index, &text, range, false, stop, deadline)
     }
@@ -588,16 +508,16 @@ impl Grant {
                 "A document range cannot split UTF-8 or CRLF.",
             ));
         }
-        let evidence_id = format!("{}-{}", id, self.calls);
+        let evidence_id = format!("{}-{}", id, self.seen_calls.len());
         let start = range.start;
         let mut end = range.end.min(start + RESULT);
-        let room = RESULT.min(TOTAL.saturating_sub(self.result_bytes));
+        let room = RESULT;
         let reply = loop {
             while !boundary(end) {
                 end -= 1;
             }
             if end == start && !range.is_empty() {
-                return Err(exhausted("research result"));
+                return Err(page_error());
             }
             let json = serde_json::json!({
                 "evidence": (end>start).then_some(&evidence_id), "id": id, "start": start, "end": end, "text": &text[start..end],
@@ -609,7 +529,7 @@ impl Grant {
                 break json;
             }
             if end == start {
-                return Err(exhausted("research result"));
+                return Err(page_error());
             }
             // Escaped control characters can expand to six times the source length.
             end = start + (end - start) * room / json.len();
@@ -622,7 +542,6 @@ impl Grant {
                 .filter(|&b| b == b'\n')
                 .count();
         self.document_access(stop, deadline)?;
-        let reply = self.bounded_reply(reply)?;
         if end > start {
             self.sources.push(SourceRef {
                 evidence: Some(Evidence {
@@ -649,11 +568,33 @@ impl Grant {
         stop: &AtomicBool,
         deadline: Instant,
     ) -> io::Result<String> {
+        self.read_lines(call_id, path, start_line..=end_line, None, stop, deadline)
+    }
+
+    fn read_lines(
+        &mut self,
+        call_id: &str,
+        path: &str,
+        lines: std::ops::RangeInclusive<usize>,
+        offset: Option<usize>,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<String> {
+        let (start_line, end_line) = lines.into_inner();
         self.begin(call_id, stop, deadline)?;
         if start_line == 0 || end_line < start_line {
             return Err(io::Error::other("The line range is invalid."));
         }
         let (text, metadata) = self.load(path, stop, deadline)?;
+        let page_key = |at| (path.to_owned(), start_line, end_line, at);
+        if let Some(at) = offset
+            && self.excerpt_pages.remove(&page_key(at))
+                != Some(revision(&metadata, text.as_bytes()))
+        {
+            return Err(io::Error::other(
+                "The excerpt offset is invalid or the file changed. Restart the read.",
+            ));
+        }
         let line_count = text.lines().count();
         let full = start_line == 1
             && end_line >= line_count
@@ -662,11 +603,9 @@ impl Grant {
             } else {
                 line_count > 0
             };
-        if (!full || !self.find_target) && end_line - start_line > 40 {
-            return Err(io::Error::other("The line range is invalid."));
-        }
+
         self.ready(stop, deadline)?;
-        if self.find_target && full {
+        if self.find_target && full && offset.is_none() {
             if self.capture.is_none()
                 || self.explicit_capture
                     && self.group_captures.len() < super::review::changesets::MAX_FILES
@@ -678,63 +617,65 @@ impl Grant {
                 return self.capture_reply(path, &text, &metadata);
             }
             if self.explicit_capture {
-                return self.bounded_reply(
+                return Ok(
                     "That target was already captured or the changeset capture budget was reached."
                         .into(),
                 );
             }
         }
-        let excerpt = text
-            .lines()
-            .skip(start_line - 1)
-            .take(end_line - start_line + 1)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if excerpt.is_empty() {
-            return self.bounded_reply("No matching lines.".into());
+        let mut lines = text.split_inclusive('\n');
+        let mut from = 0;
+        for line in lines.by_ref().take(start_line - 1) {
+            from += line.len();
         }
-        let Some((shown, end_line)) =
-            self.preview(path, start_line, end_line.min(line_count), &excerpt)
-        else {
-            return self.bounded_reply("[truncated]".into());
-        };
-        if self.result_bytes + shown.len() > TOTAL {
-            return self.bounded_reply("[truncated]".into());
+        let to = from
+            + lines
+                .take(end_line - start_line + 1)
+                .map(str::len)
+                .sum::<usize>();
+        if from == to {
+            return Ok("No matching lines.".into());
         }
-        let shown = self.bounded_reply(shown)?;
+        let at = offset.unwrap_or(from);
+        if at < from
+            || at >= to
+            || !text.is_char_boundary(at)
+            || (at > 0 && text.as_bytes().get(at - 1..=at) == Some(b"\r\n"))
+        {
+            return Err(io::Error::other("Invalid excerpt continuation offset."));
+        }
+        let line = start_line + text[from..at].bytes().filter(|b| *b == b'\n').count();
+        let room = RESULT.saturating_sub(path.len() + 96);
+        let mut body = trim_utf8(&text[at..to], room);
+        if body.ends_with('\r') && text.as_bytes().get(at + body.len()) == Some(&b'\n') {
+            body = &body[..body.len() - 1];
+        }
+        if body.is_empty() {
+            return Err(page_error());
+        }
+        let next = at + body.len();
+        let end_line = line + body.lines().count().saturating_sub(1);
+        let mut shown = format!("{path}:{line}-{end_line} {body}");
+        if next < to {
+            self.excerpt_pages
+                .insert(page_key(next), revision(&metadata, text.as_bytes()));
+            shown.push_str(&format!("\n[next offset={next}]"));
+        }
         self.sources.push(SourceRef {
             evidence: None,
             path: path.to_owned(),
-            line: start_line,
+            line,
             end_line,
         });
         Ok(shown)
     }
 
     fn begin(&mut self, call_id: &str, stop: &AtomicBool, deadline: Instant) -> io::Result<()> {
-        if stop.load(Ordering::Acquire) {
-            return Err(io::Error::other("Research was cancelled."));
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::other("Codex timed out."));
-        }
-        if call_id.is_empty()
-            || call_id.len() > 128
-            || self.seen_calls.iter().any(|seen| seen == call_id)
+        self.ready(stop, deadline)?;
+        if call_id.is_empty() || call_id.len() > 128 || !self.seen_calls.insert(call_id.to_owned())
         {
             return Err(io::Error::other("The tool call is invalid or repeated."));
         }
-        if self.calls
-            >= if self.documents.is_empty() {
-                5
-            } else {
-                DOCUMENT_CALLS
-            }
-        {
-            return Err(exhausted("research"));
-        }
-        self.calls += 1;
-        self.seen_calls.push(call_id.to_owned());
         Ok(())
     }
 
@@ -742,68 +683,31 @@ impl Grant {
         if stop.load(Ordering::Acquire) {
             return Err(io::Error::other("Research was cancelled."));
         }
+        if self.root_access.strong_count() == 0 {
+            return Err(changed());
+        }
         if Instant::now() >= deadline {
-            return Err(io::Error::other("Codex timed out."));
+            return Err(io::Error::other("Workspace research timed out."));
         }
         Ok(())
     }
 
-    fn preview(
-        &self,
-        path: &str,
-        line: usize,
-        end_line: usize,
-        text: &str,
-    ) -> Option<(String, usize)> {
-        let header = format!("{path}:{line}-{end_line} ");
-        let notice = " [truncated]";
-        if header.len() >= RESULT {
-            return None;
-        }
-        let mut room = RESULT - header.len();
-        let truncated = text.len() > room;
-        if truncated && room > notice.len() {
-            room -= notice.len();
-        }
-        let body = trim_utf8(text, room);
-        let end_line = line + body.lines().count().saturating_sub(1);
-        let rendered = format!(
-            "{path}:{line}-{end_line} {body}{}",
-            if truncated { notice } else { "" }
-        );
-        (!body.is_empty() && rendered.len() <= RESULT).then_some((rendered, end_line))
-    }
-
-    fn bounded_reply(&mut self, reply: String) -> io::Result<String> {
-        if self.result_bytes + reply.len() > TOTAL {
-            return Err(exhausted("research result"));
-        }
-        self.result_bytes += reply.len();
-        Ok(reply)
-    }
-
     fn capture_reply(&mut self, path: &str, text: &str, metadata: &Stat) -> io::Result<String> {
         if !is_markdown(Path::new(path)) {
-            return self.bounded_reply("No eligible saved file.".into());
+            return Ok("No eligible saved file.".into());
         }
         let Some((from, to)) = editable_span(text) else {
-            return self.bounded_reply("No eligible saved file.".into());
+            return Ok("No eligible saved file.".into());
         };
         let body = &text[from..to];
         if body.len() > 48 * 1024 {
-            return self
-                .bounded_reply("The saved file does not fit in the research budget.".into());
+            return Ok("This body exceeds the whole-file edit limit. Read it with ordinary line ranges or request a selection edit.".into());
         }
         let start_line = text[..from].lines().count() + 1;
         let occupied = body.lines().count().max(1);
         let end_line = start_line + occupied - 1;
-        let id = format!("capture-{}", self.calls);
+        let id = format!("capture-{}", self.seen_calls.len());
         let reply = format!("{path}:{start_line}-{end_line}\n{body}\ncapture_id={id}");
-        if self.result_bytes + reply.len() > TOTAL {
-            return self
-                .bounded_reply("The saved file does not fit in the research budget.".into());
-        }
-        let reply = self.bounded_reply(reply)?;
         self.sources.push(SourceRef {
             evidence: None,
             path: path.to_owned(),
@@ -843,12 +747,22 @@ impl Grant {
         if !metadata.is_file() || metadata.nlink() != 1 {
             return Err(io::Error::other("That path is not a readable file."));
         }
-        let room = DISK.saturating_sub(self.disk);
-        if metadata.len() > room {
-            return Err(exhausted("research disk"));
+        let text = self.read_text(&file, &metadata, stop, deadline)?;
+        Ok((text, metadata))
+    }
+
+    fn read_text(
+        &self,
+        file: &File,
+        metadata: &Stat,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> io::Result<String> {
+        if metadata.len() > super::LIMIT {
+            return Err(io::Error::other("File exceeds the 16 MiB editor limit."));
         }
         let mut bytes = Vec::new();
-        let mut reader = file.try_clone()?.take(metadata.len().saturating_add(1));
+        let mut reader = file.take(metadata.len() + 1);
         let mut block = [0; 65536];
         loop {
             self.ready(stop, deadline)?;
@@ -858,12 +772,7 @@ impl Grant {
             }
             bytes.extend_from_slice(&block[..n]);
         }
-        self.disk = self.disk.saturating_add(bytes.len() as u64);
-        if self.disk > DISK {
-            return Err(exhausted("research disk"));
-        }
-        let text = stable_text(&file, &metadata, bytes)?;
-        Ok((text, metadata))
+        stable_text(file, metadata, bytes)
     }
 
     fn locate(&self, path: &str) -> io::Result<(usize, String)> {
@@ -895,7 +804,8 @@ impl Grant {
         stop: &AtomicBool,
         deadline: Instant,
         mut visit: impl FnMut(&str, &str, &Stat) -> io::Result<bool>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
+        let mut incomplete = false;
         let mut pending = vec![directory.to_owned()];
         while let Some(relative) = pending.pop() {
             self.ready(stop, deadline)?;
@@ -905,15 +815,10 @@ impl Grant {
                     Err(error) if excluded_error(&error) => continue,
                     Err(error) => return Err(error),
                 };
-            // Filesystem enumeration order can change between pages. Charge
-            // visits before buffering entries so sorting stays bounded.
+            // Sort each directory so continuation checks see a stable order.
             let mut entries = Vec::new();
             for entry in fs::read_dir(descriptor(&directory_handle))? {
                 self.ready(stop, deadline)?;
-                self.visited += 1;
-                if self.visited > VISITS {
-                    return Err(exhausted("research visit"));
-                }
                 entries.push(entry?);
             }
             entries.sort_unstable_by_key(|entry| entry.file_name());
@@ -956,23 +861,21 @@ impl Grant {
                 if !metadata.is_file() || metadata.nlink() != 1 {
                     continue;
                 }
-                let room = DISK.saturating_sub(self.disk);
-                if metadata.len() > room {
-                    return Err(exhausted("research disk"));
-                }
-                let mut bytes = Vec::new();
-                file.try_clone()?.take(room).read_to_end(&mut bytes)?;
-                self.disk = self.disk.saturating_add(bytes.len() as u64);
-                let Ok(text) = stable_text(&file, &metadata, bytes) else {
-                    continue;
+                let text = match self.read_text(&file, &metadata, stop, deadline) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        self.ready(stop, deadline)?;
+                        incomplete = true;
+                        continue;
+                    }
                 };
                 if !visit(&routed, &text, &metadata)? {
-                    return Ok(());
+                    return Ok(incomplete);
                 }
             }
             pending[pending_start..].reverse();
         }
-        Ok(())
+        Ok(incomplete)
     }
 
     fn open_scope(
@@ -1163,7 +1066,7 @@ fn excluded_error(error: &io::Error) -> bool {
     error.to_string() == "That path is excluded."
 }
 
-fn supported_text(path: &str) -> bool {
+pub(super) fn supported_text(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     is_markdown(Path::new(name)) || name.ends_with(".txt")
 }
@@ -1413,7 +1316,7 @@ mod tests {
         assert!(listing.contains("root-0/notes/visible.md"));
         assert!(!listing.contains("hidden.md"));
         assert!(!listing.contains("root-1"));
-        assert_eq!(root_grant.disk, 0, "listing must not read file contents");
+        assert!(root_grant.sources.is_empty());
         assert!(
             root_grant
                 .search("outside", "root-1/", &stop, deadline)
@@ -1478,7 +1381,7 @@ mod tests {
             Grant::prepare(&workspace, &[], "folder", Some("root-0/notes"), false).unwrap();
         let reply = budget.search("budget", "BUDGET", &stop, deadline).unwrap();
         assert!(reply.len() <= 8 * 1024, "{}", reply.len());
-        assert_eq!(budget.result_bytes, reply.len());
+
         assert!(reply.contains("budget-a.md") || reply.contains("[truncated]"));
         assert!(!reply.contains("UNSUPPORTED"));
         assert!(

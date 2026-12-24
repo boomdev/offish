@@ -9,6 +9,7 @@ fn main() {
     };
     if let Some((source, output)) = launcher {
         println!("cargo:rerun-if-changed={source}");
+        println!("cargo:rerun-if-changed=src/agent/codex/relay/limits.rs");
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         assert!(
             std::process::Command::new(std::env::var_os("RUSTC").unwrap())

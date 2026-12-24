@@ -6,7 +6,6 @@ import { Decoration, EditorView, WidgetType, keymap, placeholder } from "@codemi
 import { icon } from "./icons.mjs";
 
 const MARK = "\uFFFC";
-const MAX_MENTIONS = 6;
 const MAX_SELECTIONS = 8;
 const utf8 = new TextEncoder();
 const setPills = StateEffect.define();
@@ -353,9 +352,6 @@ function insertPill(api, attachment) {
     const from = query?.from ?? head;
     const to = query?.to ?? head;
     const current = scanPills(api.state);
-    if (attachment.kind !== "selection" && current.filter(pill => pill.kind !== "selection").length >= MAX_MENTIONS) {
-        return "Use at most six file or folder mentions.";
-    }
     if (attachment.kind === "selection" && current.filter(pill => pill.kind === "selection").length >= MAX_SELECTIONS) {
         return "Use at most eight selected passages per message.";
     }

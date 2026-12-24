@@ -994,6 +994,7 @@ fn provider_transfer_requires_fresh_matching_consent() {
             let route = Instance::new(source, Some("fixture")).route(true);
             let generation = h.scoped_followup(route).unwrap().0;
             let message = Message {
+                usage: None,
                 provider: source,
                 id: "previous".into(),
                 prompt: "Supplier review".into(),

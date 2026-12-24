@@ -1,7 +1,7 @@
 // Runs inside the turn's AppContainer. Codex speaks HTTP to a loopback port
 // that only this container can reach. The only path out is the per-turn
 // named pipe that Offish created for this container.
-// OFFISH_RELAY_ACCEPTS is the host policy: one request, or six for research.
+mod limits;
 
 use std::env;
 use std::ffi::{OsString, c_void};
@@ -36,11 +36,7 @@ fn main() {
 }
 
 fn run() -> io::Result<i32> {
-    let accepts = match env::var("OFFISH_RELAY_ACCEPTS").as_deref() {
-        Ok("1") => 1,
-        Ok("6") => 6,
-        _ => return Err(io::Error::other("invalid relay policy")),
-    };
+    let policy = limits::Policy::parse(&std::env::var("OFFISH_RELAY_ACCEPTS").unwrap_or_default())?;
     let pipe = env::var("OFFISH_RELAY_PIPE")
         .ok()
         .filter(|name| name.starts_with(r"\\.\pipe\offish-turn-"))
@@ -64,11 +60,11 @@ fn run() -> io::Result<i32> {
         .spawn()?;
     // The job object that holds this process reaps the forwarder and Codex.
     thread::spawn(move || {
-        for _ in 0..accepts {
+        loop {
             let Ok((client, _)) = listener.accept() else {
                 break;
             };
-            if forward(client, &pipe).is_err() {
+            if forward(client, &pipe).is_err() || policy == limits::Policy::Ordinary {
                 break;
             }
         }

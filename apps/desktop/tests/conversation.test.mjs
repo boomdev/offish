@@ -150,11 +150,12 @@ test("history boxes prompts and scrolls after layout for a new turn and streamed
 
     list.scrollTop = 0;
     t.mock.timers.tick(400);
-    delta.resolve({type: "delta", text: "New reply"});
+    delta.resolve({type: "delta", text: "New reply", usage: {session: 12345, last: 412, window: 64000}});
     await delta.promise;
     await Promise.resolve();
     assert.equal(list.scrollTop, 0);
     assert.equal(lastChild(list.children).children[1].textContent, "New reply");
+    assert.equal(lastChild(lastChild(list.children).children).textContent, "Streaming · 12,345 session tokens · 412 tokens in last request · 64,000 token context window");
     list.scrollHeight = 400;
     assert.equal(frames.length, 1);
     frames.shift()();

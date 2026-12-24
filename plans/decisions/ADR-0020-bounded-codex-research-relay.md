@@ -4,6 +4,8 @@ Status: Relay implementation verified for P3-13b2a. Research grant integration r
 Date: 2026-12-01  
 Requirements: AI-01, AI-02, NFR-04, NFR-06 · P3-T11b
 
+[ADR-0033](ADR-0033-workspace-research.md) supersedes cumulative research quotas and file mention limits in workspace Ask and Edit.
+
 ## Context
 
 The [pinned transport proof](../phases/03-versioning-and-interoperability/CHAT_FOLLOW_UP.md#p3-13b--agent-directed-workspace-research)

@@ -137,8 +137,11 @@ to include it again. Removing a reference leaves workspace research enabled.
 
 Attaching a passage, file or folder replaces automatic context for that
 message. Offish sends only the selected text and citation for a passage.
-For a Markdown file up to 48 KiB, it sends the saved text. For larger
-files, it sends a reference and lets the provider request excerpts.
+Offish includes small files in the initial message. Larger or additional
+Markdown and plain-text files stay available through saved references.
+Codex Ask and Edit also receive complete files explicitly attached with
+`@` when they fit the initial request. The automatic **Reading** reference
+uses excerpts for files over 48 KiB.
 For example, ask “Read Clause 7.2 and check its reference to Annex A.”
 With a large file reference, the provider can request the outline, look up
 a heading or clause number, and read a section up to the next heading.
@@ -152,11 +155,27 @@ text, including multiple occurrences on one line. It defaults to matching
 case. The provider can request more pages, each with up to eight hits.
 Older Codex chats may need a new chat for these search options.
 
-Research allows five calls, or twelve with large document references, and 8 MiB of local reads per turn. Each
-search page uses one call and rechecks the files scanned so far. Each
-reference read rechecks access and file identity, size and timestamps. Offish retains one revision-checked snapshot for this turn. An answer
-may cover only part of the document. Check the cited passages before
-relying on a conclusion about the entire file.
+In **Ask** and **Edit**, Codex, Cursor and OpenCode can list folders,
+search and read saved Markdown and `.txt` files across the workspace.
+The provider decides which files to request. You can mention files or
+folders with `@` to direct its attention. Offish checks access on each
+read and excludes hidden, ignored and private paths. The editor supports
+UTF-8 text files up to 16 MiB.
+
+Offish places no per-turn quota on research calls, files, bytes read or
+tokens used. The provider can request more pages until it has what it
+needs. A broad question may send more content to the selected provider
+and cost more. The chat shows token and context figures when reported.
+Session totals can include earlier turns. These figures are not a bill.
+Use **Cancel turn** to interrupt a turn. Workspace turns time out after 30 minutes.
+Provider context windows and individual request sizes still apply.
+Check cited passages and any reported gaps before relying on an answer.
+
+For a separate report, choose **Edit**, leave the edit target empty and
+ask for the review in a new Markdown file. For example, “Review contract.md
+against comments.txt and put the outstanding issues in review.md.”
+Check the proposed file before choosing **Accept**. Rejecting the
+proposal leaves the workspace unchanged.
 
 Choose **Source** under a cited answer to highlight the saved passage.
 **Read** opens a retrieved passage the answer did not explicitly cite.
@@ -190,8 +209,6 @@ If a question fails, check the message above the composer.
 
 - **Offish could not prepare the turn** means the draft is still available.
   Resolve the reported issue, such as a changed file, before sending again.
-- **Research budget exhausted** means the answer may be incomplete.
-  Ask about one section or attach the relevant passage.
 - **Provider context limit** means the model could not fit the request.
   Start a new chat or attach a shorter passage.
 

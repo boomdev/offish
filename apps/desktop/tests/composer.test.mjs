@@ -185,3 +185,12 @@ test("multiple selections and file references retain order and UTF-8 prompt offs
     assert.equal(sourceExcerpt(source, 0, 8), "Café 😀\r\n");
     assert.deepEqual(editorRange(source, 1, 1 + "Café 😀\r\n".length), {from: 0, to: 8});
 });
+
+test("the composer keeps more than six workspace file mentions", () => {
+    const {view} = composer();
+    for (let i = 0; i < 15; i++) {
+        const name = `note-${i}.md`;
+        assert.equal(view.insertAttachment({kind: "file", name, path: `root-0/${name}`}), "");
+    }
+    assert.equal(view.mentions().length, 15);
+});

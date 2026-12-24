@@ -20,6 +20,8 @@ The built-in model catalog is visible without login. It does not prove that a mo
 
 References include the [OpenCode ACP interface](https://opencode.ai/docs/cli/acp/) and [ACP protocol](https://agentclientprotocol.com/protocol/overview).
 
+[ADR-0033](ADR-0033-workspace-research.md) supersedes cumulative research quotas and file mention limits in workspace Ask and Edit.
+
 ## Prototype boundary
 
 Enable `acp-prototype` only for local testing. The Linux adapter uses Offish’s existing Adapter interface. It accepts a fresh Ask up to 2 KiB and at most one approved snippet up to 48 KiB. It omits snippet labels and paths, buffers at most 4 KiB of answer text and publishes an answer only after a successful end of turn. The host rejects unsupported context and edits. It limits each exchange to 30 seconds, 2 MiB of inbound data and 256 KiB per frame. Cancellation requests a stop and terminates the sandbox even if the agent remains alive.

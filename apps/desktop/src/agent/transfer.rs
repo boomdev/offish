@@ -617,6 +617,7 @@ mod tests {
     use crate::agent::Provider;
     fn message(prompt: &str) -> Message {
         Message {
+            usage: None,
             provider: Provider::Codex,
             id: "native_handle".into(),
             prompt: prompt.into(),

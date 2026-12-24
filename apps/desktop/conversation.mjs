@@ -470,13 +470,25 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     }
 
     function historyStatus(message) {
-        if (chat.running?.id === message.id) return message.answer ? "Streaming" : "Waiting";
-        return {
+        const state = chat.running?.id === message.id ? (message.answer ? "Streaming" : "Waiting") : {
             interrupted: "Interrupted",
             cancelled: "Cancelled",
             stale: "Proposal unavailable",
             failed: "Failed",
         }[message.outcome] ?? "";
+        const usage = message.usage;
+        if (!usage) return state;
+        const parts = [state];
+        const count = value => Number.isSafeInteger(value) && value >= 0;
+        const format = value => value.toLocaleString("en-US");
+        if (count(usage.session)) parts.push(`${format(usage.session)} session tokens`);
+        if (count(usage.last)) parts.push(`${format(usage.last)} tokens in last request`);
+        if (count(usage.window) && usage.window > 0) {
+            parts.push(count(usage.context)
+                ? `Context ${format(usage.context)} / ${format(usage.window)} tokens`
+                : `${format(usage.window)} token context window`);
+        } else if (count(usage.context)) parts.push(`${format(usage.context)} context tokens`);
+        return parts.filter(Boolean).join(" · ");
     }
 
     function childAt(nodes, index) {
@@ -1265,6 +1277,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 if (update.type === "waiting" || update.type === "delta") {
                     if (update.type === "delta") {
                         message.answer += update.text;
+                        if (update.usage) message.usage = update.usage;
                         if (owner === chat) renderHistory();
                     }
                     schedulePoll(owner, message, workspaceScope);

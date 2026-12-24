@@ -4,6 +4,8 @@ Status: Passage disclosure implemented in DC-03. Explicit oversized Markdown men
 Date: 2026-12-17
 Owner: Codex · [Phase 3 document collaboration](../phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md) · AI-01, AI-02, DOC-01, NFR-04
 
+[ADR-0033](ADR-0033-workspace-research.md) supersedes cumulative research quotas and file mention limits in workspace Ask and Edit.
+
 ## Context and options
 
 DC-01 found that a quoted sentence also sends its entire saved file at 48 KiB and fails locally one byte above it. Raising that ceiling still duplicates text and moves the failure to a larger document. Silently clipping content loses clauses. Giving provider processes filesystem access would bypass host controls. Use the existing Markdown source map, workspace reader and mediated research instead. No new dependency or protocol is required for this decision.
@@ -14,7 +16,7 @@ DC-01 found that a quoted sentence also sends its entire saved file at 48 KiB an
 |---|---|---|
 | Attach a passage (DC-03) | Exact saved range and a relative source citation. The attachment alone adds no file snapshot. | Reject invalid or stale ranges and over-budget messages with an actionable explanation. A short quote works without retrieval. |
 | Explicitly name saved Markdown up to and including 49,152 UTF-8 bytes | Preserve the existing snapshot where eligible. | Reject inaccessible files before sending. |
-| Explicitly name larger saved Markdown (DC-04–07) | A provider with qualified retrieval receives a label, size and opaque reference. No file body is inlined. | If the route cannot retrieve it, explain how to attach a passage or choose a capable route. Do not send the turn. |
+| Explicitly name larger saved Markdown (DC-04–07, DC-09b) | A provider with qualified retrieval receives a label, size and opaque reference. Codex also receives the complete text when it fits the request as described below. | If the route cannot retrieve it, explain how to attach a passage or choose a capable route. Do not send the turn. |
 | Ordinary Ask (DC-08) | Show the active saved Markdown file as a removable reference. Use the same small snapshot or large reference as an explicit mention. | No open file or deliberate removal leaves ordinary workspace Ask. A dirty or unavailable target requires saving or removing it before sending. |
 | Edit | Preserve explicit intent, bounded selection or whole editable body, revision checks and review. | Oversized whole-body replacement stays unsupported. Offer a specific selection. A read reference never authorizes a write. |
 
@@ -25,6 +27,12 @@ A selected passage suppresses automatic inclusion of the same source. A separate
 In ordinary workspace Ask, show the active Markdown path and send its saved revision to the host. Compare it with the bytes actually collected and check again before dispatch. A highlight alone has no effect. Any explicit passage, file or folder suppresses automatic context for that message. A file mention of the dirty active path still requires resolving the draft or removing that mention. A retry with changed automatic context restores the draft for review.
 
 Removal applies to that path in the current in-memory chat. Reloading the workspace clears the preference. An explicit mention can still include the file. Removal does not revoke workspace research or erase earlier provider inputs. Edit, offline and synthetic fixture controls retain their existing behavior.
+
+## DC-09b · Explicit Codex attachments
+
+On 24 December 2026 the maintainer approved sending complete explicitly attached Markdown to Codex when it fits. A synthetic Edit reading a 63,921-byte contract and a 7,853-byte comment file exhausted the 64 KiB research allowance before reaching the final clause. The contract alone can exceed that allowance once serialized as multiple tool results.
+
+Use the revision-checked text at dispatch for explicit workspace Ask and Edit attachments. Count the escaped turn input against the 1 MiB relay request with 64 KiB reserved for protocol overhead. Keep the reference available for citations. If a body would overflow, leave that reference available for bounded retrieval without sending a partial snapshot. The estimate cannot guarantee space for resumed session history or model context. Automatic active documents, passages, folder searches, provider transfers and other providers keep their existing disclosure rules. No change to tool budgets, edit authority or approval.
 
 ## Authority and lifetime
 

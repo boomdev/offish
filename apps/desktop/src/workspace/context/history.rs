@@ -58,8 +58,21 @@ pub enum Outcome {
     Failed,
 }
 
+/// Provider-reported numbers only. Session totals and context occupancy have
+/// different meanings and must never be added together.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TokenUsage {
+    pub last: Option<u64>,
+    pub session: Option<u64>,
+    pub context: Option<u64>,
+    pub window: Option<u64>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     #[serde(default)]
     pub provider: Provider,
     pub id: String,

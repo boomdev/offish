@@ -145,7 +145,7 @@ pub(super) fn sandbox(
     if let Some(relay) = relay {
         command.program = install_launcher(&runtime).map_err(unavailable)?;
         command
-            .env("OFFISH_RELAY_ACCEPTS", relay.accepts.to_string())
+            .env("OFFISH_RELAY_ACCEPTS", relay.policy.wire())
             .env("OFFISH_RELAY_PIPE", &relay.pipe)
             .env("OFFISH_RELAY_PROGRAM", &codex);
     }

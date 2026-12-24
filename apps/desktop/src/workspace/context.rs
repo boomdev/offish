@@ -34,15 +34,15 @@ pub struct Snippet {
 }
 
 /// Local binding only. The grant creates a separate provider-facing descriptor.
-pub(crate) struct MarkdownSource {
+pub(crate) struct TextSource {
     pub path: String,
     pub revision: String,
     pub bytes: u64,
 }
 
 pub struct ContextReader {
-    pub(crate) allow_markdown_references: bool,
-    pub(crate) references: Vec<MarkdownSource>,
+    pub(crate) allow_text_references: bool,
+    pub(crate) references: Vec<TextSource>,
     private: Vec<PathBuf>,
     private_ids: Vec<(u64, u64)>,
     selection_id: Option<(u64, u64)>,
@@ -69,7 +69,7 @@ impl ContextReader {
             private,
             private_ids,
             selection_id: None,
-            allow_markdown_references: false,
+            allow_text_references: false,
             references: Vec::new(),
             entries_left: ENTRIES,
             files: Vec::new(),
@@ -85,6 +85,14 @@ impl ContextReader {
         if !is_markdown(Path::new(path)) {
             return Err(io::Error::other("Choose a saved Markdown selection."));
         }
+        self.reference_document(workspace, path)
+    }
+
+    pub(crate) fn reference_document(
+        &mut self,
+        workspace: &Workspace,
+        path: &str,
+    ) -> io::Result<super::Document> {
         let (file, _, root) = self.resolve(workspace, path, false)?;
         let (metadata, bytes) = snapshot_file(&file)?;
         self.check_handle(&file, &root, &metadata, false)?;
@@ -422,14 +430,18 @@ impl ContextReader {
             // The active document already has its own, possibly narrower snapshot.
             return Ok(());
         }
-        if self.files.len() + self.references.len() >= FILES {
+        let paged = self.allow_text_references
+            && matches!(origin, Origin::Named(_))
+            && super::research::supported_text(relative);
+        if !paged && self.files.len() + self.references.len() >= FILES {
             return Err(too_many());
         }
-        if metadata.len() > limit {
-            if matches!(origin, Origin::Folder) || !is_markdown(Path::new(relative)) {
+        // Keep initial snapshots small. Additional files stay independently readable.
+        if metadata.len() > limit || (paged && self.files.len() >= FILES) {
+            if matches!(origin, Origin::Folder) || (!paged && !is_markdown(Path::new(relative))) {
                 return Err(too_large(limit));
             }
-            if !self.allow_markdown_references {
+            if !self.allow_text_references {
                 return Err(io::Error::other(
                     "This chat cannot retrieve Markdown files over 48 KiB. Attach a shorter passage instead.",
                 ));
@@ -446,9 +458,9 @@ impl ContextReader {
             let saved = document(&after, bytes);
             verify(&saved.revision)?;
             if saved.text.is_none() {
-                return Err(io::Error::other("Choose a saved UTF-8 Markdown document."));
+                return Err(io::Error::other("Choose a saved UTF-8 text document."));
             }
-            self.references.push(MarkdownSource {
+            self.references.push(TextSource {
                 path,
                 revision: saved.revision,
                 bytes: after.len(),

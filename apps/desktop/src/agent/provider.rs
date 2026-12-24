@@ -153,7 +153,7 @@ impl Capabilities {
             effort: codex,
             fast: codex,
             image_input: codex && cfg!(target_os = "linux"),
-            context_reporting: false,
+            context_reporting: codex || driver == Provider::Opencode,
             streaming: cloud,
             cancellation: cloud || driver == Provider::Opencode,
             resume: cloud,
@@ -264,7 +264,11 @@ fn capability_defaults_and_catalog_limits() {
         let wire = serde_json::to_value(&catalog).unwrap();
         let caps = &wire["capabilities"];
         let cloud = driver != Provider::Offline;
-        for key in ["branching", "steering", "context_reporting", "unknown"] {
+        assert_eq!(
+            caps["context_reporting"],
+            matches!(driver, Provider::Codex | Provider::Opencode)
+        );
+        for key in ["branching", "steering", "unknown"] {
             assert!(!caps[key].as_bool().unwrap_or(false));
         }
         for key in ["streaming", "resume"] {

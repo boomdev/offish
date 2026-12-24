@@ -6,6 +6,67 @@ const NOTICE: &str = "Give 30 days’ notice.";
 const QUESTION: &str = "What notice is required?";
 const FAILURE: &str = "Synthetic provider refusal.";
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "uses the signed-in ChatGPT account with two synthetic documents"]
+fn signed_in_codex_two_document_creation() {
+    assert_eq!(std::env::var("OFFISH_TEST_LIVE_CODEX").as_deref(), Ok("1"));
+    let project = Project::new();
+    let mut req = project.request(&[("a.md", false), ("b.md", false)]);
+    let first = contract(55000);
+    let second = first.replace("30 days", "90 days");
+    fs::write(project.root().join("a.md"), &first).unwrap();
+    fs::write(project.root().join("b.md"), &second).unwrap();
+    req.provider = Provider::Codex;
+    req.settings.model = Some("gpt-6.1-terra".into());
+    req.settings.effort = Some("medium".into());
+    req.selection = None;
+    req.folder = Some("root-0".into());
+    req.prompt = "Review both attached contracts. Compare their Annex A notice periods, quote both numbers and explain the consequences in a new separate Markdown file analysis.md in the workspace root.".into();
+    let mut chat = Conversation::default();
+    let history = project.history();
+    let message = chat
+        .send_workspace_turn(
+            &project.workspace,
+            &project.private,
+            req,
+            &history,
+            &codex::auth::AccountStore::new(project.temp.join("siwc")),
+            &cursor::auth::AccountStore::new(project.temp.join("cursor")),
+        )
+        .unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(125);
+    loop {
+        match chat
+            .poll(&message.id, &project.workspace, &project.private, &history)
+            .unwrap()
+        {
+            Update::Waiting | Update::Delta { .. } if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Update::Done {
+                staged: Some(Staged::Create { path, text, .. }),
+                ..
+            } => {
+                assert_eq!(path, "root-0/analysis.md");
+                assert!(text.contains("30") && text.contains("90"));
+                break;
+            }
+            Update::Failed { error, .. } => panic!("{error}"),
+            _ => panic!("expected a creation preview"),
+        }
+    }
+    assert!(!project.root().join("analysis.md").exists());
+    assert_eq!(
+        fs::read_to_string(project.root().join("a.md")).unwrap(),
+        first
+    );
+    assert_eq!(
+        fs::read_to_string(project.root().join("b.md")).unwrap(),
+        second
+    );
+}
+
 fn contract(bytes: usize) -> String {
     let head = "# Café supply agreement 😀\r\n\r\n## Terms\r\n";
     let tail = format!("\r\n## Annex A\r\n{NOTICE}\r\nAdjacent clause.\r\n");
@@ -109,7 +170,7 @@ fn dispatch_with(
     chat: &mut Conversation,
     project: &Project,
     request: Request,
-    recorder: &Recorder,
+    recorder: &dyn Adapter,
 ) -> io::Result<Update> {
     let prepared =
         chat.prepare_with_history(&project.workspace, &project.private, request, None, true)?;
@@ -410,7 +471,6 @@ fn retrieval_does_not_override_file_or_scope_restrictions() {
         "ignored.md",
         "bad.md",
         "nul.md",
-        "refs/large.txt",
         "brief.md",
     ] {
         let mut req = request(&project, Route::Ask, "");
@@ -432,6 +492,35 @@ fn retrieval_does_not_override_file_or_scope_restrictions() {
         );
         assert_eq!(recorder.calls.get(), 0);
     }
+}
+
+#[test]
+fn workspace_mentions_spill_to_text_references_without_a_file_count_quota() {
+    let project = Project::new();
+    let mut req = request(&project, Route::Ask, "");
+    for i in 0..14 {
+        let name = format!("doc-{i}.md");
+        fs::write(project.root().join(&name), "Short text").unwrap();
+        req.mentions.push(Mention {
+            path: format!("root-0/{name}"),
+            directory: false,
+        });
+    }
+    req.mentions.push(Mention {
+        path: "root-0/refs/large.txt".into(),
+        directory: false,
+    });
+    let recorder = Recorder::default();
+    dispatch_with(&mut retrieval_chat(), &project, req, &recorder).unwrap();
+    let documents = recorder.documents.take();
+    assert_eq!(
+        recorder.files.take().len() + documents.as_array().unwrap().len(),
+        15
+    );
+    assert_eq!(
+        documents.as_array().unwrap().last().unwrap()["label"],
+        "pilot/refs/large.txt"
+    );
 }
 
 #[test]
@@ -505,7 +594,82 @@ mod range_reads {
     }
 
     #[test]
-    fn codex_refuses_unbound_reads_and_enforces_shared_call_budget() {
+    fn edit_reads_comments_and_full_contract_before_staging_new_file() {
+        struct Reviewer;
+        impl Adapter for Reviewer {
+            fn start(
+                &self,
+                context: ProviderContext<'_>,
+            ) -> Box<dyn Iterator<Item = Event> + Send> {
+                let grant = context.research.as_ref().unwrap();
+                let input = codex::provider_input(&context);
+                let doc = &input["document_references"][0];
+                assert_eq!(doc["text"], contract(63_921));
+                assert_eq!(doc["bytes"], 63_921);
+                assert!(!input.to_string().contains(CANARY));
+                let comments = grant
+                    .lock()
+                    .unwrap()
+                    .read(
+                        "comments",
+                        "root-0/comments.md",
+                        1,
+                        1,
+                        &AtomicBool::new(false),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .unwrap();
+                assert!(comments.ends_with("Prefer 60 days."));
+                Box::new(std::iter::once(Event::Create(creation::Candidate {
+                    path: "review.md".into(),
+                    text: "Notice is 30 days. Comments propose 60 days.".into(),
+                })))
+            }
+        }
+
+        let project = Project::new();
+        let body = contract(63_921);
+        let comments = format!(
+            "{}Prefer 60 days.",
+            "x".repeat(7_853 - "Prefer 60 days.".len())
+        );
+        fs::write(project.root().join("brief.md"), &body).unwrap();
+        fs::write(project.root().join("comments.md"), &comments).unwrap();
+        let mut req = project.request(&[]);
+        req.provider = Provider::Codex;
+        req.prompt = "Review the contract with comments.md in a new review.md.".into();
+        req.inline.push(InlineAttachment::File {
+            at: req.prompt.len(),
+            path: "root-0/brief.md".into(),
+            directory: false,
+        });
+        req.selection = None;
+        req.folder = Some("root-0".into());
+        req.research = Some(ResearchChoice {
+            scope: "workspace".into(),
+            folder: None,
+            find_target: true,
+        });
+        let update = dispatch_with(&mut retrieval_chat(), &project, req, &Reviewer).unwrap();
+        assert!(matches!(update, Update::Done {
+            staged: Some(Staged::Create { path, .. }), ..
+        } if path == "root-0/review.md"));
+        let history = project.history().load().unwrap();
+        assert_eq!(history[0].references, 1);
+        assert!(!serde_json::to_string(&history).unwrap().contains(NOTICE));
+        assert!(!project.root().join("review.md").exists());
+        assert_eq!(
+            fs::read_to_string(project.root().join("brief.md")).unwrap(),
+            body
+        );
+        assert_eq!(
+            fs::read_to_string(project.root().join("comments.md")).unwrap(),
+            comments
+        );
+    }
+
+    #[test]
+    fn codex_refuses_unbound_and_duplicate_calls_but_allows_repeated_reads() {
         use serde_json::json;
         let project = Project::new();
         let (_chat, grant, id) = start(&project, &contract(50000));
@@ -555,13 +719,14 @@ mod range_reads {
                 .to_string()
                 .contains("repeated")
         );
-        let err = call("turn", "e", valid).unwrap_err();
-        assert!(err.to_string().contains("budget is exhausted"));
-        assert_eq!(grant.lock().unwrap().sources.len(), 4);
+        for i in 0..300 {
+            call("turn", &format!("more-{i}"), valid.clone()).unwrap();
+        }
+        assert_eq!(grant.lock().unwrap().sources.len(), 304);
     }
 
     #[test]
-    fn first_read_must_fit_the_disk_budget() {
+    fn large_reads_keep_revision_and_cancellation_checks() {
         let project = Project::new();
         let limit = 8 * 1024 * 1024;
         let body = "a".repeat(limit);
@@ -595,14 +760,29 @@ mod range_reads {
 
         let other = Project::new();
         let oversized = "a".repeat(limit + 1);
-        fs::write(other.root().join("brief.md"), &oversized).unwrap();
-        let req = request(&other, Route::Mention, &oversized);
-        let recorder = Recorder::default();
-        let error = dispatch_with(&mut retrieval_chat(), &other, req, &recorder)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("8 MiB"));
-        assert_eq!(recorder.calls.get(), 0);
+        let (_chat, grant, id) = start(&other, &oversized);
+        assert_eq!(
+            read(&grant, "tail", &id, limit..limit + 1).unwrap()["text"],
+            "a"
+        );
+    }
+
+    #[test]
+    fn pages_reconstruct_a_large_attachment_without_aggregate_cutoff() {
+        let project = Project::new();
+        let body = contract(256 * 1024);
+        let (_chat, grant, id) = start(&project, &body);
+        let mut joined = String::new();
+        loop {
+            let at = joined.len();
+            let reply = read(&grant, &format!("page-{at}"), &id, at..body.len()).unwrap();
+            joined.push_str(reply["text"].as_str().unwrap());
+            if reply["next"].is_null() {
+                break;
+            }
+            assert_eq!(reply["next"], joined.len());
+        }
+        assert_eq!(joined, body);
     }
 
     #[test]
@@ -707,8 +887,8 @@ mod range_reads {
         for i in 6..13 {
             read(&grant, &format!("more-{i}"), &id, i..i + 1).unwrap();
         }
-        assert!(read(&grant, "budget", &id, 13..14).is_err());
-        assert_eq!(grant.lock().unwrap().sources.len(), 8);
+        assert!(read(&grant, "next", &id, 13..14).is_ok());
+        assert_eq!(grant.lock().unwrap().sources.len(), 9);
     }
 
     #[test]
@@ -844,7 +1024,7 @@ fn cursor_workspace_retrieves_large_mentions_only_through_host_requests() {
         ("unlisted", "This model is unavailable"),
         ("extra", "outside this conversation"),
         ("foreign", "Unknown document reference"),
-        ("budget", "Coverage may be incomplete"),
+        ("many", ""),
         ("context", "Cursor reached its context limit"),
         ("direct", "tried to use a tool"),
     ] {
@@ -919,6 +1099,7 @@ assert set(doc) == {"label","bytes","id"} and doc["bytes"] == EXPECTED_BYTES
 assert "read_document" in payload["instructions"]
 assert "Goods are inspected" not in str({k:v for k,v in payload.items() if k != "research_results"})
 notes = payload.get("research_results", [])
+assert len(notes) <= 1
 mode = payload["request"].split("[")[0]
 args = {"tool":"read_document","id":doc["id"],"start":doc["bytes"]-256,"end":doc["bytes"]}
 if mode == "sections":
@@ -926,17 +1107,17 @@ if mode == "sections":
     args = {"id":doc["id"]}
     if not notes:
         args.update(tool="document_outline")
-    elif len(notes) == 1:
+    elif json.loads(notes[0]).get("status") == "outline":
         outline = json.loads(notes[0])
         assert outline["status"] == "outline" and outline["sections"][-1]["title"] == "Annex A"
         assert "notice." not in notes[0]
         args.update(tool="lookup_reference",target="annex a")
-    elif len(notes) == 2:
-        lookup = json.loads(notes[1])
+    elif json.loads(notes[0]).get("status") == "resolved":
+        lookup = json.loads(notes[0])
         assert lookup["status"] == "resolved" and lookup["count"] == 1
         args.update(tool="read_section",start=lookup["sections"][0]["start"])
     else:
-        section = json.loads(notes[2])
+        section = json.loads(notes[0])
         assert section["next"] is None and section["text"].startswith("## Annex A")
         clause = section["text"].splitlines()[1]
         print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps({"summary":clause,"requires_edit":False})}))
@@ -951,15 +1132,21 @@ elif mode == "foreign":
     args["id"] = "root-0/brief.md"
 elif mode == "extra":
     args["path"] = "root-0/brief.md"
-elif mode == "budget":
-    args.update(start=0,end=1)
+elif mode == "many":
+    step = int(json.loads(notes[0])["evidence"].split("-")[-1]) if notes else 0
+    if step < 14:
+        args.update(start=0,end=1)
+    elif step == 15:
+        clause = json.loads(notes[-1])["text"].split("Annex A")[1].strip().splitlines()[0]
+        print(json.dumps({"type":"result","session_id":"fixture-session","result":json.dumps({"summary":clause,"requires_edit":False})}))
+        raise SystemExit
 elif not notes:
     assert "notice." not in str(payload)
     args["start"] = doc["bytes"]+1
-elif len(notes) == 1:
+elif "Invalid byte range" in notes[0]:
     assert "Invalid byte range" in notes[0]
 else:
-    excerpt = json.loads(notes[1])
+    excerpt = json.loads(notes[0])
     assert excerpt["id"] == doc["id"] and excerpt["next"] is None
     assert len(excerpt["text"].encode()) == 256
     clause = excerpt["text"].split("Annex A")[1].strip().splitlines()[0]
@@ -1025,7 +1212,9 @@ fn cursor_ask(project: &Project, req: Request, expected: &str, source: Option<&s
                 staged: None,
             } if expected.is_empty() => {
                 assert_eq!(message.answer, NOTICE);
-                let expected_sources = if prompt == "sections" {
+                let expected_sources = if prompt == "many" {
+                    15
+                } else if prompt == "sections" {
                     5
                 } else {
                     usize::from(source.is_some())
@@ -1127,6 +1316,44 @@ fn active_request(project: &Project) -> Request {
         .unwrap(),
     );
     req
+}
+
+#[test]
+fn only_explicit_codex_mentions_include_the_large_body() {
+    struct Inspect(bool);
+    impl Adapter for Inspect {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            let input = codex::provider_input(&context);
+            let doc = &input["document_references"][0];
+            assert_eq!(doc["bytes"], 55_000);
+            assert_eq!(doc.get("text").is_some(), self.0);
+            assert_eq!(input.to_string().contains(NOTICE), self.0);
+            Box::new([Event::Text("Checked.".into()), Event::Complete].into_iter())
+        }
+    }
+    for (provider, active) in [
+        (Provider::Codex, true),
+        (Provider::Codex, false),
+        (Provider::Cursor, false),
+        (Provider::Opencode, false),
+    ] {
+        let project = Project::new();
+        let body = contract(55_000);
+        fs::write(project.root().join("brief.md"), &body).unwrap();
+        let mut req = if active {
+            active_request(&project)
+        } else {
+            request(&project, Route::Mention, &body)
+        };
+        req.provider = provider;
+        dispatch_with(
+            &mut Conversation::default(),
+            &project,
+            req,
+            &Inspect(provider == Provider::Codex && !active),
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -1397,8 +1624,9 @@ fn opencode_document_access_and_review() {
                 staged: None,
             } => {
                 assert_eq!(message.answer, NOTICE);
-                assert_eq!(message.sources.len(), 1);
-                assert!(message.sources[0].line > 1000);
+                assert_eq!(message.sources.len(), 16);
+                assert!(message.sources.last().unwrap().line > 1000);
+                assert_eq!(message.usage.unwrap().context, Some(420));
                 break;
             }
             Update::Failed { error, .. } => panic!("{error}"),

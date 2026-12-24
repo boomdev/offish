@@ -7,6 +7,8 @@ Related decisions: [ADR-0007](ADR-0007-pilot-conversation-retention.md), [ADR-00
 
 [ADR-0028](ADR-0028-document-context.md) records staged changes to Markdown context from DC-03 onward.
 
+[ADR-0033](ADR-0033-workspace-research.md) supersedes cumulative research quotas and file mention limits in workspace Ask and Edit.
+
 ## Context
 
 ADR-0007 limits every reference to 4 KiB, with at most eight files. ADR-0009 later allows the open document to be 48 KiB and says to revisit the context budget after measuring real documents. Mentioning one ordinary Markdown file still fails before approval. A 15.8 KB file is enough to hit the refusal, and the message describes both the file count and the 4 KiB size.

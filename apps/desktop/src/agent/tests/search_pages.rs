@@ -193,7 +193,7 @@ fn byte_limit_splits_wide_hits_without_clipping_the_match() {
 }
 
 #[test]
-fn paging_cannot_extend_the_research_allowance() {
+fn paging_continues_until_the_last_match() {
     let project = Project::new();
     fs::write(project.root().join("many.md"), "expiry\n".repeat(50)).unwrap();
     let grant = grant(&project);
@@ -202,7 +202,108 @@ fn paging_cannot_extend_the_research_allowance() {
         let reply = search(&grant, &format!("page-{page}"), args.clone()).unwrap();
         args["cursor"] = json!(cursor(&reply));
     }
-    let failure = search(&grant, "over", args).unwrap_err();
-    assert!(failure.to_string().contains("Coverage may be incomplete"));
-    assert_eq!(grant.lock().unwrap().sources.len(), 40);
+    let sixth = search(&grant, "sixth", args.clone()).unwrap();
+    args["cursor"] = json!(cursor(&sixth));
+    let last = search(&grant, "last", args).unwrap();
+    assert!(!last.contains("next cursor"));
+    assert_eq!(grant.lock().unwrap().sources.len(), 50);
+}
+
+#[test]
+fn folder_pages_and_search_reach_beyond_the_old_visit_and_disk_limits() {
+    let project = Project::new();
+    let dir = project.root().join("many");
+    fs::create_dir(&dir).unwrap();
+    // Ignored entries still have to be visited during enumeration.
+    for i in 0..2001 {
+        fs::write(dir.join(format!(".hidden-{i}")), "").unwrap();
+    }
+    for i in 0..210 {
+        fs::write(dir.join(format!("note-{i:03}.txt")), "").unwrap();
+    }
+    fs::write(
+        dir.join("z.md"),
+        format!("{}\nLATE-WITNESS", "x".repeat(8 * 1024 * 1024)),
+    )
+    .unwrap();
+    let grant = grant(&project);
+    let mut args = json!({"query":"root-0/many/"});
+    let first = search(&grant, "list", args.clone()).unwrap();
+    assert!(!first.contains(".hidden"));
+    args["cursor"] = json!(cursor(&first));
+    let last = search(&grant, "more", args.clone()).unwrap();
+    assert!(last.contains("root-0/many/z.md"));
+    assert!(!last.contains("next cursor"));
+    assert!(search(&grant, "reuse", args).is_err());
+    let found = search(&grant, "search", json!({"query":"LATE-WITNESS"})).unwrap();
+    assert!(found.contains("root-0/many/z.md:2-2"));
+}
+
+#[test]
+fn excerpt_continuation_reads_long_lines_and_preserves_utf8_and_crlf() {
+    let project = Project::new();
+    let path = "root-0/long.txt";
+    let text = format!("{}\r\n{}", "😀".repeat(22_000), "Line\r\n".repeat(100));
+    fs::write(project.root().join("long.txt"), &text).unwrap();
+    let grant = grant(&project);
+    let mut args = json!({"path":path, "start_line":1,"end_line":101});
+    let mut joined = String::new();
+    loop {
+        let id = format!("read-{}", joined.len());
+        let reply = codex::research_call(&grant, Some("t"), Some("a"), &json!({
+            "method":"item/tool/call","id":id,
+            "params":{"threadId":"t","turnId":"a","callId":id,"tool":"read_excerpt","arguments":args}
+        }), &AtomicBool::new(false), Instant::now()+Duration::from_secs(3)).unwrap();
+        let reply = reply["result"]["contentItems"][0]["text"].as_str().unwrap();
+        assert!(reply.len() <= 8192);
+        let body = reply.split_once(' ').unwrap().1;
+        if let Some((chunk, next)) = body.rsplit_once("\n[next offset=") {
+            assert!(!chunk.ends_with('\r'));
+            joined.push_str(chunk);
+            let at = next.strip_suffix(']').unwrap().parse::<usize>().unwrap();
+            assert_eq!(at, joined.len());
+            args["offset"] = json!(at);
+        } else {
+            joined.push_str(body);
+            break;
+        }
+    }
+    assert_eq!(joined, text);
+}
+
+#[test]
+fn excerpt_rejects_mixed_revisions_and_search_reports_omissions() {
+    let project = Project::new();
+    let path = project.root().join("revision.txt");
+    fs::write(&path, "a".repeat(12_000)).unwrap();
+    let grant = grant(&project);
+    let read = |call: &str, offset: Option<usize>| {
+        let frame = json!({
+            "method":"item/tool/call","id":call,
+            "params":{"threadId":"t","turnId":"a","callId":call,"tool":"read_excerpt",
+            "arguments":{"path":"root-0/revision.txt","start_line":1,"end_line":1,"offset":offset}}
+        });
+        codex::research_call(
+            &grant,
+            Some("t"),
+            Some("a"),
+            &frame,
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(3),
+        )
+    };
+    let first = read("first", None).unwrap();
+    let page = first["result"]["contentItems"][0]["text"].as_str().unwrap();
+    let next = page
+        .rsplit_once("offset=")
+        .unwrap()
+        .1
+        .trim_end_matches(']')
+        .parse()
+        .unwrap();
+    fs::write(&path, "b".repeat(12_000)).unwrap();
+    assert!(read("second", Some(next)).is_err());
+    fs::write(&path, [0xff]).unwrap();
+    let reply = search(&grant, "search", json!({"query":"none"})).unwrap();
+    assert!(reply.contains("Incomplete search"));
 }

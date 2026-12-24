@@ -80,7 +80,7 @@ impl Live<'_> {
                 "completed_ms": completed.duration_since(started).as_millis(),
                 "turn_usage": server.benchmark_usage.as_ref().and_then(|usage| usage.get("last")),
                 "thread_usage_snapshot": server.benchmark_usage.as_ref().and_then(|usage| usage.get("total")),
-                "request_budget": relay.accepts,
+                "relay_policy": relay.policy.wire(),
             }),
         })
     }
@@ -117,7 +117,7 @@ impl Live<'_> {
         let usage = compact(&mut server, thread)?;
         Ok(json!({
             "passed": true, "duration_ms": started.elapsed().as_millis(),
-            "usage": usage, "request_budget": relay.accepts,
+            "usage": usage, "relay_policy": relay.policy.wire(),
         }))
     }
 }

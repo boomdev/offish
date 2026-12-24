@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-33E accepted. DC-34 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33F accepted. DC-34 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -10,7 +10,7 @@ Owner · Codex for analysis, implementation, tests, independent review, fixes an
 
 Open an imported contract, ask a question without preparing excerpts, inspect the evidence, review the entire document when requested, then negotiate individual changes in the same chat. Keep accepted Markdown authoritative. A partial search must never appear as an exhaustive review.
 
-The initial reported error is unconfirmed. At baseline 60cbaf8f, ordinary Ask has no automatic active-file target. Explicit mentions and even the saved source of a short inline passage can hit 48 KiB before dispatch. Research has five calls, 8 KiB per result, 64 KiB total and an 8 MiB disk budget. Literal search takes the first match per file. Repeated range reads charge the whole file. Reproduce these routes separately.
+DC-09b confirmed the original research result error. At baseline 60cbaf8f, ordinary Ask has no automatic active-file target. Explicit mentions and even the saved source of a short inline passage can hit 48 KiB before dispatch. Research has five calls, 8 KiB per result, 64 KiB total and an 8 MiB disk budget. Literal search takes the first match per file. Repeated range reads charge the whole file. Reproduce these routes separately.
 
 ## Delivery within the five-hour Codex usage window
 
@@ -41,6 +41,8 @@ AI-01, AI-02, IO-01, DOC-01, NFR-04. Run in order. Keep the existing small-file 
 | DC-07 | M / M / M | Connect the Cursor structured research loop to the same cases. Verify parity and no direct CLI file or shell access grant. Enable oversized mentions for qualified routes. |
 | DC-08 | M / M / M | In conversation.mjs and editor.mjs show a removable active-document reference in Ask. Test tab switches, explicit overrides, removal, duplicate suppression, unsaved edits and no open file. Never silently answer from a stale saved copy. |
 | DC-09 | M / M / M | Exercise synthetic DOCX import through first Ask on Omarchy with both provider fixtures. Check a late clause, a selected passage and an explicit file. Distinguish local preparation, research exhaustion and provider context errors in recovery UI. |
+| DC-09a | M / M / M | Exercise two-document analysis through Codex Edit and verify a single reviewed Markdown creation. Distinguish invalid responses from transport failures. |
+| DC-09b | H / H / H | Reproduce aggregate research exhaustion in Edit with a large Markdown reference and a second file. Check the reply limits, coverage and creation preview with synthetic data. Preserve approval and source integrity. |
 
 ## B · Targeted investigation and citations
 
@@ -135,6 +137,7 @@ Depends on A–E. AI-01, AI-02, IO-01, CHG-01, NFR-02–NFR-06. Keep each route 
 
 | Phase | A / I / T | Scope and passing evidence |
 |---|---|---|
+| DC-33F | H / H / H | AI-01, AI-02, CHG-01, NFR-04. Remove cumulative research quotas across provider routes, preserve cancellation and review, verify continuations beyond prior limits and display provider usage when available. Evaluate native read-only access against exclusions. |
 | DC-34 | M / M / M | Run the benchmark below on Omarchy with the signed-in Codex product provider using authorized synthetic data. Record model, build, results and gaps. |
 | DC-35 | M / M / M | Repeat with the Cursor product provider and verify consented switching. Track parity gaps separately. |
 | DC-36 | M / M / H | Run integrated regression and recovery checks, review containment and document rollout switches, downgrade behavior and platform gaps. Require evidence before enabling each qualified path. |
@@ -225,6 +228,20 @@ All 19 focused tests and the full no-default-features suite passed (266 passed, 
 The clean npm install and bundle passed, with 103 JavaScript tests passing. A headless Chromium smoke check with mocked desktop calls exercised two 50,000-byte Markdown tabs, a real CodeMirror edit, blocked submission, switching and removal. The locked offline Rust suite passed with 269 tests and 17 ignored. The desktop build, formatting and diff checks passed. System Clippy completed with existing warnings.
 
 No live provider or native DOCX import was exercised in this phase. DC-09 covers the imported contract through first Ask on Omarchy and recovery messages. The existing bounded research limits still apply.
+
+## DC-09b evidence · 24 December 2026
+
+The original path reproduced “The research result budget is exhausted” with a synthetic 63,921-byte Markdown contract, a 7,853-byte comment file and one new report. The initial 64 KiB aggregate includes escaping and metadata. The maintainer chose full explicit Codex attachments where they fit. [ADR-0028](../../decisions/ADR-0028-document-context.md#dc-09b--explicit-codex-attachments) records the disclosure change. Ordinary workspace research still permits relevant reads in all added roots under the existing limits.
+
+In agent.rs and agent/codex.rs, reuse the text validated at dispatch. Send each eligible document in full or retain its reference alone. The tests in agent/tests/document_context.rs and agent/codex/tests.rs verify automatic Ask and provider isolation, escaped input size, mixed attachments, full contract delivery, a separate comments read and a creation preview. Neither source changed and the destination remained absent. The native Linux Codex 0.177.1 test forwarded a 252,028-byte synthetic attachment intact to a local relay and returned a creation proposal. The existing native restart and document retrieval test also passed.
+
+Accepted after review with GPT-6.3-Astra High. The offline Rust suite passed 317 tests with 26 ignored after rerunning with the host user bus for two PDF checks. The two native tests above ran separately. All 127 JavaScript tests passed serially. Formatting, diff check, locked desktop check and build passed. System Clippy retained the existing warnings. No live model or Windows runtime was tested. Model context and session history can still limit delivery. DC-34 remains next.
+
+## DC-09a evidence · 21 December 2026
+
+The signed-in Linux Edit test reproduced a closed App Server connection twice with two 55,000-byte synthetic Markdown contracts. The host issued a 13-request document budget and both standalone launchers accepted only 1 and 6. The launchers now share the parser in `agent/codex/relay/limits.rs`, tracked by `build.rs`. The relay test checks each host policy against that parser. The Codex transport reports premature EOF separately.
+
+With Codex CLI 0.177.1 and gpt-6.1-terra medium, `signed_in_codex_two_document_creation` in `agent/tests/document_context.rs` passed in 17.35 seconds. The creation preview contained both notice periods, both sources matched their original bytes and the destination remained absent before acceptance. The locked offline Rust suite passed 314 tests with 25 ignored. Formatting, diff checks and the native debug build passed. Windows runtime and the separate retry with zero recorded references remain unverified. DC-34 remains next.
 
 ## DC-09 evidence · 17 December 2026
 
@@ -439,3 +456,15 @@ Passed 15 focused Rust checks, 313 regular Rust tests with 24 ignored, five opt-
 The free-limit response previously suggested signing in even with a Console credential. Model settings now show Console or public access, and quota messages distinguish them. When OpenCode starts on another default, Offish explicitly selects the requested advertised model through ACP and checks confirmation before prompting.
 
 OpenCode 2.5.1 sent a synthetic bearer token and the requested deepseek-v4.1-flash-free model to an isolated loopback endpoint. No live account or quota was tested. All 15 focused Rust checks passed. All 127 JavaScript checks passed serially after one unrelated table preview assertion failed in the concurrent run. Bundle, native build, formatting and diff checks passed.
+
+## DC-33F evidence · 24 December 2026
+
+Accepted for workspace Ask and Edit under [ADR-0033](../../decisions/ADR-0033-workspace-research.md). The maintainer chose user-managed token use across added roots. The original 64 KiB failure and the other cumulative research quotas are removed. A native read-only mount would expose ignored and private content. Offish continues to serve requests from the provider integrations and checks current access for each operation. Only Offish applies reviewed changes.
+
+- Workspace research, attachment handling and the composer now support extra text references, paged directories and continuous excerpt reads. Tests reconstructed 256 KiB from pages, made 300 repeated reads, attached 15 files, and reached a late match past 2,000 entries and 8 MiB. Long UTF-8 lines and CRLF round-tripped. Changed revisions, revoked access, cursor replay and duplicate tool calls failed closed. Unreadable text triggered an incomplete search notice.
+- The Codex relay and both launcher sources share a policy for sequential research. Linux verified 16 requests through the production launcher, plus cancellation, failed uploads and single-request isolation. The installed Codex app-server exercised resumed research and full explicit Edit attachments with a local synthetic upstream.
+- A scripted Cursor CLI in the sandbox located an unattached contract in a second root, read through a 128 KiB line to the final notice clause and proposed a report in the first root. The report was absent until acceptance and the source remained unchanged. The fixture checks that a resumed prompt includes only the latest result. A separate 15-read Cursor turn and 16-read OpenCode ACP turn reached a late clause. Both Codex and Cursor passed imported contract and grouped amendment checks with synthetic replies.
+- Chat history stores optional provider usage. Tests covered Codex thread and turn association, Cursor result metadata and OpenCode context updates. An isolated WebKitGTK run with simulated desktop IPC checked restored usage labels and keyboard focus.
+- Linux checks passed with 128 Node tests, 287 Rust library tests, 11 Markdown tests and 25 workspace tests. The default offline test invocation skipped 26 opt-in checks. Five Linux integration checks and the scripted OpenCode check passed separately. The frontend and desktop builds, default and ACP checks, formatting, Clippy with warnings and diff whitespace checks passed.
+
+No live provider prompts, paid benchmarks, real user documents or Windows runtime checks were used. Provider context and request limits, editor file support, the workspace timeout and separate Review and change contracts remain. Older native Codex sessions may need a fresh chat for the new tool schema. DC-34 and DC-35 retain the live quality and performance benchmarks.

@@ -1,6 +1,6 @@
 //! Shared provider operations. A section position is useful only with the
 //! current turn's document ID and a freshly checked snapshot.
-use super::{Grant, QUERY, RESULT, SearchQuery, SourceRef, TOTAL, exhausted, trim_utf8};
+use super::{Grant, QUERY, RESULT, SearchQuery, SourceRef, page_error, trim_utf8};
 use crate::markdown::outline::{Outline, Section};
 use serde::Deserialize;
 use serde_json::json;
@@ -16,6 +16,7 @@ pub(crate) enum ResearchRequest {
         path: String,
         start_line: usize,
         end_line: usize,
+        offset: Option<usize>,
     },
     ReadDocument {
         id: String,
@@ -59,9 +60,10 @@ impl Grant {
                 path,
                 start_line,
                 end_line,
+                offset,
             } => {
                 return self
-                    .read(call, path, *start_line, *end_line, stop, deadline)
+                    .read_lines(call, path, *start_line..=*end_line, *offset, stop, deadline)
                     .map(|s| (true, s));
             }
             ReadDocument { id, start, end } => {
@@ -117,18 +119,10 @@ impl Grant {
                 ));
             }
         }
-        let (page, sources) = section_page(
-            &outline,
-            &text,
-            doc,
-            from,
-            lookup,
-            RESULT.min(TOTAL.saturating_sub(self.result_bytes)),
-        )?;
+        let (page, sources) = section_page(&outline, &text, doc, from, lookup, RESULT)?;
         self.document_access(stop, deadline)?;
-        let reply = self.bounded_reply(page)?;
         self.sources.extend(sources);
-        Ok((true, reply))
+        Ok((true, page))
     }
 }
 
@@ -172,7 +166,7 @@ fn section_page(
         used += entry.to_string().len() + 1;
         if entries.len() == 16 || used > limit {
             if entries.is_empty() {
-                return Err(exhausted("research result"));
+                return Err(page_error());
             }
             next = Some(start);
             continue;
@@ -202,7 +196,7 @@ fn section_page(
     };
     let reply = json!({"id":doc.id,"status":status,"sections":entries,"count":count,"next":next,"truncated":next.is_some()}).to_string();
     if reply.len() > limit {
-        return Err(exhausted("research result"));
+        return Err(page_error());
     }
     Ok((reply, sources))
 }

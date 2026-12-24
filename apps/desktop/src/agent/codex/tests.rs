@@ -173,6 +173,8 @@ fn only_completed_matching_turn_can_return_a_replacement() {
         json!({"summary":"Schedule revised.", "replacement":"Plan for December."}).to_string();
     let mut command = fixture(&[
         json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+        json!({"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"other","tokenUsage":{"last":{"totalTokens":999}}}}),
+        json!({"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"turn","tokenUsage":{"last":{"totalTokens":42},"total":{"totalTokens":700},"modelContextWindow":8192}}}),
         json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn",
             "item":{"id":"answer","type":"agentMessage","phase":"final_answer"}}}),
         json!({"method":"item/agentMessage/delta","params":{"threadId":"other","turnId":"turn","itemId":"answer","delta":"ignored"}}),
@@ -206,8 +208,18 @@ fn only_completed_matching_turn_can_return_a_replacement() {
     let stop = AtomicBool::new(false);
     let mut server =
         Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(2)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    server.usage_tx = Some(tx);
     let mut preview = String::new();
     let output = finish_turn(&mut server, "thread", "", |text| preview.push_str(text)).unwrap();
+    let Event::Usage(usage) = rx.try_recv().unwrap() else {
+        panic!("expected usage")
+    };
+    assert_eq!(
+        (usage.last, usage.session, usage.window),
+        (Some(42), Some(700), Some(8192))
+    );
+    assert!(rx.try_recv().is_err());
     assert_eq!(preview, "Schedule revised.");
     assert!(!preview.contains("Plan for December."));
     assert!(!preview.contains("commentary"));
@@ -315,6 +327,14 @@ fn finish_fixture(frames: &[Value]) -> io::Result<Reply> {
     let mut server =
         Transport::spawn(&mut command, &stop, Instant::now() + Duration::from_secs(2)).unwrap();
     finish_turn(&mut server, "thread", "", |_| {})
+}
+
+#[test]
+fn closed_server_output_is_distinct_from_an_invalid_reply() {
+    let result = finish_fixture(&[json!({"id":3,"result":{"turn":{"id":"turn"}}})]);
+    let error = result.err().expect("server exited before turn completion");
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(error.to_string().contains("closed its connection"));
 }
 
 #[test]
@@ -967,7 +987,7 @@ fn pdf_correction_synthetic_upstream_sends_single_page_image_and_body_only() {
 
     let max_png = crate::pdf::max_image_bytes_for_relay(
         relay::MAX_BODY,
-        PDF_REQUEST_ENVELOPE_OVERHEAD + 16 * 1024,
+        REQUEST_ENVELOPE_OVERHEAD + 16 * 1024,
     )
     .unwrap();
     let rendered = crate::pdf::render_pdf_page_isolated(
@@ -1028,6 +1048,7 @@ fn pdf_correction_synthetic_upstream_sends_single_page_image_and_body_only() {
         |_| {},
         None,
         None,
+        None,
         &mut progress,
         &mut |_| {},
         &relay,
@@ -1085,6 +1106,7 @@ fn pdf_correction_synthetic_upstream_sends_single_page_image_and_body_only() {
         &stop2,
         None,
         |_| {},
+        None,
         None,
         None,
         &mut progress2,
@@ -1186,6 +1208,7 @@ fn signed_in_pdf_correction_image_turn_check() {
         |_| {},
         None,
         None,
+        None,
         &mut progress,
         &mut |_| {},
     )
@@ -1198,6 +1221,87 @@ fn signed_in_pdf_correction_image_turn_check() {
         "expected corrected text from image, got: {:?}",
         reply.replacement
     );
+}
+
+#[test]
+fn explicit_documents_fit_as_whole_escaped_bodies_or_remain_references() {
+    let mut input = json!({"request":"review", "document_references":[
+        {"id":"a"}, {"id":"b"}, {"id":"c"}, {"id":"d"}
+    ]});
+    let a = "x".repeat(500_000);
+    let b = "\\".repeat(150_000);
+    let c = "😀\r\n".repeat(12_000);
+    attach_documents(
+        &mut input,
+        &[
+            ("a".into(), a.clone()),
+            ("b".into(), b),
+            ("c".into(), c.clone()),
+            ("d".into(), "x".repeat(400_000)),
+        ],
+    );
+    let docs = &input["document_references"];
+    assert_eq!(docs[0]["text"], a);
+    assert_eq!(docs[1], json!({"id":"b"}));
+    assert_eq!(docs[2]["text"], c);
+    assert_eq!(docs[3], json!({"id":"d"}));
+    assert!(
+        json!(input.to_string()).to_string().len() + REQUEST_ENVELOPE_OVERHEAD <= relay::MAX_BODY
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the installed Codex app-server and Linux bubblewrap"]
+fn native_edit_forwards_complete_explicit_document_to_synthetic_relay() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let text = format!(
+        "# Contract\n{}Final clause 😀",
+        "Notice.\r\n".repeat(28_000)
+    );
+    let mut input = json!({
+        "request":"Review the attached contract in review.md", "creation_folder":"pilot",
+        "document_references":[{"id":"a","label":"pilot/contract.md","bytes":text.len()}]
+    });
+    attach_documents(&mut input, &[("a".into(), text.clone())]);
+    let relay = relay::Relay::start_synthetic(
+        relay::Policy::Research,
+        deadline,
+        stop.clone(),
+        Arc::new(move |body| {
+            let request: Value = serde_json::from_slice(body).unwrap();
+            let delivered = request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["content"][0]["text"].as_str())
+                .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+                .any(|value| value["document_references"][0]["text"] == text);
+            assert!(delivered);
+            Ok(scripted_http(json!({"summary":"Ready","replacement":null,
+                "create":{"path":"review.md","text":"Review the final clause."}})))
+        }),
+    )
+    .unwrap();
+    let reply = turn_with_relay(
+        &binary().unwrap(),
+        "synthetic-token",
+        input,
+        Mode::Edit,
+        (MODEL.into(), None, "default".into()),
+        &stop,
+        None,
+        |_| {},
+        None,
+        None,
+        &mut NativeProgress::NotStarted,
+        &mut |_| {},
+        &relay,
+        deadline,
+    )
+    .unwrap();
+    assert_eq!(reply.create.unwrap().path, "review.md");
 }
 
 #[test]
@@ -1288,6 +1392,7 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         mode: Mode::Ask,
         settings: &settings,
         files: &files,
+        codex_documents: Vec::new(),
         folders: &[],
         research: None,
         native: None,
@@ -1559,7 +1664,7 @@ fn native_app_server_researches_after_resume_through_the_local_relay() {
     let (_, root, _) = workspace.route("root-0/contract.md").unwrap();
     fs::write(Path::new(&root.name).join("contract.md"), &contract).unwrap();
     let mut reader = crate::workspace::context::ContextReader::new(&[]);
-    reader.allow_markdown_references = true;
+    reader.allow_text_references = true;
     reader.mention(root, 0, "contract.md", false, None).unwrap();
     let mut grant = Grant::prepare(&workspace, &[], "workspace", None, false).unwrap();
     grant

@@ -12,6 +12,7 @@ use crate::{
             ContextReader, Snippet,
             history::{
                 FollowUp, HistoryStore, Message, Outcome, Provider, RollbackGuard, SessionResume,
+                TokenUsage,
             },
         },
         review::{Hunk, Proposal, SourceReference, changesets},
@@ -271,7 +272,8 @@ mod tests;
 const PROMPT_BYTES: usize = 2048;
 const DOCUMENT_BYTES: usize = 48 * 1024;
 const REPLACEMENT_BYTES: usize = 64 * 1024;
-const MENTIONS: usize = 6;
+// Failsafe for stalled or looping providers. Never charge reads or tokens against a quota.
+const WORKSPACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const INLINE_SELECTIONS: usize = 8;
 const EXPANDED_PROMPT_BYTES: usize = 32 * 1024;
 const EDIT_MODE_GUIDANCE: &str =
@@ -398,6 +400,8 @@ pub struct Prepared {
     files: Vec<Snippet>,
     #[serde(skip)]
     document_count: usize,
+    #[serde(skip)]
+    explicit_codex_documents: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     folders: Vec<FolderReference>,
     #[serde(skip)]
@@ -486,6 +490,7 @@ struct ProviderContext<'a> {
     mode: Mode,
     settings: &'a provider::Settings,
     files: &'a [Snippet],
+    codex_documents: Vec<(String, String)>,
     folders: &'a [FolderReference],
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
     native: Option<native::Turn>,
@@ -556,6 +561,7 @@ fn take_published_worker() -> Option<Worker> {
 }
 
 enum Event {
+    Usage(TokenUsage),
     Pending,
     Complete,
     Text(String),
@@ -741,6 +747,8 @@ pub enum Update {
     Waiting,
     Delta {
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
     },
     Done {
         message: Message,
@@ -1286,9 +1294,6 @@ impl Conversation {
             .iter()
             .filter(|item| matches!(item, InlineAttachment::Selection { .. }))
             .count();
-        if request.mentions.len() + (request.inline.len() - inline_selections) > MENTIONS {
-            return Err(io::Error::other("Use at most six file or folder mentions."));
-        }
         if inline_selections > INLINE_SELECTIONS {
             return Err(io::Error::other(
                 "Use at most eight selected passages per message.",
@@ -1432,9 +1437,8 @@ impl Conversation {
         );
         #[cfg(test)]
         let supports_documents = supports_documents || self.test_document_retrieval;
-        reader.allow_markdown_references =
-            supports_documents && workspace_access && grant.is_some();
-        if active_base.is_some() && !reader.allow_markdown_references {
+        reader.allow_text_references = supports_documents && workspace_access && grant.is_some();
+        if active_base.is_some() && !reader.allow_text_references {
             return Err(io::Error::other(
                 "Active documents require a workspace Ask provider.",
             ));
@@ -1510,6 +1514,9 @@ impl Conversation {
             creation_folder,
             files: reader.files,
             document_count,
+            explicit_codex_documents: workspace_access
+                && request.provider == Provider::Codex
+                && active_base.is_none(),
             folders,
             transfer: false,
             inline_revisions,
@@ -1678,6 +1685,7 @@ impl Conversation {
         };
         let mut pdf_page_turn = None;
         let mut document_access = None;
+        let mut codex_documents = Vec::new();
         if let Err(error) = (|| {
             if let Some(pdf_source) = &prepared.pdf_source {
                 let selection = prepared
@@ -1719,15 +1727,25 @@ impl Conversation {
                 if !grant.documents.is_empty() {
                     document_access = Some(grant.activate_documents());
                 }
+                let mut inline_room = codex::MAX_ATTACHMENT_BYTES;
                 for reference in &grant.documents {
                     let source = &reference.source;
                     let (_, root, relative) = workspace.route(&source.path)?;
-                    let (text, _) =
-                        checked_source(&mut reader, root, relative, Some(&source.revision))?;
-                    if text.len() as u64 != source.bytes {
+                    let saved = reader.reference_document(root, relative)?;
+                    let text = saved
+                        .text
+                        .ok_or_else(|| io::Error::other("Choose a saved UTF-8 text document."))?;
+                    if saved.revision != source.revision || text.len() as u64 != source.bytes {
                         return Err(io::Error::other(
                             "The document changed. Prepare the context again.",
                         ));
+                    }
+                    if prepared.explicit_codex_documents
+                        && !prepared.transfer
+                        && text.len() <= inline_room
+                    {
+                        inline_room -= text.len();
+                        codex_documents.push((reference.id.clone(), text));
                     }
                 }
             }
@@ -1756,6 +1774,7 @@ impl Conversation {
             )?
         };
         let message = Message {
+            usage: None,
             provider: prepared.provider,
             id: prepared.id,
             prompt: prepared.stored_prompt,
@@ -1918,6 +1937,7 @@ impl Conversation {
             mode: prepared.mode,
             settings: &prepared.settings,
             files: &prepared.files,
+            codex_documents,
             folders: &prepared.folders,
             research: self.grant.clone(),
             native: native.clone(),
@@ -1971,6 +1991,7 @@ impl Conversation {
             }
         }
         let mut preview = String::new();
+        let mut usage_changed = false;
         let mut exhausted = false;
         let terminal = loop {
             let event = if let Some(event) = turn.held.take() {
@@ -1986,6 +2007,13 @@ impl Conversation {
             };
             match event {
                 Event::Pending => break None,
+                Event::Usage(usage) => {
+                    if turn.message.usage != Some(usage) && usage != TokenUsage::default() {
+                        turn.message.usage = Some(usage);
+                        usage_changed = true;
+                    }
+                    continue;
+                }
                 Event::Bound(handle) => {
                     if turn.native.as_ref().is_some_and(|native| {
                         native
@@ -2061,9 +2089,18 @@ impl Conversation {
         if !preview.is_empty() {
             if turn.message.answer.len().saturating_add(preview.len()) <= 4096 {
                 turn.message.answer.push_str(&preview);
-                return Ok(Update::Delta { text: preview });
+                return Ok(Update::Delta {
+                    text: preview,
+                    usage: turn.message.usage,
+                });
             }
             return self.finish(history, None, false);
+        }
+        if terminal.is_none() && !exhausted && usage_changed {
+            return Ok(Update::Delta {
+                text: String::new(),
+                usage: turn.message.usage,
+            });
         }
         if terminal.is_none() && !exhausted {
             return Ok(Update::Waiting);

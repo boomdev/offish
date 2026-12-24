@@ -26,36 +26,14 @@ type Stream = PipeStream;
 
 const URL: &str = "https://api.openai.com/v1/responses";
 pub(super) const MAX_BODY: usize = 1024 * 1024;
-const AGGREGATE: usize = 3 * 1024 * 1024;
+// Resumed requests carry earlier tool results as well as the current input.
+const RESEARCH_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const HEADER_LIMIT: usize = 16 * 1024;
 const STALL: Duration = Duration::from_secs(2);
 const UPLOAD_LIMIT: u64 = 110;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Policy {
-    Ordinary,
-    Research,
-    Document,
-}
-
-impl Policy {
-    pub(super) fn accepts(self) -> usize {
-        match self {
-            Policy::Ordinary => 1,
-            Policy::Research => 6,
-            Policy::Document => usize::from(crate::workspace::research::DOCUMENT_CALLS) + 1,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn parse(value: &str) -> io::Result<Self> {
-        match value {
-            "1" => Ok(Policy::Ordinary),
-            "6" => Ok(Policy::Research),
-            _ => Err(io::Error::other("The relay policy is invalid.")),
-        }
-    }
-}
+mod limits;
+pub(super) use limits::Policy;
 
 enum Upstream {
     Live,
@@ -100,7 +78,7 @@ pub(super) struct Relay {
     pub(super) pipe: String,
     #[cfg(windows)]
     pub(super) container: Arc<Container>,
-    pub(super) accepts: usize,
+    pub(super) policy: Policy,
     #[cfg(test)]
     pub(super) done: Arc<AtomicBool>,
     #[cfg(test)]
@@ -199,7 +177,7 @@ impl Relay {
             pipe,
             #[cfg(windows)]
             container,
-            accepts: policy.accepts(),
+            policy,
             #[cfg(test)]
             done: done.clone(),
             #[cfg(test)]
@@ -210,11 +188,10 @@ impl Relay {
             owned: Some(owned),
         };
         let token = token.to_owned();
-        let limit = policy.accepts();
         relay.worker = Some(thread::Builder::new().spawn(move || {
             let _finished = Finish(done);
             serve(
-                listener, limit, deadline, &token, &stop, &shutdown, upstream,
+                listener, policy, deadline, &token, &stop, &shutdown, upstream,
             );
         })?);
         Ok(relay)
@@ -265,39 +242,41 @@ fn accept(listener: &mut Listener, more: bool) -> io::Result<Stream> {
 
 fn serve(
     mut listener: Listener,
-    limit: usize,
+    policy: Policy,
     deadline: Instant,
     token: &str,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
     mut upstream: Upstream,
 ) {
-    let mut used = 0usize;
-    for index in 0..limit {
-        if ready(deadline, stop, shutdown).is_err() {
-            break;
-        }
+    loop {
         let stream = loop {
             if ready(deadline, stop, shutdown).is_err() {
                 return;
             }
-            match accept(&mut listener, index + 1 < limit) {
+            match accept(&mut listener, policy == Policy::Research) {
                 Ok(stream) => break stream,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(RECHECK),
                 Err(_) => return,
             }
         };
-        match forward(
+        let request_limit = match policy {
+            Policy::Ordinary => MAX_BODY,
+            Policy::Research => RESEARCH_REQUEST_BYTES,
+        };
+        if forward(
             stream,
             token,
             stop,
             shutdown,
             deadline,
-            AGGREGATE - used,
+            request_limit,
             &mut upstream,
-        ) {
-            Ok(size) => used = used.saturating_add(size),
-            Err(_) => break,
+        )
+        .is_err()
+            || policy == Policy::Ordinary
+        {
+            break;
         }
     }
 }
@@ -326,7 +305,7 @@ fn request(
     stop: &AtomicBool,
     shutdown: &AtomicBool,
     deadline: Instant,
-    remaining: usize,
+    request_limit: usize,
 ) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     let mut stall = None;
@@ -379,7 +358,7 @@ fn request(
                 std::str::from_utf8(header.value)
                     .ok()
                     .and_then(|value| value.parse::<usize>().ok())
-                    .filter(|value| (1..=MAX_BODY).contains(value))
+                    .filter(|value| (1..=request_limit).contains(value))
                     .ok_or_else(protocol_error)?,
             );
         } else if header.name.eq_ignore_ascii_case("Transfer-Encoding")
@@ -389,9 +368,6 @@ fn request(
         }
     }
     let len = len.ok_or_else(protocol_error)?;
-    if len > remaining {
-        return Err(protocol_error());
-    }
     let mut body = vec![0; len];
     let mut rest = &mut body[..];
     stall = None;
@@ -438,9 +414,9 @@ fn forward(
     stop: &AtomicBool,
     shutdown: &AtomicBool,
     deadline: Instant,
-    remaining: usize,
+    request_limit: usize,
     upstream: &mut Upstream,
-) -> io::Result<usize> {
+) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     #[cfg(target_os = "linux")]
@@ -452,7 +428,7 @@ fn forward(
         stop,
         shutdown,
         deadline,
-        remaining,
+        request_limit,
     )?;
     ready(deadline, stop, shutdown)?;
     match upstream {
@@ -494,7 +470,7 @@ fn forward(
             stream.flush()?;
         }
     }
-    Ok(body.len())
+    Ok(())
 }
 
 fn upload_live(
@@ -618,13 +594,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_relay_policy_other_than_one_or_six() {
-        assert_eq!(Policy::parse("1").unwrap(), Policy::Ordinary);
-        assert_eq!(Policy::parse("6").unwrap(), Policy::Research);
-        assert_eq!(Policy::Ordinary.accepts(), 1);
-        assert_eq!(Policy::Research.accepts(), 6);
-        assert_eq!(Policy::Document.accepts(), 13);
-        for value in ["", "0", "2", "7", "01", "6 "] {
+    fn launchers_accept_exactly_the_host_relay_policies() {
+        for policy in [Policy::Ordinary, Policy::Research] {
+            assert_eq!(Policy::parse(policy.wire()).unwrap(), policy);
+        }
+        for value in ["", "0", "2", "6", "13", "01", "research "] {
             assert!(Policy::parse(value).is_err(), "{value}");
         }
     }
@@ -686,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_budget_is_refused_before_the_body_is_allocated() {
+    fn individual_request_limit_is_checked_before_allocation() {
         let raw = "POST /v1/responses HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcd";
         let got = request(
             &mut raw.as_bytes(),
@@ -821,15 +795,13 @@ mod tests {
     }
 
     #[test]
-    fn research_policy_forwards_three_requests_then_stops_at_the_cap() {
+    fn research_policy_continues_past_thirteen_requests() {
         let (relay, bodies, _) = synthetic(Policy::Research, future());
         let socket = endpoint(&relay);
-        for index in 1..=6 {
+        for index in 1..=20 {
             post(&socket, format!("{{\"n\":{index}}}").as_bytes()).unwrap();
         }
-        let extra = post(&socket, b"{\"n\":7}");
-        assert_eq!(bodies.lock().unwrap().len(), 6);
-        assert!(extra.is_err());
+        assert_eq!(bodies.lock().unwrap().len(), 20);
         let seen = bodies.lock().unwrap().clone();
         assert_eq!(seen[0], b"{\"n\":1}");
         assert_eq!(seen[2], b"{\"n\":3}");
@@ -856,7 +828,7 @@ mod tests {
         let mut stream = connect(&socket).unwrap();
         let huge = format!(
             "POST /v1/responses HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-            MAX_BODY + 1
+            RESEARCH_REQUEST_BYTES + 1
         );
         stream.write_all(huge.as_bytes()).unwrap();
         wait_until_done(&relay);
@@ -866,20 +838,14 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_exhaustion_does_not_reach_the_upstream() {
+    fn research_carries_large_history_across_requests_without_an_aggregate_quota() {
         let (relay, bodies, _) = synthetic(Policy::Research, future());
         let socket = endpoint(&relay);
-        let block = vec![b'x'; MAX_BODY];
-        for _ in 0..3 {
+        let block = vec![b'x'; MAX_BODY + 1];
+        for _ in 0..4 {
             post(&socket, &block).unwrap();
         }
-        assert_eq!(bodies.lock().unwrap().len(), 3);
-        let mut stream = connect(&socket).unwrap();
-        stream
-            .write_all(b"POST /v1/responses HTTP/1.1\r\nContent-Length: 1\r\n\r\nz")
-            .unwrap();
-        thread::sleep(Duration::from_millis(100));
-        assert_eq!(bodies.lock().unwrap().len(), 3);
+        assert_eq!(bodies.lock().unwrap().len(), 4);
         drop(relay);
     }
 
@@ -1037,7 +1003,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires a static C compiler and a Linux bubblewrap installation"]
-    fn the_production_launcher_forwards_three_requests_under_the_research_policy() {
+    fn the_production_launcher_forwards_sixteen_requests_under_the_research_policy() {
         let source = r#"
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -1077,7 +1043,12 @@ static int once(const char *body, int allow_empty, int truncated) {
 int main(int argc, char **argv) {
     if (argc > 1 && argv[1][0] == 'e') return once("{\"err\":1}", 1, 0);
     if (argc > 1 && argv[1][0] == 't') return once("{}", 1, 1);
-    return once("{\"n\":1}", 0, 0) || once("{\"n\":2}", 0, 0) || once("{\"n\":3}", 0, 0);
+    for (int i = 1; i <= 16; ++i) {
+        char body[32];
+        snprintf(body, sizeof(body), "{\"n\":%d}", i);
+        if (once(body, 0, 0)) return 5;
+    }
+    return 0;
 }
 "#;
         let scratch = std::env::temp_dir().join(format!(
@@ -1124,19 +1095,15 @@ int main(int argc, char **argv) {
         .unwrap();
         let success = run_launcher(&client, &relay, None);
         assert!(success.success(), "status {success}");
-        assert_eq!(
-            bodies.lock().unwrap().as_slice(),
-            [
-                b"{\"n\":1}".to_vec(),
-                b"{\"n\":2}".to_vec(),
-                b"{\"n\":3}".to_vec()
-            ]
-        );
+        let expected: Vec<_> = (1..=16)
+            .map(|n| format!("{{\"n\":{n}}}").into_bytes())
+            .collect();
+        assert_eq!(*bodies.lock().unwrap(), expected);
         assert_eq!(peak.load(Ordering::Acquire), 1);
         let failed = run_launcher(&client, &relay, Some("e"));
         assert!(failed.success(), "status {failed}");
-        assert_eq!(bodies.lock().unwrap().len(), 4);
-        assert_eq!(bodies.lock().unwrap()[3], b"{\"err\":1}");
+        assert_eq!(bodies.lock().unwrap().len(), 17);
+        assert_eq!(bodies.lock().unwrap()[16], b"{\"err\":1}");
         assert_eq!(peak.load(Ordering::Acquire), 1);
         wait_until_done(&relay);
         assert!(post(&endpoint(&relay), b"{\"n\":5}").is_err());

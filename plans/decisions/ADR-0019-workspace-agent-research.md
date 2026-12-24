@@ -7,6 +7,8 @@ Requirements: AI-01, AI-02, CHG-01, NFR-04 · P3-13
 
 The [workspace AI access plan](../phases/03-versioning-and-interoperability/WORKSPACE_AI_ACCESS.md) supersedes per-turn research and target authorization. Added folders supply the default scope. The path, operation, and review boundaries below still apply.
 
+[ADR-0033](ADR-0033-workspace-research.md) supersedes cumulative research quotas and file mention limits in workspace Ask and Edit.
+
 ## Decision
 
 Ask and Edit work with an open workspace and no active file. Open documents

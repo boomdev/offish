@@ -98,7 +98,6 @@ use std::{
 };
 
 const FRAME: usize = 256 * 1024;
-const BUDGET: usize = 2 * 1024 * 1024;
 const OPENCODE: &[&str] = &["/usr/bin/opencode", "acp"];
 
 fn invalid() -> io::Error {
@@ -274,9 +273,9 @@ impl Session {
             }
         })?;
         thread::Builder::new().spawn(move || {
-            let mut reader = BufReader::new(output.take(BUDGET as u64));
+            let mut reader = BufReader::new(output);
             let mut frame = Vec::new();
-            for _ in 0..2048 {
+            loop {
                 frame.clear();
                 if reader
                     .by_ref()
@@ -302,7 +301,7 @@ impl Session {
         let mut bytes =
             serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         bytes.push(b'\n');
-        if bytes.len() > FRAME {
+        if bytes.len() > 4 * 1024 * 1024 {
             return Err(invalid());
         }
         self.tx.try_send(bytes).map_err(|_| invalid())
@@ -485,10 +484,16 @@ impl Session {
     }
 
     fn prompt(&self, text: &str, stop: &AtomicBool) -> io::Result<String> {
-        self.prompt_id(text, stop, 3)
+        self.prompt_id(text, stop, 3, None)
     }
 
-    fn prompt_id(&self, text: &str, stop: &AtomicBool, id: u32) -> io::Result<String> {
+    fn prompt_id(
+        &self,
+        text: &str,
+        stop: &AtomicBool,
+        id: u32,
+        usage_tx: Option<&mpsc::Sender<Event>>,
+    ) -> io::Result<String> {
         self.check(stop)?;
         if let Some(expected) = &self.expected {
             check_subject(expected)?;
@@ -532,12 +537,18 @@ impl Session {
                     }
                     answer.push_str(chunk);
                 }
+                Some("usage_update") => {
+                    if let Some(tx) = usage_tx {
+                        let _ = tx.send(Event::Usage(super::TokenUsage {
+                            context: update["used"].as_u64(),
+                            window: update["size"].as_u64(),
+                            ..Default::default()
+                        }));
+                    }
+                }
                 // Never display thought chunks, titles, commands or usage as answers.
                 Some(
-                    "agent_thought_chunk"
-                    | "session_info_update"
-                    | "available_commands_update"
-                    | "usage_update",
+                    "agent_thought_chunk" | "session_info_update" | "available_commands_update",
                 ) => {}
                 _ => return Err(invalid()),
             }
@@ -592,6 +603,7 @@ impl Adapter for OpenCode {
             })
             .to_string()
         });
+        let research = ctx.research.is_some();
         let input = super::cursor::TurnInput::from_context(&ctx);
         let expected = self.expected.clone();
         let command = self.command;
@@ -619,7 +631,10 @@ impl Adapter for OpenCode {
                     account.as_ref(),
                 )
             })()
-            .and_then(|s| {
+            .and_then(|mut s| {
+                if research {
+                    s.deadline = Instant::now() + super::WORKSPACE_TIMEOUT;
+                }
                 if let Some(text) = review {
                     return s
                         .prompt(&text, &cancelled)
@@ -628,7 +643,7 @@ impl Adapter for OpenCode {
                 let mut id = 2;
                 input.exchange(&cancelled, s.deadline, |prompt| {
                     id += 1;
-                    s.prompt_id(prompt, &cancelled, id)
+                    s.prompt_id(prompt, &cancelled, id, Some(&send))
                 })
             });
             match response {
