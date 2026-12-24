@@ -463,6 +463,7 @@ pub(super) struct PdfPageTurn {
     pub(super) page: u32,
     pub(super) page_count: u32,
     pub(super) warning: Option<String>,
+    #[cfg(target_os = "linux")]
     pub(super) pdf_bytes: Vec<u8>,
 }
 
@@ -566,6 +567,7 @@ enum Event {
     Complete,
     Text(String),
     Answer(String),
+    #[cfg(target_os = "linux")]
     PdfPageImage {
         bytes: Vec<u8>,
         width: u32,
@@ -1300,8 +1302,7 @@ impl Conversation {
             ));
         }
         let mut reader = ContextReader::new(private);
-        let mut pdf_source = None;
-        let selection = if let Some(pdf_request) = request.pdf_correction {
+        let (selection, pdf_source) = if let Some(pdf_request) = request.pdf_correction {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = pdf_request;
@@ -1310,65 +1311,73 @@ impl Conversation {
                     "Reviewed PDF page correction is currently enabled on Omarchy (Linux) only.",
                 ));
             }
-            if request.provider != Provider::Codex {
-                return Err(io::Error::other(
-                    "Reviewed PDF page correction is available only with Codex.",
-                ));
-            }
-            if request.mode != Mode::Edit {
-                return Err(io::Error::other(
-                    "Reviewed PDF page correction requires Edit mode.",
-                ));
-            }
-            if request.selection.is_some()
-                || request.folder.is_some()
-                || !request.mentions.is_empty()
-                || !request.inline.is_empty()
-                || request.research.is_some()
+            #[cfg(target_os = "linux")]
             {
-                return Err(io::Error::other(
-                    "Reviewed PDF page correction targets one saved PDF derivative page without extra attachments or workspace search.",
-                ));
+                if request.provider != Provider::Codex {
+                    return Err(io::Error::other(
+                        "Reviewed PDF page correction is available only with Codex.",
+                    ));
+                }
+                if request.mode != Mode::Edit {
+                    return Err(io::Error::other(
+                        "Reviewed PDF page correction requires Edit mode.",
+                    ));
+                }
+                if request.selection.is_some()
+                    || request.folder.is_some()
+                    || !request.mentions.is_empty()
+                    || !request.inline.is_empty()
+                    || request.research.is_some()
+                {
+                    return Err(io::Error::other(
+                        "Reviewed PDF page correction targets one saved PDF derivative page without extra attachments or workspace search.",
+                    ));
+                }
+                let resolved = crate::pdf::resolve_pdf_page(
+                    workspace,
+                    private,
+                    &pdf_request.path,
+                    Some(&pdf_request.base),
+                    pdf_request.page,
+                )?;
+                if resolved.reference.source_path != pdf_request.source_path
+                    || resolved.reference.source_sha256 != pdf_request.source_sha256
+                {
+                    return Err(io::Error::other(
+                        "The preserved PDF changed since the page preview. Reopen the preview before sending.",
+                    ));
+                }
+                let body = resolved.body_text;
+                if body.len() > DOCUMENT_BYTES {
+                    return Err(io::Error::other(
+                        "The selected PDF page body exceeds the 48 KiB single-page edit limit.",
+                    ));
+                }
+                let crlf = resolved.crlf;
+                let from = resolved.reference.body_from;
+                let to = resolved.reference.body_to;
+                let base = resolved.base_revision;
+                (
+                    Some(Captured {
+                        path: pdf_request.path,
+                        base,
+                        from,
+                        to,
+                        text: body,
+                        whole: false,
+                        crlf,
+                    }),
+                    Some(resolved.reference),
+                )
             }
-            let resolved = crate::pdf::resolve_pdf_page(
-                workspace,
-                private,
-                &pdf_request.path,
-                Some(&pdf_request.base),
-                pdf_request.page,
-            )?;
-            if resolved.reference.source_path != pdf_request.source_path
-                || resolved.reference.source_sha256 != pdf_request.source_sha256
-            {
-                return Err(io::Error::other(
-                    "The preserved PDF changed since the page preview. Reopen the preview before sending.",
-                ));
-            }
-            let body = resolved.body_text;
-            if body.len() > DOCUMENT_BYTES {
-                return Err(io::Error::other(
-                    "The selected PDF page body exceeds the 48 KiB single-page edit limit.",
-                ));
-            }
-            let crlf = resolved.crlf;
-            let from = resolved.reference.body_from;
-            let to = resolved.reference.body_to;
-            let base = resolved.base_revision;
-            pdf_source = Some(resolved.reference);
-            Some(Captured {
-                path: pdf_request.path,
-                base,
-                from,
-                to,
-                text: body,
-                whole: false,
-                crlf,
-            })
         } else {
-            request
-                .selection
-                .map(|selection| capture(workspace, &mut reader, selection, request.mode))
-                .transpose()?
+            (
+                request
+                    .selection
+                    .map(|selection| capture(workspace, &mut reader, selection, request.mode))
+                    .transpose()?,
+                None,
+            )
         };
         let mut mentions = request.mentions;
         let mut inline_revisions = Vec::new();
@@ -1709,6 +1718,7 @@ impl Conversation {
                     page: resolved.reference.page,
                     page_count: resolved.report_page_count,
                     warning: resolved.page_warning,
+                    #[cfg(target_os = "linux")]
                     pdf_bytes: resolved.pdf_bytes,
                 });
             } else if let Some(selection) = &prepared.selection {
@@ -2039,6 +2049,7 @@ impl Conversation {
                     }
                     continue;
                 }
+                #[cfg(target_os = "linux")]
                 Event::PdfPageImage {
                     bytes,
                     width,

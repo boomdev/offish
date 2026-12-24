@@ -945,7 +945,10 @@ mod desktop {
                 .map_err(|e| e.to_string())
         }
         #[cfg(not(target_os = "linux"))]
-        Err("OpenCode currently requires Linux.".into())
+        {
+            let _ = id;
+            Err("OpenCode currently requires Linux.".into())
+        }
     }
 
     #[tauri::command]
@@ -980,6 +983,8 @@ mod desktop {
     fn cancel_opencode_login(id: u64) {
         #[cfg(target_os = "linux")]
         offish::agent::acp::auth::cancel(id);
+        #[cfg(not(target_os = "linux"))]
+        let _ = id;
     }
 
     #[tauri::command]

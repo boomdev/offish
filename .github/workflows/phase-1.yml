@@ -133,3 +133,20 @@ jobs:
           cargo test --locked --no-default-features
       - name: Build native desktop
         run: cargo build --locked
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Bundle source editor
+        working-directory: apps/desktop
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+      - name: Build native desktop
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: cargo build --locked -p offish

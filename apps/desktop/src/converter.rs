@@ -69,6 +69,7 @@ impl ImportControl {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_stop(label: &'static str, stop: Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self {
             state: Arc::new(Mutex::new(ImportState::Running)),

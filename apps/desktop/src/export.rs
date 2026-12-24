@@ -59,8 +59,14 @@ impl AppliedTemplate {
 }
 
 pub struct Snapshot {
+    // Windows library builds keep this captured snapshot opaque: render returns
+    // Unsupported without inspecting it. Linux rendering and the shared tests
+    // read every field.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     markdown: String,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     assets: BTreeMap<String, Vec<u8>>,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     substitutions: BTreeSet<&'static str>,
 }
 
@@ -275,11 +281,13 @@ fn valid_raster(extension: &str, bytes: &[u8]) -> bool {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
 struct PreparedTemplate {
     script: &'static str,
     style: String,
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn prepare_template(
     format: Format,
     template: &AppliedTemplate,
@@ -343,11 +351,7 @@ pub fn render(
     _template: &AppliedTemplate,
     _control: &converter::ImportControl,
 ) -> io::Result<Rendered> {
-    let Snapshot {
-        markdown: _,
-        assets: _,
-        substitutions: _,
-    } = snapshot;
+    let _snapshot = snapshot;
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Document export is currently available on Linux with the qualified converters.",
