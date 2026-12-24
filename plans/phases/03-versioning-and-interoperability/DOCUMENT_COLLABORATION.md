@@ -56,6 +56,7 @@ AI-01, AI-02, WS-03, NFR-02, NFR-04, NFR-05. Depends on A. Run in order.
 | DC-13 | H / M / M | Measure repeated reads and implement bounded per-turn reuse. Set explicit call, byte, memory and cancellation limits from fixtures. Test a question needing more than five operations, no-progress loops and invalidation on source change. |
 | DC-14 | M / M / H | Bind answer citations to host-issued evidence IDs, revision and exact spans. Reject fabricated IDs, cross-chat references and unauthorized reads. Preserve valid provenance across reload. |
 | DC-15 | M / M / M | Render keyboard-accessible citations that open and highlight the source. Verify focus return, Unicode offsets, moved or stale files and multiple citations to one file. |
+| DC-15a | H / H / H | Fix the WebKitGTK abort when opening a saved passage. Exercise Read and Source with multi-page Markdown, keyboard return, revision checks and an active accessibility registry. |
 
 ## C · Whole-document review
 
@@ -296,6 +297,14 @@ workspace/research.rs issues identifiers for nonempty document and section reads
 ## DC-15 evidence · 18 December 2026
 
 conversation.mjs and editor.mjs render native buttons, check saved revision and current buffer, and map UTF-8 bytes to CodeMirror offsets. Escape returns focus to the originating button. 106 JavaScript tests passed including citations.test.mjs for Unicode, CRLF, moved revisions and distinct button targets. Native focus behavior awaits interactive testing. DC-16 starts opt-in review.
+
+## DC-15a evidence · 24 December 2026
+
+Two WebKitGTK 2.54.3 renderer aborts followed citation navigation after a completed Cursor answer. A local replay using anonymized Markdown layout and the same nine byte ranges reproduced SIGABRT with matching WebKit frames 3 through 8. Public debug symbols were unavailable. Selecting the passage in Source view avoided the abort. A single caret in Preview also survived but lost the highlight.
+
+Markdown citations now switch to Source before selecting the passage and stay there until the user switches back. The editor checks the saved revision and current buffer, keeps plain-text references read-only and accounts for the leading BOM when mapping byte offsets. Escape from the editor returns to the originating button. Replaying all nine buttons, including the final range twice, verified selection, Escape and the return to Preview with AT-SPI enabled. No provider requests were made.
+
+The [Linux native regression](check-citation-navigation.py) uses the bundled editor, synthetic Markdown and mocked desktop IPC. It creates a private runtime directory before starting D-Bus, the compositor and the accessibility registry. Run it with Python after building the frontend. The native regression, 129 JavaScript tests, 323 offline Rust tests, frontend and desktop builds, formatting and whitespace checks passed. The Rust suite skipped 26 opt-in checks. Windows was not tested.
 
 ## DC-16 evidence · 18 December 2026
 

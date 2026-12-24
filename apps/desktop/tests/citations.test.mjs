@@ -10,6 +10,20 @@ test("citation boundaries use UTF-8 bytes and editor units", () => {
     assert.throws(() => citationRange({...disk,revision:"moved"},span));
 });
 
+test("citations align with the editor after a BOM, CRLF and a long UTF-8 passage", () => {
+    const prefix = "\uFEFF# Heading\r\n" + "é".repeat(30000);
+    const passage = "Last 😀 clause\uFEFF.\r\n";
+    const text = prefix + passage;
+    const disk = {revision: "saved", text};
+    const bytes = value => new TextEncoder().encode(value).length;
+    const span = {revision: disk.revision, start: bytes(prefix), end: bytes(text)};
+    const {anchor, head} = citationRange(disk, span);
+    const editorText = text.slice(1).replaceAll("\r\n", "\n");
+    assert.equal(editorText.slice(anchor, head), passage.replace("\r\n", "\n"));
+    assert.equal(head, editorText.length);
+    assert.throws(() => citationRange(disk, {...span, start: 0, end: 3}));
+});
+
 test("two citations in one file have independent native button targets", t => {
     const old = globalThis.document;
     t.after(() => globalThis.document = old);

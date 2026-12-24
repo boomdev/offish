@@ -27,6 +27,7 @@ let workspace = "";
 let folder = "";
 let active = null;
 let editor = null;
+let citationReturn = null;
 let choosing = false;
 let mutating = false;
 let searching = false;
@@ -870,19 +871,23 @@ $("review-keep-disk").onclick = async () => {
     if (active === item) focusEditorView();
 };
 
+function configureMarkdownMode(item, mode) {
+    item.markdownMode = mode;
+    editor.dispatch({effects: [
+        editorPreview.reconfigure(previewFor(item)),
+        editorLines.reconfigure(sourceLineNumbers(item)),
+    ]});
+    renderDocumentMode();
+}
+
 async function setMarkdownMode(item, mode) {
     if (!editor || !canPreview(item) || item.review || item.reviewBusy) return;
     try {
         await applyCell(item);
         if (active !== item) return;
-        item.markdownMode = mode;
-        editor.dispatch({effects: [
-            editorPreview.reconfigure(previewFor(item)),
-            editorLines.reconfigure(sourceLineNumbers(item)),
-        ]});
+        configureMarkdownMode(item, mode);
         editor.focus();
     } catch (error) { report(error); }
-    finally { renderDocumentMode(); }
 }
 
 async function cycleDocumentMode() {
@@ -944,6 +949,7 @@ function displayImage(item) {
 }
 
 function display(item, focusEditor = true) {
+    citationReturn = null;
     if (active?.cellDraft) applyCell(active).catch(report);
     $("add-to-chat").hidden = true;
     editor?.destroy();
@@ -3041,9 +3047,8 @@ async function revealAttachment(pill) {
     }
 }
 
-let citationReturn;
 document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && editor?.hasFocus && citationReturn?.isConnected) {
+    if (event.key === "Escape" && event.target === editor?.contentDOM && citationReturn?.isConnected) {
         event.preventDefault();
         const dialog = citationReturn.closest("dialog");
         if (dialog && !dialog.open) dialog.showModal();
@@ -3059,16 +3064,19 @@ const resetConversation = setupConversation({
             const disk = await invoke("read_document", {path});
             const selection = citationRange(disk, evidence);
             if (epoch !== viewEpoch || !button.isConnected) return;
-            const item = documents.get(path) ?? await open(path, "markdown");
+            const item = documents.get(path) ?? await open(path, isMarkdown(path) ? "markdown" : "reference", false);
             if (epoch !== viewEpoch || !button.isConnected) return;
             if (!item || item.path !== path || item.base.revision !== evidence.revision ||
-                hasChanges(item) || item.review || item.conflict || item.problem || item.saving || mutating) {
+                hasChanges(item) || item.cellDraft || item.review || item.reviewBusy || item.conflict || item.problem || item.saving || mutating) {
                 throw new Error("The cited source has changed or is unavailable.");
             }
-            if (active !== item) display(item);
-            if (!editor || editor.state.doc.toString() !== disk.text.replaceAll("\r\n", "\n")) {
+            if (active !== item) display(item, false);
+            if (!editor || editor.state.doc.toString() !== disk.text.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n")) {
                 throw new Error("Open the saved source to view this citation.");
             }
+            // WebKitGTK can abort when a native selection spans Markdown preview
+            // replacements. Restore the source DOM before selecting the exact bytes.
+            if (usePreview(item)) configureMarkdownMode(item, "source");
             editor.dispatch({selection, effects: EditorView.scrollIntoView(selection.anchor, {y: "center"})});
             citationReturn = button;
             editor.focus();

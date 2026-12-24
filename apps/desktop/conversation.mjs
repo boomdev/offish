@@ -91,10 +91,13 @@ export function citationRange(disk, evidence) {
     const bytes = new TextEncoder().encode(disk.text);
     const offset = at => {
         if (at > bytes.length || (bytes[at - 1] === 13 && bytes[at] === 10)) throw new Error("Invalid citation.");
-        return new TextDecoder("utf-8", {fatal: true, ignoreBOM: true})
+        // The editor omits the initial BOM. Keep any later U+FEFF characters.
+        return new TextDecoder("utf-8", {fatal: true})
             .decode(bytes.subarray(0, at)).replaceAll("\r\n", "\n").length;
     };
-    return {anchor: offset(start), head: offset(end)};
+    const anchor = offset(start), head = offset(end);
+    if (anchor === head) throw new Error("Invalid citation.");
+    return {anchor, head};
 }
 
 export function paintCitations(node, message, label, reveal) {

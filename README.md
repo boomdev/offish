@@ -178,6 +178,7 @@ Check the proposed file before choosing **Accept**. Rejecting the
 proposal leaves the workspace unchanged.
 
 Choose **Source** under a cited answer to highlight the saved passage.
+Markdown citations open in **Source** view so you can select the exact text.
 **Read** opens a retrieved passage the answer did not explicitly cite.
 Press Escape in the editor to return. Older messages and discovery results
 may have line labels only.
