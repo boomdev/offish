@@ -1,6 +1,6 @@
 use super::{Event, STDOUT_LINE_LIMIT, io, mpsc};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
 const TOOL_LINE_LIMIT: usize = 8 * STDOUT_LINE_LIMIT;
@@ -17,7 +17,7 @@ struct Header<'a> {
 struct Call {
     call_id: String,
     subtype: String,
-    tool_call: Value,
+    tool_call: Map<String, Value>,
 }
 
 pub(super) struct Activity {
@@ -64,16 +64,25 @@ impl Activity {
         if call.call_id.is_empty() || call.call_id.len() > 256 {
             return Err(invalid());
         }
-        let (kind, details) = if let Some(kind) = call.tool_call["tool"]["case"].as_str() {
-            (kind, &call.tool_call["tool"]["value"])
+        // The protobuf JSON places call metadata alongside the tool oneof.
+        // Exclude only the declared metadata so ambiguous operations still fail.
+        let mut operations = call.tool_call.iter().filter(|(name, _)| {
+            !matches!(
+                name.as_str(),
+                "hookAdditionalContexts" | "toolCallId" | "startedAtMs" | "completedAtMs"
+            )
+        });
+        let (name, payload) = operations.next().ok_or_else(invalid)?;
+        if operations.next().is_some() {
+            return Err(invalid());
+        }
+        let (kind, details) = if name == "tool" {
+            (
+                payload["case"].as_str().ok_or_else(invalid)?,
+                &payload["value"],
+            )
         } else {
-            let object = call
-                .tool_call
-                .as_object()
-                .filter(|fields| fields.len() == 1)
-                .ok_or_else(invalid)?;
-            let (kind, details) = object.iter().next().ok_or_else(invalid)?;
-            (kind.as_str(), details)
+            (name.as_str(), payload)
         };
         let label = match kind {
             "readToolCall" => "Read",
@@ -139,10 +148,16 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let event = json!({
             "type":"tool_call","subtype":"completed","call_id":"read-1",
-            "tool_call":{"readToolCall":{
-                "args":{"path":"/workspace/root-0/contract.md"},
-                "result":{"content":"x".repeat(STDOUT_LINE_LIMIT)}
-            }}
+            "tool_call":{
+                "readToolCall":{
+                    "args":{"path":"/workspace/root-0/contract.md"},
+                    "result":{"success":{"content":"x".repeat(STDOUT_LINE_LIMIT)}}
+                },
+                "hookAdditionalContexts":[],
+                "toolCallId":"read-1",
+                "startedAtMs":"1000",
+                "completedAtMs":"2000"
+            }
         });
         let result = json!({"type":"result","result":"final","is_error":false});
         let stream = format!("{event}\n{event}\n{result}\n");
@@ -154,6 +169,35 @@ mod tests {
             Event::Activity(s) if s == "Native workspace · Read finished · root-0/contract.md"
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn native_stream_refuses_ambiguous_and_disallowed_operations_with_metadata() {
+        let (tx, _) = mpsc::channel();
+        let mut activity = Activity::new(Some(tx));
+        for (call, expected) in [
+            (
+                json!({"hookAdditionalContexts":[]}),
+                "invalid workspace tool event",
+            ),
+            (
+                json!({"hookAdditionalContexts":[],"readToolCall":{},"shellToolCall":{}}),
+                "invalid workspace tool event",
+            ),
+            (
+                json!({"tool":{"case":"readToolCall","value":{}},"shellToolCall":{}}),
+                "invalid workspace tool event",
+            ),
+            (
+                json!({"startedAtMs":"1000","shellToolCall":{}}),
+                "outside the native workspace file policy",
+            ),
+        ] {
+            let frame =
+                json!({"type":"tool_call","subtype":"started","call_id":"1","tool_call":call});
+            let error = activity.observe(&frame.to_string()).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[test]

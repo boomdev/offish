@@ -229,3 +229,12 @@ The installed CLI started inside the namespace with synthetic credentials and no
 The full serial Rust suite passed 297 unit, 11 Markdown and 25 workspace tests with 31 ignored. An earlier parallel run hit the intermittent busy-turn failure in the chat-history retention test. All 17 frontend test files passed. Formatting, diff whitespace, desktop build and check passed. Clippy completed with the existing warning set.
 
 Signed-in Cursor behavior, service costs and Windows native isolation remain unverified. The current Windows Job cannot provide the filesystem boundary required for native file tools.
+
+
+### DC-33J follow-up · Cursor tool event compatibility
+
+A signed-in turn stopped on an invalid workspace tool event. Qualify the installed CLI's serialized tool envelope offline. Accept its call metadata alongside exactly one permitted operation. Keep ambiguous and disallowed tool events outside the native file policy.
+
+The installed CLI's protobuf serializer produced `readToolCall` alongside `hookAdditionalContexts`, `toolCallId`, `startedAtMs` and `completedAtMs`. The previous parser required a single field and rejected this normal envelope. It now distinguishes those four metadata fields from tool operations. Parser tests passed for a large read, duplicate progress, ambiguous tool operations and shell refusal. Both offline native Cursor fixtures passed, including Ask with a verified citation and Edit with reviewed creation using metadata-bearing start and completion events.
+
+The locked desktop build and formatting checks passed. The full serial Rust suite passed 298 unit, 11 Markdown and 25 workspace tests with 31 ignored. Signed-in prompts were outside this verification.

@@ -561,7 +561,9 @@ mod chat_tests {
         let installed = temp.0.join("cli");
         fs::create_dir(&installed).unwrap();
         fs::copy(package.join("node"), installed.join("node")).unwrap();
-        fs::write(installed.join("index.js"), r#"
+        fs::write(
+            installed.join("index.js"),
+            r#"
           const fs = require('node:fs');
           const assert = require('node:assert/strict');
           if (process.argv.includes('--version')) {
@@ -584,11 +586,18 @@ mod chat_tests {
           const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
           assert(lines.at(-1) === 'Notice period is 41 days.');
           const emit = frame => console.log(JSON.stringify(frame));
-          emit({type:'tool_call',subtype:'completed',call_id:'1',tool_call:{readToolCall:{args:{path:file}}}});
+          const tool = (id, operation, path) => {
+            const call = {[operation]:{args:{path}}, hookAdditionalContexts:[],
+              toolCallId:id, startedAtMs:'1000'};
+            emit({type:'tool_call',subtype:'started',call_id:id,tool_call:call});
+            emit({type:'tool_call',subtype:'completed',call_id:id,
+              tool_call:{...call,completedAtMs:'2000'}});
+          };
+          tool('1', 'readToolCall', file);
           if (context.request === 'Write comments') {
             assert(context.conversation_history.length > 0);
             fs.writeFileSync('root-0/Comments.md', 'Proposed comment.\n');
-            emit({type:'tool_call',subtype:'completed',call_id:'2',tool_call:{editToolCall:{args:{path:'root-0/Comments.md'}}}});
+            tool('2', 'editToolCall', 'root-0/Comments.md');
           }
           const answer = JSON.stringify({
             summary:'The notice period is 41 days.', requires_edit:false,
@@ -596,7 +605,9 @@ mod chat_tests {
           });
           emit({type:'assistant',message:{role:'assistant',content:[{type:'text',text:answer}]}});
           emit({type:'result',is_error:false,result:'I will check the contract first.\n' + answer});
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         let binary = installed.join("cursor-agent");
         fs::write(
             &binary,
