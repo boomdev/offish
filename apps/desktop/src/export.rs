@@ -576,8 +576,9 @@ mod tests {
                 .as_nanos();
             let location =
                 std::env::temp_dir().join(format!("offish-p308-{}-{nonce}", std::process::id()));
+            fs::create_dir_all(location.join("root/notes")).unwrap();
+            let location = crate::platform::canonicalize(&location).unwrap();
             let root = location.join("root");
-            fs::create_dir_all(root.join("notes")).unwrap();
             fs::write(root.join("notes/document.md"), SOURCE).unwrap();
             fs::write(
                 root.join("notes/pixel image.png"),

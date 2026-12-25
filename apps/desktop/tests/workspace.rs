@@ -320,6 +320,12 @@ fn search_updates_metadata_cache_and_reports_editor_coordinates() {
     let fixture = Fixture::new();
     let path = fixture.0.join("brief.md");
     fs::write(&path, "\u{feff}😀 NÉEDLE\r\nsecond line\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(60))
+        .unwrap();
     fs::write(fixture.0.join("invalid.md"), [0xff, 0xfe]).unwrap();
     fs::write(fixture.0.join("nul.md"), "needle\0").unwrap();
     let root = Workspace::open(&fixture.0).unwrap();
@@ -903,11 +909,10 @@ fn explorer_duplicates_independent_trees_and_never_publishes_failed_copies() {
 fn explorer_trash_survives_reopen_and_restores_without_replacing() {
     let root = Fixture::new();
     let private = Fixture::new();
-    #[cfg(unix)]
-    fs::set_permissions(&private.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let recovery = private.0.join("recovery");
     let workspace = Workspace::open(&root.0)
         .unwrap()
-        .with_recovery(private.0.clone());
+        .with_recovery(recovery.clone());
     fs::create_dir(root.0.join("Notes")).unwrap();
     fs::write(root.0.join("Notes/brief.md"), "original").unwrap();
     let base = workspace.read("Notes/brief.md").unwrap();
@@ -916,7 +921,7 @@ fn explorer_trash_survives_reopen_and_restores_without_replacing() {
     drop(workspace);
     let reopened = Workspace::open(&root.0)
         .unwrap()
-        .with_recovery(private.0.clone());
+        .with_recovery(recovery.clone());
     let items = reopened.list_trash().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].path, "Notes");
@@ -947,8 +952,7 @@ fn empty_trash_purges_available_workspace_roots_without_touching_other_data() {
     let second = Fixture::new();
     let outside = Fixture::new();
     let private = Fixture::new();
-    #[cfg(unix)]
-    fs::set_permissions(&private.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let recovery = private.0.join("recovery");
     let record = SavedWorkspace {
         id: 1,
         roots: vec![first.0.clone(), second.0.clone()],
@@ -957,10 +961,10 @@ fn empty_trash_purges_available_workspace_roots_without_touching_other_data() {
         open_documents: Vec::new(),
         active_document: None,
     };
-    let active = ActiveWorkspace::open(record.clone(), &private.0);
+    let active = ActiveWorkspace::open(record.clone(), &recovery);
     let unrelated = Workspace::open(&outside.0)
         .unwrap()
-        .with_recovery(private.0.clone());
+        .with_recovery(recovery.clone());
 
     fs::write(first.0.join("note.md"), "old").unwrap();
     fs::create_dir(second.0.join("folder")).unwrap();
@@ -995,7 +999,7 @@ fn empty_trash_purges_available_workspace_roots_without_touching_other_data() {
     }
     for path in &record.roots {
         let (device, inode) = identity(path);
-        let trash = private.0.join(format!("trash-{device}-{inode}"));
+        let trash = recovery.join(format!("trash-{device}-{inode}"));
         assert_eq!(fs::read_dir(trash).unwrap().count(), 0);
     }
     assert_eq!(fs::read(first.0.join("note.md")).unwrap(), b"replacement");
@@ -1006,7 +1010,7 @@ fn empty_trash_purges_available_workspace_roots_without_touching_other_data() {
 
     let mut incomplete = record;
     incomplete.roots.insert(0, private.0.join("missing-root"));
-    let active = ActiveWorkspace::open(incomplete, &private.0);
+    let active = ActiveWorkspace::open(incomplete, &recovery);
     let reachable = active.route("root-1").unwrap().1;
     reachable.trash_entry("note.md").unwrap();
     let error = active.empty_trash().unwrap_err().to_string();
@@ -1039,12 +1043,11 @@ fn native_file_selection_keeps_paths_workspace_relative_and_rejects_symlinks() {
 fn explorer_permanent_delete_leaves_no_restore_point_and_does_not_follow_links() {
     let root = Fixture::new();
     let private = Fixture::new();
+    let recovery = private.0.join("recovery");
     let outside = Fixture::new();
-    #[cfg(unix)]
-    fs::set_permissions(&private.0, fs::Permissions::from_mode(0o700)).unwrap();
     let workspace = Workspace::open(&root.0)
         .unwrap()
-        .with_recovery(private.0.clone());
+        .with_recovery(recovery.clone());
     fs::create_dir(root.0.join("Notes")).unwrap();
     fs::write(root.0.join("Notes/brief.md"), "discard").unwrap();
     let retained = outside.0.join("retained.md");
@@ -1063,16 +1066,10 @@ fn explorer_permanent_delete_leaves_no_restore_point_and_does_not_follow_links()
 #[test]
 fn open_documents_and_chat_settings_survive_reopen() {
     let root = Fixture::new();
-    let config = Fixture::new();
-    let chat = Fixture::new();
-    let recovery = Fixture::new();
-    #[cfg(unix)]
-    {
-        for path in [&config.0, &chat.0, &recovery.0] {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-    }
-    let store = CatalogStore::new(config.0.clone());
+    let state = Fixture::new();
+    let store = CatalogStore::new(state.0.join("config"));
+    let chat = state.0.join("chat");
+    let recovery = state.0.join("recovery");
     let saved = store
         .update(|catalog| catalog.remember(vec![root.0.clone()]))
         .unwrap();
@@ -1096,8 +1093,8 @@ fn open_documents_and_chat_settings_survive_reopen() {
             .is_err()
     );
 
-    let active = ActiveWorkspace::open(updated, &recovery.0);
-    let history = HistoryStore::new(&chat.0, &active).unwrap();
+    let active = ActiveWorkspace::open(updated, &recovery);
+    let history = HistoryStore::new(&chat, &active).unwrap();
     let settings = ChatSettings {
         provider: "codex".into(),
         model: "gpt-test".into(),
@@ -1114,7 +1111,7 @@ fn open_documents_and_chat_settings_survive_reopen() {
             })
             .is_err()
     );
-    let reopened = HistoryStore::new(&chat.0, &active).unwrap();
+    let reopened = HistoryStore::new(&chat, &active).unwrap();
     assert_eq!(reopened.settings().unwrap(), settings);
     assert!(
         reopened

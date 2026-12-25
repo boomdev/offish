@@ -1,124 +1,80 @@
 # Windows native workspace qualification
 
-Start with the offline tests on a regular Windows account and use a disposable workspace with synthetic files. The desktop candidate enables native workspace mode for Codex only. Keep credentials, raw provider frames, and user document content out of the report.
+Run from native Windows PowerShell under a regular Windows user account. Use a disposable workspace and synthetic fixtures. A local editor window opened on the Windows checkout can run the PowerShell commands. Use WSL for Linux checks with a separate Cargo target directory. Keep credentials, raw provider frames, and user document content out of the report.
 
 ## Prerequisites
 
-- Windows 10 or 11 with AppContainer support
-- The repository MSVC Rust toolchain
-- Node.js, matching the current Windows CI job
-- Codex CLI for Codex checks
-- Cursor CLI for the Cursor startup probe
-- For the separate-volume case, set `OFFISH_WINDOWS_SECOND_VOLUME` to an existing disposable folder on a second writable volume.
+- Windows 10 or 11 with AppContainer support and the repository's Windows MSVC Rust toolchain.
+- The installed Codex CLI and Cursor CLI Node package. Node.js is also needed to build the desktop bundle.
+- Dependencies from `cargo fetch --locked` in a fresh checkout. For desktop builds, use the Windows npm installation in the Windows checkout.
 
-A fresh checkout needs dependency preparation before the compile and test commands:
-
-```powershell
-cargo fetch --locked
-```
-
-Record:
+Record the Windows build and installed versions. Offish resolves Codex from `OFFISH_CODEX_BINARY`, mise installs, `PATH`, or npm vendor folders. It resolves Cursor from `OFFISH_CURSOR_BINARY`, `PATH`, or the standard per-user Cursor CLI launcher. Record the version of the executable or package actually selected.
 
 ```powershell
 [System.Environment]::OSVersion.VersionString
+rustc -vV
 codex --version
-cursor-agent --version
+$cursorLauncher = Join-Path $env:LOCALAPPDATA 'cursor-agent\cursor-agent.cmd'
+if (Test-Path -LiteralPath $cursorLauncher) { & $cursorLauncher --version }
 Get-PSDrive -PSProvider FileSystem | Select-Object Name, Root
 ```
 
-Distinct failures to record:
+If the host control itself fails with WinSock 10013, or the execution environment blocks creating profiles, rerun from an ordinary Windows terminal. The host loopback control must succeed before the access test can establish AppContainer denial. Keep host and AppContainer policy unchanged.
 
-- missing Codex or Cursor runtime
-- AppContainer startup blocked
-- contained CLI nonzero exit or invalid version
-- probe executable could not start or could not read the private view
-- process observation unavailable
-- no second writable volume, reported as pending for that case only
+## Run the offline suite
 
-## Compile the Windows tests first
+From the repository root, set `OFFISH_WINDOWS_SECOND_VOLUME` to an existing disposable folder on a different writable volume if available:
 
 ```powershell
-$env:RUSTFLAGS = "-Dwarnings"
-cargo test --locked --no-default-features --no-run windows_workspace_
+$env:OFFISH_WINDOWS_SECOND_VOLUME = 'D:\Offish-qualification'
 ```
 
-Expected: the test binary builds. Do not treat a successful compile as Windows qualification.
-
-Discover the exact Windows test names:
+Run the [PowerShell test runner](Test-WindowsWorkspace.ps1):
 
 ```powershell
-cargo test --locked --no-default-features -- --list | Select-String "windows_workspace_"
+.\apps\desktop\src\agent\workspace\Test-WindowsWorkspace.ps1
+$LASTEXITCODE
 ```
 
-Every `--exact` filter below must match one of those names.
+The runner compiles the library test binary with warnings denied, verifies the exact test names, and runs each case serially. It reports each named result and Cargo exit status. A failed case leaves later cases runnable. Without a second volume supplied, the table reports that case as pending. The runner exits nonzero if an executed test fails or its filter does not select exactly one test.
 
-## Executable discovery
-
-Offish resolves Codex from `OFFISH_CODEX_BINARY`, mise installs, `PATH`, or the npm vendor folders. It resolves Cursor from `OFFISH_CURSOR_BINARY`, `PATH`, or `%LOCALAPPDATA%\cursor-agent\cursor-agent.cmd`. The contained Cursor probe uses that same discovery, copies the CLI into a disposable runtime folder, and starts `node.exe` with the CLI `index.js` entry point. Installed-package permissions stay unchanged.
-
-## Route checks
-
-Ordinary Windows build, both providers stay mediated:
+To run a single fixture, use the library target and exact test name:
 
 ```powershell
-cargo test --locked --no-default-features agent::workspace::windows_qualify::windows_workspace_default_route_stays_mediated -- --exact --nocapture
+$env:RUSTFLAGS = '-Dwarnings'
+$prefix = 'agent::workspace::windows_qualify::windows_workspace_'
+cargo test --locked --no-default-features --lib -- --list | Select-String 'windows_workspace_'
+cargo test --locked --no-default-features --lib "${prefix}codex_offline_ask_edit" -- --ignored --exact --nocapture --test-threads=1
+$LASTEXITCODE
 ```
 
-Expected output includes `running 1 test` and a pass. Codex and Cursor resolve to the mediated route.
+For the non-ignored route test, omit `--ignored`. Repeat it with `--features windows-native-workspace-candidate` to verify the candidate routing configuration.
 
-Candidate feature build, Codex may resolve native and Cursor stays mediated:
+## Evidence required
 
-```powershell
-cargo test --locked --no-default-features --features windows-native-workspace-candidate agent::workspace::windows_qualify::windows_workspace_default_route_stays_mediated -- --exact --nocapture
-```
-
-Expected output includes `running 1 test`.
-
-## Independent offline tests
-
-Run each ignored test on its own. Every command must print `running 1 test`. A command that prints `running 0 tests` is not evidence.
-
-```powershell
-cargo test --locked --no-default-features agent::workspace::windows_qualify::windows_workspace_launch_and_access_policy -- --ignored --exact --nocapture --test-threads=1
-cargo test --locked --no-default-features agent::workspace::windows_qualify::windows_workspace_scope_rejects_links_and_streams -- --ignored --exact --nocapture --test-threads=1
-cargo test --locked --no-default-features agent::workspace::windows_qualify::windows_workspace_scope_second_volume -- --ignored --exact --nocapture --test-threads=1
-cargo test --locked --no-default-features agent::workspace::windows_qualify::windows_workspace_codex_launch -- --ignored --exact --nocapture --test-threads=1
-cargo test --locked --no-default-features agent::workspace::windows_qualify::windows_workspace_codex_offline_ask_edit -- --ignored --exact --nocapture --test-threads=1
-cargo test --locked --no-default-features agent::workspace::windows_qualify::windows_workspace_codex_cancellation -- --ignored --exact --nocapture --test-threads=1
-cargo test --locked --no-default-features agent::workspace::windows_qualify::windows_workspace_cancellation_drains_the_job -- --ignored --exact --nocapture --test-threads=1
-cargo test --locked --no-default-features agent::workspace::windows_qualify::windows_workspace_cursor_startup -- --ignored --exact --nocapture --test-threads=1
-```
-
-Set the separate-volume folder before running that case. Replace the example path with your disposable folder. If you have one volume, record that case as pending.
-
-```powershell
-$env:OFFISH_WINDOWS_SECOND_VOLUME = "D:\Offish-qualification"
-```
-
-Expected outcomes:
-
-- Access: the contained probe starts and reads the private view. Ask cannot write. Host and credential canaries stay unread. The host control reaches the local endpoint first. Loopback denial is local reachability evidence only.
-- Scope: junction, case alias, alternate stream, hidden and ignored fixtures are created. Projection excludes the junction or refuses the snapshot. The projected contract has no extra stream. Case aliases produce one projected file or a refusal.
-- Second volume: the host control reads a canary on a volume with a different identity, and the contained probe cannot. If no second writable volume exists, record that case as pending.
-- Codex launch: contained `codex --version` succeeds and the synthetic contract is projected.
-- Codex Ask/Edit: Conversation selects the native route, the synthetic upstream observes a file-tool result, the late citation is exact, a selected-range edit keeps surrounding bytes, Reject leaves originals unchanged, Accept uses workspace review validation, and a stale source refuses Accept.
-- Cancellation: the helper writes a readiness file, cancel or job termination stops the process tree, descendant observation succeeds, the lease is released, and saved files stay unchanged.
-- Cursor startup: missing runtime, blocked AppContainer startup, nonzero exit, and successful version output are distinct. Cursor stays unqualified unless startup succeeds.
-
-The Cursor candidate stays unavailable while outbound network and credential boundaries for the real Cursor CLI remain unverified. A synthetic probe with the Cursor capability is not that evidence.
+- Routes. Ordinary Windows builds select mediated for both providers. In the candidate configuration the route test allows native Codex and keeps Cursor mediated.
+- Access. The contained probe starts and reads the private view. Ask cannot write. The host and credential canaries stay unread. The host control reaches the local endpoint first. Loopback denial establishes local reachability only.
+- Scope. The projection excludes the junction or refuses the snapshot, excludes hidden and ignored files, and contains no alternate stream on the projected contract. Case aliases produce one projected file or a refusal. On a distinct second volume, the host reads the canary and the contained probe cannot.
+- Lifetime. The helper signals readiness. Cancellation stops the root and descendant before the test releases the workspace. Record confirmed descendant termination and the conversation's lease and saved-file assertions.
+- Codex. The contained version and projection test passes. The real App Server initializes through the production launch and relay. In the offline conversation the synthetic upstream observes a file-tool result, the late citation is exact, a selected-range edit preserves surrounding bytes, Reject preserves originals, Accept uses workspace review validation, and stale-source Accept is refused. Cancellation must reach a running turn before it exercises the lease and cleanup assertions.
+- Cursor. The installed CLI reports an accepted version on the host. The fixture copies the Node package to a disposable folder and grants read and execute access only on the copy. Bare Node and the Cursor version command each complete inside the Job within their respective deadlines. On failure report whether discovery, the host control, Node or the version command failed. Qualification also needs separate evidence for the real CLI's outbound network and credential boundaries.
 
 ## Candidate desktop build
 
-Build the Codex desktop candidate after the shared isolation and job tests, the Codex launch, Ask/Edit and cancellation tests, and both route checks pass. Record the second-volume result separately if you have one writable volume. Report Cursor startup separately so a Cursor failure does not hide the Codex results.
+Build the Codex desktop candidate after both route checks, the applicable shared isolation and Job tests, and the Codex launch, offline Ask/Edit and cancellation tests pass. Record the second-volume and Cursor results separately.
 
 ```powershell
-npm --prefix apps/desktop ci --ignore-scripts --no-audit --no-fund
-npm --prefix apps/desktop run build
-$env:RUSTFLAGS = "-Dwarnings"
+npm.cmd --prefix apps/desktop ci --ignore-scripts --no-audit --no-fund
+npm.cmd --prefix apps/desktop run build
+$env:RUSTFLAGS = '-Dwarnings'
 cargo build --locked --features desktop,windows-native-workspace-candidate
 .\target\debug\offish.exe
 ```
 
-This feature is temporary and build-only. There is no persistent app setting. In the candidate desktop, Codex chat should show the native workspace route. Cursor should remain on Offish tools.
+This feature is temporary and build-only. Confirm the native workspace route in Codex chat and Offish tools in Cursor chat. The maintainer controls signed-in Ask, Edit, and Cancel checks using the existing Offish sign-in on a disposable workspace. Record the observed route, process cleanup and review results without live data.
 
-Signed-in Ask, Edit, and Cancel checks use the existing Offish sign-in on a disposable workspace and stay under maintainer control.
+## Installed provider results
+
+On Windows build 26200, Codex CLI 0.180.0 passes the contained version check. App Server exits with code 1 before initialization when it cannot canonicalize the private `CODEX_HOME` inside AppContainer. The offline Ask/Edit and cancellation cases remain blocked at that stage. Re-run them with an AppContainer-compatible App Server before launching the desktop candidate. [Upstream Codex issue](https://github.com/openai/codex/issues/45871)
+
+With Cursor CLI `2026.12.10-bbb5732`, the installed CLI version control and contained bare Node probe pass. The contained Cursor entry point times out during the offline version check. Re-run the startup case when a compatible CLI is available. Both native provider pairings remain unqualified. The separate-volume case is pending on this machine.

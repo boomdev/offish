@@ -1449,7 +1449,7 @@ fn launch(
     #[cfg(windows)]
     {
         if matches!(run, Run::Workspace(_)) {
-            windows::launch_workspace(binary, home, material, run)
+            windows::launch_workspace(home, material, run)
         } else {
             windows::launch(binary, home, material, run)
         }

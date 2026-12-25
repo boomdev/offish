@@ -13,14 +13,19 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::UNIX_EPOCH,
 };
 
 const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/codex-relay-launcher.exe"));
 pub(super) const PROCESS_LIMIT: u32 = 32;
+const HELPERS: [&str; 2] = ["codex-code-mode-host.exe", "codex-exec-server.exe"];
+static STAGING: AtomicU64 = AtomicU64::new(0);
 
 /// A command for one sandboxed run with the same builder calls as `Command`.
 pub(in crate::agent) struct Sandbox {
@@ -70,7 +75,7 @@ impl Sandbox {
                 capabilities: &[capability],
                 stdin: Stream::Piped,
                 stdout: Stream::Piped,
-                stderr: Stream::Null,
+                stderr: Stream::Piped,
                 limits: Limits {
                     processes: Some(PROCESS_LIMIT),
                     ..Limits::default()
@@ -94,11 +99,29 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        if let Some(state) = &self.state {
-            let _ = sandbox::set_access(state, &[], true);
-            let _ = sandbox::set_label(state, false);
-        }
+        restore_state(self.state.as_deref());
         drop(self.view.take());
+    }
+}
+
+struct PreparedState(Option<PathBuf>);
+
+impl PreparedState {
+    fn disarm(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for PreparedState {
+    fn drop(&mut self) {
+        restore_state(self.0.as_deref());
+    }
+}
+
+fn restore_state(state: Option<&Path>) {
+    if let Some(state) = state {
+        let _ = sandbox::set_access(state, &[], true);
+        let _ = sandbox::set_label(state, false);
     }
 }
 
@@ -107,47 +130,45 @@ pub(super) fn sandbox(
     relay: Option<&relay::Relay>,
     state: Option<&Path>,
 ) -> io::Result<Sandbox> {
-    let unavailable = |_| io::Error::other("Could not prepare the Codex AppContainer sandbox.");
-    let runtime = runtime_dir().map_err(unavailable)?;
-    let codex = install_binary(&runtime, binary).map_err(unavailable)?;
+    let runtime = runtime_dir()?;
+    let bundle = install_bundle(&runtime, binary)?;
     let container = match relay {
         Some(relay) => relay.container.clone(),
-        None => Arc::new(Container::create("codex").map_err(unavailable)?),
+        None => Arc::new(Container::create("codex")?),
     };
     let home = container.folder().to_path_buf();
     let temp = home.join("temp");
-    fs::create_dir_all(&temp).map_err(unavailable)?;
+    fs::create_dir_all(&temp)?;
+    let mut prepared = PreparedState(None);
     let codex_home = match state {
-        Some(state) => state.to_path_buf(),
+        Some(state) => {
+            prepared = PreparedState(Some(state.to_path_buf()));
+            state.to_path_buf()
+        }
         None => {
             let directory = home.join("codex");
-            fs::create_dir_all(&directory).map_err(unavailable)?;
+            fs::create_dir_all(&directory)?;
             directory
         }
     };
-    // AppContainer processes cannot write medium-integrity storage, and Codex
-    // 0.180 treats a failed CODEX_HOME canonicalize as fatal for App Server.
+    // AppContainer processes need low-integrity storage for their private state.
     for directory in [&home, &temp, &codex_home] {
         sandbox::set_access(
             directory,
-            &[sandbox::allow(container.sid(), "FA", true).map_err(unavailable)?],
+            &[sandbox::allow(container.sid(), "FA", true)?],
             true,
-        )
-        .map_err(unavailable)?;
-        sandbox::set_label(directory, true).map_err(unavailable)?;
+        )?;
+        sandbox::set_label(directory, true)?;
     }
     let mut command = Sandbox {
         container,
-        program: codex.clone(),
+        program: bundle.codex.clone(),
         args: Vec::new(),
         env: Vec::new(),
-        state: None,
+        state: prepared.disarm(),
         directory: home.clone(),
         view: None,
     };
-    if let Some(state) = state {
-        command.state = Some(state.to_path_buf());
-    }
     for name in ["SystemRoot", "SystemDrive", "windir"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
@@ -162,13 +183,13 @@ pub(super) fn sandbox(
         .env("TMP", &temp)
         .env("CODEX_HOME", &codex_home)
         .env("CODEX_SQLITE_HOME", &codex_home)
-        .env("PATH", &runtime);
+        .env("PATH", &bundle.directory);
     if let Some(relay) = relay {
-        command.program = install_launcher(&runtime).map_err(unavailable)?;
+        command.program = install_launcher(&runtime)?;
         command
             .env("OFFISH_RELAY_ACCEPTS", relay.policy.wire())
             .env("OFFISH_RELAY_PIPE", &relay.pipe)
-            .env("OFFISH_RELAY_PROGRAM", &codex);
+            .env("OFFISH_RELAY_PROGRAM", &bundle.codex);
     }
     Ok(command)
 }
@@ -200,60 +221,80 @@ fn digest(parts: &[&[u8]]) -> String {
         .collect()
 }
 
-/// Copy the resolved Codex executable where the container can execute it.
-/// The copy is keyed by the source path, size and modification time.
-fn install_binary(runtime: &Path, binary: &Path) -> io::Result<PathBuf> {
-    let metadata = fs::metadata(binary)?;
-    let modified = metadata
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let key = digest(&[
-        binary.as_os_str().as_encoded_bytes(),
-        &metadata.len().to_le_bytes(),
-        &modified.to_le_bytes(),
-    ]);
-    let installed = place(runtime, "codex", &key, |file| {
-        io::copy(&mut File::open(binary)?, file).map(|_| ())
-    })?;
-    install_helpers(runtime, binary)?;
-    Ok(installed)
+struct Bundle {
+    directory: PathBuf,
+    codex: PathBuf,
 }
 
-/// App Server resolves `codex-code-mode-host.exe` beside the launched binary.
-fn install_helpers(runtime: &Path, binary: &Path) -> io::Result<()> {
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    path: PathBuf,
+    len: u64,
+    modified: u128,
+}
+
+fn stamp(path: &Path) -> io::Result<Stamp> {
+    let metadata = fs::metadata(path)?;
+    Ok(Stamp {
+        path: path.to_owned(),
+        len: metadata.len(),
+        modified: metadata
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    })
+}
+
+fn helper_sources(binary: &Path) -> Vec<(String, PathBuf)> {
     let Some(directory) = binary.parent() else {
-        return Ok(());
+        return Vec::new();
     };
-    for name in ["codex-code-mode-host.exe", "codex-exec-server.exe"] {
-        let source = directory.join(name);
-        let Some(source) = native_executable(&source) else {
-            continue;
-        };
-        let target = runtime.join(name);
-        if fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_file())
-            && fs::metadata(&source)?.len() == fs::metadata(&target)?.len()
-        {
-            grant_runtime_file(&target)?;
-            continue;
-        }
-        let staging = runtime.join(format!(".{name}.{}.pending", std::process::id()));
-        let result = (|| {
-            io::copy(&mut File::open(&source)?, &mut File::create(&staging)?)?;
-            grant_runtime_file(&staging)?;
-            match fs::rename(&staging, &target) {
-                Err(_) if target.is_file() => Ok(()),
-                result => result,
-            }
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&staging);
-        }
-        result?;
-        grant_runtime_file(&target)?;
+    HELPERS
+        .into_iter()
+        .filter_map(|name| {
+            native_executable(&directory.join(name)).map(|source| (name.to_owned(), source))
+        })
+        .collect()
+}
+
+fn bundle_key(binary: &Stamp, helpers: &[(String, Stamp)]) -> String {
+    let mut parts: Vec<Vec<u8>> = vec![
+        binary.path.as_os_str().as_encoded_bytes().to_vec(),
+        binary.len.to_le_bytes().to_vec(),
+        binary.modified.to_le_bytes().to_vec(),
+    ];
+    for (name, helper) in helpers {
+        parts.push(name.as_bytes().to_vec());
+        parts.push(helper.path.as_os_str().as_encoded_bytes().to_vec());
+        parts.push(helper.len.to_le_bytes().to_vec());
+        parts.push(helper.modified.to_le_bytes().to_vec());
     }
-    Ok(())
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    digest(&refs)
+}
+
+fn bundle_matches(directory: &Path, binary: &Stamp, helpers: &[(String, Stamp)]) -> bool {
+    let matches = |name: &str, expected: u64| {
+        fs::symlink_metadata(directory.join(name))
+            .ok()
+            .filter(|metadata| metadata.is_file() && metadata.len() == expected)
+            .is_some()
+    };
+    fs::symlink_metadata(directory).is_ok_and(|metadata| {
+        metadata.is_dir()
+            && std::os::windows::fs::MetadataExt::file_attributes(&metadata)
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                == 0
+    }) && matches("codex.exe", binary.len)
+        && helpers
+            .iter()
+            .all(|(name, helper)| matches(name, helper.len))
+}
+
+fn grant_runtime_tree(path: &Path) -> io::Result<()> {
+    let capability = sandbox::capability(RUNTIME_CAPABILITY)?;
+    sandbox::grant(path, capability, sandbox::READ_EXECUTE)
 }
 
 fn grant_runtime_file(path: &Path) -> io::Result<()> {
@@ -261,60 +302,113 @@ fn grant_runtime_file(path: &Path) -> io::Result<()> {
     sandbox::set_access(path, &[sandbox::allow(capability, "GRGX", false)?], false)
 }
 
-fn install_launcher(runtime: &Path) -> io::Result<PathBuf> {
-    let key = digest(&[LAUNCHER]);
-    place(runtime, "launcher", &key, |file| {
-        io::Write::write_all(file, LAUNCHER)
-    })
+fn copy_file(source: &Path, target: &Path) -> io::Result<()> {
+    let mut file = File::create_new(target)?;
+    io::copy(&mut File::open(source)?, &mut file)?;
+    file.sync_all()?;
+    drop(file);
+    grant_runtime_file(target)
 }
 
-fn place(
-    runtime: &Path,
-    stem: &str,
-    key: &str,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<PathBuf> {
-    let target = runtime.join(format!("{stem}-{key}.exe"));
-    if fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_file()) {
+struct Staging(PathBuf);
+
+impl Staging {
+    fn publish(mut self, target: &Path) -> io::Result<()> {
+        match fs::rename(&self.0, target) {
+            Ok(()) => {
+                self.0 = PathBuf::new();
+                Ok(())
+            }
+            Err(_) if target.is_dir() || target.is_file() => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if self.0.as_os_str().is_empty() {
+            return;
+        }
+        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn staging_path(runtime: &Path, stem: &str) -> PathBuf {
+    runtime.join(format!(
+        ".{stem}.{}.{}.pending",
+        std::process::id(),
+        STAGING.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Copy the resolved Codex executable and its sibling helpers into a private
+/// version-specific directory the container can execute.
+fn install_bundle(runtime: &Path, binary: &Path) -> io::Result<Bundle> {
+    let binary = stamp(binary)?;
+    let helpers: Vec<(String, Stamp)> = helper_sources(&binary.path)
+        .into_iter()
+        .map(|(name, path)| stamp(&path).map(|stamp| (name, stamp)))
+        .collect::<io::Result<_>>()?;
+    let key = bundle_key(&binary, &helpers);
+    let directory = runtime.join(format!("codex-bundle-{key}"));
+    let published = Bundle {
+        codex: directory.join("codex.exe"),
+        directory: directory.clone(),
+    };
+    if bundle_matches(&directory, &binary, &helpers) {
+        return Ok(published);
+    }
+    let staging = Staging(staging_path(runtime, &format!("codex-{key}")));
+    fs::create_dir(&staging.0)?;
+    copy_file(&binary.path, &staging.0.join("codex.exe"))?;
+    for (name, helper) in &helpers {
+        copy_file(&helper.path, &staging.0.join(name))?;
+    }
+    if stamp(&binary.path)? != binary
+        || helpers
+            .iter()
+            .any(|(_, file)| stamp(&file.path).as_ref().ok() != Some(file))
+    {
+        return Err(io::Error::other(
+            "The installed Codex CLI changed while being copied.",
+        ));
+    }
+    grant_runtime_tree(&staging.0)?;
+    staging.publish(&directory)?;
+    if !bundle_matches(&directory, &binary, &helpers) {
+        return Err(io::Error::other(
+            "The staged Codex runtime bundle did not match the installed CLI.",
+        ));
+    }
+    Ok(published)
+}
+
+fn install_launcher(runtime: &Path) -> io::Result<PathBuf> {
+    let key = digest(&[LAUNCHER]);
+    let target = runtime.join(format!("launcher-{key}.exe"));
+    if fs::read(&target).is_ok_and(|bytes| bytes == LAUNCHER) {
         return Ok(target);
     }
-    let staging = runtime.join(format!(".{stem}-{key}.{}.pending", std::process::id()));
-    let result = (|| {
-        let mut file = File::create(&staging)?;
-        write(&mut file)?;
+    let staging = Staging(staging_path(runtime, &format!("launcher-{key}")));
+    {
+        let mut file = File::create_new(&staging.0)?;
+        io::Write::write_all(&mut file, LAUNCHER)?;
         file.sync_all()?;
-        drop(file);
-        let capability = sandbox::capability(RUNTIME_CAPABILITY)?;
-        sandbox::set_access(
-            &staging,
-            &[sandbox::allow(capability, "GRGX", false)?],
-            false,
-        )?;
-        match fs::rename(&staging, &target) {
-            Err(_) if target.is_file() => Ok(()),
-            result => result,
-        }
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&staging);
-        return result.map(|()| target);
     }
-    if let Ok(entries) = fs::read_dir(runtime) {
-        let prefix = format!("{stem}-");
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(&prefix) && entry.path() != target {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+    grant_runtime_file(&staging.0)?;
+    staging.publish(&target)?;
+    if fs::read(&target)? != LAUNCHER {
+        return Err(io::Error::other(
+            "The staged Codex relay launcher did not match the built helper.",
+        ));
     }
     Ok(target)
 }
 
 /// Executables Offish may resolve as Codex: an absolute, regular PE file.
 pub(super) fn native_executable(path: &Path) -> Option<PathBuf> {
-    use std::io::Read;
     if !path.is_absolute() {
         return None;
     }

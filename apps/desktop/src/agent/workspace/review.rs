@@ -280,15 +280,7 @@ impl Fixture {
         .unwrap()
     }
     pub(in crate::agent) fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "offish-workspace-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        crate::platform::create_private_dir(&root, false).unwrap();
+        let root = super::private_dir("offish-workspace").unwrap();
         let roots = vec![root.join("primary"), root.join("other")];
         for path in &roots {
             fs::create_dir(path).unwrap();

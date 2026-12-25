@@ -355,128 +355,153 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(in crate::agent) fn contained_cli_version(binary: &Path) -> io::Result<String> {
-    let (program, args) = if binary
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
-        (binary.to_owned(), vec![OsString::from("--version")])
-    } else if let Some((node, script)) = node_entry(binary) {
-        (node, vec![script, OsString::from("--version")])
-    } else {
-        return Err(io::Error::other(
-            "Offish could not find the Cursor CLI executable or its Node entry point.",
-        ));
-    };
-    let package = program
-        .parent()
-        .ok_or_else(|| io::Error::other("The Cursor CLI package folder is unavailable."))?;
-    let runtime = crate::agent::workspace::private_dir("offish-windows-cursor-startup")?;
-    copy_tree(package, &runtime)?;
-    let disposable = runtime.join(program.file_name().unwrap_or_default());
-    let container = Container::create("cursor-startup")?;
-    prepare_home(&container)?;
-    let cursor = sandbox::capability(CURSOR_CAPABILITY)?;
-    sandbox::grant(&runtime, cursor, sandbox::READ_EXECUTE)?;
-    let launch_args = if args.len() == 2 {
-        vec![
+struct WorkspaceCli {
+    directory: PathBuf,
+    _cleanup: crate::agent::workspace::CopyCleanup,
+}
+
+impl WorkspaceCli {
+    fn stage(package: &Path) -> io::Result<Self> {
+        let directory = crate::agent::workspace::private_dir("offish-cursor-runtime")?;
+        let cleanup = crate::agent::workspace::CopyCleanup::start(&directory)?;
+        copy_tree(package, &directory)?;
+        if node_in(&directory).is_none() {
+            return Err(io::Error::other(
+                "The staged Cursor CLI Node package is incomplete.",
+            ));
+        }
+        let capability = sandbox::capability(CURSOR_CAPABILITY)?;
+        sandbox::grant(&directory, capability, sandbox::READ_EXECUTE)?;
+        Ok(Self {
+            directory,
+            _cleanup: cleanup,
+        })
+    }
+
+    fn program(&self) -> PathBuf {
+        self.directory.join("node.exe")
+    }
+
+    fn arguments(&self, arguments: Vec<OsString>) -> Vec<OsString> {
+        let mut args = vec![
             OsString::from("--preserve-symlinks"),
             OsString::from("--preserve-symlinks-main"),
-            runtime.join("index.js").as_os_str().to_owned(),
+            self.directory.join("index.js").into_os_string(),
+        ];
+        args.extend(arguments);
+        args
+    }
+}
+
+#[cfg(test)]
+pub(in crate::agent) fn contained_cli_version(binary: &Path) -> io::Result<String> {
+    let package = super::workspace::distribution(binary)?;
+    let runtime = WorkspaceCli::stage(&package)?;
+    let container = Container::create("cursor-startup")?;
+    prepare_home(&container)?;
+    let capability = sandbox::capability(CURSOR_CAPABILITY)?;
+    let node = runtime.program();
+    run_startup_probe(
+        &container,
+        &node,
+        &[
+            OsString::from("-e"),
+            OsString::from("process.stdout.write('ok')"),
+        ],
+        capability,
+        "Node startup",
+        |output| output == b"ok",
+    )?;
+    run_startup_probe(
+        &container,
+        &node,
+        &runtime.arguments(vec![
+            OsString::from("--disable-auto-update"),
             OsString::from("--version"),
-        ]
-    } else {
-        args.clone()
-    };
+        ]),
+        capability,
+        "Cursor version",
+        |output| super::cli_version_supported(&String::from_utf8_lossy(output)),
+    )
+}
+
+#[cfg(test)]
+fn run_startup_probe(
+    container: &Container,
+    program: &Path,
+    args: &[OsString],
+    capability: &platform::Sid,
+    step: &str,
+    valid: impl FnOnce(&[u8]) -> bool,
+) -> io::Result<String> {
+    use std::time::{Duration, Instant};
+
     let env = process_env(container.folder());
     let mut child = sandbox::spawn(
-        &container,
+        container,
         &SandboxLaunch {
-            program: &disposable,
-            args: &launch_args,
+            program,
+            args,
             env: &env,
             directory: container.folder(),
-            capabilities: &[cursor],
+            capabilities: &[capability],
             stdin: Stream::Null,
             stdout: Stream::Piped,
-            stderr: Stream::Piped,
+            stderr: Stream::Null,
             limits: Limits {
                 processes: Some(8),
                 ..Limits::default()
             },
         },
-    )?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let output = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.take(8192).read_to_end(&mut bytes);
-        bytes
-    });
-    let diagnostics = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.take(8192).read_to_end(&mut bytes);
-        bytes
-    });
-    let exit = loop {
-        if let Some(code) = child.try_wait()? {
-            break code;
+    )
+    .map_err(|error| io::Error::other(format!("{step} could not start: {error}")))?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut pipe = process::PolledReader::new(child.stdout.take().expect("piped stdout"));
+    let mut output = Vec::new();
+    let mut eof = false;
+    loop {
+        if !eof {
+            let mut chunk = [0; 1024];
+            match pipe.read(&mut chunk) {
+                Ok(0) => eof = true,
+                Ok(count) if output.len() + count <= 8192 => {
+                    output.extend_from_slice(&chunk[..count])
+                }
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "{step} produced too much output."
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
         }
-        if std::time::Instant::now() >= deadline {
-            child.kill();
-            let reported = output.join().unwrap_or_default();
-            let detail = diagnostics.join().unwrap_or_default();
-            let _ = fs::remove_dir_all(&runtime);
-            return Err(io::Error::other(format!(
-                "The contained Cursor CLI did not finish its version check before the deadline. {} {}",
-                String::from_utf8_lossy(&reported).trim(),
-                String::from_utf8_lossy(&detail).trim()
-            )));
+        if eof && let Some(code) = child.try_wait()? {
+            child.drain_workspace_until(deadline + Duration::from_secs(2))?;
+            if code != 0 {
+                return Err(io::Error::other(format!("{step} exited with code {code}.")));
+            }
+            if !valid(&output) {
+                return Err(io::Error::other(format!(
+                    "{step} produced unexpected output."
+                )));
+            }
+            return Ok(String::from_utf8_lossy(&output).trim().to_owned());
         }
-        thread::sleep(std::time::Duration::from_millis(25));
-    };
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let reported = join_before(output, remaining)?;
-    let detail = join_before(diagnostics, remaining)?;
-    let _ = fs::remove_dir_all(&runtime);
-    if exit != 0 {
-        return Err(io::Error::other(format!(
-            "The contained Cursor CLI exited with {exit}. {}",
-            detail.trim()
-        )));
-    }
-    if !super::cli_version_supported(&reported) {
-        return Err(io::Error::other(format!(
-            "The contained Cursor CLI produced an invalid version. {}",
-            detail.trim()
-        )));
-    }
-    Ok(reported.trim().to_owned())
-}
-
-#[cfg(test)]
-fn join_before(
-    handle: thread::JoinHandle<Vec<u8>>,
-    timeout: std::time::Duration,
-) -> io::Result<String> {
-    let started = std::time::Instant::now();
-    while !handle.is_finished() {
-        if started.elapsed() >= timeout {
-            return Err(io::Error::other(
-                "The contained Cursor CLI diagnostics did not drain before the deadline.",
+        if Instant::now() >= deadline {
+            child.drain_workspace_until(deadline + Duration::from_secs(2))?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{step} timed out inside AppContainer."),
             ));
         }
-        thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
-    Ok(String::from_utf8_lossy(&handle.join().unwrap_or_default()).into_owned())
 }
 
 /// Native workspace launch. The process starts inside an AppContainer with
 /// access only to the private view, the CLI package and the container home.
 pub(super) fn launch_workspace(
-    binary: &Path,
     home: &Path,
     material: &Material,
     run: &Run,
@@ -493,25 +518,10 @@ pub(super) fn launch_workspace(
         copy_tree(home, container.folder())?;
     }
     let staged = super::stage_auth(container.folder(), material)?;
-    let (program, args) = if binary
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
-        (binary.to_owned(), super::workspace::arguments(launch))
-    } else if let Some((node, script)) = node_entry(binary) {
-        let mut args = super::workspace::arguments(launch);
-        args.insert(0, script);
-        args.insert(0, OsString::from("--preserve-symlinks-main"));
-        args.insert(0, OsString::from("--preserve-symlinks"));
-        (node, args)
-    } else {
-        return Err(io::Error::other(
-            "Offish could not find the Cursor CLI executable or its Node entry point. Reinstall Cursor CLI or set OFFISH_CURSOR_BINARY to its executable.",
-        ));
-    };
-    let package = launch.package.clone();
+    let runtime = WorkspaceCli::stage(&launch.package)?;
+    let program = runtime.program();
+    let args = runtime.arguments(super::workspace::arguments(launch));
     let cursor = sandbox::capability(CURSOR_CAPABILITY)?;
-    sandbox::grant(&package, cursor, sandbox::READ_EXECUTE)?;
     let view = ViewGuard::apply(
         &launch.tree,
         container.sid(),
@@ -544,8 +554,9 @@ pub(super) fn launch_workspace(
         thread::spawn(move || collect_stderr(file, &stderr))
     });
     Ok(Box::new(ContainedCursor {
-        container,
         child: contained,
+        _runtime: runtime,
+        container,
         view,
         stderr,
         stderr_thread,
@@ -556,8 +567,9 @@ pub(super) fn launch_workspace(
 }
 
 struct ContainedCursor {
-    container: Container,
     child: Contained,
+    _runtime: WorkspaceCli,
+    container: Container,
     view: ViewGuard,
     stderr: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,

@@ -1,5 +1,5 @@
 //! Offline Windows native workspace qualification.
-use super::private_dir;
+use super::{CopyCleanup, private_dir};
 use crate::{
     agent::{
         Conversation, Request, Staged, Update, accept_chat_hunk,
@@ -154,8 +154,9 @@ impl LocalEndpoint {
     }
 }
 
-fn install_probe(cursor_policy: bool) -> (PathBuf, PathBuf) {
+fn install_probe(cursor_policy: bool) -> (CopyCleanup, PathBuf) {
     let runtime = private_dir("offish-windows-probe-bin").unwrap();
+    let cleanup = CopyCleanup::start(&runtime).unwrap();
     let program = runtime.join("probe.exe");
     fs::copy(probe_exe(), &program).unwrap();
     let capability = sandbox::capability(if cursor_policy {
@@ -171,7 +172,7 @@ fn install_probe(cursor_policy: bool) -> (PathBuf, PathBuf) {
         false,
     )
     .unwrap();
-    (runtime, program)
+    (cleanup, program)
 }
 
 fn run_probe(
@@ -229,7 +230,9 @@ fn run_probe(
         "contained probe timed out"
     );
     let code = child.try_wait().unwrap();
-    child.kill();
+    child
+        .drain_workspace()
+        .expect("contained probe job drained");
     assert_eq!(code, Some(0), "contained probe did not exit successfully");
     let report = fs::read_to_string(report).expect("contained probe wrote no report");
     assert!(
@@ -413,6 +416,8 @@ fn windows_workspace_cursor_startup() {
         Ok(binary) => binary,
         Err(error) => panic!("missing runtime: {error}"),
     };
+    crate::agent::cursor::check_runtime()
+        .unwrap_or_else(|error| panic!("host version control failed: {error}"));
     match crate::agent::cursor::contained_cli_version(&binary) {
         Ok(version) => {
             assert!(
@@ -798,6 +803,16 @@ fn windows_workspace_codex_cancellation() {
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     while !ready.load(Ordering::Acquire) {
+        match chat.poll(&id, &fixture.workspace, &[], &history) {
+            Ok(Update::Failed { error, .. }) => {
+                panic!("native runner failed before becoming ready: {error}")
+            }
+            Ok(Update::Done { .. } | Update::Revoked) => {
+                panic!("native runner finished before becoming ready")
+            }
+            Ok(_) => {}
+            Err(error) => panic!("could not observe native runner startup: {error}"),
+        }
         assert!(
             Instant::now() < deadline,
             "native runner never became ready"

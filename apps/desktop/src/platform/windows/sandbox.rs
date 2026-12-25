@@ -279,7 +279,10 @@ impl Contained {
     }
 
     pub(crate) fn drain_workspace(&self) -> io::Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        self.drain_workspace_until(Instant::now() + Duration::from_secs(5))
+    }
+
+    pub(crate) fn drain_workspace_until(&self, deadline: Instant) -> io::Result<()> {
         self.job.terminate_and_wait(deadline)?;
         let handle = self.process.as_raw_handle() as HANDLE;
         let remaining = deadline.saturating_duration_since(Instant::now());

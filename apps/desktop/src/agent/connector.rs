@@ -1046,7 +1046,8 @@ mod tests {
             WorkspaceRoute::Dedicated
         );
         let tools = potential_workspace(Provider::Codex);
-        assert!(tools.native_reads && tools.isolated_commands);
+        assert!(tools.native_reads);
+        assert_eq!(tools.isolated_commands, cfg!(target_os = "linux"));
         assert!(!potential_workspace(Provider::Cursor).isolated_commands);
 
         force_runner(Some(false));
@@ -1398,16 +1399,7 @@ mod tests {
 
     #[cfg(test)]
     fn portable_dir(prefix: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        root
+        super::super::workspace::private_dir(prefix).unwrap()
     }
 
     #[test]

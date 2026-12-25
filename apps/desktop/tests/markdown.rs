@@ -21,7 +21,10 @@ fn table_address(source: &str, table: &str, row: usize, column: usize) -> TableC
 #[test]
 fn simple_cell_edit_preserves_pilot_bytes_outside_the_cell() {
     for (newline, bom) in [("\n", ""), ("\r\n", "\u{feff}")] {
-        let source = format!("{bom}{}", BRIEF.replace('\n', newline));
+        let source = format!(
+            "{bom}{}",
+            BRIEF.replace("\r\n", "\n").replace('\n', newline)
+        );
         let start = source.find("| Item").unwrap();
         let end = source.find(&format!("{newline}{newline}!")).unwrap();
         let address = table_address(&source, &source[start..end], 2, 1);
@@ -177,7 +180,10 @@ fn matching_pilot_spans_replay_exactly_in_lf_crlf_and_with_bom() {
                 ),
                 (NESTED, [("bold", "strong"), ("reference", "briefing")]),
             ] {
-                let source = format!("{bom}{}", fixture.replace('\n', newline));
+                let source = format!(
+                    "{bom}{}",
+                    fixture.replace("\r\n", "\n").replace('\n', newline)
+                );
                 let map = SourceMap::new(&source).unwrap();
                 let mut edits = Vec::new();
                 let mut expected = source.clone();

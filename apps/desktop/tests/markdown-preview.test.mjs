@@ -7,7 +7,8 @@ import {EditorView} from "@codemirror/view";
 import {inlineDecorations, markdownPreview, previewLanguage} from "../markdown-preview.mjs";
 import {sourceEditBatch} from "../source-edits.mjs";
 
-const brief = readFileSync(new URL("../../../plans/research/phase-0/fixtures/pilot/brief.md", import.meta.url), "utf8");
+const brief = readFileSync(new URL("../../../plans/research/phase-0/fixtures/pilot/brief.md", import.meta.url), "utf8")
+    .replace(/\r\n/g, "\n");
 
 function decorations(state, load = () => {}, simple = false) {
     const result = [];

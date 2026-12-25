@@ -626,7 +626,7 @@ mod tests {
             fs::create_dir_all(location.join("first")).unwrap();
             fs::create_dir_all(location.join("second")).unwrap();
             fs::write(location.join("first/first.md"), "# Original\n").unwrap();
-            Self::open(location)
+            Self::open(crate::platform::canonicalize(&location).unwrap())
         }
 
         fn open(location: PathBuf) -> Self {

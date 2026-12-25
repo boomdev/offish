@@ -16,9 +16,8 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -2389,9 +2388,11 @@ type Output = crate::platform::windows::process::PolledReader;
 #[cfg(windows)]
 impl Spawn for Sandbox {
     fn start(&mut self) -> io::Result<(Process, Input, Output)> {
-        let mut child = self
-            .spawn()
-            .map_err(|_| io::Error::other("Could not start the Codex AppContainer sandbox."))?;
+        let mut child = self.spawn().map_err(|error| {
+            io::Error::other(format!(
+                "Could not start the Codex AppContainer sandbox. {error}"
+            ))
+        })?;
         let input = Input::new(child.stdin.take().expect("piped input"));
         let output = Output::new(child.stdout.take().expect("piped output"));
         Ok((Process::Contained(child), input, output))
@@ -2426,8 +2427,36 @@ struct Transport<'a> {
     native_compaction: bool,
     usage_tx: Option<mpsc::Sender<Event>>,
     pilot: Option<pilot::Activity>,
+    #[cfg(windows)]
+    diagnostics: Option<mpsc::Receiver<bool>>,
     #[cfg(test)]
     benchmark_usage: Option<Value>,
+}
+
+#[cfg(windows)]
+fn startup_diagnostic(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<bool> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = (&mut pipe).take(4096).read_to_end(&mut bytes);
+        let home_failed =
+            String::from_utf8_lossy(&bytes).contains("failed to canonicalize CODEX_HOME");
+        let _ = sender.send(home_failed);
+        let _ = io::copy(&mut pipe, &mut io::sink());
+    });
+    receiver
+}
+
+#[cfg(windows)]
+fn process_exit(child: &mut Process) -> Option<i32> {
+    match child {
+        Process::Contained(child) => child.try_wait().ok().flatten(),
+        Process::Plain(child, _) => child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(|status| status.code().unwrap_or(-1)),
+    }
 }
 
 impl<'a> Transport<'a> {
@@ -2437,6 +2466,21 @@ impl<'a> Transport<'a> {
         deadline: Instant,
     ) -> io::Result<Self> {
         let (child, input, output) = command.start()?;
+        #[cfg(windows)]
+        let (child, diagnostics) = {
+            let mut child = child;
+            let stderr: Option<Box<dyn Read + Send>> = match &mut child {
+                Process::Contained(child) => child
+                    .stderr
+                    .take()
+                    .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+                Process::Plain(child, _) => child
+                    .stderr
+                    .take()
+                    .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+            };
+            (child, stderr.map(startup_diagnostic))
+        };
         Ok(Self {
             child,
             input,
@@ -2450,9 +2494,40 @@ impl<'a> Transport<'a> {
             native_compaction: false,
             usage_tx: None,
             pilot: None,
+            #[cfg(windows)]
+            diagnostics,
             #[cfg(test)]
             benchmark_usage: None,
         })
+    }
+
+    fn closed(&mut self) -> io::Error {
+        #[cfg(windows)]
+        {
+            let home_failed = self.diagnostics.take().is_some_and(|diagnostic| {
+                diagnostic
+                    .recv_timeout(Duration::from_millis(100))
+                    .unwrap_or(false)
+            });
+            let status = process_exit(&mut self.child)
+                .map(|code| format!(" (exit {code})"))
+                .unwrap_or_default();
+            let message = if home_failed {
+                format!(
+                    "This Codex App Server could not resolve its private CODEX_HOME inside Windows AppContainer{status}."
+                )
+            } else {
+                format!(
+                    "The Codex App Server closed its connection before the request finished{status}."
+                )
+            };
+            return io::Error::new(io::ErrorKind::UnexpectedEof, message);
+        }
+        #[cfg(not(windows))]
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "The Codex App Server closed its connection before the request finished.",
+        )
     }
 
     fn wait(&self) -> io::Result<()> {
@@ -2511,12 +2586,7 @@ impl<'a> Transport<'a> {
             let mut chunk = [0; 8192];
             let room = chunk.len().min(limit - scanned);
             match self.output.read(&mut chunk[..room]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "The Codex App Server closed its connection before the request finished.",
-                    ));
-                }
+                Ok(0) => return Err(self.closed()),
                 Ok(count) => self.buffer.extend_from_slice(&chunk[..count]),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(RECHECK)
