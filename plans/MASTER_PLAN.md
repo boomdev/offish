@@ -102,6 +102,8 @@ Offish tools operate on a staged representation. External agents that need a sub
 
 Ordinary Linux Codex and Cursor workspace chat uses native tools over private snapshots. Offish verifies cited lines and reviews proposed changes before publication. See [ADR-0036](decisions/ADR-0036-codex-native-workspace.md) and [ADR-0037](decisions/ADR-0037-cursor-native-workspace.md).
 
+Use one Offish-owned workspace lifecycle for provider turns. Provider connectors handle sign-in, model discovery and provider protocols. Offish owns scope, containment, verified evidence and reviewed publication. Qualify each connector and platform runner pairing before enabling native workspace access. See [ADR-0038](decisions/ADR-0038-shared-provider-workspace-runtime.md).
+
 ### Interoperability, Git, and sync
 
 The first PDF import extracts editable text in reading order. Use the embedded text where reliable and local OCR for scanned or image-only pages, including mixed PDFs. Preserve the source PDF and flag pages or regions where extraction is incomplete or reading order is uncertain. Offer optional AI review of the extraction against authorised PDF pages or rendered regions. Show proposed corrections with page references and require review before applying them. Flag unreadable content and unsupported reconstructions, including complex tables, rather than filling gaps with guesses. Basic extraction and OCR work offline.

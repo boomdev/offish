@@ -1,12 +1,12 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-33F accepted. DC-34 is next. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33F accepted. DC-34 is the next release benchmark. DC-33K and DC-33L precede Windows native qualification in DC-33M. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
 [Phase 3](PLAN.md) · [Master requirements](../../MASTER_PLAN.md) · [Workspace access](WORKSPACE_AI_ACCESS.md) · [Provider sessions](AI_PROVIDER_SESSIONS.md)
 
-The [native harness work](NATIVE_HARNESSES.md#implementation-evidence) runs alongside DC-34 through DC-36 under [ADR-0035](../../decisions/ADR-0035-native-harness-pilot.md). Fresh Cursor attachment delivery and reviewed creation checks are implemented. Under [ADR-0036](../../decisions/ADR-0036-codex-native-workspace.md), ordinary Codex Ask and Edit use native workspace tools by default on Linux. Windows and live provider qualification remain open.
+The [native harness work](NATIVE_HARNESSES.md#implementation-evidence) runs alongside DC-34 through DC-36. Ordinary Codex and Cursor Ask and Edit use native workspace tools by default on Linux. [ADR-0038](../../decisions/ADR-0038-shared-provider-workspace-runtime.md) defines the [shared runtime refactor](NATIVE_HARNESSES.md#shared-provider-workspace-runtime) and the path to Windows qualification.
 
 ## Product outcome
 
@@ -145,6 +145,9 @@ Depends on A–E. AI-01, AI-02, IO-01, CHG-01, NFR-02–NFR-06. Keep each route 
 | DC-33H | M / M / M | Deliver explicit Cursor attachments and workspace route activity through the mediated adapter. |
 | DC-33I | H / H / H | Enable native Codex workspace Ask and Edit on Linux. See [ADR-0036](../../decisions/ADR-0036-codex-native-workspace.md). |
 | DC-33J | H / H / H | Enable native Cursor file tools in ordinary Linux Ask and Edit. Verify draft isolation, private file changes, citations, account-scoped follow-up and Accept or Reject. Track signed-in and Windows evidence separately. See [ADR-0037](../../decisions/ADR-0037-cursor-native-workspace.md). |
+| DC-33K | H / M / H | Extract the shared native workspace lifecycle and review from Codex ownership. Preserve Linux Codex and Cursor behavior and verify both through the common path. |
+| DC-33L | H / M / H | Resolve routes from capabilities and the qualified runner through the common adapter contract. Verify registration, continuity, effective disclosures and cancellation. |
+| DC-33M | H / H / H | Qualify the common Windows runner and each connector using the [native workspace acceptance matrix](NATIVE_HARNESSES.md#acceptance-matrix). |
 | DC-34 | M / M / M | Run the benchmark below on Omarchy with the signed-in Codex product provider using authorized synthetic data. Record model, build, results and gaps. |
 | DC-35 | M / M / M | Repeat with the Cursor product provider and verify consented switching. Track parity gaps separately. |
 | DC-36 | M / M / H | Run integrated regression and recovery checks, review containment and document rollout switches, downgrade behavior and platform gaps. Require evidence before enabling each qualified path. |
