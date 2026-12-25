@@ -405,7 +405,7 @@ impl<'a> Pending<'a> {
 
 #[cfg(test)]
 pub(in crate::agent) enum Published {
-    Created(creation::Receipt),
+    Created(#[cfg_attr(windows, allow(dead_code))] creation::Receipt),
     Edited(u64, String),
     Group(String),
 }
@@ -413,7 +413,6 @@ pub(in crate::agent) enum Published {
 #[cfg(test)]
 #[test]
 fn rejects_stale_and_unexpected_private_changes() {
-    use std::os::unix::fs::symlink;
     use std::time::Duration;
     let f = Fixture::new();
     let stop = AtomicBool::new(false);
@@ -425,9 +424,10 @@ fn rejects_stale_and_unexpected_private_changes() {
     let comments = tree.join("root-0/Comments.md");
     fs::write(&comments, "Review").unwrap();
     let link = tree.join("root-0/linked.md");
-    symlink(f.root.join("primary/contract.md"), &link).unwrap();
-    assert!(manifest.changes(&tree).is_err());
-    fs::remove_file(&link).unwrap();
+    if crate::platform::test_symlink(&f.root.join("primary/contract.md"), &link) {
+        assert!(manifest.changes(&tree).is_err());
+        fs::remove_file(&link).unwrap();
+    }
     fs::hard_link(&comments, &link).unwrap();
     assert!(manifest.changes(&tree).is_err());
     fs::remove_file(&link).unwrap();

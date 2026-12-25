@@ -908,9 +908,9 @@ thread_local! {
 static FIXTURE_PREPARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 static FIXTURE_VALIDATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 static CANCEL_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 static CANCEL_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]

@@ -55,7 +55,7 @@ pub(super) fn inline_enabled() -> bool {
 const STDOUT_LINE_LIMIT: usize = 1024 * 1024;
 const STDOUT_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1906,12 +1906,12 @@ thread_local! {
     static TOMBSTONE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn fail_next_binding_removal() {
     REMOVAL_FAULT.with(|flag| flag.set(true));
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn fail_next_tombstone() {
     TOMBSTONE_FAULT.with(|flag| flag.set(true));
 }
@@ -2170,25 +2170,25 @@ std::thread_local! {
     static MARKER_SYNC_BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn fail_next_cursor_retirement() {
     RETIRE_FAULT.with(|flag| flag.set(true));
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn fail_next_cursor_session_delete() {
     DELETE_FAULT.with(|flag| flag.set(true));
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn fail_next_cursor_cleanup() {
     CLEANUP_FAULT.with(|flag| flag.set(true));
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) struct CursorMarkerBlock;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl Drop for CursorMarkerBlock {
     fn drop(&mut self) {
         MARKER_BLOCK.with(|flag| flag.set(false));
@@ -2196,13 +2196,13 @@ impl Drop for CursorMarkerBlock {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn block_cursor_markers() -> CursorMarkerBlock {
     MARKER_BLOCK.with(|flag| flag.set(true));
     CursorMarkerBlock
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn block_cursor_marker_sync() -> CursorMarkerBlock {
     MARKER_SYNC_BLOCK.with(|flag| flag.set(true));
     CursorMarkerBlock
@@ -3207,6 +3207,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
         let _ = fs::remove_file(&script);
     }
 
+    #[cfg(target_os = "linux")]
     fn sample_material(subject: &str) -> Material {
         Material {
             token: "fixture-token".into(),

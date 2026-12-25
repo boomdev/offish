@@ -8,11 +8,13 @@ use crate::workspace::research::{
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{Weak, atomic::AtomicBool, mpsc},
-    time::{Duration, Instant},
+    time::Instant,
 };
 #[cfg(target_os = "linux")]
 use std::{
@@ -25,6 +27,7 @@ pub(in crate::agent) mod review;
 mod windows_qualify;
 pub(in crate::agent) use review::ReviewGuard;
 
+#[cfg(target_os = "linux")]
 const RECHECK: Duration = Duration::from_millis(25);
 
 #[derive(Deserialize)]

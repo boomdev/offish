@@ -965,7 +965,7 @@ impl Drop for TurnDrain {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn cursor_place(
     workspace: &ActiveWorkspace,
     history: &HistoryStore,

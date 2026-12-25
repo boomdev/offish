@@ -5,10 +5,14 @@
 //! worker can write the private copy. Originals, the host profile and other
 //! turns stay outside that grant.
 
+#[cfg(test)]
+use super::MetadataExt;
 use super::sandbox::{self};
-use super::{MetadataExt, Sid, Stat, lstat_path};
+use super::{Sid, Stat, lstat_path};
+#[cfg(test)]
+use std::fs;
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 use windows_sys::Win32::{
@@ -119,10 +123,12 @@ pub fn extra_streams(path: &Path) -> io::Result<bool> {
 }
 
 /// True when `path` is the same volume as `other`.
+#[cfg(test)]
 pub fn same_volume(left: &Path, right: &Path) -> io::Result<bool> {
     Ok(lstat_path(left)?.dev() == lstat_path(right)?.dev())
 }
 
+#[cfg(test)]
 pub fn write_canary(path: &Path, text: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

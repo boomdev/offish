@@ -637,7 +637,7 @@ impl HistoryStore {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn filesystem_followup(&self, account: &str) -> io::Result<(u64, Vec<FollowUp>)> {
         self.provider_filesystem_followup(Provider::Codex, Some(account))
     }

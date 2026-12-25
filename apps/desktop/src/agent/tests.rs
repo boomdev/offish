@@ -3122,6 +3122,7 @@ fn cursor_cancel_survives_exit_before_the_marker() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn project_cursor_request() -> Request {
     Request {
         inline: Vec::new(),
@@ -3255,6 +3256,7 @@ print(json.dumps({"type": "result", "session_id": sid, "result": body}))
     panic!("the marker hook should have exited");
 }
 
+#[cfg(target_os = "linux")]
 fn logs_under(path: &std::path::Path) -> String {
     fn walk(path: &std::path::Path, found: &mut String) {
         let Ok(entries) = fs::read_dir(path) else {
