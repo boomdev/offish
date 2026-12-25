@@ -1,14 +1,22 @@
 //! Host-only review. Consume the settled diff as a unit, retain preimages
 //! privately and recheck all authorized inputs at each decision.
-#[cfg(test)]
-use super::tests::Fixture;
-use super::*;
+use super::{Mode, ResultSet};
 #[cfg(test)]
 use crate::workspace::review::Acceptance;
 use crate::{
     agent::{creation, trim_edit},
-    markdown::{PROFILE_VERSION, SourceEdits},
+    markdown::{PROFILE_VERSION, SourceEdit, SourceEdits},
+    workspace::research::{Grant, projection::Manifest},
     workspace::review::{Hunk, Proposal, changesets},
+    workspaces::ActiveWorkspace,
+};
+#[cfg(test)]
+use std::{fs, path::Path};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::Instant,
 };
 
 pub(in crate::agent) enum Preview {
@@ -18,7 +26,7 @@ pub(in crate::agent) enum Preview {
 }
 
 #[cfg(test)]
-pub(super) struct Pending<'a> {
+pub(in crate::agent) struct Pending<'a> {
     grant: &'a Grant,
     manifest: Manifest,
     workspace: &'a ActiveWorkspace,
@@ -257,8 +265,75 @@ fn preview(
 }
 
 #[cfg(test)]
+pub(in crate::agent) struct Fixture {
+    pub(in crate::agent) root: PathBuf,
+    pub(in crate::agent) workspace: ActiveWorkspace,
+    pub(in crate::agent) grant: Grant,
+}
+#[cfg(test)]
+impl Fixture {
+    pub(in crate::agent) fn store(&self) -> crate::workspace::review::changesets::Store {
+        crate::workspace::review::changesets::Store::open(
+            &self.root.join("recovery"),
+            &self.workspace,
+        )
+        .unwrap()
+    }
+    pub(in crate::agent) fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "offish-workspace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        crate::platform::create_private_dir(&root, false).unwrap();
+        let roots = vec![root.join("primary"), root.join("other")];
+        for path in &roots {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(
+            roots[0].join("contract.md"),
+            format!(
+                "# Contract\n{}\nNotice period is 41 days.\n",
+                "ordinary paragraph.\n".repeat(53000)
+            ),
+        )
+        .unwrap();
+        fs::write(roots[1].join("contract.md"), "Imported terms.").unwrap();
+        fs::write(roots[0].join(".hidden.md"), "hidden").unwrap();
+        fs::write(roots[0].join(".offishignore"), "secret.md\n").unwrap();
+        fs::write(roots[0].join("secret.md"), "ignored").unwrap();
+        let workspace = ActiveWorkspace::open(
+            crate::workspaces::SavedWorkspace {
+                id: 1,
+                roots,
+                custom_name: None,
+                retired_root_ids: Default::default(),
+                open_documents: vec![],
+                active_document: None,
+            },
+            &root.join("recovery"),
+        );
+        let grant = Grant::prepare(&workspace, &[], "workspace", None, true).unwrap();
+        Self {
+            root,
+            workspace,
+            grant,
+        }
+    }
+}
+#[cfg(test)]
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(test)]
 impl<'a> Pending<'a> {
-    pub(super) fn stage(
+    pub(in crate::agent) fn stage(
         workspace: &'a ActiveWorkspace,
         private: &'a [PathBuf],
         grant: &'a Grant,
@@ -266,7 +341,14 @@ impl<'a> Pending<'a> {
         tree: &Path,
         stop: &AtomicBool,
     ) -> io::Result<Self> {
-        let id = format!("review-{}", auth::random()?);
+        let id = format!(
+            "review-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
         let changes = manifest.changes(tree)?;
         let preview = preview(workspace, private, grant, &manifest, changes, &id, None)?;
         let pending = Self {
@@ -284,11 +366,14 @@ impl<'a> Pending<'a> {
         self.manifest.verify(
             self.grant,
             stop,
-            Instant::now() + super::super::super::WORKSPACE_TIMEOUT,
+            Instant::now() + crate::agent::WORKSPACE_TIMEOUT,
         )?;
-        check(stop)
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::other("The workspace turn was cancelled."));
+        }
+        Ok(())
     }
-    pub(super) fn accept(
+    pub(in crate::agent) fn accept(
         self,
         stop: &AtomicBool,
         store: &changesets::Store,
@@ -319,15 +404,17 @@ impl<'a> Pending<'a> {
 }
 
 #[cfg(test)]
-pub(super) enum Published {
+pub(in crate::agent) enum Published {
     Created(creation::Receipt),
     Edited(u64, String),
     Group(String),
 }
 
+#[cfg(test)]
 #[test]
 fn rejects_stale_and_unexpected_private_changes() {
     use std::os::unix::fs::symlink;
+    use std::time::Duration;
     let f = Fixture::new();
     let stop = AtomicBool::new(false);
     let tree = f.root.join("view");
@@ -353,8 +440,10 @@ fn rejects_stale_and_unexpected_private_changes() {
     assert!(!f.root.join("primary/Comments.md").exists());
 }
 
+#[cfg(test)]
 #[test]
 fn local_large_hunk_and_dependent_group_round_trip() {
+    use std::time::Duration;
     let f = Fixture::new();
     let stop = AtomicBool::new(false);
     for group in [false, true] {

@@ -408,7 +408,10 @@ impl Adapter for Script<'_> {
         for needle in self.expect {
             assert!(file.text.contains(needle), "Missing {needle}");
         }
-        assert_eq!(ctx.cursor.is_some(), self.provider == Provider::Cursor);
+        assert_eq!(
+            ctx.state::<cursor::Approval>().is_some(),
+            self.provider == Provider::Cursor
+        );
         let mut events = vec![Event::Text("Supplier risk".into())];
         if let Some(reply) = self.reply {
             let c = ctx.selection.unwrap();
@@ -951,13 +954,12 @@ fn provider_transfer_requires_fresh_matching_consent() {
                     && ctx.research.is_none()
             );
             assert!(
-                ctx.codex_session
-                    .as_ref()
+                ctx.state::<codex::DispatchState>()
+                    .and_then(|state| state.session.as_ref())
                     .is_none_or(|s| s.handle.is_none())
             );
             assert!(
-                ctx.cursor
-                    .as_ref()
+                ctx.state::<cursor::Approval>()
                     .is_none_or(|a| a.route() == cursor::Route::Fresh)
             );
             assert_eq!(ctx.prompt, "What remains?");
@@ -1004,6 +1006,7 @@ fn provider_transfer_requires_fresh_matching_consent() {
                 shareable: false,
                 outcome: Outcome::Complete,
                 sources: vec![],
+                workspace_route: None,
             };
             let account = route.codex_binding().unwrap_or_else(|| "fixture".into());
             let lease = h

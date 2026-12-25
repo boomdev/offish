@@ -168,6 +168,36 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     let models = [];
     let catalogRequest = 0;
     let catalogDriver = null;
+    let catalogWorkspace = null;
+    let resolvedRoute = null;
+    function updateRouteLabel(resolved) {
+        if (resolved !== undefined) resolvedRoute = resolved;
+        const route = $("workspace-tool-route");
+        resolved = resolvedRoute;
+        if (resolved === "native") {
+            route.textContent = "Native workspace · Tools use a private copy. Changes require review.";
+            route.hidden = false;
+            return;
+        }
+        if (resolved === "dedicated") {
+            route.textContent = "Dedicated Offish workflow · This request stays on its existing review path.";
+            route.hidden = false;
+            return;
+        }
+        if (resolved === "mediated") {
+            route.textContent = "Offish tools · Native file access is unavailable. Offish handles workspace searches and reads.";
+            route.hidden = false;
+            return;
+        }
+        if (!catalogWorkspace) {
+            route.hidden = true;
+            return;
+        }
+        route.textContent = catalogWorkspace.native_reads === true
+            ? "Native workspace available · Ordinary Ask and Edit can use a private copy. Changes require review."
+            : "Offish tools · Native file access is unavailable. Offish handles workspace searches and reads.";
+        route.hidden = false;
+    }
     const status = message => {
         chat.status = message;
         $("conversation-status").textContent = message;
@@ -296,6 +326,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         mode.setAttribute("aria-pressed", String(mode.value === "edit"));
         mode.setAttribute("aria-label", mode.value === "edit" ? "Edit mode" : "Ask mode");
         $("conversation-model-current").textContent = cloud && modelLabel !== cloud.name ? `${cloud.name} · ${modelLabel}` : modelLabel;
+        updateRouteLabel();
         const destination = $("conversation-destination");
         destination.hidden = !cloud || fixtureStatus !== null;
         destination.textContent = switchingFrom() ?
@@ -800,6 +831,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         models = [];
         $("opencode-access").hidden = true;
         $("workspace-tool-route").hidden = true;
+        catalogWorkspace = null;
+        resolvedRoute = null;
         const cloud = PROVIDERS[provider.value];
         model.replaceChildren(option("", cloud?.fallback ?? "Offline"));
         model.value = "";
@@ -809,13 +842,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             const catalog = await invoke(cloud.modelsCommand);
             if (!valid()) return;
             models = declaredModels(catalog, driver);
-            const route = $("workspace-tool-route");
-            if (catalog.capabilities?.driver === driver && catalog.capabilities.workspace) {
-                route.textContent = catalog.capabilities.workspace.native_reads === true
-                    ? "Native workspace · Tools use a private copy. Changes require review."
-                    : "Offish tools · Native file access is unavailable. Offish handles workspace searches and reads.";
-                route.hidden = false;
-            }
+            catalogWorkspace = catalog.capabilities?.driver === driver ? catalog.capabilities.workspace : null;
+            updateRouteLabel();
             if (!models.length) {
                 status(driver === "opencode" ? "No OpenCode Zen models available. Reopen settings to retry." : "Model options unavailable. Using the provider default.");
                 return;
@@ -1171,6 +1199,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                     return;
                 }
                 if (current !== generation) return;
+                updateRouteLabel(message.workspace_route);
                 startMessage(message, modeValue === "edit" ? selection?.path : undefined, doc);
                 return;
             }
@@ -1818,6 +1847,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             };
             const message = await invoke("send_workspace_turn", {scope, chatId: chat.id, request});
             if (current !== generation) return;
+            updateRouteLabel(message.workspace_route);
             startMessage(message, path);
         } catch (error) {
             if (current === generation) status(String(error));

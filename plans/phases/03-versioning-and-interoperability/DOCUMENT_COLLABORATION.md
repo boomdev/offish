@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-33F accepted. DC-34 is the next release benchmark. DC-33K and DC-33L precede Windows native qualification in DC-33M. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33F accepted. DC-33K and DC-33L accepted on Linux. Windows native qualification remains DC-33M. DC-34 is the next release benchmark. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 

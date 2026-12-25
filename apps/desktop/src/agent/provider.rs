@@ -5,9 +5,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
-    // Set by the host only for ordinary native workspace turns.
-    #[serde(skip)]
-    pub(crate) workspace_tools: bool,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) fast: bool,
@@ -128,16 +125,7 @@ pub(crate) struct WorkspaceTools {
 
 impl WorkspaceTools {
     fn for_driver(driver: Provider) -> Self {
-        if !matches!(driver, Provider::Codex | Provider::Cursor) || !cfg!(target_os = "linux") {
-            return Self::default();
-        }
-        Self {
-            native_reads: true,
-            private_writes: true,
-            isolated_commands: driver == Provider::Codex,
-            native_events: true,
-            native_resume: false,
-        }
+        super::connector::potential_workspace(driver)
     }
 }
 
@@ -352,7 +340,6 @@ fn rejects_unsupported_options_before_dispatch() {
             model: model.map(String::from),
             effort: effort.map(String::from),
             fast,
-            workspace_tools: false,
         };
         Instance::new(driver, None).model(&s).validate(&s)
     };

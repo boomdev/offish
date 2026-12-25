@@ -219,19 +219,16 @@ fn dispatch(
         working: None,
         mode: Mode::Ask,
         settings: &crate::agent::provider::Settings::default(),
+        workspace_route: crate::agent::connector::WorkspaceRoute::Dedicated,
         files: &files,
-        codex_documents: Vec::new(),
-        cursor_documents: Vec::new(),
+        inline_documents: Vec::new(),
         folders: &[],
         research: None,
         native: None,
-        cursor: approval,
-        codex_session: None,
-        research_followup: vec![],
+        dispatch_state: approval.map(|approval| Box::new(approval) as _),
         pdf_page: None,
     });
     let worker = take_published_worker();
-    let control = adapter.cursor_worker();
     let mut answer = None;
     let result = loop {
         if cancelled() {
@@ -249,9 +246,6 @@ fn dispatch(
     drop(events);
     if let Some(worker) = worker {
         worker.wait()
-    }
-    if let Some(control) = control {
-        control.cancel_and_wait()
     }
     result
 }

@@ -18,7 +18,8 @@ assert hello["params"] == dict(protocolVersion=1, clientCapabilities={})
 reply(hello, protocolVersion=1, agentCapabilities={})
 session = receive("session/new")
 assert session["params"] == dict(cwd="/work", mcpServers=[])
-option = dict(currentValue="fixture/model", category="model", type="select", options=[dict(value="fixture/model")])
+model = "opencode/fixture" if sys.argv[1:] == ["account"] else "fixture/model"
+option = dict(currentValue=model, category="model", type="select", options=[dict(value=model)])
 reply(session, sessionId="fresh", configOptions=[option])
 
 if len(sys.argv) > 1:
@@ -77,6 +78,13 @@ if len(sys.argv) > 1:
             request = receive("session/prompt")
             assert notice in str(content(request)["research_results"])
             answer(dict(summary=notice, requires_edit=False))
+    elif scenario == "account":
+        body = json.loads(request["params"]["prompt"][0]["text"])
+        assert body["request"] == "Read the approved context"
+        update = dict(sessionUpdate="agent_message_chunk", content=dict(
+            type="text", text=json.dumps(dict(summary="Synthetic notice.", requires_edit=False))))
+        print(json.dumps(dict(jsonrpc="2.0", method="session/update",
+                              params=dict(sessionId="fresh", update=update))), flush=True)
     elif scenario == "malformed":
         print("{")
     elif scenario == "large":

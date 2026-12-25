@@ -82,6 +82,14 @@ impl AccountStore {
         Ok(load::<Account>(&self.0, "account")?.is_some())
     }
 
+    #[cfg(test)]
+    pub(crate) fn synthetic(subject: &str) -> Self {
+        Self(
+            PathBuf::from("offish-synthetic-codex"),
+            Some(subject.to_owned()),
+        )
+    }
+
     pub(crate) fn bind_turn(&self) -> io::Result<(Self, String)> {
         let _lock = self.lock()?;
         let saved: Account = load(&self.0, "account")?

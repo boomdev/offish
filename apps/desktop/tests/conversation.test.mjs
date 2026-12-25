@@ -543,7 +543,7 @@ test("Codex identifies the external destination and sends the selected settings"
                 assert.equal(args.request.provider, "codex");
                 assert.deepEqual(args.request.settings, {model: "sample", effort: "high", fast: true});
                 return {id: "codex-turn", provider: "codex", prompt: "Revise.", answer: "",
-                    references: 0, outcome: "interrupted"};
+                    references: 0, outcome: "interrupted", workspace_route: "native"};
             default: assert.fail(command);
         }
     });
@@ -553,7 +553,7 @@ test("Codex identifies the external destination and sends the selected settings"
     await $("conversation-provider").onchange();
     assert.equal($("conversation-model-current").textContent, "Codex · Sample model");
     assert.equal($("workspace-tool-route").hidden, false);
-    assert.match($("workspace-tool-route").textContent, /private copy.*review/);
+    assert.match($("workspace-tool-route").textContent, /available.*private copy.*review/);
     assert.equal($("conversation-fast-label").hidden, false);
     $("conversation-effort").value = "high";
     $("conversation-fast").checked = true;
@@ -564,6 +564,7 @@ test("Codex identifies the external destination and sends the selected settings"
     assert.equal($("conversation-provider").disabled, true);
     assert.ok(!invoke.mock.calls.some(call => call.arguments[0] === "prepare_agent_turn"));
     assert.equal(invoke.mock.calls.at(-1).arguments[0], "send_workspace_turn");
+    assert.match($("workspace-tool-route").textContent, /^Native workspace · Tools use a private copy/);
 });
 
 test("Cursor retry sends the previous user draft without a context approval", async t => {

@@ -877,7 +877,6 @@ fn model_options_combine_account_visibility_with_runtime_capabilities() {
         model: Some("first".into()),
         effort: Some("high".into()),
         fast: true,
-        workspace_tools: false,
     };
     assert_eq!(
         turn_settings(&settings, &models).unwrap(),
@@ -913,7 +912,6 @@ fn model_options_track_image_input_and_reject_non_image_model_for_pdf_turn() {
         model: Some("vision-model".into()),
         effort: Some("medium".into()),
         fast: false,
-        workspace_tools: false,
     };
     assert_eq!(
         turn_settings_for_image(&ok, &models, true).unwrap().0,
@@ -924,7 +922,6 @@ fn model_options_track_image_input_and_reject_non_image_model_for_pdf_turn() {
         model: Some("text-only".into()),
         effort: None,
         fast: false,
-        workspace_tools: false,
     };
     let error = turn_settings_for_image(&text_only, &models, true)
         .unwrap_err()
@@ -935,7 +932,6 @@ fn model_options_track_image_input_and_reject_non_image_model_for_pdf_turn() {
         model: Some("account-blocked".into()),
         effort: None,
         fast: false,
-        workspace_tools: false,
     };
     assert!(turn_settings_for_image(&blocked, &models, true).is_err());
 
@@ -1395,15 +1391,13 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
         creation_folder: None,
         mode: Mode::Ask,
         settings: &settings,
+        workspace_route: crate::agent::connector::WorkspaceRoute::Dedicated,
         files: &files,
-        codex_documents: Vec::new(),
-        cursor_documents: Vec::new(),
+        inline_documents: Vec::new(),
         folders: &[],
         research: None,
         native: None,
-        codex_session: None,
-        research_followup: Vec::new(),
-        cursor: None,
+        dispatch_state: None,
         working: None,
         pdf_page: None,
     };
@@ -1438,10 +1432,13 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
     assert_eq!(fresh["request"], "Recall the approved term.");
 
     resumed.native = None;
-    resumed.codex_session = Some(ProductionSession {
-        state_dir: PathBuf::from("/tmp/offish-production-state"),
-        handle: Some("thread-one".into()),
-    });
+    resumed.dispatch_state = Some(Box::new(DispatchState {
+        session: Some(ProductionSession {
+            state_dir: PathBuf::from("/tmp/offish-production-state"),
+            handle: Some("thread-one".into()),
+        }),
+        research_followup: Vec::new(),
+    }));
     let production = provider_input(&resumed);
     assert!(production.get("conversation_history").is_none());
     assert_eq!(production["request"], "Recall the approved term.");

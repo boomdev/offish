@@ -1,9 +1,6 @@
 //! Native Cursor file tools in a fresh Linux workspace namespace.
 use super::*;
-use crate::{
-    agent::codex::pilot::{CopyCleanup, Quote, ResultSet, Task, verify_quotes},
-    workspace::research::projection::ScopeWatch,
-};
+use crate::agent::workspace::{CopyCleanup, Quote, Scope, Snapshot, Task};
 
 const VIEW: &str = "/workspace";
 
@@ -12,51 +9,42 @@ pub(super) struct Launch {
     pub(super) events: mpsc::Sender<Event>,
     tree: PathBuf,
     package: PathBuf,
-    access: std::sync::Weak<()>,
-    watch: ScopeWatch,
+    scope: Scope,
     model: Option<String>,
     mode: Mode,
 }
 
 impl Launch {
     pub(super) fn verify_scope(&self) -> io::Result<()> {
-        if self.access.upgrade().is_none() {
-            return Err(io::Error::other("Workspace access was revoked."));
-        }
-        self.watch.check()
+        self.scope.check()
     }
 }
 
 pub(super) fn start(
     store: &auth::AccountStore,
     context: ProviderContext<'_>,
+    approval: Option<Approval>,
 ) -> Box<dyn Iterator<Item = Event> + Send> {
     let store = store.clone();
     let task = Task::new(&context);
     let research = context.research;
     let settings = context.settings.clone();
-    let approval = context.cursor;
-    let (events, receiver) = mpsc::channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker_stop = stop.clone();
-    let (worker, done) = super::super::Worker::pair();
-    thread::spawn(move || {
-        let _done = done;
-        let result = (|| {
+    let token_slot = Arc::new(std::sync::Mutex::new(String::new()));
+    let token_check = token_slot.clone();
+    crate::agent::workspace::spawn_native(
+        research,
+        "Cursor native workspace stopped.",
+        move |grant, events, worker_stop| {
             let approved = approval
                 .ok_or_else(|| io::Error::other("Review the Cursor account before sending."))?;
             let binary = binary()?;
             let package = distribution(&binary)?;
-            let grant = research
-                .as_ref()
-                .and_then(|grant| grant.lock().ok())
-                .ok_or_else(|| io::Error::other("The workspace grant has expired."))?;
             grant.verify_runtime_location(&package)?;
-            verify_version(&binary, &worker_stop)?;
+            verify_version(&binary, worker_stop)?;
             let mut material = store.material()?;
             let model = model_argument(&settings)?;
             if let Some(model) = &model {
-                let catalog = available_models(&store, &binary, &material, &worker_stop)?;
+                let catalog = available_models(&store, &binary, &material, worker_stop)?;
                 if !catalog.models.iter().any(|entry| &entry.model == model) {
                     return Err(io::Error::other(
                         "This model is unavailable. Refresh the Cursor model list.",
@@ -64,8 +52,9 @@ pub(super) fn start(
                 }
                 material = store.material()?;
             }
+            *token_slot.lock().map_err(|_| credential_error())? = material.token.clone();
             let deadline = Instant::now() + crate::agent::WORKSPACE_TIMEOUT;
-            let _writer = acquire_writer(approved.place(), &worker_stop, deadline)?;
+            let _writer = acquire_writer(approved.place(), worker_stop, deadline)?;
             approved.require_same(Approval::fresh(
                 approved.place().clone(),
                 material.binding(),
@@ -74,16 +63,16 @@ pub(super) fn start(
                 "Native workspace · Preparing saved files…".into(),
             ));
             let root = TemporaryHome(tempfile_home_in(Path::new("/tmp"))?);
-            let _cleanup = CopyCleanup::start(&root.0)?;
+            let cleanup = CopyCleanup::start(&root.0)?;
             let home = root.0.join("profile");
             prepare_home(&home)?;
             prepare_permissions(&home, task.mode)?;
             let tree = root.0.join("view");
-            let (manifest, watch) = grant.project(&tree, &worker_stop, deadline)?;
-            let question = task.prompt(&grant, &manifest)?;
+            let snapshot = Snapshot::open(grant, &tree, worker_stop, deadline)?;
+            let question = task.prompt(grant, &snapshot.manifest)?;
             let _ = events.send(Event::Activity(format!(
                 "Native workspace · {} saved files available",
-                manifest.files.len()
+                snapshot.manifest.files.len()
             )));
             let mode = task.mode;
             let launch = Run::Workspace(Launch {
@@ -91,19 +80,17 @@ pub(super) fn start(
                 events: events.clone(),
                 tree,
                 package,
-                access: grant.pilot_access(),
-                watch,
+                scope: snapshot.scope.clone(),
                 model,
                 mode,
             });
-            // Recheck the account after snapshot preparation and before disclosing it.
             approved.require_same(Approval::fresh(approved.place().clone(), store.binding()?)?)?;
             let output = run(
                 &binary,
                 &home,
                 &material,
                 &launch,
-                &worker_stop,
+                worker_stop,
                 deadline,
                 Some(approved.place()),
                 None,
@@ -111,47 +98,39 @@ pub(super) fn start(
             let Run::Workspace(launch) = launch else {
                 unreachable!()
             };
-            let mut answer = parse_result(output, &material.token)?;
-            check(&worker_stop, deadline)?;
+            let answer = parse_result(output, &material.token)?;
+            check(worker_stop, deadline)?;
             launch.verify_scope()?;
-            manifest.verify(&grant, &worker_stop, deadline)?;
-            let _ = events.send(Event::Activity(
-                "Native workspace · Checking proposed changes…".into(),
-            ));
-            let changes = manifest.changes(&launch.tree)?;
-            if mode == Mode::Ask && !changes.is_empty() {
-                return Err(io::Error::other("Cursor changed the read-only workspace."));
-            }
-            if changes.iter().any(|(path, text)| {
-                path.contains(&material.token) || text.contains(&material.token)
-            }) {
-                return Err(credential_error());
-            }
-            let citations = verify_quotes(&manifest, answer.citations, &mut answer.summary);
             if let Some(usage) = answer.usage {
                 let _ = events.send(Event::Usage(usage));
             }
-            check(&worker_stop, deadline)?;
-            Ok(ResultSet {
-                manifest,
-                changes,
-                citations,
-                answer: codex::reply_text(mode, Some(answer.requires_edit), answer.summary),
+            check(worker_stop, deadline)?;
+            Ok(crate::agent::workspace::NativeOutput {
+                snapshot,
+                answer: crate::agent::workspace::reply_text(
+                    mode,
+                    Some(answer.requires_edit),
+                    answer.summary,
+                ),
+                quotes: answer.citations,
+                mode,
+                cleanup: Some(cleanup),
+                hold: Some(Box::new(root)),
+                deadline,
             })
-        })();
-        let event = match result {
-            Ok(result) => Event::Workspace(Box::new(result)),
-            Err(error) => Event::Failed(format!(
-                "Cursor native workspace stopped. {error} No changes were applied."
-            )),
-        };
-        let _ = events.send(event);
-    });
-    super::super::publish_worker(worker);
-    Box::new(Events {
-        events: receiver,
-        stop,
-    })
+        },
+        move |result| {
+            let token = token_check.lock().map_err(|_| credential_error())?;
+            if result
+                .changes
+                .iter()
+                .any(|(path, text)| path.contains(&*token) || text.contains(&*token))
+            {
+                return Err(credential_error());
+            }
+            Ok(())
+        },
+    )
 }
 
 fn prompt(mode: Mode, question: &str) -> String {

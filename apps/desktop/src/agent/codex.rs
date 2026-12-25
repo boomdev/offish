@@ -283,17 +283,25 @@ pub(super) fn is_workspace_recheck(prompt: &str) -> bool {
     )
 }
 
+#[derive(Default)]
+pub(super) struct DispatchState {
+    pub session: Option<ProductionSession>,
+    pub research_followup: Vec<String>,
+}
+
 impl Adapter for Codex {
-    fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+    fn start(&self, mut context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
         #[cfg(target_os = "linux")]
-        if context.settings.workspace_tools {
+        if crate::agent::connector::native(context.workspace_route) {
             return pilot::start(self, context);
         }
         let mut input = provider_input(&context);
         let native = context.native.clone();
-        let production = context.codex_session.clone();
+        let DispatchState {
+            session: production,
+            research_followup,
+        } = context.take_state().unwrap_or_default();
         let pdf_page = context.pdf_page.clone();
-        let research_followup = context.research_followup;
         let selection = context.selection.cloned();
         let mode = context.mode;
         let research_grant = context.research.clone();
@@ -836,7 +844,7 @@ fn supported_version(line: &[u8]) -> bool {
 #[serde(deny_unknown_fields)]
 struct Reply {
     #[cfg(target_os = "linux")]
-    citations: Option<Vec<pilot::Quote>>,
+    citations: Option<Vec<crate::agent::workspace::Quote>>,
     summary: String,
     requires_edit: Option<bool>,
     replacement: Option<String>,
@@ -946,6 +954,7 @@ fn reply_schema_for(mode: Mode, find_target: bool, creating: bool) -> Value {
 }
 
 pub(super) fn provider_input(context: &ProviderContext<'_>) -> Value {
+    let dispatch = context.state::<DispatchState>();
     let mut input = json!({
         "request": context.prompt,
         "document": context.selection.map(|selection| selection.text.as_str()),
@@ -970,7 +979,10 @@ pub(super) fn provider_input(context: &ProviderContext<'_>) -> Value {
             "extraction_warning": pdf.warning,
         });
     }
-    if context.native.is_none() && context.codex_session.is_none() && context.pdf_page.is_none() {
+    if context.native.is_none()
+        && dispatch.and_then(|state| state.session.as_ref()).is_none()
+        && context.pdf_page.is_none()
+    {
         input["conversation_history"] = json!(context.followup);
     } else if context.pdf_page.is_none() {
         input["task_mode"] = json!(context.mode);
@@ -998,8 +1010,8 @@ pub(super) fn provider_input(context: &ProviderContext<'_>) -> Value {
             input["document_references"] = json!(grant.documents);
         }
     }
-    if !context.codex_documents.is_empty() {
-        attach_documents(&mut input, &context.codex_documents);
+    if dispatch.is_some() && !context.inline_documents.is_empty() {
+        attach_documents(&mut input, &context.inline_documents);
     }
     input
 }
@@ -2452,10 +2464,7 @@ impl<'a> Transport<'a> {
     fn wait(&self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(activity) = &self.pilot {
-            if activity.access.strong_count() == 0 {
-                return Err(cancelled());
-            }
-            activity.watch.check()?;
+            activity.scope.check()?;
         }
         check(self.stop)?;
         if Instant::now() >= self.deadline {

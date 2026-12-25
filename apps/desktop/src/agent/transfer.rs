@@ -556,7 +556,7 @@ impl Conversation {
             Some(target),
         )?;
         if prepared.history_revision != Some(generation)
-            || prepared.cursor_route == Some(cursor::Route::Resume)
+            || prepared.session.cursor_route == Some(cursor::Route::Resume)
             || !prepared.followup.is_empty()
         {
             self.clear_turn();
@@ -626,6 +626,7 @@ mod tests {
             shareable: false,
             outcome: Outcome::Complete,
             sources: vec![],
+            workspace_route: None,
         }
     }
     #[test]

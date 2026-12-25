@@ -1,6 +1,7 @@
 //! Host-mediated conversation turns with bounded workspace access.
 #[cfg(target_os = "linux")]
 pub mod acp;
+pub mod connector;
 pub mod document_review;
 pub mod provider;
 pub mod transfer;
@@ -11,8 +12,7 @@ use crate::{
         context::{
             ContextReader, Snippet,
             history::{
-                FollowUp, HistoryStore, Message, Outcome, Provider, RollbackGuard, SessionResume,
-                TokenUsage,
+                FollowUp, HistoryStore, Message, Outcome, Provider, RollbackGuard, TokenUsage,
             },
         },
         review::{Hunk, Proposal, SourceReference, changesets},
@@ -37,6 +37,8 @@ mod creation;
 pub mod cursor;
 mod native;
 pub(crate) mod session_state;
+#[cfg(target_os = "linux")]
+pub(crate) mod workspace;
 pub use native::{
     Access as FixtureAccess, AccessStatus as FixtureAccessStatus, Scope as FixtureScope,
 };
@@ -301,21 +303,20 @@ pub struct Request {
     research: Option<ResearchChoice>,
     #[serde(default)]
     pdf_correction: Option<PdfCorrectionRequest>,
+    // Host-only. Set for ordinary workspace sends that may use a native route.
+    #[serde(skip)]
+    ordinary_workspace: bool,
+    #[serde(skip)]
+    resolved_route: Option<connector::WorkspaceRoute>,
 }
 
 impl Request {
     fn configure_workspace(&mut self) {
-        let provider = self.provider;
-        self.settings.workspace_tools = cfg!(target_os = "linux")
-            && matches!(provider, Provider::Codex | Provider::Cursor)
-            && self.pdf_correction.is_none()
-            && self.review.is_empty();
+        self.ordinary_workspace = true;
+        let declaration = connector::declaration(self.provider);
         if self.pdf_correction.is_some() {
             self.research = None;
-        } else if matches!(
-            provider,
-            Provider::Codex | Provider::Cursor | Provider::Opencode
-        ) {
+        } else if declaration.mediated_research || declaration.native_workspace {
             self.research = Some(ResearchChoice {
                 scope: "workspace".into(),
                 folder: None,
@@ -324,6 +325,28 @@ impl Request {
         } else {
             self.research = None;
         }
+    }
+
+    fn workspace_operation(&self, workspace_chat: bool) -> connector::Operation {
+        connector::Operation {
+            workspace_chat: workspace_chat && self.ordinary_workspace,
+            pdf: self.pdf_correction.is_some(),
+            review: !self.review.is_empty(),
+        }
+    }
+
+    fn resolved_workspace_route(
+        &self,
+        workspace_chat: bool,
+        account: Option<&str>,
+    ) -> connector::WorkspaceRoute {
+        let declaration = connector::declaration(self.provider);
+        connector::resolve(
+            declaration,
+            self.workspace_operation(workspace_chat),
+            connector::AccountEligibility::from_account(declaration, account),
+            self.research.is_some(),
+        )
     }
 }
 
@@ -407,18 +430,14 @@ pub struct Prepared {
     history_revision: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     followup: Vec<FollowUp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    continuity: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cursor_route: Option<cursor::Route>,
-    #[serde(skip)]
-    cursor_approval: Option<cursor::Approval>,
-    #[serde(skip)]
-    codex_session_account: Option<String>,
+    #[serde(flatten)]
+    session: connector::SessionBinding,
     #[serde(skip)]
     workspace_account: Option<String>,
+    #[serde(rename = "workspace_route")]
+    workspace_route: connector::WorkspaceRoute,
     #[serde(skip)]
-    opencode_subject: Option<String>,
+    ordinary_workspace: bool,
     selection: Option<Captured>,
     creation_folder: Option<creation::Folder>,
     mode: Mode,
@@ -516,24 +535,32 @@ struct ProviderContext<'a> {
     working: Option<&'a WorkingNote>,
     mode: Mode,
     settings: &'a provider::Settings,
+    workspace_route: connector::WorkspaceRoute,
     files: &'a [Snippet],
-    codex_documents: Vec<(String, String)>,
-    cursor_documents: Vec<(String, String)>,
+    inline_documents: Vec<(String, String)>,
     folders: &'a [FolderReference],
     research: Option<std::sync::Arc<std::sync::Mutex<crate::workspace::research::Grant>>>,
     native: Option<native::Turn>,
-    /// Cursor binding for this chat generation and account. Absent for other providers.
-    cursor: Option<cursor::Approval>,
-    codex_session: Option<codex::ProductionSession>,
-    research_followup: Vec<String>,
+    dispatch_state: Option<Box<dyn std::any::Any + Send>>,
     pdf_page: Option<PdfPageTurn>,
 }
 
-trait Adapter {
-    fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send>;
-    fn cursor_worker(&self) -> Option<cursor::Control> {
-        None
+impl ProviderContext<'_> {
+    fn state<T: std::any::Any>(&self) -> Option<&T> {
+        self.dispatch_state.as_ref()?.downcast_ref()
     }
+
+    fn take_state<T: std::any::Any + Send>(&mut self) -> Option<T> {
+        self.dispatch_state
+            .take()?
+            .downcast::<T>()
+            .ok()
+            .map(|state| *state)
+    }
+}
+
+trait Adapter: Send {
+    fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send>;
 }
 
 /// The provider thread holds `WorkerDone` until it returns. Waiting is how a
@@ -602,7 +629,7 @@ enum Event {
         height: u32,
     },
     #[cfg(target_os = "linux")]
-    Workspace(Box<codex::pilot::ResultSet>),
+    Workspace(Box<workspace::ResultSet>),
     Candidate(SourceEdit),
     Create(creation::Candidate),
     Group(Vec<GroupCandidate>),
@@ -745,12 +772,10 @@ struct Running {
     native: Option<native::Turn>,
     stream: Box<dyn Iterator<Item = Event> + Send>,
     held: Option<Event>,
-    cursor: Option<cursor::Control>,
     worker: Option<Worker>,
     session_account: String,
     session_generation: Option<u64>,
-    cursor_place: Option<cursor::Place>,
-    codex_state: Option<PathBuf>,
+    provider_session: Option<Box<dyn connector::SessionLifecycle>>,
     session_lease: Option<crate::workspace::context::history::TurnLease>,
 }
 
@@ -801,9 +826,10 @@ pub struct Conversation {
     // Exercise the same path with an offline recording adapter.
     #[cfg(test)]
     test_document_retrieval: bool,
+    bound: Option<connector::BoundTurn>,
     phase: Phase,
     #[cfg(target_os = "linux")]
-    workspace_reviews: HashMap<String, codex::pilot::ReviewGuard>,
+    workspace_reviews: HashMap<String, workspace::ReviewGuard>,
     creation: Option<creation::Pending>,
     changeset: Option<changesets::Group>,
     receipt: Option<creation::Receipt>,
@@ -829,24 +855,20 @@ pub struct CursorDrain {
 
 struct ProviderStop {
     message: Option<Message>,
-    cursor: Option<cursor::Control>,
     worker: Option<Worker>,
     lease: Option<crate::workspace::context::history::TurnLease>,
     native: Option<native::Turn>,
-    cursor_place: Option<cursor::Place>,
-    codex_state: Option<PathBuf>,
+    provider_session: Option<Box<dyn connector::SessionLifecycle>>,
 }
 
 impl ProviderStop {
     fn empty() -> Self {
         Self {
             message: None,
-            cursor: None,
             worker: None,
             lease: None,
             native: None,
-            cursor_place: None,
-            codex_state: None,
+            provider_session: None,
         }
     }
 
@@ -855,17 +877,11 @@ impl ProviderStop {
     }
 
     fn drain(&mut self) {
-        if let Some(cursor) = self.cursor.take() {
-            cursor.cancel_and_wait();
-        }
         if let Some(worker) = self.worker.take() {
             worker.wait();
         }
-        if let Some(place) = self.cursor_place.take() {
-            let _ = cursor::retire_cancelled(&place);
-        }
-        if let Some(path) = self.codex_state.take() {
-            let _ = session_state::remove(&path);
+        if let Some(session) = self.provider_session.take() {
+            let _ = session.retire_cancelled();
         }
         drop(self.lease.take());
     }
@@ -902,12 +918,10 @@ pub enum CancelStart {
 
 pub struct TurnDrain {
     message: Option<Message>,
-    cursor: Option<cursor::Control>,
     worker: Option<Worker>,
     lease: Option<crate::workspace::context::history::TurnLease>,
     native: Option<native::Turn>,
-    cursor_place: Option<cursor::Place>,
-    codex_state: Option<PathBuf>,
+    provider_session: Option<Box<dyn connector::SessionLifecycle>>,
 }
 
 impl TurnDrain {
@@ -917,18 +931,15 @@ impl TurnDrain {
         if let Some(turn) = self.native.as_ref() {
             let _ = native::abandon_cancelled(turn);
         }
-        if let Some(cursor) = self.cursor.take() {
-            cursor.cancel_and_wait();
-        }
         if let Some(worker) = self.worker.take() {
             worker.wait();
         }
-        // Retire the Cursor session file before the ledger write. A ledger
-        // failure must not leave `--resume` pointed at the cancelled prompt.
-        let cursor_session = self.cursor_place.is_some();
-        if let Some(place) = self.cursor_place.clone() {
-            cursor::retire_cancelled(&place)?;
-            self.cursor_place = None;
+        // A cancelled prompt must be retired before the ledger write, which
+        // can fail after the provider has received the prompt.
+        let uncertain = self.native.is_some() || self.provider_session.is_some();
+        if let Some(session) = &self.provider_session {
+            session.retire_cancelled()?;
+            self.provider_session = None;
         }
         let mut message = self
             .message
@@ -936,13 +947,6 @@ impl TurnDrain {
             .ok_or_else(|| io::Error::other("Finish or cancel the active turn first."))?;
         message.outcome = Outcome::Cancelled;
         message.shareable = false;
-        // A provider may already have incorporated the cancelled prompt.
-        // Retire that generation instead of resuming a session that hides it
-        // or replaying the prompt into a later turn.
-        let uncertain = self.native.is_some() || cursor_session || self.codex_state.is_some();
-        if let Some(path) = self.codex_state.take() {
-            session_state::remove(&path)?;
-        }
         let saved = history.finish_turn(&message, uncertain)?;
         drop(self.lease.take());
         Ok(saved.then_some(message))
@@ -954,22 +958,17 @@ impl Drop for TurnDrain {
         if let Some(turn) = self.native.take() {
             let _ = native::abandon_cancelled(&turn);
         }
-        if let Some(cursor) = self.cursor.take() {
-            cursor.cancel_and_wait();
-        }
         if let Some(worker) = self.worker.take() {
             worker.wait();
         }
-        if let Some(place) = self.cursor_place.take() {
-            let _ = cursor::retire_for_cleanup(&place);
-        }
-        if let Some(path) = self.codex_state.take() {
-            let _ = session_state::remove(&path);
+        if let Some(session) = self.provider_session.take() {
+            session.cleanup();
         }
         drop(self.lease.take());
     }
 }
 
+#[cfg(test)]
 fn cursor_place(
     workspace: &ActiveWorkspace,
     history: &HistoryStore,
@@ -1034,23 +1033,12 @@ impl Conversation {
             #[cfg(target_os = "linux")]
             acp::validate_model(request.settings.model.as_deref())?;
         }
-        let bound = (provider == Provider::Codex)
-            .then(|| accounts.bind_turn())
-            .transpose()?;
-        let alternate_subject = if provider == Provider::Opencode {
-            #[cfg(target_os = "linux")]
-            {
-                Some(acp::subject()?)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                None
-            }
-        } else if provider == Provider::Cursor {
-            cursor::verified_account(cursor_accounts)?
-        } else {
-            None
+        let connector = connector::lookup(provider);
+        let stores = connector::Stores {
+            codex: Some(accounts),
+            cursor: Some(cursor_accounts),
         };
+        let bound = connector.bind(stores)?;
         request.configure_workspace();
         let prepared = self.prepare_in_chat_with_policy(
             workspace,
@@ -1059,17 +1047,15 @@ impl Conversation {
             history,
             Some(cursor_accounts),
             true,
-            bound
-                .as_ref()
-                .map(|(_, subject)| subject.as_str())
-                .or(alternate_subject.as_deref()),
+            bound.subject.as_deref(),
         )?;
+        self.bound = Some(bound);
         self.approve_with_fixture_access(
             &prepared.id,
             workspace,
             private,
             history,
-            bound.as_ref().map(|(accounts, _)| accounts),
+            Some(accounts),
             Some(cursor_accounts),
             None,
         )
@@ -1137,6 +1123,16 @@ impl Conversation {
         let identity = provider::Instance::new(request.provider, account);
         let model = identity.model(&request.settings);
         model.validate(&request.settings)?;
+        // Capture the operation before discussion preparation consumes review input.
+        let operation = request.workspace_operation(workspace_access);
+        let declaration = connector::declaration(request.provider);
+        let workspace_route = connector::resolve(
+            declaration,
+            operation,
+            connector::AccountEligibility::from_account(declaration, account),
+            request.research.is_some() || operation.review,
+        );
+        request.resolved_route = Some(workspace_route);
         let discussion = if request.review.is_empty() {
             None
         } else {
@@ -1154,92 +1150,40 @@ impl Conversation {
             )?)
         };
         let route = identity.route(workspace_access);
-        let filesystem = request.settings.workspace_tools;
-        let codex_session_account = if filesystem {
-            None
-        } else {
-            route.codex_binding()
-        };
-        let cursor_disabled = route.cursor_fallback();
-        let (mut generation, mut followup) = if filesystem {
+        let workspace_route = request
+            .resolved_route
+            .unwrap_or(connector::WorkspaceRoute::Dedicated);
+        let filesystem = connector::native(workspace_route);
+        let (generation, followup) = if filesystem {
             history.provider_filesystem_followup(request.provider, account)?
         } else if workspace_access {
             history.scoped_followup(route)?
         } else {
             history.followup()?
         };
-        let cursor = if request.provider == Provider::Cursor {
-            let store = cursor_accounts
-                .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
-            let mut approval = cursor::Approval::prepare_for_route(
-                cursor_place(workspace, history, generation),
-                store,
-                !filesystem,
-            )?;
-            if workspace_access && approval.verified_subject() != account {
-                return Err(io::Error::other(
-                    "The Cursor account changed. Send the message again.",
-                ));
-            }
-
-            if filesystem || cursor_disabled {
-                approval = approval.without_persistence();
-            } else {
-                if cursor::cancellation_pending(approval.place()) {
-                    history.release_cancelled_session(Provider::Cursor, approval.account())?;
-                }
-                let resume = history.session_resume(Provider::Cursor, approval.account())?;
-                if resume == SessionResume::Retired {
-                    generation =
-                        history.advance_retired_generation(Provider::Cursor, approval.account())?;
-                    if !workspace_access {
-                        followup = history.followup()?.1;
-                    }
-                    approval = cursor::Approval::prepare(
-                        cursor_place(workspace, history, generation),
-                        store,
-                    )?;
-                    if history.session_resume(Provider::Cursor, approval.account())?
-                        != SessionResume::Continue
-                        || cursor::cancellation_pending(approval.place())
-                    {
-                        approval.suppress_resume();
-                    }
-                } else if resume != SessionResume::Continue
-                    || cursor::cancellation_pending(approval.place())
-                {
-                    approval.suppress_resume();
-                }
-            }
-            if approval.route() == cursor::Route::Resume {
-                followup.clear();
-            }
-            Some(approval)
-        } else {
-            None
-        };
+        let session =
+            connector::lookup(request.provider).prepare_session(connector::SessionInput {
+                workspace,
+                history,
+                cursor_accounts,
+                generation,
+                followup,
+                filesystem,
+                history_route: route,
+                workspace_access,
+                account,
+            })?;
         let mut prepared = self.prepare_with_history(
             workspace,
             private,
             request,
-            Some((generation, followup)),
+            Some((session.generation, session.followup)),
             workspace_access,
         )?;
-        if prepared.document_count != 0
-            && let Some(account) = codex_session_account.as_deref()
-            && let Err(error) = history
-                .session_resume(Provider::Codex, account)
-                .and_then(|route| {
-                    if route == SessionResume::Continue {
-                        session_state::require_document_tool(
-                            history.directory(),
-                            workspace.record.id,
-                            history.chat_id(),
-                            generation,
-                        )?;
-                    }
-                    Ok(())
-                })
+        prepared.session = session.binding;
+        prepared.workspace_account = account.map(str::to_owned);
+        if let Err(error) =
+            connector::lookup(prepared.provider).validate_prepared(&prepared, workspace, history)
         {
             self.clear_turn();
             return Err(error);
@@ -1256,22 +1200,7 @@ impl Conversation {
             }
             prepared.discussion = Some(context);
         }
-        prepared.codex_session_account = codex_session_account;
-        if filesystem {
-            prepared.workspace_account = account.map(str::to_owned);
-        }
-        if prepared.provider == Provider::Opencode {
-            prepared.opencode_subject = account.map(str::to_owned);
-        }
         self.phase = Phase::AwaitingApproval(prepared.clone());
-        if let Some(approval) = cursor {
-            prepared.cursor_route = Some(approval.route());
-            if approval.route() == cursor::Route::Fresh && !prepared.followup.is_empty() {
-                prepared.continuity = Some("new_session".into());
-            }
-            prepared.cursor_approval = Some(approval);
-            self.phase = Phase::AwaitingApproval(prepared.clone());
-        }
         if prepared.provider == Provider::Codex && native::fixture_switch() {
             if prepared.selection.is_some() {
                 prepared.fixture_access = native::access_status(workspace, history);
@@ -1290,6 +1219,9 @@ impl Conversation {
         history: Option<(u64, Vec<FollowUp>)>,
         workspace_access: bool,
     ) -> io::Result<Prepared> {
+        let workspace_route = request
+            .resolved_route
+            .unwrap_or_else(|| request.resolved_workspace_route(workspace_access, None));
         if matches!(self.phase, Phase::Streaming(_)) {
             return Err(io::Error::other("Finish or cancel the active turn first."));
         }
@@ -1414,7 +1346,7 @@ impl Conversation {
                             &mut reader,
                             selection,
                             request.mode,
-                            request.settings.workspace_tools,
+                            connector::native(workspace_route),
                         )
                     })
                     .transpose()?,
@@ -1482,10 +1414,8 @@ impl Conversation {
                 Ok::<_, io::Error>(grant)
             })
             .transpose()?;
-        let supports_documents = matches!(
-            request.provider,
-            Provider::Codex | Provider::Cursor | Provider::Opencode
-        );
+        let connector = connector::lookup(request.provider);
+        let supports_documents = connector.declaration().mediated_research;
         #[cfg(test)]
         let supports_documents = supports_documents || self.test_document_retrieval;
         reader.allow_text_references = supports_documents && workspace_access && grant.is_some();
@@ -1546,7 +1476,7 @@ impl Conversation {
                 )
             },
         );
-        let filesystem = request.settings.workspace_tools;
+        let filesystem = connector::native(workspace_route);
         let prefix = if filesystem { "ws-" } else { "" };
         let prepared = Prepared {
             provider: request.provider,
@@ -1558,21 +1488,16 @@ impl Conversation {
             discussion:None,
             history_revision,
             followup,
-            continuity: None,
-            cursor_route: None,
-            cursor_approval: None,
-            codex_session_account: None,
-            workspace_account:None,
-            opencode_subject:None,
+            session: connector::SessionBinding::default(),
+            workspace_account: None,
+            workspace_route,
+            ordinary_workspace: request.ordinary_workspace,
             selection,
             files: reader.files,
             document_count,
             explicit_documents: workspace_access
                 && !filesystem
-                && (request.provider == Provider::Codex
-                    || (request.provider == Provider::Cursor
-                        && (request.mode == Mode::Ask || creation_folder.is_some())
-                        && cursor::inline_enabled()))
+                && connector.allows_inline_documents(request.mode, creation_folder.is_some())
                 && active_base.is_none(),
             creation_folder,
             folders,
@@ -1656,69 +1581,83 @@ impl Conversation {
         if prepared.id != id {
             return Err(io::Error::other("The context approval has expired."));
         }
-        match prepared.provider {
-            Provider::Offline if access.is_none() => {
-                self.approve_with(id, workspace, private, history, &Fixture)
+        if prepared.provider == Provider::Offline && access.is_some() {
+            return Err(io::Error::other("Fixture access requires Codex."));
+        }
+        if prepared.provider == Provider::Opencode {
+            #[cfg(target_os = "linux")]
+            if access.is_some() || native::fixture_switch() {
+                return Err(io::Error::other("OpenCode is unavailable in fixture mode."));
             }
-            Provider::Offline => Err(io::Error::other("Fixture access requires Codex.")),
-            Provider::Opencode => {
-                #[cfg(target_os = "linux")]
-                {
-                    if access.is_some() || native::fixture_switch() {
-                        return Err(io::Error::other("OpenCode is unavailable in fixture mode."));
-                    }
-                    let subject = prepared
-                        .opencode_subject
-                        .as_deref()
-                        .ok_or_else(|| io::Error::other("Sign in to OpenCode first."))?;
-                    let adapter = acp::OpenCode::live(subject);
-                    self.approve_with(id, workspace, private, history, &adapter)
-                }
-                #[cfg(not(target_os = "linux"))]
-                Err(io::Error::other("OpenCode requires Linux."))
-            }
-            Provider::Codex => {
-                let store =
-                    accounts.ok_or_else(|| io::Error::other("ChatGPT sign-in is unavailable."))?;
-                self.approve_with_access(
-                    id,
-                    workspace,
-                    private,
-                    history,
-                    &codex::Codex(store.clone()),
-                    access,
-                )
-            }
-            Provider::Cursor => {
-                let store = cursor_accounts
-                    .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
-                let approved = prepared
-                    .cursor_approval
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("Review the Cursor session before sending."))?;
-                let validation = history.generation().and_then(|generation| {
-                    let place = cursor_place(workspace, history, generation);
-                    let resume = history.session_resume(Provider::Cursor, approved.account())?
-                        == SessionResume::Continue
-                        && !cursor::cancellation_pending(&place);
-                    approved.revalidate(place, store, resume)
-                });
-                if let Err(error) = validation {
+            #[cfg(not(target_os = "linux"))]
+            return Err(io::Error::other("OpenCode requires Linux."));
+        }
+        let stores = connector::Stores {
+            codex: accounts,
+            cursor: cursor_accounts,
+        };
+        if let Err(error) = connector::lookup(prepared.provider).revalidate_dispatch(
+            prepared,
+            workspace,
+            history,
+            connector::Stores {
+                codex: accounts,
+                cursor: cursor_accounts,
+            },
+        ) {
+            self.clear_turn();
+            return Err(error);
+        }
+        let fixture = prepared.provider == Provider::Codex && native::fixture_switch();
+        let bound_subject = self.bound.as_ref().and_then(|bound| bound.subject.clone());
+        let prepared_subject = prepared
+            .workspace_account
+            .as_deref()
+            .or(bound_subject.as_deref());
+        if !fixture
+            && let Err(error) = connector::lookup(prepared.provider).revalidate_account(
+                prepared_subject,
+                connector::Stores {
+                    codex: accounts,
+                    cursor: cursor_accounts,
+                },
+            )
+        {
+            self.clear_turn();
+            return Err(error);
+        }
+        let bound = if let Some(bound) = self.bound.take() {
+            bound
+        } else {
+            match connector::lookup(prepared.provider).bind(stores) {
+                Ok(bound) => bound,
+                Err(error) => {
                     self.clear_turn();
                     return Err(error);
                 }
-                self.approve_with_access(
-                    id,
-                    workspace,
-                    private,
-                    history,
-                    &cursor::Cursor::new(store.clone()),
-                    access,
-                )
             }
+        };
+        if !fixture
+            && bound.subject.as_deref() != prepared_subject
+            && prepared.provider != Provider::Offline
+            && prepared.provider != Provider::Cursor
+        {
+            self.clear_turn();
+            return Err(io::Error::other(
+                "The provider account changed. Send the message again.",
+            ));
         }
+        self.approve_with_access(
+            id,
+            workspace,
+            private,
+            history,
+            bound.adapter.as_ref(),
+            access,
+        )
     }
 
+    #[cfg(test)]
     fn approve_with(
         &mut self,
         id: &str,
@@ -1745,6 +1684,27 @@ impl Conversation {
         let Phase::AwaitingApproval(prepared) = std::mem::take(&mut self.phase) else {
             unreachable!()
         };
+        let connector = connector::lookup(prepared.provider);
+        let declaration = connector.declaration();
+        let current_route = connector::resolve(
+            declaration,
+            connector::Operation {
+                workspace_chat: prepared.ordinary_workspace,
+                pdf: prepared.pdf_source.is_some(),
+                review: prepared.discussion.is_some(),
+            },
+            connector::AccountEligibility::from_account(
+                declaration,
+                prepared.workspace_account.as_deref(),
+            ),
+            self.grant.is_some(),
+        );
+        if current_route != prepared.workspace_route {
+            self.grant = None;
+            return Err(io::Error::other(
+                "The workspace route changed. Send the message again.",
+            ));
+        }
         let mut pdf_page_turn = None;
         let mut document_access = None;
         let mut inline_documents = Vec::new();
@@ -1790,18 +1750,7 @@ impl Conversation {
                 if !grant.documents.is_empty() {
                     document_access = Some(grant.activate_documents());
                 }
-                let mut inline_room = match prepared.provider {
-                    Provider::Cursor
-                        if !prepared.settings.workspace_tools
-                            && prepared.cursor_route != Some(cursor::Route::Resume) =>
-                    {
-                        cursor::PROMPT_LIMIT
-                    }
-                    Provider::Codex if !prepared.settings.workspace_tools => {
-                        codex::MAX_ATTACHMENT_BYTES
-                    }
-                    _ => 0,
-                };
+                let mut inline_room = connector.attachment_budget(&prepared);
                 for reference in &grant.documents {
                     let source = &reference.source;
                     let (_, root, relative) = workspace.route(&source.path)?;
@@ -1850,47 +1799,56 @@ impl Conversation {
         let message = Message {
             usage: None,
             provider: prepared.provider,
-            id: prepared.id,
-            prompt: prepared.stored_prompt,
+            id: prepared.id.clone(),
+            prompt: prepared.stored_prompt.clone(),
             answer: String::new(),
             references: prepared.files.len() + prepared.document_count,
             shareable: native.is_none()
-                && (!prepared.settings.workspace_tools || prepared.workspace_account.is_some())
-                && prepared.codex_session_account.is_none()
+                && (!connector::native(prepared.workspace_route)
+                    || prepared.workspace_account.is_some())
+                && !prepared.session.private_history
                 && prepared.pdf_source.is_none(),
             outcome: Outcome::Interrupted,
             sources: Vec::new(),
+            workspace_route: Some(
+                match prepared.workspace_route {
+                    connector::WorkspaceRoute::Native => "native",
+                    connector::WorkspaceRoute::Mediated => "mediated",
+                    connector::WorkspaceRoute::Dedicated => "dedicated",
+                }
+                .into(),
+            ),
         };
         let session_account = prepared
-            .cursor_approval
-            .as_ref()
-            .map(cursor::Approval::account)
-            .or(prepared.codex_session_account.as_deref())
+            .session
+            .history_account
+            .as_deref()
             .or(prepared.workspace_account.as_deref())
             .unwrap_or("")
             .to_owned();
-        let dispatch = if prepared.pdf_source.is_some() || prepared.settings.workspace_tools {
-            history.dispatch_ephemeral_turn(
-                prepared.provider,
-                &session_account,
-                &message.id,
-                prepared.history_revision,
-            )
-        } else if prepared.transfer {
-            history.dispatch_transfer(
-                prepared.provider,
-                &session_account,
-                &message.id,
-                prepared.history_revision,
-            )
-        } else {
-            history.dispatch_turn(
-                prepared.provider,
-                &session_account,
-                &message.id,
-                prepared.history_revision,
-            )
-        };
+        let dispatch =
+            if prepared.pdf_source.is_some() || connector::native(prepared.workspace_route) {
+                history.dispatch_ephemeral_turn(
+                    prepared.provider,
+                    &session_account,
+                    &message.id,
+                    prepared.history_revision,
+                )
+            } else if prepared.transfer {
+                history.dispatch_transfer(
+                    prepared.provider,
+                    &session_account,
+                    &message.id,
+                    prepared.history_revision,
+                )
+            } else {
+                history.dispatch_turn(
+                    prepared.provider,
+                    &session_account,
+                    &message.id,
+                    prepared.history_revision,
+                )
+            };
         let session_lease = match dispatch {
             Ok(lease) => lease,
             Err(error) => {
@@ -1904,37 +1862,20 @@ impl Conversation {
         if let Some(context) = &prepared.discussion {
             context.revalidate(history)?;
         }
-        if !prepared.settings.workspace_tools
-            && let Some(approval) = &prepared.cursor_approval
-            && let Some(generation) = prepared.history_revision
-        {
-            let handle = history.dispatched_session_handle(
-                Provider::Cursor,
-                &session_account,
-                &message.id,
-                generation,
-            )?;
-            if !approval.matches_handle(handle.as_deref()) {
-                return Err(io::Error::other(
-                    "The saved Cursor session does not match this chat. Send again to start fresh.",
-                ));
+        let lease = connector::LeaseInput {
+            prepared: &prepared,
+            workspace,
+            history,
+            message_id: &message.id,
+            session_account: &session_account,
+        };
+        if let Err(error) = connector.confirm_under_lease(&lease) {
+            drop(session_lease);
+            if let Some(turn) = &native {
+                let _ = native::release(turn, None);
             }
-        }
-        // A competing process may have established a binding since preparation.
-        // Confirm the actual resume target under the turn lease before sending.
-        if prepared.document_count != 0
-            && let Some(account) = prepared.codex_session_account.as_deref()
-            && let Some(generation) = prepared.history_revision
-            && history
-                .dispatched_session_handle(Provider::Codex, account, &message.id, generation)?
-                .is_some()
-        {
-            session_state::require_document_tool(
-                history.directory(),
-                workspace.record.id,
-                history.chat_id(),
-                generation,
-            )?;
+            self.grant = None;
+            return Err(error);
         }
         if let Err(error) = history.append(message.clone(), prepared.history_revision) {
             drop(session_lease);
@@ -1944,40 +1885,6 @@ impl Conversation {
             self.grant = None;
             return Err(error);
         }
-        let mut research_followup = Vec::new();
-        let codex_session = if prepared.pdf_source.is_some() || prepared.settings.workspace_tools {
-            None
-        } else if let Some(account) = prepared.codex_session_account.as_deref() {
-            let generation = prepared
-                .history_revision
-                .ok_or_else(|| io::Error::other("Codex sessions require a saved chat."))?;
-            let handle = history.dispatched_session_handle(
-                Provider::Codex,
-                account,
-                &message.id,
-                generation,
-            )?;
-            if handle.is_some()
-                && prepared.mode == Mode::Ask
-                && codex::is_workspace_recheck(&prepared.prompt)
-            {
-                research_followup = history.recent_codex_research_prompts(generation)?;
-            }
-            let state_dir = session_state::prepare(
-                history.directory(),
-                workspace.record.id,
-                history.chat_id(),
-                generation,
-                handle.is_some(),
-            )?;
-            Some(codex::ProductionSession { state_dir, handle })
-        } else {
-            session_state::clear(history.directory(), workspace.record.id, history.chat_id())?;
-            None
-        };
-        let codex_state = codex_session
-            .as_ref()
-            .map(|session| session.state_dir.clone());
         let decisions = history.working_decisions()?;
         let working = if prepared.pdf_source.is_some()
             || (decisions.is_empty() && prepared.selection.is_none())
@@ -2000,36 +1907,37 @@ impl Conversation {
                     .collect(),
             })
         };
-        let cursor_place = prepared
-            .cursor_approval
-            .as_ref()
-            .filter(|approval| approval.persisting())
-            .map(|approval| approval.place().clone());
-        let (codex_documents, cursor_documents) = if prepared.provider == Provider::Cursor {
-            (Vec::new(), inline_documents)
-        } else {
-            (inline_documents, Vec::new())
+        let dispatch = match connector.lease_dispatch(&lease) {
+            Ok(dispatch) => dispatch,
+            Err(error) => {
+                drop(session_lease);
+                if let Some(turn) = &native {
+                    let _ = native::release(turn, None);
+                }
+                self.grant = None;
+                return Err(error);
+            }
         };
-        let stream = adapter.start(ProviderContext {
-            prompt: &prepared.prompt,
-            followup: &prepared.followup,
-            selection: prepared.selection.as_ref(),
-            creation_folder: prepared.creation_folder.as_ref(),
-            working: working.as_ref(),
-            mode: prepared.mode,
-            settings: &prepared.settings,
-            files: &prepared.files,
-            codex_documents,
-            cursor_documents,
-            folders: &prepared.folders,
-            research: self.grant.clone(),
-            native: native.clone(),
-            cursor: prepared.cursor_approval,
-            codex_session,
-            research_followup,
-            pdf_page: pdf_page_turn,
-        });
-        let cursor_worker = adapter.cursor_worker();
+        let (stream, provider_session) = dispatch.start(
+            adapter,
+            ProviderContext {
+                prompt: &prepared.prompt,
+                followup: &prepared.followup,
+                selection: prepared.selection.as_ref(),
+                creation_folder: prepared.creation_folder.as_ref(),
+                working: working.as_ref(),
+                mode: prepared.mode,
+                settings: &prepared.settings,
+                workspace_route: prepared.workspace_route,
+                files: &prepared.files,
+                inline_documents,
+                folders: &prepared.folders,
+                research: self.grant.clone(),
+                native: native.clone(),
+                dispatch_state: None,
+                pdf_page: pdf_page_turn,
+            },
+        );
         let worker = take_published_worker();
         self.phase = Phase::Streaming(Box::new(Running {
             _document_access: document_access,
@@ -2044,12 +1952,10 @@ impl Conversation {
             native,
             stream,
             held: None,
-            cursor: cursor_worker,
             worker,
             session_account,
             session_generation: prepared.history_revision,
-            cursor_place,
-            codex_state,
+            provider_session,
             session_lease: Some(session_lease),
         }));
         Ok(message)
@@ -2211,8 +2117,8 @@ impl Conversation {
         let mut staged = match event {
             #[cfg(target_os = "linux")]
             Some(Event::Workspace(result)) => {
-                use codex::pilot::review::Preview;
-                let pending = match codex::pilot::review::stage(workspace, private, turn, *result) {
+                use workspace::review::Preview;
+                let pending = match workspace::review::stage(workspace, private, turn, *result) {
                     Ok(value) => value,
                     Err(error) => return self.fail(history, error.to_string()),
                 };
@@ -2422,19 +2328,11 @@ impl Conversation {
             turn.message.sources = grant.sources.clone();
         }
         self.grant = None;
-        let place = turn.cursor_place.clone();
         release_provider(&mut turn);
-        let retire = (turn.codex_state.is_some() || turn.cursor_place.is_some())
-            && !matches!(turn.message.outcome, Outcome::Complete);
-        if let Some(place) = place {
-            if retire {
-                let _ = cursor::retire_cancelled(&place);
-            } else {
-                let _ = cursor::commit_resumable(&place);
-            }
-        }
-        if retire && let Some(path) = turn.codex_state.take() {
-            session_state::remove(&path)?;
+        let completed = matches!(turn.message.outcome, Outcome::Complete);
+        let retire = turn.provider_session.is_some() && !completed;
+        if let Some(session) = turn.provider_session.take() {
+            session.finish(completed)?;
         }
         let mut amendments = Vec::new();
         if matches!(&staged, Some(Staged::Edit { .. }))
@@ -2462,13 +2360,10 @@ impl Conversation {
         };
         turn.message.outcome = Outcome::Failed;
         self.grant = None;
-        let resume_failed = turn.cursor_place.is_some() || turn.codex_state.is_some();
+        let resume_failed = turn.provider_session.is_some();
         release_provider(&mut turn);
-        if let Some(place) = turn.cursor_place.take() {
-            let _ = cursor::retire_cancelled(&place);
-        }
-        if let Some(path) = turn.codex_state.take() {
-            session_state::remove(&path)?;
+        if let Some(session) = turn.provider_session.take() {
+            session.finish(false)?;
         }
         if !history.finish_turn(&turn.message, resume_failed)? {
             return Ok(Update::Revoked);
@@ -2502,22 +2397,9 @@ impl Conversation {
             ));
         }
         if let Phase::Streaming(turn) = &self.phase
-            && let Some(place) = turn.cursor_place.clone()
+            && let Some(session) = &turn.provider_session
         {
-            // The ledger seal is the backstop when the marker cannot be
-            // created. Either one is enough to stop a later `--resume`.
-            let sealed = history.seal_cancelled_turn(Provider::Cursor, &turn.session_account);
-            let marked = cursor::mark_uncertain(&place);
-            if let Err(error) = sealed
-                && marked.is_err()
-            {
-                return Err(error);
-            }
-        }
-        if let Phase::Streaming(turn) = &self.phase
-            && turn.codex_state.is_some()
-        {
-            history.seal_cancelled_turn(Provider::Codex, &turn.session_account)?;
+            session.seal_cancel(history, &turn.session_account)?;
         }
         let mut stop = self.detach_provider();
         let Some(message) = stop.message.take() else {
@@ -2525,12 +2407,10 @@ impl Conversation {
         };
         Ok(CancelStart::Draining(TurnDrain {
             message: Some(message),
-            cursor: stop.cursor.take(),
             worker: stop.worker.take(),
             lease: stop.lease.take(),
             native: stop.native.take(),
-            cursor_place: stop.cursor_place.take(),
-            codex_state: stop.codex_state.take(),
+            provider_session: stop.provider_session.take(),
         }))
     }
 
@@ -2563,6 +2443,7 @@ impl Conversation {
 
     pub fn clear_turn(&mut self) {
         self.phase = Phase::Idle;
+        self.bound = None;
         self.creation = None;
         self.changeset = None;
         self.grant = None;
@@ -2662,12 +2543,10 @@ impl Conversation {
         drop(stream);
         ProviderStop {
             message: Some(turn.message),
-            cursor: turn.cursor.take(),
             worker: turn.worker.take(),
             lease: turn.session_lease.take(),
             native,
-            cursor_place: turn.cursor_place.take(),
-            codex_state: turn.codex_state.take(),
+            provider_session: turn.provider_session.take(),
         }
     }
 
@@ -2783,9 +2662,6 @@ impl Conversation {
 fn release_provider(turn: &mut Running) {
     let stream = std::mem::replace(&mut turn.stream, Box::new(std::iter::empty()));
     drop(stream);
-    if let Some(cursor) = turn.cursor.take() {
-        cursor.cancel_and_wait();
-    }
     if let Some(worker) = turn.worker.take() {
         worker.wait();
     }

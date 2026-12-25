@@ -660,6 +660,8 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
             review: Vec::new(),
             research: None,
             pdf_correction: None,
+            ordinary_workspace: false,
+            resolved_route: None,
         },
         &history,
     )?;

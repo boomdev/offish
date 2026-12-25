@@ -1,4 +1,9 @@
 use super::*;
+use crate::{
+    workspace::research::Grant,
+    workspaces::{ActiveWorkspace, SavedWorkspace},
+};
+use std::{fs, path::PathBuf};
 pub(super) struct Fixture {
     pub(super) root: PathBuf,
     pub(super) workspace: ActiveWorkspace,
@@ -194,7 +199,7 @@ fn native_workspace_turn(fixture: &Fixture, scenario: Scenario) {
     } else {
         Mode::Edit
     };
-    let (reply, manifest, citations) = run(
+    let (reply, snapshot, quotes) = run(
         &relay,
         &fixture.grant,
         &stop,
@@ -210,23 +215,39 @@ fn native_workspace_turn(fixture: &Fixture, scenario: Scenario) {
     )
     .unwrap();
     assert_eq!(reply.summary, "41 days");
-    assert_eq!(citations.len(), 1);
-    let span = citations[0].evidence.as_ref().unwrap();
-    assert_eq!(
-        &manifest.files["root-0/contract.md"].text[span.start..span.end],
-        "Notice period is 41 days."
-    );
     let wrong = Quote {
         path: "root-0/contract.md".into(),
         line: 53003,
         quote: "Notice period is 14 days.".into(),
     };
-    assert!(wrong.verify(&manifest, 0).is_err());
+    assert!(wrong.verify(&snapshot.manifest, 0).is_err());
+    let result = snapshot
+        .settle(
+            &fixture.grant,
+            &stop,
+            deadline,
+            mode,
+            reply.summary.clone(),
+            quotes,
+            None,
+        )
+        .unwrap();
+    assert_eq!(result.citations.len(), 1);
+    let span = result.citations[0].evidence.as_ref().unwrap();
+    assert_eq!(
+        &result.manifest.files["root-0/contract.md"].text[span.start..span.end],
+        "Notice period is 41 days."
+    );
     assert_eq!(count.load(Ordering::Acquire), 2);
     let view = relay.dir.join("view");
-    let bytes: usize = manifest.files.values().map(|file| file.text.len()).sum();
+    let bytes: usize = result
+        .manifest
+        .files
+        .values()
+        .map(|file| file.text.len())
+        .sum();
     let pending = if scenario == Scenario::Ask {
-        assert!(manifest.changes(&view).unwrap().is_empty());
+        assert!(result.changes.is_empty());
         None
     } else {
         Some(
@@ -234,7 +255,7 @@ fn native_workspace_turn(fixture: &Fixture, scenario: Scenario) {
                 &fixture.workspace,
                 &[],
                 &fixture.grant,
-                manifest,
+                result.manifest,
                 &view,
                 &stop,
             )
@@ -395,8 +416,15 @@ fn cancelling_reaps_the_private_command() {
 struct Offline(Scenario);
 impl Adapter for Offline {
     fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
-        assert!(context.settings.workspace_tools);
-        assert!(context.codex_session.is_none());
+        assert_eq!(
+            context.workspace_route,
+            crate::agent::connector::WorkspaceRoute::Native
+        );
+        assert!(
+            context
+                .state::<DispatchState>()
+                .is_none_or(|state| state.session.is_none())
+        );
         let scenario = self.0;
         start_with(context, move |_, settings, stop| {
             let count = std::sync::atomic::AtomicUsize::new(0);

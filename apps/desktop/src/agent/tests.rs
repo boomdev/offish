@@ -213,6 +213,8 @@ impl Project {
                 .collect(),
             research: None,
             pdf_correction: None,
+            ordinary_workspace: false,
+            resolved_route: None,
         }
     }
 
@@ -412,7 +414,7 @@ fn approved_snapshot_is_immutable_and_stages_an_exact_review_edit() {
 }
 
 struct Instrumented<'a> {
-    polled: &'a Cell<usize>,
+    polled: &'a std::sync::atomic::AtomicUsize,
     malicious: bool,
 }
 
@@ -423,7 +425,8 @@ impl Adapter for Instrumented<'_> {
         assert_eq!(selection.text, PASSAGE);
         assert_eq!(context.files.len(), 1);
         assert_eq!(context.files[0].text, REF);
-        self.polled.set(self.polled.get() + 1);
+        self.polled
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let from = if self.malicious { 0 } else { selection.from };
         let events = [
             Event::Text("A first delta.".into()),
@@ -445,7 +448,7 @@ fn revocation_and_stale_or_out_of_selection_candidates_produce_no_edits() {
     let mut conversation = Conversation::default();
     let declines = project.prepare(&mut conversation, &[("refs/assumptions.md", false)]);
     conversation.cancel(&declines.id, &history).unwrap();
-    let runs = Cell::new(0);
+    let runs = std::sync::atomic::AtomicUsize::new(0);
     let adapter = Instrumented {
         polled: &runs,
         malicious: true,
@@ -461,7 +464,7 @@ fn revocation_and_stale_or_out_of_selection_candidates_produce_no_edits() {
             )
             .is_err()
     );
-    assert_eq!(runs.get(), 0);
+    assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 0);
 
     for cancel in [true, false] {
         let prepared = project.prepare(&mut conversation, &[("refs/assumptions.md", false)]);
@@ -821,6 +824,8 @@ fn explicit_context_is_the_only_material_the_provider_receives() {
         }],
         research: None,
         pdf_correction: None,
+        ordinary_workspace: false,
+        resolved_route: None,
     };
     let prepared = conversation
         .prepare(&project.workspace, &project.private, ask)
@@ -1712,6 +1717,8 @@ fn native_request(prompt: &str) -> Request {
         review: Vec::new(),
         research: None,
         pdf_correction: None,
+        ordinary_workspace: false,
+        resolved_route: None,
     }
 }
 
@@ -1786,6 +1793,37 @@ fn native_fixture_switch_stays_on_the_provisioning_thread() {
         Update::Delta { .. }
     ));
     worker.join().unwrap();
+}
+
+#[test]
+fn unsigned_native_fixture_approves_through_production_entry_points() {
+    let harness = native::Harness::provision(true);
+    let workspace = harness.open();
+    let private = vec![harness.app_data.clone()];
+    let history = HistoryStore::new(&harness.app_data.join("chat"), &workspace).unwrap();
+    let accounts = crate::agent::codex::auth::AccountStore::new(harness.app_data.join("unsigned"));
+    let mut conversation = Conversation::default();
+    let prepared = conversation
+        .prepare_in_chat_with_cursor(
+            &workspace,
+            &private,
+            native_request("Remember a synthetic fact."),
+            &history,
+            None,
+        )
+        .unwrap();
+    let message = conversation
+        .approve_with_fixture_access(
+            &prepared.id,
+            &workspace,
+            &private,
+            &history,
+            Some(&accounts),
+            None,
+            None,
+        )
+        .expect("unsigned fixture approval should not require a ChatGPT account");
+    let _ = conversation.cancel(&message.id, &history);
 }
 
 #[test]
@@ -2190,6 +2228,7 @@ fn native_session_resumes_after_offish_restarts() {
                     shareable: true,
                     outcome: Outcome::Complete,
                     sources: Vec::new(),
+                    workspace_route: None,
                 },
                 None,
             )
@@ -2815,7 +2854,7 @@ print(json.dumps({"type": "result", "session_id": sid, "result": body}))
     let message = hold(&mut conversation, "HOLD-FRESH unique-alpha");
     conversation.cancel(&message.id, &chat).unwrap();
     let (prepared, message) = send(&mut conversation, "AFTER-FRESH");
-    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert!(prepared.session.cursor_route == Some(cursor::Route::Fresh));
     assert_eq!(finish(&mut conversation, &message.id).answer, "fresh");
     let after_fresh = logs();
     let fresh_block = after_fresh
@@ -2831,8 +2870,8 @@ print(json.dumps({"type": "result", "session_id": sid, "result": body}))
     conversation.cancel(&message.id, &chat).unwrap();
     let mut restarted = Conversation::default();
     let (prepared, message) = send(&mut restarted, "AFTER-RESUME");
-    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
-    assert_eq!(prepared.continuity.as_deref(), Some("new_session"));
+    assert!(prepared.session.cursor_route == Some(cursor::Route::Fresh));
+    assert_eq!(prepared.session.continuity.as_deref(), Some("new_session"));
     assert_eq!(finish(&mut restarted, &message.id).answer, "fresh");
     let after_resume = logs();
     let resume_block = after_resume
@@ -2874,7 +2913,7 @@ print(json.dumps({"type": "result", "session_id": sid, "result": body}))
     };
     assert!(error.to_string().contains("could not be retired"));
     let (prepared, message) = send(&mut failing, "AFTER-FAULT");
-    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert!(prepared.session.cursor_route == Some(cursor::Route::Fresh));
     assert_eq!(finish(&mut failing, &message.id).answer, "fresh");
     let fault_block = logs()
         .split("---\n")
@@ -2894,7 +2933,7 @@ print(json.dumps({"type": "result", "session_id": sid, "result": body}))
     assert!(error.contains("marked uncertain"), "{error}");
     drop(_markers);
     let (prepared, message) = send(&mut blocked, "AFTER-BLOCK");
-    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert!(prepared.session.cursor_route == Some(cursor::Route::Fresh));
     assert_eq!(finish(&mut blocked, &message.id).answer, "fresh");
     let block = logs()
         .split("---\n")
@@ -2914,7 +2953,7 @@ print(json.dumps({"type": "result", "session_id": sid, "result": body}))
     assert!(error.contains("could not be synced"), "{error}");
     drop(_sync);
     let (prepared, message) = send(&mut unsynced, "AFTER-SYNC");
-    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert!(prepared.session.cursor_route == Some(cursor::Route::Fresh));
     assert_eq!(finish(&mut unsynced, &message.id).answer, "fresh");
     let synced = logs()
         .split("---\n")
@@ -2933,7 +2972,7 @@ print(json.dumps({"type": "result", "session_id": sid, "result": body}))
     };
     assert!(error.contains("could not be retired"), "{error}");
     let (prepared, message) = send(&mut deleting, "AFTER-DELETE");
-    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert!(prepared.session.cursor_route == Some(cursor::Route::Fresh));
     assert_eq!(finish(&mut deleting, &message.id).answer, "fresh");
     let deleted = logs()
         .split("---\n")
@@ -2953,7 +2992,7 @@ print(json.dumps({"type": "result", "session_id": sid, "result": body}))
     drop(drain);
     let mut cleaned = Conversation::default();
     let (prepared, message) = send(&mut cleaned, "AFTER-CLEAN");
-    assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
+    assert!(prepared.session.cursor_route == Some(cursor::Route::Fresh));
     assert_eq!(finish(&mut cleaned, &message.id).answer, "fresh");
     let cleaned_log = logs()
         .split("---\n")
@@ -3020,8 +3059,8 @@ fn cursor_cancel_survives_exit_before_the_marker() {
         let prepared = conversation
             .prepare_in_chat_with_cursor(&workspace, &private, ask, &history, Some(&store))
             .unwrap();
-        assert!(prepared.cursor_route == Some(cursor::Route::Fresh));
-        assert_eq!(prepared.continuity.as_deref(), Some("new_session"));
+        assert!(prepared.session.cursor_route == Some(cursor::Route::Fresh));
+        assert_eq!(prepared.session.continuity.as_deref(), Some("new_session"));
         let message = conversation
             .approve_with_fixture_access(
                 &prepared.id,
@@ -3095,6 +3134,8 @@ fn project_cursor_request() -> Request {
         mentions: Vec::new(),
         research: None,
         pdf_correction: None,
+        ordinary_workspace: false,
+        resolved_route: None,
     }
 }
 
@@ -3463,6 +3504,7 @@ fn stale_chat_retirement_cannot_clear_or_delete_a_successor() {
                 shareable: true,
                 outcome: Outcome::Complete,
                 sources: Vec::new(),
+                workspace_route: None,
             },
             Some(generation + 1),
         )
@@ -3577,7 +3619,7 @@ print(json.dumps({"type": "result", "session_id": session, "result": reply}))
     };
 
     let first = prepare(&mut conversation, "Old question.");
-    assert!(first.cursor_route == Some(cursor::Route::Fresh));
+    assert!(first.session.cursor_route == Some(cursor::Route::Fresh));
     let message = approve(&mut conversation, &first).unwrap();
     assert!(matches!(
         poll(&mut conversation, message),
@@ -3611,7 +3653,7 @@ print(json.dumps({"type": "result", "session_id": session, "result": reply}))
         logged
     };
     let outdated = prepare(&mut conversation, "Use your memory.");
-    assert!(outdated.cursor_route == Some(cursor::Route::Resume));
+    assert!(outdated.session.cursor_route == Some(cursor::Route::Resume));
     unsafe { std::env::set_var("OFFISH_CURSOR_FIXTURE_SUBJECT", "other-account") };
     assert!(approve(&mut conversation, &outdated).is_err());
     unsafe { std::env::remove_var("OFFISH_CURSOR_FIXTURE_SUBJECT") };
@@ -3734,7 +3776,14 @@ fn send_mediated_cursor(
     store: &cursor::auth::AccountStore,
 ) -> Message {
     request.configure_workspace();
-    request.settings.workspace_tools = false;
+    crate::agent::connector::force_runner(Some(false));
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::agent::connector::force_runner(None);
+        }
+    }
+    let _restore = Restore;
     let subject = cursor::verified_account(store).unwrap();
     let prepared = chat
         .prepare_in_chat_with_policy(
@@ -4074,6 +4123,7 @@ fn workspace_context_resumes_only_in_the_same_chat_provider_account_and_roots() 
         shareable: true,
         outcome: Outcome::Complete,
         sources: Vec::new(),
+        workspace_route: None,
     };
     history.append(message.clone(), Some(generation)).unwrap();
     let restarted = project.history();
@@ -4143,6 +4193,7 @@ fn codex_folder_rechecks_only_use_completed_prompts_in_the_current_generation() 
                     shareable: false,
                     outcome,
                     sources: Vec::new(),
+                    workspace_route: None,
                 },
                 Some(generation),
             )
@@ -4186,6 +4237,7 @@ fn provider_session_ledger_blocks_replay_and_rollback_keeps_chats() {
                 shareable: true,
                 outcome: Outcome::Interrupted,
                 sources: Vec::new(),
+                workspace_route: None,
             },
             Some(generation),
         )
@@ -4347,6 +4399,8 @@ fn plain_request(prompt: &str) -> Request {
         mentions: Vec::new(),
         research: None,
         pdf_correction: None,
+        ordinary_workspace: false,
+        resolved_route: None,
     }
 }
 
@@ -4457,6 +4511,7 @@ fn a_live_turn_survives_another_process_until_the_owner_dies() {
         shareable: true,
         outcome: Outcome::Complete,
         sources: Vec::new(),
+        workspace_route: None,
     };
     assert!(!history.finish_turn(&late, false).unwrap());
     assert!(matches!(
@@ -4929,6 +4984,7 @@ fn owned_message(id: &str) -> Message {
         shareable: true,
         outcome: Outcome::Complete,
         sources: Vec::new(),
+        workspace_route: None,
     }
 }
 
@@ -6779,7 +6835,12 @@ fn production_codex_binding_reopens_retires_and_resets() {
 
     impl Adapter for NativeAdapter {
         fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
-            let session = context.codex_session.expect("production session");
+            let session = context
+                .state::<codex::DispatchState>()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap();
             assert_eq!(session.handle.as_deref(), self.expect);
             let canary = session.state_dir.join("synthetic-rollout");
             if self.expect.is_some() {
@@ -7124,6 +7185,8 @@ fn pdf_correction_end_to_end_stages_host_provenance_accepts_checkpoint_and_resto
         review: Vec::new(),
         research: None,
         pdf_correction: Some(pdf_request_from_preview(&project, &routed, 2)),
+        ordinary_workspace: false,
+        resolved_route: None,
     };
     let prepared = conversation
         .prepare_in_chat(&project.workspace, &project.private, request, &history)
@@ -7279,6 +7342,8 @@ fn pdf_correction_rejects_out_of_range_structural_tampered_and_keeps_noop_unstag
         review: Vec::new(),
         research: None,
         pdf_correction: Some(pdf_request_from_preview(&project, &routed, 2)),
+        ordinary_workspace: false,
+        resolved_route: None,
     };
     assert!(
         conversation
@@ -7298,6 +7363,8 @@ fn pdf_correction_rejects_out_of_range_structural_tampered_and_keeps_noop_unstag
         review: Vec::new(),
         research: None,
         pdf_correction: Some(pdf_request_from_preview(&project, &routed, 2)),
+        ordinary_workspace: false,
+        resolved_route: None,
     };
 
     // Out-of-range edit fails cleanly
@@ -7510,12 +7577,13 @@ fn p3_t05_signed_in_mixed_pdf_correction_reject_accept_restore() {
                 model: Some(model.clone()),
                 effort: None,
                 fast: false,
-            workspace_tools:false,
             },
             mentions: Vec::new(),
             inline: Vec::new(),review:Vec::new(),
             research: None,
             pdf_correction: Some(pdf_request_from_preview(&project, &routed, 3)),
+            ordinary_workspace: false,
+            resolved_route: None,
         };
         let message = conversation
             .send_workspace_turn(

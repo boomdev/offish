@@ -309,41 +309,31 @@ fn available_models(
 
 pub(super) struct Cursor {
     accounts: auth::AccountStore,
-    worker: Mutex<Option<Control>>,
 }
 
 impl Cursor {
     pub(super) fn new(accounts: auth::AccountStore) -> Self {
-        Self {
-            accounts,
-            worker: Mutex::new(None),
-        }
+        Self { accounts }
     }
 }
 
 impl Adapter for Cursor {
     fn start(&self, mut context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
         #[cfg(target_os = "linux")]
-        if context.settings.workspace_tools {
-            return workspace::start(&self.accounts, context);
+        if crate::agent::connector::native(context.workspace_route) {
+            let approval = context.take_state::<Approval>();
+            return workspace::start(&self.accounts, context, approval);
         }
         let mut input = TurnInput::from_context(&context);
-        input.attachments = std::mem::take(&mut context.cursor_documents);
-        let approval = context.cursor;
+        input.attachments = std::mem::take(&mut context.inline_documents);
+        let approval = context.take_state::<Approval>();
         let store = self.accounts.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_done = Arc::clone(&done);
-        if let Ok(mut slot) = self.worker.lock() {
-            *slot = Some(Control {
-                stop: Arc::clone(&stop),
-                done: Arc::clone(&done),
-            });
-        }
+        let (worker, done) = super::Worker::pair();
         let (send, events) = mpsc::channel();
         thread::spawn(move || {
-            let _finished = Finished(worker_done);
+            let _finished = done;
             let trace = input
                 .place
                 .as_ref()
@@ -391,22 +381,8 @@ impl Adapter for Cursor {
                 let _ = send.send(Event::Failed(error.to_string()));
             }
         });
+        super::publish_worker(worker);
         Box::new(Events { events, stop })
-    }
-
-    fn cursor_worker(&self) -> Option<Control> {
-        self.worker.lock().ok().and_then(|mut slot| slot.take())
-    }
-}
-
-struct Finished(Arc<(Mutex<bool>, Condvar)>);
-
-impl Drop for Finished {
-    fn drop(&mut self) {
-        let (lock, condition) = &*self.0;
-        let mut done = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        *done = true;
-        condition.notify_all();
     }
 }
 
@@ -476,8 +452,7 @@ impl TurnInput {
                 crlf: selection.crlf,
             }),
             place: context
-                .cursor
-                .as_ref()
+                .state::<Approval>()
                 .map(|approval| approval.place.clone()),
             working: context.working.cloned(),
             attachments: Vec::new(),

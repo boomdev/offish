@@ -84,6 +84,8 @@ pub struct Message {
     pub outcome: Outcome,
     #[serde(default)]
     pub sources: Vec<crate::workspace::research::SourceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_route: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -164,7 +166,6 @@ impl ChatSettings {
             model: (!self.model.is_empty()).then(|| self.model.clone()),
             effort: (!self.effort.is_empty()).then(|| self.effort.clone()),
             fast: self.fast,
-            workspace_tools: false,
         };
         crate::agent::provider::Instance::new(driver, None)
             .model(&settings)
@@ -652,11 +653,7 @@ impl HistoryStore {
 
     fn filesystem_key(&self, provider: Provider, account: &str) -> io::Result<[u8; 32]> {
         // Preserve the deployed Codex route identity.
-        let route = match provider {
-            Provider::Codex => "codex-workspace-v1",
-            Provider::Cursor => "cursor-workspace-v1",
-            _ => return Err(io::Error::other("Unsupported native workspace provider.")),
-        };
+        let route = crate::agent::connector::workspace_key(provider)?;
         Ok(Sha256::digest(serde_json::to_vec(&(route, self.roots_key, account))?).into())
     }
 
@@ -738,8 +735,11 @@ impl HistoryStore {
             return Err(missing_chat());
         }
         let same_scope = match (route.instance.driver, route.instance.subject) {
-            (provider @ (Provider::Codex | Provider::Cursor), Some(account))
-                if cfg!(target_os = "linux") =>
+            (provider, Some(account))
+                if crate::agent::connector::declaration(provider)
+                    .workspace_key
+                    .is_some()
+                    && crate::agent::connector::native_runner_qualified() =>
             {
                 chat.workspace_context == Some(key)
                     || chat.workspace_context == Some(self.filesystem_key(provider, account)?)

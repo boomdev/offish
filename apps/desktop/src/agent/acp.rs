@@ -5,6 +5,10 @@ use super::{
     provider::{ModelCatalog, ModelChoice},
 };
 pub(super) fn subject() -> io::Result<String> {
+    #[cfg(test)]
+    if let Some(fixture) = ACCOUNT_FIXTURE.with(|slot| slot.borrow().clone()) {
+        return Ok(fixture.subject());
+    }
     Ok(identity(auth::account(false)?.as_ref()))
 }
 fn identity(account: Option<&auth::Account>) -> String {
@@ -563,11 +567,45 @@ pub fn discover() -> io::Result<Vec<String>> {
     ))
 }
 
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct AccountFixture {
+    subject: Arc<std::sync::Mutex<String>>,
+    pub transport_starts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ACCOUNT_FIXTURE: std::cell::RefCell<Option<AccountFixture>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+impl AccountFixture {
+    pub fn install() -> Self {
+        let fixture = Self::default();
+        fixture.set_subject("zen:public");
+        ACCOUNT_FIXTURE.with(|slot| *slot.borrow_mut() = Some(fixture.clone()));
+        fixture
+    }
+
+    pub fn set_subject(&self, subject: &str) {
+        *self.subject.lock().unwrap() = subject.to_owned();
+    }
+
+    fn subject(&self) -> String {
+        self.subject.lock().unwrap().clone()
+    }
+}
+
 /// Live access requires an explicit Zen model.
 pub struct OpenCode {
     expected: Option<String>,
     review_model: Option<String>,
     command: &'static [&'static str],
+    #[cfg(test)]
+    account_fixture: Option<AccountFixture>,
 }
 
 impl OpenCode {
@@ -582,6 +620,8 @@ impl OpenCode {
             command: OPENCODE,
             expected: Some(subject.to_owned()),
             review_model: None,
+            #[cfg(test)]
+            account_fixture: ACCOUNT_FIXTURE.with(|slot| slot.borrow().clone()),
         }
     }
 }
@@ -607,6 +647,8 @@ impl Adapter for OpenCode {
         let input = super::cursor::TurnInput::from_context(&ctx);
         let expected = self.expected.clone();
         let command = self.command;
+        #[cfg(test)]
+        let account_fixture = self.account_fixture.clone();
         let (worker, done) = super::Worker::pair();
         let (send, events) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -614,6 +656,26 @@ impl Adapter for OpenCode {
         thread::spawn(move || {
             let _done = done;
             let response = (|| {
+                #[cfg(test)]
+                if let Some(fixture) = account_fixture {
+                    if expected.as_deref() != Some(&fixture.subject()) {
+                        return Err(changed());
+                    }
+                    fixture.transport_starts.fetch_add(1, Ordering::Relaxed);
+                    return Session::configured(
+                        &[
+                            "/usr/bin/python3",
+                            "-I",
+                            "-c",
+                            include_str!("acp/fake.py"),
+                            "account",
+                        ],
+                        &cancelled,
+                        model.as_deref(),
+                        false,
+                        None,
+                    );
+                }
                 let account = if let Some(expected) = &expected {
                     let current = auth::account(true)?;
                     if identity(current.as_ref()) != *expected {
@@ -687,6 +749,7 @@ impl Drop for Events {
 pub(super) fn scripted(review: bool) -> OpenCode {
     OpenCode {
         expected: None,
+        account_fixture: None,
         review_model: review.then(|| "fixture/model".into()),
         command: &[
             "/usr/bin/python3",
@@ -702,6 +765,7 @@ pub(super) fn scripted(review: bool) -> OpenCode {
 pub(super) fn installed_fixture() -> OpenCode {
     OpenCode {
         expected: None,
+        account_fixture: None,
         review_model: None,
         command: &["/usr/bin/python3", "-I", "-c", include_str!("acp/model.py")],
     }

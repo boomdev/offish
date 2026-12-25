@@ -1,53 +1,11 @@
 //! Fresh Codex App Server turns over a private copy of the saved workspace.
 use super::*;
 #[cfg(test)]
-use crate::workspaces::SavedWorkspace;
-use crate::{
-    workspace::research::{Evidence, Grant, SourceRef, projection::Manifest},
-    workspaces::ActiveWorkspace,
-};
-use std::os::unix::fs::PermissionsExt;
-use std::{collections::BTreeSet, fs};
+pub(in crate::agent) use crate::agent::workspace::review;
+use crate::agent::workspace::{self, CopyCleanup, Quote, Snapshot, Task};
+use crate::workspace::research::Grant;
+use std::collections::BTreeSet;
 mod commands;
-pub(in crate::agent) mod review;
-pub(in crate::agent) use review::ReviewGuard;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::agent) struct Quote {
-    path: String,
-    line: usize,
-    quote: String,
-}
-
-impl Quote {
-    fn verify(&self, manifest: &Manifest, index: usize) -> io::Result<SourceRef> {
-        let invalid =
-            || io::Error::other("The quotation could not be verified against the saved source.");
-        let file = manifest.files.get(&self.path).ok_or_else(invalid)?;
-        let line = file
-            .text
-            .lines()
-            .nth(self.line.checked_sub(1).ok_or_else(invalid)?)
-            .ok_or_else(invalid)?;
-        if self.quote.trim().is_empty() || line != self.quote {
-            return Err(invalid());
-        }
-        let start = line.as_ptr() as usize - file.text.as_ptr() as usize;
-        Ok(SourceRef {
-            path: self.path.clone(),
-            line: self.line,
-            end_line: self.line,
-            evidence: Some(Evidence {
-                id: format!("native-{index}"),
-                revision: file.revision.clone(),
-                start,
-                end: start + line.len(),
-                cited: true,
-            }),
-        })
-    }
-}
 
 fn output_schema() -> Value {
     let mut schema = reply_schema_for(Mode::Ask, false, false);
@@ -119,8 +77,7 @@ pub(super) fn command_completion(line: &[u8]) -> io::Result<Value> {
 }
 
 pub(super) struct Activity {
-    pub(super) access: std::sync::Weak<()>,
-    pub(super) watch: crate::workspace::research::projection::ScopeWatch,
+    pub(super) scope: workspace::Scope,
     seen: BTreeSet<(String, bool)>,
 }
 impl Activity {
@@ -182,93 +139,6 @@ impl Activity {
     }
 }
 
-pub(in crate::agent) struct ResultSet {
-    pub manifest: Manifest,
-    pub changes: std::collections::BTreeMap<String, String>,
-    pub citations: Vec<SourceRef>,
-    pub answer: String,
-}
-
-pub(in crate::agent) struct Task {
-    question: Value,
-    files: Vec<crate::workspace::context::Snippet>,
-    selection: Option<crate::agent::Captured>,
-    pub(in crate::agent) mode: Mode,
-}
-
-impl Task {
-    pub(in crate::agent) fn new(context: &ProviderContext<'_>) -> Self {
-        let question = json!({
-            "request":context.prompt,
-            "conversation_history":context.followup,
-            "review_decisions":context.working,
-            "folders":context.folders,
-            "creation_folder":context.creation_folder.map(|folder|&folder.key),
-            "edit_target":context.selection.map(|s|json!({
-                "path":s.path,"whole_body":s.whole,"from_byte":s.from,"to_byte":s.to,
-                "passage":(!s.whole && s.text.len() <= crate::agent::DOCUMENT_BYTES).then_some(s.text.as_str())
-            })),
-        });
-        Self {
-            question,
-            files: context.files.to_vec(),
-            selection: context.selection.cloned(),
-            mode: context.mode,
-        }
-    }
-
-    pub(in crate::agent) fn prompt(
-        &self,
-        grant: &Grant,
-        manifest: &Manifest,
-    ) -> io::Result<String> {
-        let mut input = self.question.clone();
-        let stale = || {
-            io::Error::other(
-                "An attachment changed or is unavailable in the private workspace. Check the saved files and send again.",
-            )
-        };
-        let mut paths = Vec::new();
-        let mut attachments = Vec::new();
-        for file in &self.files {
-            if let Some(saved) = manifest.files.get(&file.path) {
-                if saved.text != file.text {
-                    return Err(stale());
-                }
-                paths.push(&file.path);
-            } else if crate::workspace::research::supported_text(&file.path) {
-                return Err(stale());
-            } else {
-                // Preserve separately approved small non-workspace formats.
-                attachments.push(file);
-            }
-        }
-        for reference in &grant.documents {
-            let source = &reference.source;
-            if manifest
-                .files
-                .get(&source.path)
-                .is_none_or(|file| file.revision != source.revision)
-            {
-                return Err(stale());
-            }
-            paths.push(&source.path);
-        }
-        if let Some(target) = &self.selection
-            && manifest
-                .files
-                .get(&target.path)
-                .is_none_or(|file| file.revision != target.base)
-        {
-            return Err(stale());
-        }
-        input["roots"] = json!(grant.routes());
-        input["attached_paths"] = json!(paths);
-        input["additional_attachments"] = json!(attachments);
-        Ok(input.to_string())
-    }
-}
-
 pub(super) fn start(
     adapter: &Codex,
     context: ProviderContext<'_>,
@@ -307,130 +177,64 @@ fn start_with(
     let task = Task::new(&context);
     let research = context.research;
     let settings = context.settings.clone();
-    let (send, events) = mpsc::channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker_stop = stop.clone();
-    let (worker, done) = super::super::Worker::pair();
-    std::thread::spawn(move || {
-        let _done = done;
-        let result = (|| {
+    let token_slot = Arc::new(std::sync::Mutex::new(String::new()));
+    let token_check = token_slot.clone();
+    workspace::spawn_native(
+        research,
+        "Codex native workspace stopped.",
+        move |grant, send, stop| {
             let _ = send.send(Event::Activity(
                 "Native workspace · Preparing saved files…".into(),
             ));
             let binary = binary()?;
-            verify_version(&binary, &worker_stop)?;
-            check(&worker_stop)?;
+            verify_version(&binary, stop)?;
+            check(stop)?;
             let Launch {
                 token,
                 settings,
                 deadline,
                 relay,
-            } = launch(&binary, &settings, &worker_stop)?;
-            let grant = research
-                .as_ref()
-                .ok_or_else(protocol_error)?
-                .lock()
-                .map_err(|_| protocol_error())?;
-            let result = execute(
-                &relay,
-                &grant,
-                &worker_stop,
-                deadline,
-                task,
-                settings,
-                send.clone(),
-            )?;
-            if result.answer.contains(&token)
+            } = launch(&binary, &settings, stop)?;
+            *token_slot.lock().map_err(|_| protocol_error())? = token;
+            let output = execute(relay, grant, stop, deadline, task, settings, send.clone())?;
+            check(stop)?;
+            Ok(output)
+        },
+        move |result| {
+            let token = token_check.lock().map_err(|_| protocol_error())?;
+            if result.answer.contains(&*token)
                 || result
                     .changes
                     .iter()
-                    .any(|(path, text)| path.contains(&token) || text.contains(&token))
+                    .any(|(path, text)| path.contains(&*token) || text.contains(&*token))
             {
                 return Err(protocol_error());
             }
-            check(&worker_stop)?;
-            Ok::<_, io::Error>(result)
-        })();
-        let event = match result {
-            Ok(result) => Event::Workspace(Box::new(result)),
-            Err(error) => Event::Failed(format!(
-                "Codex native workspace stopped. {error} No changes were applied."
-            )),
-        };
-        let _ = send.send(event);
-    });
-    super::super::publish_worker(worker);
-    Box::new(Events { events, stop })
-}
-
-// Keep a pipe open for exactly the lifetime of the private copy. The relay
-// still removes the entire directory on ordinary exit, including setup errors.
-pub(in crate::agent) struct CopyCleanup(Child);
-
-impl CopyCleanup {
-    pub(in crate::agent) fn start(dir: &Path) -> io::Result<Self> {
-        let shell = dir.join("bash");
-        fs::write(
-            &shell,
-            include_bytes!(concat!(env!("OUT_DIR"), "/codex-workspace-shell")),
-        )?;
-        fs::set_permissions(&shell, fs::Permissions::from_mode(0o500))?;
-
-        let mut guard = Command::new(shell);
-        guard
-            .current_dir(dir)
-            .env_clear()
-            .arg("--watch-private-copy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        // A concurrent fork may keep the writer open until its next exec,
-        // even with O_CLOEXEC. Retry only this local pre-dispatch helper.
-        let until = Instant::now() + Duration::from_secs(1);
-        loop {
-            match guard.spawn() {
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < until => {
-                    std::thread::sleep(RECHECK);
-                }
-                result => return result.map(Self),
-            }
-        }
-    }
-}
-impl Drop for CopyCleanup {
-    fn drop(&mut self) {
-        // wait() closes the child's stdin first.
-        let _ = self.0.wait();
-    }
+            Ok(())
+        },
+    )
 }
 
 fn execute(
-    relay: &relay::Relay,
+    relay: relay::Relay,
     grant: &Grant,
     stop: &Arc<AtomicBool>,
     deadline: Instant,
     task: Task,
     settings: (String, Option<String>, String),
     events: mpsc::Sender<Event>,
-) -> io::Result<ResultSet> {
-    let _cleanup = CopyCleanup::start(&relay.dir)?;
+) -> io::Result<workspace::NativeOutput> {
+    let cleanup = CopyCleanup::start(&relay.dir)?;
     let mode = task.mode;
-    let (reply, manifest, citations) =
-        run(relay, grant, stop, deadline, task, settings, events.clone())?;
-    let _ = events.send(Event::Activity(
-        "Native workspace · Checking proposed changes…".into(),
-    ));
-    let changes = manifest.changes(&relay.dir.join("view"))?;
-    if mode == Mode::Ask && !changes.is_empty() {
-        return Err(protocol_error());
-    }
-    let answer = reply_text(mode, reply.requires_edit, reply.summary);
-    Ok(ResultSet {
-        manifest,
-        changes,
-        citations,
-        answer,
+    let (reply, snapshot, citations) = run(&relay, grant, stop, deadline, task, settings, events)?;
+    Ok(workspace::NativeOutput {
+        snapshot,
+        answer: reply_text(mode, reply.requires_edit, reply.summary),
+        quotes: citations,
+        mode,
+        cleanup: Some(cleanup),
+        hold: Some(Box::new(relay)),
+        deadline,
     })
 }
 
@@ -442,17 +246,17 @@ fn run(
     task: Task,
     settings: (String, Option<String>, String),
     events: mpsc::Sender<Event>,
-) -> io::Result<(Reply, Manifest, Vec<SourceRef>)> {
+) -> io::Result<(Reply, Snapshot, Vec<Quote>)> {
     let edit = task.mode == Mode::Edit;
     let (model, effort, tier) = settings;
     let binary = binary()?;
     let shell = relay.dir.join("bash");
     let tree = relay.dir.join("view");
-    let (manifest, watch) = grant.project(&tree, stop, deadline)?;
-    let question = task.prompt(grant, &manifest)?;
+    let snapshot = Snapshot::open(grant, &tree, stop, deadline)?;
+    let question = task.prompt(grant, &snapshot.manifest)?;
     let _ = events.send(Event::Activity(format!(
         "Native workspace · {} saved files available",
-        manifest.files.len()
+        snapshot.manifest.files.len()
     )));
     let mut commands = commands::Commands::start(&relay.dir, edit, stop.clone(), deadline)?;
     let mut command = sandbox_with_mounts(&binary, Some(relay), None, |cmd| {
@@ -492,8 +296,7 @@ fn run(
         deadline,
     )?;
     server.pilot = Some(Activity {
-        access: grant.pilot_access(),
-        watch,
+        scope: snapshot.scope.clone(),
         seen: BTreeSet::new(),
     });
     server.usage_tx = Some(events.clone());
@@ -524,33 +327,8 @@ fn run(
     server.wait()?;
     drop(server);
     commands.finish()?;
-    manifest.verify(grant, stop, deadline)?;
-    let citations = verify_quotes(
-        &manifest,
-        reply.citations.take().ok_or_else(protocol_error)?,
-        &mut reply.summary,
-    );
-    Ok((reply, manifest, citations))
-}
-
-pub(in crate::agent) fn verify_quotes(
-    manifest: &Manifest,
-    quotes: Vec<Quote>,
-    summary: &mut String,
-) -> Vec<SourceRef> {
-    let mut citations = vec![];
-    let mut unverifiable = false;
-    for (index, quote) in quotes.iter().enumerate() {
-        match quote.verify(manifest, index) {
-            Ok(source) => citations.push(source),
-            Err(_) => unverifiable = true,
-        }
-    }
-    if unverifiable {
-        summary
-            .push_str("\n\nOffish could not verify one or more citations against the saved files.");
-    }
-    citations
+    let citations = reply.citations.take().ok_or_else(protocol_error)?;
+    Ok((reply, snapshot, citations))
 }
 
 #[cfg(test)]
