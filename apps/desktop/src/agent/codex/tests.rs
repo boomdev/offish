@@ -595,7 +595,7 @@ fn sse(events: &[(&str, Value)]) -> String {
         .collect()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn code_mode_call(call_id: &str, javascript: &str) -> Vec<u8> {
     let response_id = format!("resp_{call_id}");
     let item = json!({

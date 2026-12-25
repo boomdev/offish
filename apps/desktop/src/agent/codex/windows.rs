@@ -29,6 +29,8 @@ pub(in crate::agent) struct Sandbox {
     args: Vec<OsString>,
     pub(super) env: Vec<(OsString, OsString)>,
     state: Option<PathBuf>,
+    directory: PathBuf,
+    view: Option<crate::platform::windows::workspace::ViewGuard>,
 }
 
 impl Sandbox {
@@ -64,7 +66,7 @@ impl Sandbox {
                 program: &self.program,
                 args: &self.args,
                 env: &self.env,
-                directory: self.container.folder(),
+                directory: &self.directory,
                 capabilities: &[capability],
                 stdin: Stream::Piped,
                 stdout: Stream::Piped,
@@ -78,12 +80,25 @@ impl Sandbox {
     }
 }
 
+impl Sandbox {
+    pub(super) fn workspace(&mut self, view: &Path, writable: bool) -> io::Result<()> {
+        self.view = Some(crate::platform::windows::workspace::ViewGuard::apply(
+            view,
+            self.container.sid(),
+            writable,
+        )?);
+        self.directory = view.to_owned();
+        Ok(())
+    }
+}
+
 impl Drop for Sandbox {
     fn drop(&mut self) {
         if let Some(state) = &self.state {
             let _ = sandbox::set_access(state, &[], true);
             let _ = sandbox::set_label(state, false);
         }
+        drop(self.view.take());
     }
 }
 
@@ -116,6 +131,8 @@ pub(super) fn sandbox(
         args: Vec::new(),
         env: Vec::new(),
         state: None,
+        directory: home.clone(),
+        view: None,
     };
     if let Some(state) = state {
         sandbox::set_access(

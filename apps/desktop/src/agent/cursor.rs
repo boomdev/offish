@@ -5,6 +5,9 @@ pub mod auth;
 mod debug_log;
 #[cfg(target_os = "linux")]
 mod workspace;
+#[cfg(windows)]
+#[path = "cursor/workspace_windows.rs"]
+mod workspace;
 mod workspace_activity;
 
 use debug_log::Trace;
@@ -319,7 +322,6 @@ impl Cursor {
 
 impl Adapter for Cursor {
     fn start(&self, mut context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
-        #[cfg(target_os = "linux")]
         if crate::agent::connector::native(context.workspace_route) {
             let approval = context.take_state::<Approval>();
             return workspace::start(&self.accounts, context, approval);
@@ -572,7 +574,6 @@ struct Reply {
 enum Run {
     Version,
     Models,
-    #[cfg(target_os = "linux")]
     Workspace(workspace::Launch),
     Prompt {
         model: Option<String>,
@@ -585,20 +586,15 @@ impl Run {
     fn prompt(&self) -> Option<&str> {
         match self {
             Self::Prompt { prompt, .. } => Some(prompt),
-            #[cfg(target_os = "linux")]
             Self::Workspace(launch) => Some(&launch.prompt),
             _ => None,
         }
     }
 
     fn native(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        return matches!(self, Self::Workspace(_));
-        #[cfg(not(target_os = "linux"))]
-        false
+        matches!(self, Self::Workspace(_))
     }
 
-    #[cfg(target_os = "linux")]
     fn verify_scope(&self) -> io::Result<()> {
         if let Self::Workspace(launch) = self {
             launch.verify_scope()?;
@@ -1256,6 +1252,11 @@ fn parse_cli_version(token: &str) -> Option<CliVersion> {
     })
 }
 
+#[cfg(all(test, windows))]
+pub(in crate::agent) fn cli_version_supported(reported: &str) -> bool {
+    supported_cli(reported)
+}
+
 fn supported_cli(reported: &str) -> bool {
     let minimum = parse_cli_version(VERSION).expect("minimum Cursor CLI version");
     let reported = strip_ansi(reported);
@@ -1302,10 +1303,10 @@ fn run(
             "The approved Cursor request is too large to send.",
         ));
     }
-    #[cfg(target_os = "linux")]
     run.verify_scope()?;
-    // The native route uses a memory-only credential. Windows stages its
-    // own credentials in the private job directory.
+    // Native Linux uses a memory-only credential. Windows native stages
+    // credentials in the AppContainer home. Mediated turns keep the existing
+    // private home.
     #[cfg(target_os = "linux")]
     let _staged = if run.native() {
         None
@@ -1334,7 +1335,6 @@ fn run(
     let (send, recv) = mpsc::channel();
     let structured = run.prompt().is_some();
     let progress = match run {
-        #[cfg(target_os = "linux")]
         Run::Workspace(launch) => Some(launch.events.clone()),
         _ => None,
     };
@@ -1347,7 +1347,6 @@ fn run(
             if let Some(error) = stop_or_deadline(stop, deadline, place) {
                 return Err(error);
             }
-            #[cfg(target_os = "linux")]
             run.verify_scope()?;
             if let Some(error) = writer.poll_error() {
                 return Err(error);
@@ -1375,7 +1374,6 @@ fn run(
             if let Some(error) = stop_or_deadline(stop, deadline, place) {
                 return Err(error);
             }
-            #[cfg(target_os = "linux")]
             run.verify_scope()?;
             if let Some(error) = writer.poll_error() {
                 return Err(error);
@@ -1429,14 +1427,13 @@ fn release(
     writer: &mut PromptWriter,
     reader: &mut Option<thread::JoinHandle<()>>,
 ) -> io::Result<()> {
-    process.kill();
-    let _ = process.wait();
+    let stopped = process.stop_and_drain();
     let write = writer.join();
     if let Some(reader) = reader.take() {
         let _ = reader.join();
     }
     process.scrub();
-    write
+    stopped.and(write)
 }
 
 fn launch(
@@ -1451,7 +1448,11 @@ fn launch(
     }
     #[cfg(windows)]
     {
-        windows::launch(binary, home, material, run)
+        if matches!(run, Run::Workspace(_)) {
+            windows::launch_workspace(binary, home, material, run)
+        } else {
+            windows::launch(binary, home, material, run)
+        }
     }
 }
 
@@ -1459,6 +1460,11 @@ trait Process: Send {
     fn kill(&mut self);
     fn try_wait(&mut self) -> io::Result<Option<i32>>;
     fn wait(&mut self) -> io::Result<i32>;
+    fn stop_and_drain(&mut self) -> io::Result<()> {
+        self.kill();
+        let _ = self.wait();
+        Ok(())
+    }
     fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>>;
     fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>>;
     fn stderr_text(&self) -> String;
@@ -1699,7 +1705,9 @@ fn arguments(work: &Path, run: &Run) -> Vec<OsString> {
     match run {
         Run::Version => vec![OsString::from("--version")],
         Run::Models => vec![OsString::from("--list-models")],
-        Run::Workspace(_) => unreachable!("native Cursor has a separate launcher"),
+        Run::Workspace(_) => {
+            unreachable!("native Cursor has a separate launcher")
+        }
         Run::Prompt {
             model,
             resume,
@@ -2655,6 +2663,16 @@ fn strip_fence(text: &str) -> &str {
         return trimmed;
     };
     rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+}
+
+#[cfg(all(test, windows))]
+pub(in crate::agent) fn resolved_binary() -> io::Result<PathBuf> {
+    binary()
+}
+
+#[cfg(all(test, windows))]
+pub(in crate::agent) fn contained_cli_version(binary: &Path) -> io::Result<String> {
+    windows::contained_cli_version(binary)
 }
 
 fn binary() -> io::Result<PathBuf> {

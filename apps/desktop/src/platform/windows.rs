@@ -4,6 +4,7 @@ pub(crate) mod metadata;
 pub mod process;
 pub(crate) mod sandbox;
 pub mod secret;
+pub(crate) mod workspace;
 
 pub(crate) use metadata::preserve_metadata;
 

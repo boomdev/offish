@@ -1350,8 +1350,9 @@ impl Clone for Event {
                 replacement: edit.replacement.clone(),
             }),
             Event::Bound(handle) => Event::Bound(handle.clone()),
+            Event::Workspace(_) => Event::Pending,
             #[cfg(target_os = "linux")]
-            Event::PdfPageImage { .. } | Event::Workspace(_) => Event::Pending,
+            Event::PdfPageImage { .. } => Event::Pending,
             Event::Activity(label) => Event::Activity(label.clone()),
             Event::Create(_) | Event::Group(_) | Event::Failed(_) => Event::Pending,
         }

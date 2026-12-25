@@ -739,7 +739,7 @@ impl HistoryStore {
                 if crate::agent::connector::declaration(provider)
                     .workspace_key
                     .is_some()
-                    && crate::agent::connector::native_runner_qualified() =>
+                    && crate::agent::connector::native_runner_available(provider) =>
             {
                 chat.workspace_context == Some(key)
                     || chat.workspace_context == Some(self.filesystem_key(provider, account)?)

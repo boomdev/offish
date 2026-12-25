@@ -8,6 +8,8 @@ license = "MIT"
 acp-prototype = []
 default = ["desktop"]
 desktop = ["dep:tauri", "dep:tauri-build", "dep:gtk", "dep:windows", "dep:webview2-com"]
+# Removable candidate switch. Ordinary Windows builds keep the mediated route.
+windows-native-workspace-candidate = []
 
 [build-dependencies]
 tauri-build = { version = "=2.7.6", optional = true }

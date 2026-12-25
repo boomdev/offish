@@ -44,6 +44,9 @@ const EXECUTABLE: &str = "codex.exe";
 
 #[cfg(target_os = "linux")]
 pub(super) mod pilot;
+#[cfg(windows)]
+#[path = "codex/pilot_windows.rs"]
+pub(super) mod pilot;
 #[cfg(all(test, target_os = "linux"))]
 mod session_benchmark;
 #[cfg(test)]
@@ -291,7 +294,6 @@ pub(super) struct DispatchState {
 
 impl Adapter for Codex {
     fn start(&self, mut context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
-        #[cfg(target_os = "linux")]
         if crate::agent::connector::native(context.workspace_route) {
             return pilot::start(self, context);
         }
@@ -843,7 +845,6 @@ fn supported_version(line: &[u8]) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
-    #[cfg(target_os = "linux")]
     citations: Option<Vec<crate::agent::workspace::Quote>>,
     summary: String,
     requires_edit: Option<bool>,
@@ -2201,7 +2202,6 @@ fn finish_turn(
             continue;
         }
         let same_turn = params["turnId"].as_str() == Some(turn_id.as_str());
-        #[cfg(target_os = "linux")]
         if same_turn
             && let Some(activity) = &mut server.pilot
             && activity.observe(&frame, server.usage_tx.as_ref())?
@@ -2317,20 +2317,16 @@ fn finish_turn(
                 }
                 let reply: Reply = serde_json::from_str(&final_text.ok_or_else(protocol_error)?)
                     .map_err(|_| protocol_error())?;
-                #[cfg(target_os = "linux")]
                 if server.pilot.is_some() != reply.citations.is_some() {
                     return Err(protocol_error());
                 }
                 // Native workspace replies replace the bounded streaming preview
                 // with the validated final answer. The frame limit still applies.
-                #[cfg(target_os = "linux")]
                 let limit = if server.pilot.is_some() {
                     MAX_REPLY
                 } else {
                     SUMMARY_LIMIT
                 };
-                #[cfg(not(target_os = "linux"))]
-                let limit = SUMMARY_LIMIT;
                 if reply.summary.len() > limit
                     || reply
                         .replacement
@@ -2429,7 +2425,6 @@ struct Transport<'a> {
     turn_id: Option<String>,
     native_compaction: bool,
     usage_tx: Option<mpsc::Sender<Event>>,
-    #[cfg(target_os = "linux")]
     pilot: Option<pilot::Activity>,
     #[cfg(test)]
     benchmark_usage: Option<Value>,
@@ -2454,7 +2449,6 @@ impl<'a> Transport<'a> {
             turn_id: None,
             native_compaction: false,
             usage_tx: None,
-            #[cfg(target_os = "linux")]
             pilot: None,
             #[cfg(test)]
             benchmark_usage: None,
@@ -2462,7 +2456,6 @@ impl<'a> Transport<'a> {
     }
 
     fn wait(&self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
         if let Some(activity) = &self.pilot {
             activity.scope.check()?;
         }
@@ -2492,12 +2485,10 @@ impl<'a> Transport<'a> {
     }
 
     fn line(&mut self) -> io::Result<Vec<u8>> {
-        let limit = MAX_FRAME;
-        #[cfg(target_os = "linux")]
         let limit = if self.pilot.is_some() {
             pilot::NOTIFICATION_BYTES
         } else {
-            limit
+            MAX_FRAME
         };
         let mut scanned = 0;
         loop {
@@ -2538,7 +2529,6 @@ impl<'a> Transport<'a> {
     fn frame(&mut self) -> io::Result<Value> {
         loop {
             let line = self.line()?;
-            #[cfg(target_os = "linux")]
             if self.pilot.is_some() && line.len() > MAX_FRAME {
                 return pilot::command_completion(&line);
             }

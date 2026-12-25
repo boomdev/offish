@@ -9,7 +9,11 @@ fn main() {
     };
     let bridge = (std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux"))
         .then_some(("src/agent/codex/pilot_shell.rs", "codex-workspace-shell"));
-    for (source, output) in launcher.into_iter().chain(bridge) {
+    let probe = (std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")).then_some((
+        "src/platform/windows/workspace_probe.rs",
+        "windows-workspace-probe.exe",
+    ));
+    for (source, output) in launcher.into_iter().chain(bridge).chain(probe) {
         println!("cargo:rerun-if-changed={source}");
         println!("cargo:rerun-if-changed=src/agent/codex/relay/limits.rs");
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

@@ -1,7 +1,6 @@
 //! Paged search and excerpt reads inside one approved research scope.
 
 mod pages;
-#[cfg(target_os = "linux")]
 pub(crate) mod projection;
 mod sections;
 pub(crate) use pages::{SEARCH_GUIDANCE, SearchQuery};

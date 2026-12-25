@@ -87,10 +87,12 @@ pub fn capability(name: &str) -> io::Result<&'static Sid> {
     static RUNTIME: OnceLock<Result<Sid, i32>> = OnceLock::new();
     static TOOLS: OnceLock<Result<Sid, i32>> = OnceLock::new();
     static CURSOR: OnceLock<Result<Sid, i32>> = OnceLock::new();
+    static INTERNET: OnceLock<Result<Sid, i32>> = OnceLock::new();
     let slot = match name {
         RUNTIME_CAPABILITY => &RUNTIME,
         TOOLS_CAPABILITY => &TOOLS,
         CURSOR_CAPABILITY => &CURSOR,
+        INTERNET_CAPABILITY => &INTERNET,
         _ => return Err(io::Error::other("Unknown sandbox capability.")),
     };
     slot.get_or_init(|| derive_capability(name).map_err(|error| error.raw_os_error().unwrap_or(-1)))
@@ -104,6 +106,8 @@ pub const RUNTIME_CAPABILITY: &str = "offishRuntime";
 pub const TOOLS_CAPABILITY: &str = "offishConverterTools";
 /// The Cursor CLI install Offish is allowed to execute inside its container.
 pub const CURSOR_CAPABILITY: &str = "offishCursorCli";
+/// Outbound client access for a contained Cursor CLI. Codex stays offline.
+pub const INTERNET_CAPABILITY: &str = "internetClient";
 
 fn derive_capability(name: &str) -> io::Result<Sid> {
     let text = wide(OsStr::new(name));
@@ -272,6 +276,11 @@ pub struct Contained {
 impl Contained {
     pub fn kill(&mut self) {
         self.job.terminate();
+    }
+
+    pub(crate) fn drain_workspace(&self) -> io::Result<()> {
+        self.job
+            .terminate_and_wait(Instant::now() + Duration::from_secs(5))
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<i32>> {

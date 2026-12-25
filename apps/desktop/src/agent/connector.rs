@@ -282,7 +282,7 @@ impl Connector for CodexConnector {
         Declaration {
             driver: Provider::Codex,
             native_workspace: true,
-            isolated_commands: true,
+            isolated_commands: cfg!(target_os = "linux"),
             mediated_research: true,
             requires_verified_account: true,
             allows_turn_only: false,
@@ -724,11 +724,17 @@ impl SessionLifecycle for FixtureSession {
     }
 }
 
-pub(crate) fn native_runner_qualified() -> bool {
+pub(crate) fn native_runner_available(driver: Provider) -> bool {
     if let Some(forced) = TEST_RUNNER.with(std::cell::Cell::get) {
         return forced;
     }
-    cfg!(target_os = "linux")
+    if cfg!(target_os = "linux") {
+        return matches!(driver, Provider::Codex | Provider::Cursor);
+    }
+    // Ordinary Windows sends stay on the mediated route. A candidate build
+    // may enable Codex after the offline checks; Cursor stays unqualified
+    // until its AppContainer startup is proven.
+    cfg!(all(windows, feature = "windows-native-workspace-candidate")) && driver == Provider::Codex
 }
 
 pub(super) fn lookup(driver: Provider) -> Box<dyn Connector> {
@@ -844,7 +850,7 @@ pub(crate) fn declaration(driver: Provider) -> Declaration {
 
 pub(crate) fn potential_workspace(driver: Provider) -> WorkspaceTools {
     let declaration = declaration(driver);
-    if !declaration.native_workspace || !native_runner_qualified() {
+    if !declaration.native_workspace || !native_runner_available(driver) {
         return WorkspaceTools::default();
     }
     WorkspaceTools {
@@ -870,7 +876,11 @@ pub(crate) fn resolve(
         AccountEligibility::TurnOnly => declaration.allows_turn_only,
         AccountEligibility::Unavailable => false,
     };
-    if declaration.native_workspace && native_runner_qualified() && grant && account_ok {
+    if declaration.native_workspace
+        && native_runner_available(declaration.driver)
+        && grant
+        && account_ok
+    {
         return WorkspaceRoute::Native;
     }
     if declaration.mediated_research && grant {

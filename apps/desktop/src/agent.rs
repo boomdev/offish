@@ -37,7 +37,6 @@ mod creation;
 pub mod cursor;
 mod native;
 pub(crate) mod session_state;
-#[cfg(target_os = "linux")]
 pub(crate) mod workspace;
 pub use native::{
     Access as FixtureAccess, AccessStatus as FixtureAccessStatus, Scope as FixtureScope,
@@ -628,7 +627,6 @@ enum Event {
         width: u32,
         height: u32,
     },
-    #[cfg(target_os = "linux")]
     Workspace(Box<workspace::ResultSet>),
     Candidate(SourceEdit),
     Create(creation::Candidate),
@@ -828,7 +826,6 @@ pub struct Conversation {
     test_document_retrieval: bool,
     bound: Option<connector::BoundTurn>,
     phase: Phase,
-    #[cfg(target_os = "linux")]
     workspace_reviews: HashMap<String, workspace::ReviewGuard>,
     creation: Option<creation::Pending>,
     changeset: Option<changesets::Group>,
@@ -2115,7 +2112,6 @@ impl Conversation {
         let pdf_source = turn.pdf_source.clone();
         let pdf_image = turn.pdf_image.clone();
         let mut staged = match event {
-            #[cfg(target_os = "linux")]
             Some(Event::Workspace(result)) => {
                 use workspace::review::Preview;
                 let pending = match workspace::review::stage(workspace, private, turn, *result) {
@@ -2448,13 +2444,9 @@ impl Conversation {
         self.changeset = None;
         self.grant = None;
         self.pdf_reviews.clear();
-        #[cfg(target_os = "linux")]
-        {
-            self.workspace_reviews.clear();
-        }
+        self.workspace_reviews.clear();
     }
 
-    #[cfg(target_os = "linux")]
     pub fn verify_workspace_review(
         &self,
         workspace: &ActiveWorkspace,
@@ -2472,9 +2464,8 @@ impl Conversation {
             .verify(workspace, proposal)
     }
 
-    pub fn clear_workspace_review(&mut self, _id: &str) {
-        #[cfg(target_os = "linux")]
-        self.workspace_reviews.remove(_id);
+    pub fn clear_workspace_review(&mut self, id: &str) {
+        self.workspace_reviews.remove(id);
     }
 
     pub fn verify_pdf_acceptance(
@@ -2567,7 +2558,6 @@ impl Conversation {
             self.clear_workspace_review(id);
             return Ok(None);
         }
-        #[cfg(target_os = "linux")]
         self.verify_workspace_review(workspace, id, None)?;
         let (created, receipt) = pending.accept(workspace, private)?;
         self.creation = None;
@@ -2603,7 +2593,6 @@ impl Conversation {
         if !history.load()?.iter().any(|message| message.id == id) {
             return Err(io::Error::other("The review does not belong to this chat."));
         }
-        #[cfg(target_os = "linux")]
         if accept {
             self.verify_workspace_review(workspace, id, None)?;
         }

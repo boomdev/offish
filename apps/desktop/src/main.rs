@@ -2806,7 +2806,6 @@ mod desktop {
         if proposal.path != relative {
             return Err("The proposal targets another document.".into());
         }
-        #[cfg(target_os = "linux")]
         if proposal.operation_id.starts_with("ws-") {
             current
                 .conversations

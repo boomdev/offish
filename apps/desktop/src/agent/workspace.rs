@@ -10,14 +10,19 @@ use serde_json::json;
 use std::sync::Arc;
 use std::{
     fs, io,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::{Weak, atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use std::{
+    os::unix::fs::PermissionsExt,
+    process::{Child, Command, Stdio},
+};
 
 pub(in crate::agent) mod review;
+#[cfg(all(test, windows))]
+mod windows_qualify;
 pub(in crate::agent) use review::ReviewGuard;
 
 const RECHECK: Duration = Duration::from_millis(25);
@@ -259,43 +264,64 @@ pub(in crate::agent) fn reply_text(
 
 // Keep a pipe open for exactly the lifetime of the private copy. The helper
 // still removes the entire directory on ordinary exit, including setup errors.
-pub(in crate::agent) struct CopyCleanup(Child);
+pub(in crate::agent) struct CopyCleanup {
+    #[cfg(target_os = "linux")]
+    child: Child,
+    #[cfg(windows)]
+    dir: PathBuf,
+}
 
 impl CopyCleanup {
     pub(in crate::agent) fn start(dir: &Path) -> io::Result<Self> {
-        let shell = dir.join("bash");
-        fs::write(
-            &shell,
-            include_bytes!(concat!(env!("OUT_DIR"), "/codex-workspace-shell")),
-        )?;
-        fs::set_permissions(&shell, fs::Permissions::from_mode(0o500))?;
+        #[cfg(target_os = "linux")]
+        {
+            let shell = dir.join("bash");
+            fs::write(
+                &shell,
+                include_bytes!(concat!(env!("OUT_DIR"), "/codex-workspace-shell")),
+            )?;
+            fs::set_permissions(&shell, fs::Permissions::from_mode(0o500))?;
 
-        let mut guard = Command::new(shell);
-        guard
-            .current_dir(dir)
-            .env_clear()
-            .arg("--watch-private-copy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            let mut guard = Command::new(shell);
+            guard
+                .current_dir(dir)
+                .env_clear()
+                .arg("--watch-private-copy")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
 
-        // A concurrent fork may keep the writer open until its next exec,
-        // even with O_CLOEXEC. Retry only this local pre-dispatch helper.
-        let until = Instant::now() + Duration::from_secs(1);
-        loop {
-            match guard.spawn() {
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < until => {
-                    std::thread::sleep(RECHECK);
+            // A concurrent fork may keep the writer open until its next exec,
+            // even with O_CLOEXEC. Retry only this local pre-dispatch helper.
+            let until = Instant::now() + Duration::from_secs(1);
+            loop {
+                match guard.spawn() {
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < until => {
+                        std::thread::sleep(RECHECK);
+                    }
+                    result => return result.map(|child| Self { child }),
                 }
-                result => return result.map(Self),
             }
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                dir: dir.to_owned(),
+            })
         }
     }
 }
 impl Drop for CopyCleanup {
     fn drop(&mut self) {
-        // wait() closes the child's stdin first.
-        let _ = self.0.wait();
+        #[cfg(target_os = "linux")]
+        {
+            // wait() closes the child's stdin first.
+            let _ = self.child.wait();
+        }
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -388,7 +414,7 @@ impl Drop for NativeEvents {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, windows))]
 pub(in crate::agent) fn private_dir(prefix: &str) -> io::Result<PathBuf> {
     let root = std::env::temp_dir().join(format!(
         "{prefix}-{}-{}",

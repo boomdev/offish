@@ -99,7 +99,18 @@ impl Activity {
         if self.seen.len() < 4096 && self.seen.insert((call.call_id, completed)) {
             let path = details["args"]["path"]
                 .as_str()
-                .map(|path| path.strip_prefix("/workspace/").unwrap_or(path))
+                .map(|path| {
+                    let normalized = path.replace('\\', "/");
+                    normalized
+                        .rsplit_once("/workspace/")
+                        .map(|(_, rest)| rest.to_owned())
+                        .or_else(|| {
+                            normalized
+                                .find("root-")
+                                .map(|index| normalized[index..].to_owned())
+                        })
+                        .unwrap_or(normalized)
+                })
                 .filter(|path| {
                     path.starts_with("root-")
                         && !path.chars().any(char::is_control)

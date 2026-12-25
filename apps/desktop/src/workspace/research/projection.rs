@@ -1,8 +1,10 @@
-//! Private preimages. Only the working tree is mounted in a worker namespace.
+//! Private preimages. Only the working tree is visible to a worker.
 //! The caller owns the temporary directory and must reap all writers before diff.
 use super::*;
+use crate::platform::{self, MetadataExt};
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::{MetadataExt as UnixStat, PermissionsExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Original {
@@ -52,75 +54,146 @@ fn check_name(path: &str) -> io::Result<()> {
 
 /// Watch the opened directories, including atomic replacements of either
 /// ignore file. A lost watch or an overflowing event queue revokes the turn.
-pub(crate) struct ScopeWatch(File);
+pub(crate) struct ScopeWatch {
+    #[cfg(target_os = "linux")]
+    inner: File,
+    #[cfg(windows)]
+    inner: WindowsWatch,
+}
+
+#[cfg(windows)]
+struct WindowsWatch {
+    directories: std::sync::Mutex<Vec<(PathBuf, (u64, u64))>>,
+    ignores: std::sync::Mutex<Vec<(PathBuf, Option<Vec<u8>>)>>,
+}
 
 impl ScopeWatch {
     fn new() -> io::Result<Self> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: inotify_init1 returns a fresh descriptor on success.
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::FromRawFd;
+            // SAFETY: inotify_init1 returns a fresh descriptor on success.
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                inner: unsafe { File::from_raw_fd(fd) },
+            })
         }
-        Ok(Self(unsafe { File::from_raw_fd(fd) }))
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: WindowsWatch {
+                    directories: std::sync::Mutex::new(Vec::new()),
+                    ignores: std::sync::Mutex::new(Vec::new()),
+                },
+            })
+        }
     }
 
     fn register(&self, directory: &File) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let path = std::ffi::CString::new(descriptor(directory).as_os_str().as_encoded_bytes())?;
-        let mask = libc::IN_MODIFY
-            | libc::IN_ATTRIB
-            | libc::IN_CREATE
-            | libc::IN_DELETE
-            | libc::IN_MOVE
-            | libc::IN_DELETE_SELF
-            | libc::IN_MOVE_SELF
-            | libc::IN_ONLYDIR;
-        // SAFETY: both descriptors and the terminated path are live until the call returns.
-        if unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), path.as_ptr(), mask) } < 0 {
-            return Err(io::Error::other(format!(
-                "Cannot monitor workspace exclusions. {}",
-                io::Error::last_os_error()
-            )));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let path =
+                std::ffi::CString::new(descriptor(directory).as_os_str().as_encoded_bytes())?;
+            let mask = libc::IN_MODIFY
+                | libc::IN_ATTRIB
+                | libc::IN_CREATE
+                | libc::IN_DELETE
+                | libc::IN_MOVE
+                | libc::IN_DELETE_SELF
+                | libc::IN_MOVE_SELF
+                | libc::IN_ONLYDIR;
+            // SAFETY: both descriptors and the terminated path are live until the call returns.
+            if unsafe { libc::inotify_add_watch(self.inner.as_raw_fd(), path.as_ptr(), mask) } < 0 {
+                return Err(io::Error::other(format!(
+                    "Cannot monitor workspace exclusions. {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(windows)]
+        {
+            let path = descriptor(directory);
+            let identity = identity(&platform::stat(directory)?);
+            self.inner
+                .directories
+                .lock()
+                .map_err(|_| changed())?
+                .push((path.clone(), identity));
+            let mut ignores = self.inner.ignores.lock().map_err(|_| changed())?;
+            for name in [".offishignore", ".gitignore"] {
+                let file = path.join(name);
+                let contents = fs::read(&file).ok();
+                ignores.push((file, contents));
+            }
+            Ok(())
+        }
     }
 
     pub(crate) fn check(&self) -> io::Result<()> {
-        let mut buffer = [0; 8192];
-        loop {
-            let count = match (&self.0).read(&mut buffer) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Ok(0) => return Err(changed()),
-                other => other?,
-            };
-            let mut events = &buffer[..count];
-            while !events.is_empty() {
-                let header = size_of::<libc::inotify_event>();
-                if events.len() < header {
+        #[cfg(target_os = "linux")]
+        {
+            let mut buffer = [0; 8192];
+            loop {
+                let count = match (&self.inner).read(&mut buffer) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Ok(0) => return Err(changed()),
+                    other => other?,
+                };
+                let mut events = &buffer[..count];
+                while !events.is_empty() {
+                    let header = size_of::<libc::inotify_event>();
+                    if events.len() < header {
+                        return Err(changed());
+                    }
+                    // SAFETY: at least one full header is available. The byte array has no alignment guarantee.
+                    let event = unsafe {
+                        events
+                            .as_ptr()
+                            .cast::<libc::inotify_event>()
+                            .read_unaligned()
+                    };
+                    let end = header + event.len as usize;
+                    let name = events
+                        .get(header..end)
+                        .ok_or_else(changed)?
+                        .split(|b| *b == 0)
+                        .next()
+                        .unwrap_or_default();
+                    if event.len == 0 || name == b".offishignore" || name == b".gitignore" {
+                        return Err(io::Error::other(
+                            "Workspace access or exclusion rules changed. Send again to use the current saved files.",
+                        ));
+                    }
+                    events = &events[end..];
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let directories = self.inner.directories.lock().map_err(|_| changed())?;
+            for (path, expected) in directories.iter() {
+                let current = platform::lstat_path(path)?;
+                if current.is_symlink()
+                    || crate::platform::windows::workspace::is_reparse(&current)
+                    || identity(&current) != *expected
+                {
                     return Err(changed());
                 }
-                // SAFETY: at least one full header is available. The byte array has no alignment guarantee.
-                let event = unsafe {
-                    events
-                        .as_ptr()
-                        .cast::<libc::inotify_event>()
-                        .read_unaligned()
-                };
-                let end = header + event.len as usize;
-                let name = events
-                    .get(header..end)
-                    .ok_or_else(changed)?
-                    .split(|b| *b == 0)
-                    .next()
-                    .unwrap_or_default();
-                if event.len == 0 || name == b".offishignore" || name == b".gitignore" {
+            }
+            let ignores = self.inner.ignores.lock().map_err(|_| changed())?;
+            for (path, expected) in ignores.iter() {
+                if fs::read(path).ok() != *expected {
                     return Err(io::Error::other(
                         "Workspace access or exclusion rules changed. Send again to use the current saved files.",
                     ));
                 }
-                events = &events[end..];
             }
+            Ok(())
         }
     }
 }
@@ -225,6 +298,7 @@ impl Grant {
             self.ready(stop, deadline)?;
             let target = path.join(name);
             fs::write(&target, &file.text)?;
+            #[cfg(target_os = "linux")]
             fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
         }
         manifest.verify(self, stop, deadline)?;
@@ -282,7 +356,7 @@ impl Manifest {
                 if !names.insert(routed.to_lowercase()) {
                     return Err(invalid());
                 }
-                let meta = fs::symlink_metadata(entry.path())?;
+                let meta = platform::lstat_path(&entry.path())?;
                 missing.remove(&routed);
                 if meta.is_dir() {
                     if !self.directories.contains_key(&routed) {
@@ -291,10 +365,7 @@ impl Manifest {
                     pending.push(routed);
                     continue;
                 }
-                if !meta.is_file()
-                    || meta.nlink() != 1
-                    || meta.len() > super::super::LIMIT
-                    || meta.mode() & 0o7111 != 0
+                if !settled_file(&entry.path(), &meta)?
                     || !self.directories.contains_key(&dir)
                     || self.directories.contains_key(&routed)
                 {
@@ -302,7 +373,7 @@ impl Manifest {
                 }
                 let text = fs::read_to_string(entry.path())?;
                 let before = self.files.get(&routed);
-                if before.is_some() && meta.mode() & 0o777 != 0o600 {
+                if before.is_some() && !settled_mode(&entry.path(), &meta)? {
                     return Err(invalid());
                 }
                 if before.is_some_and(|file| file.text == text) {
@@ -329,5 +400,36 @@ impl Manifest {
             return Err(invalid());
         }
         Ok(changes)
+    }
+}
+
+fn settled_file(path: &Path, meta: &Stat) -> io::Result<bool> {
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > super::super::LIMIT {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as UnixStat;
+        let unix = fs::symlink_metadata(path)?;
+        Ok(unix.mode() & 0o7111 == 0)
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::windows::workspace::refuse_escape(path)?;
+        Ok(!meta.is_symlink())
+    }
+}
+
+fn settled_mode(path: &Path, meta: &Stat) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as UnixStat;
+        let _ = meta;
+        Ok(fs::symlink_metadata(path)?.mode() & 0o777 == 0o600)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (path, meta);
+        Ok(true)
     }
 }
