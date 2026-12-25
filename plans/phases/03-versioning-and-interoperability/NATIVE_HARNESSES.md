@@ -2,7 +2,7 @@
 
 **Phase 3 document collaboration · implementation in progress** · 25 December 2026 · Codex planning and acceptance · AI-01/02, WS-01/02, CHG-01/02, NFR-01/02/03/04/06
 
-**Current desktop behavior.** Ordinary Codex Ask and Edit on Linux use a fresh, private filesystem view of the authorized workspace by default. [ADR-0036](../../decisions/ADR-0036-codex-native-workspace.md) supersedes the earlier Linux Codex rollout and fallback gates below. There is no experimental setting or fallback to host research. Offish checks the final changes and publishes only what the user accepts. Other platforms and providers keep their existing routes. See the [desktop checks](#linux-desktop-integration--25-december-2026).
+**Current desktop behavior.** Ordinary Codex and Cursor Ask and Edit on Linux use a fresh, private filesystem view of the authorized workspace by default. [ADR-0036](../../decisions/ADR-0036-codex-native-workspace.md) and [ADR-0037](../../decisions/ADR-0037-cursor-native-workspace.md) govern these routes. Offish checks the final changes and publishes only what the user accepts. Other platforms and providers use the existing routes.
 
 **First user test.** Attach a large contract and ask which notice period applies, including exceptions in the last annex. Then ask for comments in a new Markdown file. The answer should cite the actual clauses. The source stays unchanged, and the comments file must be absent from the original folder, its Explorer listing, Git and sync until acceptance. Reject leaves it absent. Repeat and accept to create exactly the previewed text.
 
@@ -217,3 +217,15 @@ The standard Rust suite passed 295 unit, 11 Markdown and 25 workspace tests with
 ### Signed-in Codex retest · Omarchy x86_64 · 25 December 2026
 
 The maintainer confirmed that Edit succeeded after the command notification fix. The test chat records a completed retry after the two failures, and the synthetic workspace contains `Comments.md`. This covers Ask and new-file Edit on the 1.26 MB contract. The next live check is an in-place change in Annex Z. Reject it, verify the saved value in a follow-up, then accept a fresh proposal and restore the checkpoint.
+
+## NH-03 through NH-06 · Native Linux Cursor
+
+The maintainer requested ordinary native Cursor Ask and Edit by default. Implement native CLI file tools over the same filtered snapshots and reviewed publication as Codex. Reuse typed tool activity from the CLI stream, following the T3 Code adapter pattern above. Keep the existing account and model catalog. Use a fresh CLI home per turn and scope follow-up to the account, chat, roots and workspace route. Preserve the existing Windows route because its Job does not enforce filesystem isolation.
+
+[ADR-0037](../../decisions/ADR-0037-cursor-native-workspace.md) records the route and containment decisions. The Cursor package runs in a mount namespace with the private view and disposable profile. A package that overlaps an added root or private Offish data is refused before CLI startup. Ask mounts the view read-only, and Edit sends its settled diff to the existing review workflow. Cursor's network connection serves the CLI. This route implements file tools and excludes shell, web and MCP tools.
+
+The installed CLI started inside the namespace with synthetic credentials and no provider request. An offline probe read the final clause of a 1.1 MB Markdown contract, confirmed hidden and ignored files and the host directory were absent, observed the read-only mount reject a write, and imported a new file from the writable copy. The scripted CLI test passed through desktop chat, selected a catalog model, produced typed read and edit activity and a verified late-line citation, reused same-account history, and verified private creation through both Reject and Accept. The three focused Codex native tests passed with synthetic responses. The WebKit citation check passed with accessibility events.
+
+The full serial Rust suite passed 297 unit, 11 Markdown and 25 workspace tests with 31 ignored. An earlier parallel run hit the intermittent busy-turn failure in the chat-history retention test. All 17 frontend test files passed. Formatting, diff whitespace, desktop build and check passed. Clippy completed with the existing warning set.
+
+Signed-in Cursor behavior, service costs and Windows native isolation remain unverified. The current Windows Job cannot provide the filesystem boundary required for native file tools.

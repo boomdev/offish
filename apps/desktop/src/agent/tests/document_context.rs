@@ -1135,16 +1135,15 @@ fn cursor_comments_require_acceptance_and_current_attachment() {
             directory: false,
         });
         let mut chat = Conversation::default();
-        let message = chat
-            .send_workspace_turn(
-                &project.workspace,
-                &project.private,
-                req,
-                &project.history(),
-                &codex::auth::AccountStore::new(project.temp.join("codex-accounts")),
-                &cursor::auth::AccountStore::new(project.temp.join("cursor-accounts")),
-            )
-            .unwrap();
+        let store = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
+        let message = send_mediated_cursor(
+            &mut chat,
+            &project.workspace,
+            &project.private,
+            req,
+            &project.history(),
+            &store,
+        );
         let deadline = Instant::now() + Duration::from_secs(12);
         let comments = project.root().join("Comments.md");
         let mut sent = false;
@@ -1382,19 +1381,15 @@ fn cursor_ask(project: &Project, req: Request, expected: &str, source: Option<&s
     use std::time::Duration;
     let prompt = req.prompt.clone();
     let mut chat = Conversation::default();
-    let accounts = codex::auth::AccountStore::new(project.temp.join("codex-accounts"));
-    let cursor = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
-    let history = project.history();
-    let message = chat
-        .send_workspace_turn(
-            &project.workspace,
-            &project.private,
-            req,
-            &history,
-            &accounts,
-            &cursor,
-        )
-        .unwrap();
+    let store = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
+    let message = send_mediated_cursor(
+        &mut chat,
+        &project.workspace,
+        &project.private,
+        req,
+        &project.history(),
+        &store,
+    );
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
         assert!(Instant::now() < deadline, "{prompt} timed out");

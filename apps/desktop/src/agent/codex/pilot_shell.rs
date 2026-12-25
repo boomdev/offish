@@ -10,16 +10,15 @@ fn main() -> io::Result<()> {
         // relay directory. EOF also arrives if Offish exits without unwinding.
         Some("--watch-private-copy") if args.next().is_none() => {
             let cwd = std::env::current_dir()?;
+            let name = cwd.file_name().and_then(|s| s.to_str()).unwrap_or_default();
             if cwd.parent() != Some(std::path::Path::new("/tmp"))
-                || !cwd
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.starts_with("offish-turn-"))
+                || !(name.starts_with("offish-turn-") || name.starts_with("offish-cursor-"))
             {
                 std::process::exit(2);
             }
             io::copy(&mut io::stdin().lock(), &mut io::sink())?;
-            return match std::fs::remove_dir_all("view") {
+            let target = if name.starts_with("offish-cursor-") { cwd.as_path() } else { std::path::Path::new("view") };
+            return match std::fs::remove_dir_all(target) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                 result => result,
             };

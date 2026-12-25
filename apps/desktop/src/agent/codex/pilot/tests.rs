@@ -187,7 +187,7 @@ fn native_workspace_turn(fixture: &Fixture, scenario: Scenario) {
         Arc::new(respond),
     )
     .unwrap();
-    let cleanup = CopyCleanup::start(&relay).unwrap();
+    let cleanup = CopyCleanup::start(&relay.dir).unwrap();
     let (tx, rx) = mpsc::channel();
     let mode = if scenario == Scenario::Ask {
         Mode::Ask

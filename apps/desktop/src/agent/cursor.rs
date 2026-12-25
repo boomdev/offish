@@ -1,8 +1,11 @@
-//! Approved turns through the Cursor CLI. Offish sends approved text and runs
-//! the CLI in an empty working directory. Windows retains user filesystem access.
+//! Approved turns through the Cursor CLI. Ordinary Linux chat uses native
+//! file tools. Mediated turns run in an empty working directory.
 
 pub mod auth;
 mod debug_log;
+#[cfg(target_os = "linux")]
+mod workspace;
+mod workspace_activity;
 
 use debug_log::Trace;
 #[cfg(windows)]
@@ -84,6 +87,31 @@ impl Approval {
         Self::snapshot(place, store.binding()?)
     }
 
+    pub(super) fn prepare_for_route(
+        place: Place,
+        store: &auth::AccountStore,
+        persistent: bool,
+    ) -> io::Result<Self> {
+        let account = store.binding()?;
+        if persistent {
+            Self::snapshot(place, account)
+        } else {
+            Self::fresh(place, account)
+        }
+    }
+
+    fn fresh(place: Place, account: auth::Binding) -> io::Result<Self> {
+        if retired(&place) {
+            return Err(cleared_session());
+        }
+        Ok(Self {
+            place,
+            account,
+            session: None,
+            persistent: false,
+        })
+    }
+
     fn snapshot(place: Place, account: auth::Binding) -> io::Result<Self> {
         if retired(&place) {
             return Err(cleared_session());
@@ -142,7 +170,7 @@ impl Approval {
         store: &auth::AccountStore,
         resume: bool,
     ) -> io::Result<()> {
-        let mut current = Self::prepare(place, store)?;
+        let mut current = Self::prepare_for_route(place, store, self.persistent)?;
         if !resume {
             current.suppress_resume();
         }
@@ -295,6 +323,10 @@ impl Cursor {
 
 impl Adapter for Cursor {
     fn start(&self, mut context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        #[cfg(target_os = "linux")]
+        if context.settings.workspace_tools {
+            return workspace::start(&self.accounts, context);
+        }
         let mut input = TurnInput::from_context(&context);
         input.attachments = std::mem::take(&mut context.cursor_documents);
         let approval = context.cursor;
@@ -565,11 +597,39 @@ struct Reply {
 enum Run {
     Version,
     Models,
+    #[cfg(target_os = "linux")]
+    Workspace(workspace::Launch),
     Prompt {
         model: Option<String>,
         resume: Option<String>,
         prompt: String,
     },
+}
+
+impl Run {
+    fn prompt(&self) -> Option<&str> {
+        match self {
+            Self::Prompt { prompt, .. } => Some(prompt),
+            #[cfg(target_os = "linux")]
+            Self::Workspace(launch) => Some(&launch.prompt),
+            _ => None,
+        }
+    }
+
+    fn native(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return matches!(self, Self::Workspace(_));
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_scope(&self) -> io::Result<()> {
+        if let Self::Workspace(launch) = self {
+            launch.verify_scope()?;
+        }
+        Ok(())
+    }
 }
 
 struct RunOutput {
@@ -1259,18 +1319,27 @@ fn run(
     trace: Option<(&Trace, usize, Option<usize>)>,
 ) -> io::Result<RunOutput> {
     check(stop, deadline)?;
-    if let Run::Prompt { prompt, .. } = run {
-        if prompt.len() > PROMPT_LIMIT {
-            return Err(io::Error::other(
-                "The approved Cursor request is too large to send.",
-            ));
-        }
+    if run
+        .prompt()
+        .is_some_and(|prompt| prompt.len() > PROMPT_LIMIT)
+    {
+        return Err(io::Error::other(
+            "The approved Cursor request is too large to send.",
+        ));
     }
+    #[cfg(target_os = "linux")]
+    run.verify_scope()?;
+    // The native route uses a memory-only credential. Windows stages its
+    // own credentials in the private job directory.
+    #[cfg(target_os = "linux")]
+    let _staged = if run.native() {
+        None
+    } else {
+        prepare_home(home)?;
+        Some(stage_auth(home, material)?)
+    };
+    #[cfg(windows)]
     prepare_home(home)?;
-    // Windows stages credentials in the private job directory and skips that
-    // file during copy-back to the persistent home.
-    #[cfg(not(windows))]
-    let _staged = stage_auth(home, material)?;
     let mut process = match launch(binary, home, material, run) {
         Ok(process) => process,
         Err(error) => return Err(error),
@@ -1288,9 +1357,14 @@ fn run(
         ));
     };
     let (send, recv) = mpsc::channel();
-    let structured = matches!(run, Run::Prompt { .. });
+    let structured = run.prompt().is_some();
+    let progress = match run {
+        #[cfg(target_os = "linux")]
+        Run::Workspace(launch) => Some(launch.events.clone()),
+        _ => None,
+    };
     let mut reader = Some(thread::spawn(move || {
-        let _ = send.send(read_stdout(stdout, structured));
+        let _ = send.send(read_stdout_with_activity(stdout, structured, progress));
     }));
     let finished = (|| {
         let mut drain_until = None;
@@ -1298,6 +1372,8 @@ fn run(
             if let Some(error) = stop_or_deadline(stop, deadline, place) {
                 return Err(error);
             }
+            #[cfg(target_os = "linux")]
+            run.verify_scope()?;
             if let Some(error) = writer.poll_error() {
                 return Err(error);
             }
@@ -1324,6 +1400,8 @@ fn run(
             if let Some(error) = stop_or_deadline(stop, deadline, place) {
                 return Err(error);
             }
+            #[cfg(target_os = "linux")]
+            run.verify_scope()?;
             if let Some(error) = writer.poll_error() {
                 return Err(error);
             }
@@ -1333,9 +1411,13 @@ fn run(
             thread::sleep(Duration::from_millis(20));
         };
         let stderr = redact(&process.stderr_text(), &material.token);
-        let (access, refresh) = process
-            .rotated()
-            .unwrap_or_else(|| (material.token.clone(), material.refresh.clone()));
+        let rotation = if run.native() {
+            None
+        } else {
+            process.rotated()
+        };
+        let (access, refresh) =
+            rotation.unwrap_or_else(|| (material.token.clone(), material.refresh.clone()));
         Ok(RunOutput {
             stdout,
             code,
@@ -1416,6 +1498,14 @@ fn linux_launch(
     material: &Material,
     run: &Run,
 ) -> io::Result<Box<dyn Process>> {
+    if let Run::Workspace(launch) = run {
+        return spawn_linux(
+            workspace::command(home, material, launch),
+            home,
+            material,
+            true,
+        );
+    }
     if !binary.is_file() {
         return Err(io::Error::other(
             "The isolated Cursor executable could not run. Check bubblewrap and the Cursor CLI.",
@@ -1451,14 +1541,19 @@ fn linux_launch(
     ] {
         ro_bind(&mut command, path);
     }
-    let invoke = if env::var_os("OFFISH_CURSOR_BINARY").is_some() {
+    let invoke = if binary == Path::new("/usr/bin/cursor-agent") {
+        "/usr/bin/cursor-agent"
+    } else if let Ok(package) = workspace::distribution(binary)
+        && package.join("cursor-agent").is_file()
+    {
+        command.arg("--ro-bind").arg(package).arg("/app/cursor");
+        "/app/cursor/cursor-agent"
+    } else {
         command
             .arg("--ro-bind")
             .arg(binary)
             .arg("/app/offish-cursor");
         "/app/offish-cursor"
-    } else {
-        "/usr/bin/cursor-agent"
     };
     command.arg("--bind").arg(home).arg(SANDBOX_HOME).args([
         "--chdir",
@@ -1493,8 +1588,18 @@ fn linux_launch(
         invoke,
     ]);
     command.args(arguments(Path::new(&format!("{SANDBOX_HOME}/work")), run));
+    spawn_linux(command, home, material, run.prompt().is_some())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux(
+    mut command: Command,
+    home: &Path,
+    material: &Material,
+    prompt: bool,
+) -> io::Result<Box<dyn Process>> {
     command
-        .stdin(if matches!(run, Run::Prompt { .. }) {
+        .stdin(if prompt {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -1511,7 +1616,9 @@ fn linux_launch(
         let stderr = Arc::clone(&stderr);
         thread::spawn(move || {
             let mut bytes = Vec::new();
-            let _ = file.take(8192).read_to_end(&mut bytes);
+            let mut reader = BufReader::new(file);
+            let _ = (&mut reader).take(8192).read_to_end(&mut bytes);
+            let _ = io::copy(&mut reader, &mut io::sink());
             if let Ok(mut slot) = stderr.lock() {
                 *slot = String::from_utf8_lossy(&bytes)
                     .chars()
@@ -1617,6 +1724,7 @@ fn arguments(work: &Path, run: &Run) -> Vec<OsString> {
     match run {
         Run::Version => vec![OsString::from("--version")],
         Run::Models => vec![OsString::from("--list-models")],
+        Run::Workspace(_) => unreachable!("native Cursor has a separate launcher"),
         Run::Prompt {
             model,
             resume,
@@ -1724,8 +1832,12 @@ fn platform_home(home: &Path) -> io::Result<()> {
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn tempfile_home() -> io::Result<PathBuf> {
+    tempfile_home_in(&env::temp_dir())
+}
+
+fn tempfile_home_in(parent: &Path) -> io::Result<PathBuf> {
     for _ in 0..64 {
-        let path = env::temp_dir().join(format!(
+        let path = parent.join(format!(
             "offish-cursor-{}-{}",
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -2147,10 +2259,7 @@ impl PromptWriter {
 }
 
 fn spawn_prompt(stdin: Option<Box<dyn Write + Send>>, run: &Run) -> PromptWriter {
-    let prompt = match run {
-        Run::Prompt { prompt, .. } => Some(prompt.clone()),
-        _ => None,
-    };
+    let prompt = run.prompt().map(str::to_owned);
     let (send, errors) = mpsc::channel();
     let Some(mut stdin) = stdin else {
         let _ = send.send(Ok(()));
@@ -2327,11 +2436,20 @@ struct ReplyStream {
     conflicting_results: bool,
     session: Option<String>,
     result: Option<String>,
+    terminal_segment: Option<String>,
     usage: Option<super::TokenUsage>,
     context_failure: bool,
 }
 
-fn read_stdout(stdout: impl Read, structured: bool) -> io::Result<Stdout> {
+fn read_stdout_with_activity(
+    stdout: impl Read,
+    structured: bool,
+    progress: Option<mpsc::Sender<Event>>,
+) -> io::Result<Stdout> {
+    let native = progress.is_some();
+    let mut activity = workspace_activity::Activity::new(progress);
+    let line_limit = activity.line_limit();
+    let mut segment = None;
     let mut reader = BufReader::new(stdout.take((STDOUT_TOTAL_LIMIT + 1) as u64));
     let mut output = Stdout::default();
     let mut bytes = 0;
@@ -2340,7 +2458,7 @@ fn read_stdout(stdout: impl Read, structured: bool) -> io::Result<Stdout> {
         line.clear();
         // Bound allocation even if the child never emits a newline.
         let read = (&mut reader)
-            .take((STDOUT_LINE_LIMIT + 2) as u64)
+            .take((line_limit + 2) as u64)
             .read_until(b'\n', &mut line)?;
         if read == 0 {
             return Ok(output);
@@ -2349,10 +2467,13 @@ fn read_stdout(stdout: impl Read, structured: bool) -> io::Result<Stdout> {
             Some(payload) => payload.strip_suffix(b"\r").unwrap_or(payload),
             None => &line,
         };
-        if payload.len() > STDOUT_LINE_LIMIT {
-            return Err(io::Error::other(
-                "Cursor wrote an output line over 1 MiB. Try narrowing the request. If Cursor attempted direct file access, ask it to use Offish research.",
-            ));
+        if payload.len() > line_limit {
+            let message = if native {
+                "Cursor wrote a workspace tool event over 8 MiB. Try asking for a narrower read."
+            } else {
+                "Cursor wrote an output line over 1 MiB. Try narrowing the request. If Cursor attempted direct file access, ask it to use Offish research."
+            };
+            return Err(io::Error::other(message));
         }
         bytes += read;
         // Inspect complete events at the boundary so a tool call still gets
@@ -2361,7 +2482,21 @@ fn read_stdout(stdout: impl Read, structured: bool) -> io::Result<Stdout> {
             let payload = std::str::from_utf8(payload)
                 .map_err(|_| io::Error::other("Cursor wrote output that was not valid UTF-8."))?;
             if structured {
-                output.reply.receive(payload)?;
+                if activity.observe(payload)? {
+                    segment = None;
+                } else {
+                    let result_frames = output.reply.result_frames;
+                    output.reply.receive(payload)?;
+                    if native {
+                        if output.reply.result_frames != result_frames {
+                            if result_frames == 0 {
+                                output.reply.terminal_segment = segment.take();
+                            }
+                        } else {
+                            segment = workspace_activity::terminal_segment(payload);
+                        }
+                    }
+                }
             } else {
                 output.text.push_str(payload);
                 output.text.push('\n');

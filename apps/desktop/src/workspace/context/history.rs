@@ -627,25 +627,37 @@ impl HistoryStore {
     ) -> io::Result<(u64, Vec<FollowUp>)> {
         // Historical fixtures supply the already encoded account string.
         let legacy = serde_json::to_vec(&(self.roots_key, provider, account))?;
-        self.bound_followup(provider, account, false, Sha256::digest(legacy).into())
-    }
-
-    pub(crate) fn filesystem_followup(&self, account: &str) -> io::Result<(u64, Vec<FollowUp>)> {
         self.bound_followup(
-            Provider::Codex,
-            Some(account),
+            provider,
+            account,
             false,
-            self.filesystem_key(account)?,
+            Sha256::digest(legacy).into(),
+            false,
         )
     }
 
-    fn filesystem_key(&self, account: &str) -> io::Result<[u8; 32]> {
-        Ok(Sha256::digest(serde_json::to_vec(&(
-            "codex-workspace-v1",
-            self.roots_key,
-            account,
-        ))?)
-        .into())
+    #[cfg(test)]
+    pub(crate) fn filesystem_followup(&self, account: &str) -> io::Result<(u64, Vec<FollowUp>)> {
+        self.provider_filesystem_followup(Provider::Codex, Some(account))
+    }
+
+    pub(crate) fn provider_filesystem_followup(
+        &self,
+        provider: Provider,
+        account: Option<&str>,
+    ) -> io::Result<(u64, Vec<FollowUp>)> {
+        let key = self.filesystem_key(provider, account.unwrap_or(""))?;
+        self.bound_followup(provider, account, false, key, true)
+    }
+
+    fn filesystem_key(&self, provider: Provider, account: &str) -> io::Result<[u8; 32]> {
+        // Preserve the deployed Codex route identity.
+        let route = match provider {
+            Provider::Codex => "codex-workspace-v1",
+            Provider::Cursor => "cursor-workspace-v1",
+            _ => return Err(io::Error::other("Unsupported native workspace provider.")),
+        };
+        Ok(Sha256::digest(serde_json::to_vec(&(route, self.roots_key, account))?).into())
     }
 
     pub(crate) fn scoped_followup(
@@ -657,6 +669,7 @@ impl HistoryStore {
             route.instance.subject,
             route.cursor_fallback(),
             self.context_key(route)?,
+            false,
         )
     }
 
@@ -725,9 +738,11 @@ impl HistoryStore {
             return Err(missing_chat());
         }
         let same_scope = match (route.instance.driver, route.instance.subject) {
-            (Provider::Codex, Some(account)) if cfg!(target_os = "linux") => {
+            (provider @ (Provider::Codex | Provider::Cursor), Some(account))
+                if cfg!(target_os = "linux") =>
+            {
                 chat.workspace_context == Some(key)
-                    || chat.workspace_context == Some(self.filesystem_key(account)?)
+                    || chat.workspace_context == Some(self.filesystem_key(provider, account)?)
             }
             (_, Some(_)) => chat.workspace_context == Some(key),
             _ => false,
@@ -799,6 +814,7 @@ impl HistoryStore {
         account: Option<&str>,
         cursor_fallback: bool,
         context: [u8; 32],
+        filesystem: bool,
     ) -> io::Result<(u64, Vec<FollowUp>)> {
         let _rollback = self.hold_rollback_for_mutation()?;
         self.with_sessions(|catalog, sessions| {
@@ -812,6 +828,7 @@ impl HistoryStore {
                 ))?)
                 .into();
                 if provider == Provider::Cursor
+                    && !filesystem
                     && !cursor_fallback
                     && chat.workspace_context == Some(legacy_cursor)
                     && let Some(account) = account
@@ -845,7 +862,9 @@ impl HistoryStore {
             }
             // Cursor reconstructs from an account-bound native session when available.
             // A fresh Cursor session starts without a local transcript from another account.
-            if provider == Provider::Cursor && (!cursor_fallback || account.is_none()) {
+            if provider == Provider::Cursor
+                && (account.is_none() || (!filesystem && !cursor_fallback))
+            {
                 return Ok((chat.revision, Vec::new()));
             }
             Self::collect_followup(chat)

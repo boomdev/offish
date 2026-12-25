@@ -14,7 +14,7 @@ pub(in crate::agent) use review::ReviewGuard;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Quote {
+pub(in crate::agent) struct Quote {
     path: String,
     line: usize,
     quote: String,
@@ -189,15 +189,15 @@ pub(in crate::agent) struct ResultSet {
     pub answer: String,
 }
 
-struct Task {
+pub(in crate::agent) struct Task {
     question: Value,
     files: Vec<crate::workspace::context::Snippet>,
     selection: Option<crate::agent::Captured>,
-    mode: Mode,
+    pub(in crate::agent) mode: Mode,
 }
 
 impl Task {
-    fn new(context: &ProviderContext<'_>) -> Self {
+    pub(in crate::agent) fn new(context: &ProviderContext<'_>) -> Self {
         let question = json!({
             "request":context.prompt,
             "conversation_history":context.followup,
@@ -217,7 +217,11 @@ impl Task {
         }
     }
 
-    fn prompt(&self, grant: &Grant, manifest: &Manifest) -> io::Result<String> {
+    pub(in crate::agent) fn prompt(
+        &self,
+        grant: &Grant,
+        manifest: &Manifest,
+    ) -> io::Result<String> {
         let mut input = self.question.clone();
         let stale = || {
             io::Error::other(
@@ -361,11 +365,11 @@ fn start_with(
 
 // Keep a pipe open for exactly the lifetime of the private copy. The relay
 // still removes the entire directory on ordinary exit, including setup errors.
-struct CopyCleanup(Child);
+pub(in crate::agent) struct CopyCleanup(Child);
 
 impl CopyCleanup {
-    fn start(relay: &relay::Relay) -> io::Result<Self> {
-        let shell = relay.dir.join("bash");
+    pub(in crate::agent) fn start(dir: &Path) -> io::Result<Self> {
+        let shell = dir.join("bash");
         fs::write(
             &shell,
             include_bytes!(concat!(env!("OUT_DIR"), "/codex-workspace-shell")),
@@ -374,7 +378,7 @@ impl CopyCleanup {
 
         let mut guard = Command::new(shell);
         guard
-            .current_dir(&relay.dir)
+            .current_dir(dir)
             .env_clear()
             .arg("--watch-private-copy")
             .stdin(Stdio::piped())
@@ -410,7 +414,7 @@ fn execute(
     settings: (String, Option<String>, String),
     events: mpsc::Sender<Event>,
 ) -> io::Result<ResultSet> {
-    let _cleanup = CopyCleanup::start(relay)?;
+    let _cleanup = CopyCleanup::start(&relay.dir)?;
     let mode = task.mode;
     let (reply, manifest, citations) =
         run(relay, grant, stop, deadline, task, settings, events.clone())?;
@@ -521,26 +525,32 @@ fn run(
     drop(server);
     commands.finish()?;
     manifest.verify(grant, stop, deadline)?;
+    let citations = verify_quotes(
+        &manifest,
+        reply.citations.take().ok_or_else(protocol_error)?,
+        &mut reply.summary,
+    );
+    Ok((reply, manifest, citations))
+}
+
+pub(in crate::agent) fn verify_quotes(
+    manifest: &Manifest,
+    quotes: Vec<Quote>,
+    summary: &mut String,
+) -> Vec<SourceRef> {
     let mut citations = vec![];
     let mut unverifiable = false;
-    for (index, quote) in reply
-        .citations
-        .take()
-        .ok_or_else(protocol_error)?
-        .iter()
-        .enumerate()
-    {
-        match quote.verify(&manifest, index) {
+    for (index, quote) in quotes.iter().enumerate() {
+        match quote.verify(manifest, index) {
             Ok(source) => citations.push(source),
             Err(_) => unverifiable = true,
         }
     }
     if unverifiable {
-        reply
-            .summary
+        summary
             .push_str("\n\nOffish could not verify one or more citations against the saved files.");
     }
-    Ok((reply, manifest, citations))
+    citations
 }
 
 #[cfg(test)]

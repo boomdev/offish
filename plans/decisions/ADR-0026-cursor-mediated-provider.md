@@ -9,6 +9,8 @@ The [workspace AI access plan](../phases/03-versioning-and-interoperability/WORK
 
 [ADR-0033](ADR-0033-workspace-research.md) supersedes cumulative research quotas and file mention limits in workspace Ask and Edit.
 
+[ADR-0037](ADR-0037-cursor-native-workspace.md) governs ordinary Linux Cursor Ask and Edit. This record governs the mediated routes.
+
 ## Context
 
 Offish mediates Codex: the user approves a prepared excerpt, the adapter returns a structured reply, and research reads go through a host grant. Cursor's CLI does not speak the Codex app-server protocol. Its headless mode can write the working directory it is given, and its login is the installed CLI's browser flow rather than a partner OAuth client.

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
-    // Set by the host only for ordinary Codex workspace turns.
+    // Set by the host only for ordinary native workspace turns.
     #[serde(skip)]
     pub(crate) workspace_tools: bool,
     pub(crate) model: Option<String>,
@@ -128,13 +128,13 @@ pub(crate) struct WorkspaceTools {
 
 impl WorkspaceTools {
     fn for_driver(driver: Provider) -> Self {
-        if driver != Provider::Codex || !cfg!(target_os = "linux") {
+        if !matches!(driver, Provider::Codex | Provider::Cursor) || !cfg!(target_os = "linux") {
             return Self::default();
         }
         Self {
             native_reads: true,
             private_writes: true,
-            isolated_commands: true,
+            isolated_commands: driver == Provider::Codex,
             native_events: true,
             native_resume: false,
         }
@@ -299,15 +299,15 @@ fn capability_defaults_and_catalog_limits() {
             caps["context_reporting"],
             matches!(driver, Provider::Codex | Provider::Opencode)
         );
-        let filesystem = cfg!(target_os = "linux") && driver == Provider::Codex;
-        for key in [
-            "native_reads",
-            "private_writes",
-            "isolated_commands",
-            "native_events",
-        ] {
+        let filesystem =
+            cfg!(target_os = "linux") && matches!(driver, Provider::Codex | Provider::Cursor);
+        for key in ["native_reads", "private_writes", "native_events"] {
             assert_eq!(caps["workspace"][key], filesystem);
         }
+        assert_eq!(
+            caps["workspace"]["isolated_commands"],
+            filesystem && driver == Provider::Codex
+        );
         assert_eq!(caps["workspace"]["native_resume"], false);
         for key in ["branching", "steering", "unknown"] {
             assert!(!caps[key].as_bool().unwrap_or(false));

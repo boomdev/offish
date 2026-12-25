@@ -2985,6 +2985,7 @@ fn cursor_cancel_survives_exit_before_the_marker() {
             .env("OFFISH_CURSOR_CRASH_ROLE", "child")
             .env("OFFISH_CURSOR_CRASH_DIR", &dir)
             .env("OFFISH_CURSOR_MARKER_EXIT", mode)
+            .env("OFFISH_CURSOR_FIXTURE_SUBJECT", "fixture")
             .output()
             .unwrap();
         assert_eq!(
@@ -3722,6 +3723,42 @@ print(json.dumps({"type": "result", "session_id": session, "result": reply}))
     );
 }
 
+// Exercise the mediated contract that remains in use on Windows.
+#[cfg(target_os = "linux")]
+fn send_mediated_cursor(
+    chat: &mut Conversation,
+    workspace: &ActiveWorkspace,
+    private: &[PathBuf],
+    mut request: Request,
+    history: &HistoryStore,
+    store: &cursor::auth::AccountStore,
+) -> Message {
+    request.configure_workspace();
+    request.settings.workspace_tools = false;
+    let subject = cursor::verified_account(store).unwrap();
+    let prepared = chat
+        .prepare_in_chat_with_policy(
+            workspace,
+            private,
+            request,
+            history,
+            Some(store),
+            true,
+            subject.as_deref(),
+        )
+        .unwrap();
+    chat.approve_with_fixture_access(
+        &prepared.id,
+        workspace,
+        private,
+        history,
+        None,
+        Some(store),
+        None,
+    )
+    .unwrap()
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn workspace_send_discovers_and_reviews_files_across_roots() {
@@ -3826,7 +3863,6 @@ print(json.dumps({'type': 'result', 'session_id': 'workspace-session', 'result':
         std::env::set_var("OFFISH_CURSOR_BINARY", &script);
         std::env::set_var("OFFISH_CURSOR_FIXTURE_TOKEN", "fixture-token");
     }
-    let codex = codex::auth::AccountStore::new(project.temp.join("codex-accounts"));
     let cursor = cursor::auth::AccountStore::new(project.temp.join("cursor-accounts"));
     let history = project.history();
     let send = |conversation: &mut Conversation, mode, prompt: &str| {
@@ -3835,16 +3871,14 @@ print(json.dumps({'type': 'result', 'session_id': 'workspace-session', 'result':
         request.mode = mode;
         request.selection = None;
         request.prompt = prompt.into();
-        conversation
-            .send_workspace_turn(
-                &project.workspace,
-                &project.private,
-                request,
-                &history,
-                &codex,
-                &cursor,
-            )
-            .unwrap()
+        send_mediated_cursor(
+            conversation,
+            &project.workspace,
+            &project.private,
+            request,
+            &history,
+            &cursor,
+        )
     };
     let finish = |conversation: &mut Conversation, id: &str| {
         for _ in 0..400 {
@@ -6593,14 +6627,18 @@ fn signed_in_cursor_session_routes() {
         );
         let history = HistoryStore::new(&temp.join("chat"), &workspace).unwrap();
         let cursor = cursor::auth::AccountStore::new(temp.join("cursor"));
-        let codex = codex::auth::AccountStore::new(temp.join("codex"));
         let send = |chat: u32, mut request: Request| {
             let history = history.clone().for_chat(chat);
             let mut conversation = Conversation::default();
             request.provider = Provider::Cursor;
-            let turn = conversation
-                .send_workspace_turn(&workspace, &[], request, &history, &codex, &cursor)
-                .unwrap();
+            let turn = send_mediated_cursor(
+                &mut conversation,
+                &workspace,
+                &[],
+                request,
+                &history,
+                &cursor,
+            );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(125);
             loop {
                 match conversation

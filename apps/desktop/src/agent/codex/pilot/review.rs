@@ -130,7 +130,7 @@ fn selected_edit(
     let replacement = after.strip_prefix(&before[..from])
         .and_then(|s|s.strip_suffix(&before[to..]))
         .ok_or_else(||io::Error::other(
-            "Codex changed text outside the selected passage. The private changes were discarded."
+            "The provider changed text outside the selected passage. The private changes were discarded."
         ))?;
     Ok(trim_edit(SourceEdit {
         from,
@@ -175,7 +175,7 @@ fn preview(
                 .is_none_or(|file| file.revision != target.base))
     {
         return Err(io::Error::other(
-            "Codex changed a file outside the selected edit target. The private changes were discarded.",
+            "The provider changed a file outside the selected edit target. The private changes were discarded.",
         ));
     }
     let folder = creation::Folder::for_request(workspace, None).ok_or_else(invalid)?;

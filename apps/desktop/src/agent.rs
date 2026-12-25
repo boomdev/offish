@@ -307,7 +307,7 @@ impl Request {
     fn configure_workspace(&mut self) {
         let provider = self.provider;
         self.settings.workspace_tools = cfg!(target_os = "linux")
-            && provider == Provider::Codex
+            && matches!(provider, Provider::Codex | Provider::Cursor)
             && self.pdf_correction.is_none()
             && self.review.is_empty();
         if self.pdf_correction.is_some() {
@@ -1161,28 +1161,28 @@ impl Conversation {
             route.codex_binding()
         };
         let cursor_disabled = route.cursor_fallback();
-        let (mut generation, mut followup) =
-            if filesystem {
-                history.filesystem_followup(account.ok_or_else(|| {
-                    io::Error::other("Connect Codex before using workspace tools.")
-                })?)?
-            } else if workspace_access {
-                history.scoped_followup(route)?
-            } else {
-                history.followup()?
-            };
+        let (mut generation, mut followup) = if filesystem {
+            history.provider_filesystem_followup(request.provider, account)?
+        } else if workspace_access {
+            history.scoped_followup(route)?
+        } else {
+            history.followup()?
+        };
         let cursor = if request.provider == Provider::Cursor {
             let store = cursor_accounts
                 .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
-            let mut approval =
-                cursor::Approval::prepare(cursor_place(workspace, history, generation), store)?;
+            let mut approval = cursor::Approval::prepare_for_route(
+                cursor_place(workspace, history, generation),
+                store,
+                !filesystem,
+            )?;
             if workspace_access && approval.verified_subject() != account {
                 return Err(io::Error::other(
                     "The Cursor account changed. Send the message again.",
                 ));
             }
 
-            if cursor_disabled {
+            if filesystem || cursor_disabled {
                 approval = approval.without_persistence();
             } else {
                 if cursor::cancellation_pending(approval.place()) {
@@ -1546,11 +1546,8 @@ impl Conversation {
                 )
             },
         );
-        let prefix = if request.settings.workspace_tools {
-            "ws-"
-        } else {
-            ""
-        };
+        let filesystem = request.settings.workspace_tools;
+        let prefix = if filesystem { "ws-" } else { "" };
         let prepared = Prepared {
             provider: request.provider,
             mode: request.mode,
@@ -1571,6 +1568,7 @@ impl Conversation {
             files: reader.files,
             document_count,
             explicit_documents: workspace_access
+                && !filesystem
                 && (request.provider == Provider::Codex
                     || (request.provider == Provider::Cursor
                         && (request.mode == Mode::Ask || creation_folder.is_some())
@@ -1587,6 +1585,10 @@ impl Conversation {
                 let grant = grant.lock().expect("research grant");
                 let summary = match request.provider {
                     Provider::Codex => grant.summary("OpenAI using your ChatGPT plan"),
+                    Provider::Cursor if filesystem => format!(
+                        "Cursor can search and read eligible saved Markdown and text in a private copy of {}. Changes require review in Offish. Destination: Cursor using your Cursor account.",
+                        grant.label
+                    ),
                     Provider::Cursor => {
                         let choice = if grant.find_target {
                             " Cursor may choose one saved Markdown file inside this scope."
@@ -1789,7 +1791,10 @@ impl Conversation {
                     document_access = Some(grant.activate_documents());
                 }
                 let mut inline_room = match prepared.provider {
-                    Provider::Cursor if prepared.cursor_route != Some(cursor::Route::Resume) => {
+                    Provider::Cursor
+                        if !prepared.settings.workspace_tools
+                            && prepared.cursor_route != Some(cursor::Route::Resume) =>
+                    {
                         cursor::PROMPT_LIMIT
                     }
                     Provider::Codex if !prepared.settings.workspace_tools => {
@@ -1850,6 +1855,7 @@ impl Conversation {
             answer: String::new(),
             references: prepared.files.len() + prepared.document_count,
             shareable: native.is_none()
+                && (!prepared.settings.workspace_tools || prepared.workspace_account.is_some())
                 && prepared.codex_session_account.is_none()
                 && prepared.pdf_source.is_none(),
             outcome: Outcome::Interrupted,
@@ -1898,7 +1904,8 @@ impl Conversation {
         if let Some(context) = &prepared.discussion {
             context.revalidate(history)?;
         }
-        if let Some(approval) = &prepared.cursor_approval
+        if !prepared.settings.workspace_tools
+            && let Some(approval) = &prepared.cursor_approval
             && let Some(generation) = prepared.history_revision
         {
             let handle = history.dispatched_session_handle(

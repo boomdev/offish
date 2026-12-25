@@ -142,6 +142,9 @@ Depends on A–E. AI-01, AI-02, IO-01, CHG-01, NFR-02–NFR-06. Keep each route 
 |---|---|---|
 | DC-33F | H / H / H | AI-01, AI-02, CHG-01, NFR-04. Remove cumulative research quotas across provider routes, preserve cancellation and review, verify continuations beyond prior limits and display provider usage when available. Evaluate native read-only access against exclusions. |
 | DC-33G | M / M / M | AI-01, NFR-04. Bound Cursor stdout by bytes and keep only reply metadata. Verify large referenced Ask turns, tool refusal, malformed replies and session recovery with synthetic fixtures. Track Windows runtime evidence separately. |
+| DC-33H | M / M / M | Deliver explicit Cursor attachments and workspace route activity through the mediated adapter. |
+| DC-33I | H / H / H | Enable native Codex workspace Ask and Edit on Linux. See [ADR-0036](../../decisions/ADR-0036-codex-native-workspace.md). |
+| DC-33J | H / H / H | Enable native Cursor file tools in ordinary Linux Ask and Edit. Verify draft isolation, private file changes, citations, account-scoped follow-up and Accept or Reject. Track signed-in and Windows evidence separately. See [ADR-0037](../../decisions/ADR-0037-cursor-native-workspace.md). |
 | DC-34 | M / M / M | Run the benchmark below on Omarchy with the signed-in Codex product provider using authorized synthetic data. Record model, build, results and gaps. |
 | DC-35 | M / M / M | Repeat with the Cursor product provider and verify consented switching. Track parity gaps separately. |
 | DC-36 | M / M / H | Run integrated regression and recovery checks, review containment and document rollout switches, downgrade behavior and platform gaps. Require evidence before enabling each qualified path. |

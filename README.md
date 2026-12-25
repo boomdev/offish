@@ -141,14 +141,15 @@ Attaching a passage, file or folder replaces automatic context for that
 message. A selected passage supplies its text and citation. The provider
 can still use the authorized workspace.
 
-**Codex on Linux** uses native tools automatically in ordinary Ask and
-Edit chats. Each turn starts a fresh App Server thread in a private copy
-of eligible saved Markdown and `.txt` files from all added roots. The
-automatic **Reading** reference and `@` file mentions point to those files.
-Codex can search or read them directly, including beyond the first 48 KiB.
-Hidden, ignored, linked, private and provider instruction files stay out
-of the copy. Save drafts before asking about them. Chat shows native tool
-activity as it runs. If the private workspace cannot start, the turn stops.
+**Codex and Cursor on Linux** use native tools automatically in ordinary Ask
+and Edit chats. Each turn starts fresh with a private copy of eligible saved
+Markdown and `.txt` files from all added roots. The automatic **Reading**
+reference and `@` file mentions point to those files. The provider can search
+or read them directly, including beyond the first 48 KiB. Hidden, ignored,
+linked, private and provider instruction files stay out of the copy. Save
+drafts before asking about them. Chat shows native tool activity as it runs.
+Cursor uses its native file tools in the isolated CLI and requires the installed
+Cursor CLI Node distribution. If the private workspace cannot start, the turn stops.
 
 Ask is read-only. Edit can change Markdown in the private copy. Offish
 checks the final changes against the saved files and presents a proposal.
@@ -159,7 +160,7 @@ the saved workspace can invalidate a pending proposal, even if they affect
 a different file. Reject the proposal and ask again in that case.
 
 The next turn includes recent eligible chat history for the same account
-and workspace. Switching from an older Codex chat starts fresh while keeping
+and workspace. Switching from an older mediated chat starts fresh while keeping
 its visible history. Separate whole-document Review, review discussions,
 provider transfers and PDF correction have their own workflows.
 
@@ -168,8 +169,8 @@ in the initial message. Larger or additional Markdown and plain-text files
 stay available through saved references. On Windows, Codex can also receive
 complete files explicitly attached with `@` when they fit the initial request.
 
-For a large contract in Cursor, start a **new chat** and attach the saved
-file with `@`. Use **Ask**, or choose **Edit** and leave the edit target
+For a large contract in Cursor on Windows, start a **new chat** and attach the
+saved file with `@`. Use **Ask**, or choose **Edit** and leave the edit target
 empty to request a separate comments file. Offish can send the full
 attachment once if the complete encoded prompt fits Cursor’s 4 MiB stdin
 limit in Offish. Other large files and resumed sessions use saved references.

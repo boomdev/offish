@@ -188,6 +188,18 @@ impl Grant {
         Ok(Manifest { files, directories })
     }
 
+    pub(crate) fn verify_runtime_location(&self, path: &Path) -> io::Result<()> {
+        let overlaps = |other: &Path| path.starts_with(other) || other.starts_with(path);
+        if self.roots.iter().any(|root| overlaps(&root.root_path))
+            || self.private.iter().any(|private| overlaps(private))
+        {
+            return Err(io::Error::other(
+                "The provider installation overlaps a workspace or private Offish folder.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn project(
         &self,
         path: &Path,
