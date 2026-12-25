@@ -164,6 +164,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     let deletion = null;
     let accountBusy = false;
     let connected = false;
+    let codexRuntimeUnavailable = false;
     let fixtureStatus = null;
     let models = [];
     let catalogRequest = 0;
@@ -814,7 +815,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         if (accountBusy) return false;
         if (provider.value === "opencode") return fixtureStatus === null && connected && Boolean(selectedModel());
         if (provider.value === "cursor") return fixtureStatus === null && connected;
-        if (fixtureStatus === null) return connected;
+        if (fixtureStatus === null) return connected && !codexRuntimeUnavailable;
         if (fixtureStatus === "editing") {
             return mode.value === "ask" || Boolean(target);
         }
@@ -827,6 +828,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         const owner = chat;
         const token = ++catalogRequest;
         const valid = () => token === catalogRequest && current === generation && driver === provider.value && owner === chat;
+        if (driver === "codex") codexRuntimeUnavailable = false;
         catalogDriver = driver;
         models = [];
         $("opencode-access").hidden = true;
@@ -877,8 +879,14 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             } else if (!catalog.account_specific) status(cloud.catalogNotice);
             else if (driver === "opencode") status("OpenCode Console connected. Usage may incur charges.");
         } catch (error) {
-            if (valid()) status((driver === "opencode" ? "OpenCode models unavailable. " :
-                "Model options unavailable. Using the provider default. ") + String(error));
+            if (!valid()) return;
+            if (driver === "codex" && typeof error?.runtime_unavailable === "string") {
+                codexRuntimeUnavailable = true;
+                status("Codex cannot start on this machine. " + error.runtime_unavailable);
+            } else {
+                status((driver === "opencode" ? "OpenCode models unavailable. " :
+                    "Model options unavailable. Using the provider default. ") + String(error));
+            }
         }
     }
 

@@ -1240,14 +1240,14 @@ test("model capabilities fail closed for absent, unknown or mismatched declarati
 test("model changes clear disallowed settings and failed discovery keeps default messaging", async t => {
     const $ = fixtureDOM(t);
     const sent = [];
-    let missing = false;
+    let catalogError;
     const invoke = async (command,args) => {
         switch (command) {
             case "conversation_history": return [];
             case "native_fixture_status": return null;
             case "chatgpt_connected": return true;
             case "codex_models":
-                if (missing) throw new Error("offline catalog");
+                if (catalogError) throw catalogError;
                 return {capabilities:{driver:"codex",model_selection:true,effort:true,fast:true},account_specific:true,
                     models:[{model:"rich",efforts:["high"],fast:true},{model:"basic",efforts:[],fast:false}]};
             case "send_workspace_turn":
@@ -1272,12 +1272,21 @@ test("model changes clear disallowed settings and failed discovery keeps default
     $("conversation-prompt").value="Explain.";
     await $("conversation-form").onsubmit({preventDefault(){}});
     assert.deepEqual(sent[0],{model:"basic",effort:null,fast:false});
-    missing=true;
+    catalogError = new Error("offline catalog");
     await provider.onchange();
     assert.match($("conversation-status").textContent,/provider default/);
     assert.ok(model.disabled && !$("conversation-send").disabled);
     await $("conversation-form").onsubmit({preventDefault(){}});
     assert.deepEqual(sent[1],{model:null,effort:null,fast:false});
+    catalogError = {runtime_unavailable:"Could not resolve private CODEX_HOME."};
+    await provider.onchange();
+    assert.match($("conversation-status").textContent, /Codex cannot start.*CODEX_HOME/);
+    assert.ok($("conversation-send").disabled);
+    await $("conversation-form").onsubmit({preventDefault(){}});
+    assert.equal(sent.length, 2);
+    catalogError = undefined;
+    await provider.onchange();
+    assert.ok(!$("conversation-send").disabled);
 });
 
 test("a late catalog cannot restore another driver's settings", async t => {

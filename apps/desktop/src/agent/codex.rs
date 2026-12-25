@@ -57,6 +57,21 @@ pub fn check_runtime() -> io::Result<()> {
     verify_version(&binary()?, &AtomicBool::new(false))
 }
 
+/// Verify that Windows App Server starts before opening the sign-in flow.
+#[cfg(windows)]
+pub fn check_app_server() -> io::Result<()> {
+    let binary = binary()?;
+    let stop = AtomicBool::new(false);
+    verify_version(&binary, &stop)?;
+    let mut command = sandbox(&binary, None)?;
+    let mut server = Transport::spawn(
+        command.args(CONFIG),
+        &stop,
+        Instant::now() + Duration::from_secs(8),
+    )?;
+    initialize(&mut server, false)
+}
+
 use super::provider::Settings;
 
 pub use super::provider::ModelCatalog;
@@ -71,7 +86,6 @@ pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
 }
 
 fn available_models(binary: &Path, token: &str, stop: &AtomicBool) -> io::Result<ModelCatalog> {
-    let account = auth::model_catalog(token).ok();
     let mut command = sandbox(binary, None)?;
     let mut server = Transport::spawn(
         command.args(CONFIG),
@@ -82,6 +96,7 @@ fn available_models(binary: &Path, token: &str, stop: &AtomicBool) -> io::Result
     server
         .send(json!({"id":2,"method":"model/list","params":{"limit":100,"includeHidden":false}}))?;
     let catalog = server.result(2)?;
+    let account = auth::model_catalog(token).ok();
     Ok(ModelCatalog::new(
         super::Provider::Codex,
         choices(account.as_ref(), &catalog),
@@ -2512,16 +2527,20 @@ impl<'a> Transport<'a> {
             let status = process_exit(&mut self.child)
                 .map(|code| format!(" (exit {code})"))
                 .unwrap_or_default();
-            let message = if home_failed {
-                format!(
-                    "This Codex App Server could not resolve its private CODEX_HOME inside Windows AppContainer{status}."
-                )
-            } else {
+            if home_failed {
+                return io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "This Codex App Server could not resolve its private CODEX_HOME inside Windows AppContainer{status}."
+                    ),
+                );
+            }
+            return io::Error::new(
+                io::ErrorKind::UnexpectedEof,
                 format!(
                     "The Codex App Server closed its connection before the request finished{status}."
-                )
-            };
-            return io::Error::new(io::ErrorKind::UnexpectedEof, message);
+                ),
+            );
         }
         #[cfg(not(windows))]
         io::Error::new(

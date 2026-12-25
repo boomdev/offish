@@ -862,16 +862,37 @@ mod desktop {
         account_operation(state, AccountStore::connected).await
     }
 
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum CodexModelsError {
+        Message(String),
+        RuntimeUnavailable { runtime_unavailable: String },
+    }
+
     #[tauri::command]
     async fn codex_models(
         state: State<'_, Current>,
-    ) -> Response<offish::agent::codex::ModelCatalog> {
-        account_operation(state, offish::agent::codex::models).await
+    ) -> Result<offish::agent::codex::ModelCatalog, CodexModelsError> {
+        account_operation(state, |accounts| Ok(offish::agent::codex::models(accounts)))
+            .await
+            .map_err(CodexModelsError::Message)?
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::Unsupported {
+                    CodexModelsError::RuntimeUnavailable {
+                        runtime_unavailable: error.to_string(),
+                    }
+                } else {
+                    CodexModelsError::Message(error.to_string())
+                }
+            })
     }
 
     #[tauri::command]
     async fn connect_chatgpt(state: State<'_, Current>) -> Response<()> {
         account_operation(state, |accounts| {
+            #[cfg(windows)]
+            offish::agent::codex::check_app_server()?;
+            #[cfg(not(windows))]
             offish::agent::codex::check_runtime()?;
             accounts.connect()
         })

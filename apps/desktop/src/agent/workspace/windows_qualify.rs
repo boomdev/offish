@@ -934,3 +934,9 @@ fn windows_workspace_codex_launch() {
         .unwrap();
     assert!(view.join("root-0/Contract.md").is_file());
 }
+
+#[test]
+#[ignore = "runs the Windows Codex sign-in preflight without an account"]
+fn windows_workspace_codex_app_server_initializes() {
+    crate::agent::codex::check_app_server().expect("contained Codex App Server preflight");
+}

@@ -45,6 +45,7 @@ try {
         @{ Name = 'scope_second_volume'; Label = 'Second volume'; Volume = $true }
         @{ Name = 'cancellation_drains_the_job'; Label = 'Shared Job drain' }
         @{ Name = 'codex_launch'; Label = 'Codex version and projection' }
+        @{ Name = 'codex_app_server_initializes'; Label = 'Codex sign-in preflight' }
         @{ Name = 'codex_offline_ask_edit'; Label = 'Codex offline Ask/Edit' }
         @{ Name = 'codex_cancellation'; Label = 'Codex cancellation' }
         @{ Name = 'cursor_startup'; Label = 'Cursor offline startup' }
