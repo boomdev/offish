@@ -42,8 +42,8 @@ const EXECUTABLE: &str = "codex";
 #[cfg(windows)]
 const EXECUTABLE: &str = "codex.exe";
 
-#[cfg(all(test, target_os = "linux"))]
-mod pilot;
+#[cfg(target_os = "linux")]
+pub(super) mod pilot;
 #[cfg(all(test, target_os = "linux"))]
 mod session_benchmark;
 #[cfg(test)]
@@ -285,6 +285,10 @@ pub(super) fn is_workspace_recheck(prompt: &str) -> bool {
 
 impl Adapter for Codex {
     fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+        #[cfg(target_os = "linux")]
+        if context.settings.workspace_tools {
+            return pilot::start(self, context);
+        }
         let mut input = provider_input(&context);
         let native = context.native.clone();
         let production = context.codex_session.clone();
@@ -831,7 +835,7 @@ fn supported_version(line: &[u8]) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     citations: Option<Vec<pilot::Quote>>,
     summary: String,
     requires_edit: Option<bool>,
@@ -2185,7 +2189,7 @@ fn finish_turn(
             continue;
         }
         let same_turn = params["turnId"].as_str() == Some(turn_id.as_str());
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if same_turn
             && let Some(activity) = &mut server.pilot
             && activity.observe(&frame, server.usage_tx.as_ref())?
@@ -2301,11 +2305,21 @@ fn finish_turn(
                 }
                 let reply: Reply = serde_json::from_str(&final_text.ok_or_else(protocol_error)?)
                     .map_err(|_| protocol_error())?;
-                #[cfg(all(test, target_os = "linux"))]
+                #[cfg(target_os = "linux")]
                 if server.pilot.is_some() != reply.citations.is_some() {
                     return Err(protocol_error());
                 }
-                if reply.summary.len() > SUMMARY_LIMIT
+                // Native workspace replies replace the bounded streaming preview
+                // with the validated final answer. The frame limit still applies.
+                #[cfg(target_os = "linux")]
+                let limit = if server.pilot.is_some() {
+                    MAX_REPLY
+                } else {
+                    SUMMARY_LIMIT
+                };
+                #[cfg(not(target_os = "linux"))]
+                let limit = SUMMARY_LIMIT;
+                if reply.summary.len() > limit
                     || reply
                         .replacement
                         .as_ref()
@@ -2403,7 +2417,7 @@ struct Transport<'a> {
     turn_id: Option<String>,
     native_compaction: bool,
     usage_tx: Option<mpsc::Sender<Event>>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     pilot: Option<pilot::Activity>,
     #[cfg(test)]
     benchmark_usage: Option<Value>,
@@ -2428,7 +2442,7 @@ impl<'a> Transport<'a> {
             turn_id: None,
             native_compaction: false,
             usage_tx: None,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(target_os = "linux")]
             pilot: None,
             #[cfg(test)]
             benchmark_usage: None,
@@ -2436,13 +2450,12 @@ impl<'a> Transport<'a> {
     }
 
     fn wait(&self) -> io::Result<()> {
-        #[cfg(all(test, target_os = "linux"))]
-        if self
-            .pilot
-            .as_ref()
-            .is_some_and(|p| p.access.strong_count() == 0)
-        {
-            return Err(cancelled());
+        #[cfg(target_os = "linux")]
+        if let Some(activity) = &self.pilot {
+            if activity.access.strong_count() == 0 {
+                return Err(cancelled());
+            }
+            activity.watch.check()?;
         }
         check(self.stop)?;
         if Instant::now() >= self.deadline {
@@ -2470,23 +2483,41 @@ impl<'a> Transport<'a> {
     }
 
     fn line(&mut self) -> io::Result<Vec<u8>> {
+        let limit = MAX_FRAME;
+        #[cfg(target_os = "linux")]
+        let limit = if self.pilot.is_some() {
+            pilot::NOTIFICATION_BYTES
+        } else {
+            limit
+        };
+        let mut scanned = 0;
         loop {
             self.wait()?;
-            if let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') {
-                return Ok(self.buffer.drain(..=newline).collect());
+            // Scan each byte once, and measure only the current JSON line.
+            // One pipe read may also contain the start of the next message.
+            if let Some(offset) = self.buffer[scanned..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+            {
+                let end = scanned + offset + 1;
+                return Ok(self.buffer.drain(..end).collect());
+            }
+            scanned = self.buffer.len();
+            if scanned >= limit {
+                return Err(io::Error::other(
+                    "A Codex App Server message exceeded the transport size limit.",
+                ));
             }
             let mut chunk = [0; 8192];
-            match self.output.read(&mut chunk) {
+            let room = chunk.len().min(limit - scanned);
+            match self.output.read(&mut chunk[..room]) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "The Codex App Server closed its connection before the request finished.",
                     ));
                 }
-                Ok(count) if self.buffer.len() + count <= MAX_FRAME => {
-                    self.buffer.extend_from_slice(&chunk[..count])
-                }
-                Ok(_) => return Err(protocol_error()),
+                Ok(count) => self.buffer.extend_from_slice(&chunk[..count]),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(RECHECK)
                 }
@@ -2497,8 +2528,12 @@ impl<'a> Transport<'a> {
 
     fn frame(&mut self) -> io::Result<Value> {
         loop {
-            let frame: Value =
-                serde_json::from_slice(&self.line()?).map_err(|_| protocol_error())?;
+            let line = self.line()?;
+            #[cfg(target_os = "linux")]
+            if self.pilot.is_some() && line.len() > MAX_FRAME {
+                return pilot::command_completion(&line);
+            }
+            let frame: Value = serde_json::from_slice(&line).map_err(|_| protocol_error())?;
             if frame.get("id").is_some() && frame.get("method").is_some() {
                 if self.research.is_some() {
                     let reply = self.answer_research(&frame)?;

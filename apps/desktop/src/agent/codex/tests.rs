@@ -877,6 +877,7 @@ fn model_options_combine_account_visibility_with_runtime_capabilities() {
         model: Some("first".into()),
         effort: Some("high".into()),
         fast: true,
+        workspace_tools: false,
     };
     assert_eq!(
         turn_settings(&settings, &models).unwrap(),
@@ -912,6 +913,7 @@ fn model_options_track_image_input_and_reject_non_image_model_for_pdf_turn() {
         model: Some("vision-model".into()),
         effort: Some("medium".into()),
         fast: false,
+        workspace_tools: false,
     };
     assert_eq!(
         turn_settings_for_image(&ok, &models, true).unwrap().0,
@@ -922,6 +924,7 @@ fn model_options_track_image_input_and_reject_non_image_model_for_pdf_turn() {
         model: Some("text-only".into()),
         effort: None,
         fast: false,
+        workspace_tools: false,
     };
     let error = turn_settings_for_image(&text_only, &models, true)
         .unwrap_err()
@@ -932,6 +935,7 @@ fn model_options_track_image_input_and_reject_non_image_model_for_pdf_turn() {
         model: Some("account-blocked".into()),
         effort: None,
         fast: false,
+        workspace_tools: false,
     };
     assert!(turn_settings_for_image(&blocked, &models, true).is_err());
 
@@ -1809,6 +1813,7 @@ fn signed_in_production_codex_session_resumes() {
     let accounts = auth::AccountStore::new(root.join("siwc"));
     assert!(!models(&accounts).unwrap().models.is_empty());
     let (_, account) = accounts.bind_turn().unwrap();
+    #[cfg(not(target_os = "linux"))]
     let account = format!("native:{account}");
     let cursor = cursor::auth::AccountStore::new(root.join("cursor"));
     let marker = "FERN-TRIANGLE-47";
@@ -1913,7 +1918,7 @@ fn signed_in_production_codex_session_resumes() {
                 )
                 .unwrap()
                 .is_some(),
-            index > 0
+            !cfg!(target_os = "linux") && index > 0
         );
         let deadline = Instant::now() + Duration::from_secs(125);
         let (reply, staged) = loop {
@@ -1929,11 +1934,14 @@ fn signed_in_production_codex_session_resumes() {
                 _ => panic!("synthetic Codex turn did not complete"),
             }
         };
-        assert!(!reply.shareable);
-        assert!(matches!(
-            history.session_resume(Provider::Codex, &account).unwrap(),
-            SessionResume::Continue
-        ));
+        assert_eq!(reply.shareable, cfg!(target_os = "linux"));
+        let resume = history.session_resume(Provider::Codex, &account).unwrap();
+        if cfg!(target_os = "linux") {
+            assert!(message.id.starts_with("ws-"));
+            assert!(matches!(resume, SessionResume::Fresh));
+        } else {
+            assert!(matches!(resume, SessionResume::Continue));
+        }
         if index == 1 {
             assert!(
                 reply.answer.contains(marker),
@@ -1978,6 +1986,10 @@ fn signed_in_production_codex_session_resumes() {
             );
             let hunk = &proposal.hunks[0].id;
             if accept {
+                #[cfg(target_os = "linux")]
+                conversation
+                    .verify_workspace_review(&workspace, &message.id, Some((document, &proposal)))
+                    .unwrap();
                 assert!(matches!(
                     accept_chat_hunk(&history, document_root, &proposal, hunk, document).unwrap(),
                     crate::workspace::review::Acceptance::Accepted { .. }

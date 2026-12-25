@@ -4,8 +4,27 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
-    if !matches!(args.next().as_deref(), Some("-lc" | "-c")) {
-        std::process::exit(2);
+    match args.next().as_deref() {
+        Some("-lc" | "-c") => {}
+        // Started separately by the host, with its cwd pinned to the private
+        // relay directory. EOF also arrives if Offish exits without unwinding.
+        Some("--watch-private-copy") if args.next().is_none() => {
+            let cwd = std::env::current_dir()?;
+            if cwd.parent() != Some(std::path::Path::new("/tmp"))
+                || !cwd
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("offish-turn-"))
+            {
+                std::process::exit(2);
+            }
+            io::copy(&mut io::stdin().lock(), &mut io::sink())?;
+            return match std::fs::remove_dir_all("view") {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            };
+        }
+        _ => std::process::exit(2),
     }
     let command = args.next().ok_or(io::ErrorKind::InvalidInput)?;
     if args.next().is_some() {

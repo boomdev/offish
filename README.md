@@ -23,7 +23,9 @@ App Server protocol. Offish looks for the native executable, including in
 mise installs and the Arch package. Set `OFFISH_CODEX_BINARY` to an absolute
 executable path to use a specific installation. On Linux, keep the
 installation's `codex-code-mode-host` beside `codex` so models that use it
-can call Offish's workspace search and edit capture tools.
+can use workspace tools. Native Codex chat on Omarchy x86_64 also needs
+Bubblewrap, Bash, ripgrep, GNU coreutils, findutils, grep and sed in the
+standard system locations.
 
 Launch without a folder argument to restore the last workspace. If no
 workspace was active, choose a saved workspace or select **Create Workspace**
@@ -136,12 +138,35 @@ for that path in the current chat until the workspace reloads. Use `@`
 to include it again. Removing a reference leaves workspace research enabled.
 
 Attaching a passage, file or folder replaces automatic context for that
-message. Offish sends only the selected text and citation for a passage.
-Offish includes small files in the initial message. Larger or additional
-Markdown and plain-text files stay available through saved references.
-Codex Ask and Edit also receive complete files explicitly attached with
-`@` when they fit the initial request. The automatic **Reading** reference
-uses excerpts for files over 48 KiB.
+message. A selected passage supplies its text and citation. The provider
+can still use the authorized workspace.
+
+**Codex on Linux** uses native tools automatically in ordinary Ask and
+Edit chats. Each turn starts a fresh App Server thread in a private copy
+of eligible saved Markdown and `.txt` files from all added roots. The
+automatic **Reading** reference and `@` file mentions point to those files.
+Codex can search or read them directly, including beyond the first 48 KiB.
+Hidden, ignored, linked, private and provider instruction files stay out
+of the copy. Save drafts before asking about them. Chat shows native tool
+activity as it runs. If the private workspace cannot start, the turn stops.
+
+Ask is read-only. Edit can change Markdown in the private copy. Offish
+checks the final changes against the saved files and presents a proposal.
+One edited document produces one reviewable change. A selected passage
+limits edits to that passage. New files can contain up to 64 KiB. A group
+can include two to four Markdown files of up to 64 KiB each. Changes to
+the saved workspace can invalidate a pending proposal, even if they affect
+a different file. Reject the proposal and ask again in that case.
+
+The next turn includes recent eligible chat history for the same account
+and workspace. Switching from an older Codex chat starts fresh while keeping
+its visible history. Separate whole-document Review, review discussions,
+provider transfers and PDF correction have their own workflows.
+
+**Other workspace routes** use Offish tools. Offish includes small files
+in the initial message. Larger or additional Markdown and plain-text files
+stay available through saved references. On Windows, Codex can also receive
+complete files explicitly attached with `@` when they fit the initial request.
 
 For a large contract in Cursor, start a **new chat** and attach the saved
 file with `@`. Use **Ask**, or choose **Edit** and leave the edit target
@@ -155,23 +180,21 @@ Set `OFFISH_CURSOR_REFERENCE_ONLY=1` before launch to keep the previous
 large-file behavior.
 
 For example, ask “Read Clause 7.2 and check its reference to Annex A.”
-With a large file reference, the provider can request the outline, look up
+With Offish tools, the provider can request the outline of a large file, look up
 a heading or clause number, and read a section up to the next heading.
 Repeated numbers can have several matches. If the imported document uses
 plain paragraphs for clause numbers, ask for a text search as well.
-Older Codex chats may need a new chat for these tools.
 
 For repeated terms, try “Find occurrences of ‘notice’ regardless of case
-and tell me which sections you checked.” Workspace search matches literal
+and tell me which sections you checked.” Search through Offish tools matches literal
 text, including multiple occurrences on one line. It defaults to matching
 case. The provider can request more pages, each with up to eight hits.
-Older Codex chats may need a new chat for these search options.
 
 In **Ask** and **Edit**, Codex, Cursor and OpenCode can list folders,
 search and read saved Markdown and `.txt` files across the workspace.
 The provider decides which files to request. You can mention files or
-folders with `@` to direct its attention. Offish checks access on each
-read and excludes hidden, ignored and private paths. The editor supports
+folders with `@` to direct its attention. Offish checks access when preparing
+the private copy or serving a read and excludes hidden, ignored and private paths. The editor supports
 UTF-8 text files up to 16 MiB.
 
 Offish places no per-turn quota on research calls, files, bytes read or

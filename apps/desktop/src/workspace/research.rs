@@ -1,7 +1,7 @@
 //! Paged search and excerpt reads inside one approved research scope.
 
 mod pages;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub(crate) mod projection;
 mod sections;
 pub(crate) use pages::{SEARCH_GUIDANCE, SearchQuery};
@@ -1081,7 +1081,7 @@ fn excluded_error(error: &io::Error) -> bool {
     error.to_string() == "That path is excluded."
 }
 
-pub(super) fn supported_text(path: &str) -> bool {
+pub(crate) fn supported_text(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     is_markdown(Path::new(name)) || name.ends_with(".txt")
 }

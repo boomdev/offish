@@ -1346,7 +1346,7 @@ impl Clone for Event {
             }),
             Event::Bound(handle) => Event::Bound(handle.clone()),
             #[cfg(target_os = "linux")]
-            Event::PdfPageImage { .. } => Event::Pending,
+            Event::PdfPageImage { .. } | Event::Workspace(_) => Event::Pending,
             Event::Activity(label) => Event::Activity(label.clone()),
             Event::Create(_) | Event::Group(_) | Event::Failed(_) => Event::Pending,
         }
@@ -7472,6 +7472,7 @@ fn p3_t05_signed_in_mixed_pdf_correction_reject_accept_restore() {
                 model: Some(model.clone()),
                 effort: None,
                 fast: false,
+            workspace_tools:false,
             },
             mentions: Vec::new(),
             inline: Vec::new(),review:Vec::new(),

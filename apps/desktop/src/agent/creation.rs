@@ -10,7 +10,7 @@ use super::REPLACEMENT_BYTES;
 #[derive(Clone, Serialize)]
 pub(super) struct Folder {
     #[serde(skip)]
-    key: String,
+    pub(super) key: String,
     pub(super) label: String,
 }
 

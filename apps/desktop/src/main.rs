@@ -2806,6 +2806,19 @@ mod desktop {
         if proposal.path != relative {
             return Err("The proposal targets another document.".into());
         }
+        #[cfg(target_os = "linux")]
+        if proposal.operation_id.starts_with("ws-") {
+            current
+                .conversations
+                .get(&chat_id)
+                .ok_or("The private review has expired.")?
+                .verify_workspace_review(
+                    workspace,
+                    &proposal.operation_id,
+                    Some((&path, &proposal)),
+                )
+                .map_err(|error| error.to_string())?;
+        }
         let pdf_checked = if let Some(conversation) = current.conversations.get(&chat_id) {
             conversation
                 .verify_pdf_acceptance(workspace, &current.private_paths, &path, &proposal)
@@ -2820,6 +2833,11 @@ mod desktop {
         };
         let result = offish::agent::accept_chat_hunk(&history, root, &proposal, &hunk_id, &path)
             .map_err(|error| error.to_string())?;
+        if matches!(&result, Acceptance::Accepted { .. })
+            && let Some(conversation) = current.conversations.get_mut(&chat_id)
+        {
+            conversation.clear_workspace_review(&proposal.operation_id);
+        }
         if pdf_checked.is_some()
             && let Some(conversation) = current.conversations.get_mut(&chat_id)
         {
@@ -2858,6 +2876,7 @@ mod desktop {
         .map_err(|error| error.to_string())?;
         if let Some(conversation) = current.conversations.get_mut(&chat_id) {
             conversation.clear_pdf_review(&id);
+            conversation.clear_workspace_review(&id);
         }
         Ok(())
     }

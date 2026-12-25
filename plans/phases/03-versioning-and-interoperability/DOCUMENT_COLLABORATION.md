@@ -6,7 +6,7 @@ Owner · Codex for analysis, implementation, tests, independent review, fixes an
 
 [Phase 3](PLAN.md) · [Master requirements](../../MASTER_PLAN.md) · [Workspace access](WORKSPACE_AI_ACCESS.md) · [Provider sessions](AI_PROVIDER_SESSIONS.md)
 
-The [native harness pilot](NATIVE_HARNESSES.md#implementation-evidence) runs alongside DC-34 through DC-36 under [ADR-0035](../../decisions/ADR-0035-native-harness-pilot.md). Fresh Cursor attachment delivery and reviewed creation checks are implemented. Linux Codex native tools are limited to an offline qualification runner. Windows and live provider qualification remain open.
+The [native harness work](NATIVE_HARNESSES.md#implementation-evidence) runs alongside DC-34 through DC-36 under [ADR-0035](../../decisions/ADR-0035-native-harness-pilot.md). Fresh Cursor attachment delivery and reviewed creation checks are implemented. Under [ADR-0036](../../decisions/ADR-0036-codex-native-workspace.md), ordinary Codex Ask and Edit use native workspace tools by default on Linux. Windows and live provider qualification remain open.
 
 ## Product outcome
 

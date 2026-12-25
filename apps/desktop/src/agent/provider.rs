@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
+    // Set by the host only for ordinary Codex workspace turns.
+    #[serde(skip)]
+    pub(crate) workspace_tools: bool,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) fast: bool,
@@ -124,11 +127,13 @@ pub(crate) struct WorkspaceTools {
 }
 
 impl WorkspaceTools {
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn offline_pilot(edit: bool) -> Self {
+    fn for_driver(driver: Provider) -> Self {
+        if driver != Provider::Codex || !cfg!(target_os = "linux") {
+            return Self::default();
+        }
         Self {
             native_reads: true,
-            private_writes: edit,
+            private_writes: true,
             isolated_commands: true,
             native_events: true,
             native_resume: false,
@@ -169,7 +174,7 @@ impl Capabilities {
         let codex = driver == Provider::Codex;
         Self {
             driver,
-            workspace: WorkspaceTools::default(),
+            workspace: WorkspaceTools::for_driver(driver),
             tools: if cloud || driver == Provider::Opencode {
                 RESEARCH
             } else {
@@ -294,13 +299,16 @@ fn capability_defaults_and_catalog_limits() {
             caps["context_reporting"],
             matches!(driver, Provider::Codex | Provider::Opencode)
         );
-        assert!(
-            caps["workspace"]
-                .as_object()
-                .unwrap()
-                .values()
-                .all(|v| v == false)
-        );
+        let filesystem = cfg!(target_os = "linux") && driver == Provider::Codex;
+        for key in [
+            "native_reads",
+            "private_writes",
+            "isolated_commands",
+            "native_events",
+        ] {
+            assert_eq!(caps["workspace"][key], filesystem);
+        }
+        assert_eq!(caps["workspace"]["native_resume"], false);
         for key in ["branching", "steering", "unknown"] {
             assert!(!caps[key].as_bool().unwrap_or(false));
         }
@@ -344,6 +352,7 @@ fn rejects_unsupported_options_before_dispatch() {
             model: model.map(String::from),
             effort: effort.map(String::from),
             fast,
+            workspace_tools: false,
         };
         Instance::new(driver, None).model(&s).validate(&s)
     };

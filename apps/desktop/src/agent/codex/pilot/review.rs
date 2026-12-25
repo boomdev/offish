@@ -1,18 +1,23 @@
 //! Host-only review. Consume the settled diff as a unit, retain preimages
 //! privately and recheck all authorized inputs at each decision.
+#[cfg(test)]
+use super::tests::Fixture;
 use super::*;
+#[cfg(test)]
+use crate::workspace::review::Acceptance;
 use crate::{
     agent::{creation, trim_edit},
     markdown::{PROFILE_VERSION, SourceEdits},
-    workspace::review::{Acceptance, Hunk, Proposal, changesets},
+    workspace::review::{Hunk, Proposal, changesets},
 };
 
-pub(super) enum Preview {
+pub(in crate::agent) enum Preview {
     Create(creation::Pending),
     Edit(String, Proposal),
     Group(changesets::Group),
 }
 
+#[cfg(test)]
 pub(super) struct Pending<'a> {
     grant: &'a Grant,
     manifest: Manifest,
@@ -27,6 +32,231 @@ fn invalid() -> io::Error {
     )
 }
 
+pub(in crate::agent) struct ReviewGuard {
+    grant: Arc<Mutex<Grant>>,
+    baseline: crate::workspace::research::projection::Baseline,
+    target: Option<(String, Vec<u8>)>,
+}
+
+impl ReviewGuard {
+    pub(in crate::agent) fn verify(
+        &self,
+        workspace: &ActiveWorkspace,
+        proposal: Option<(&str, &Proposal)>,
+    ) -> io::Result<()> {
+        match (&self.target, proposal) {
+            (Some((path, bytes)), Some((selected, p)))
+                if path == selected && serde_json::to_vec(p)? == *bytes => {}
+            (None, None) => {}
+            _ => return Err(invalid()),
+        }
+        let grant = self.grant.lock().map_err(|_| invalid())?;
+        grant.revalidate(workspace)?;
+        let current = grant.snapshot(
+            &AtomicBool::new(false),
+            Instant::now() + crate::agent::WORKSPACE_TIMEOUT,
+        )?;
+        if current.into_baseline() != self.baseline {
+            return Err(io::Error::other(
+                "A workspace input changed. Reject this proposal and request an updated one.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::agent) fn stage(
+    workspace: &ActiveWorkspace,
+    private: &[PathBuf],
+    turn: &mut crate::agent::Running,
+    result: ResultSet,
+) -> io::Result<Option<(Preview, ReviewGuard)>> {
+    let shared = turn.research.as_ref().ok_or_else(invalid)?.clone();
+    let mut grant = shared.lock().map_err(|_| invalid())?;
+    let ResultSet {
+        manifest,
+        changes,
+        citations,
+        answer,
+    } = result;
+    grant.revalidate(workspace)?;
+    manifest.verify(
+        &grant,
+        &AtomicBool::new(false),
+        Instant::now() + crate::agent::WORKSPACE_TIMEOUT,
+    )?;
+    grant.sources = citations;
+    turn.message.answer = answer;
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    if turn.mode != Mode::Edit {
+        return Err(invalid());
+    }
+    let id = turn.message.id.clone();
+    let preview = preview(
+        workspace,
+        private,
+        &grant,
+        &manifest,
+        changes,
+        &id,
+        turn.selection.as_ref(),
+    )?;
+    let target = match &preview {
+        Preview::Edit(path, p) => Some((path.clone(), serde_json::to_vec(p)?)),
+        _ => None,
+    };
+    drop(grant);
+    Ok(Some((
+        preview,
+        ReviewGuard {
+            grant: shared,
+            baseline: manifest.into_baseline(),
+            target,
+        },
+    )))
+}
+
+// Anchor both sides before trimming. In repeated text the same deletion can
+// otherwise slide past the end of the selected passage.
+fn selected_edit(
+    before: &str,
+    after: &str,
+    selection: Option<&crate::agent::Captured>,
+) -> io::Result<SourceEdit> {
+    let (from, to) = selection.map_or((0, before.len()), |s| (s.from, s.to));
+    let expected = before.get(from..to).ok_or_else(invalid)?;
+    let replacement = after.strip_prefix(&before[..from])
+        .and_then(|s|s.strip_suffix(&before[to..]))
+        .ok_or_else(||io::Error::other(
+            "Codex changed text outside the selected passage. The private changes were discarded."
+        ))?;
+    Ok(trim_edit(SourceEdit {
+        from,
+        to,
+        expected: expected.to_owned(),
+        replacement: replacement.to_owned(),
+    }))
+}
+
+#[test]
+fn anchors_repeated_text_to_the_selected_passage() {
+    let target = crate::agent::Captured {
+        path: "root-0/test.md".into(),
+        base: "saved".into(),
+        from: 2,
+        to: 3,
+        text: "a".into(),
+        whole: false,
+        crlf: true,
+    };
+    let edit = selected_edit("éaaa\r\n", "éaa\r\n", Some(&target)).unwrap();
+    assert_eq!((edit.from, edit.to), (2, 3));
+    assert!(selected_edit("éaaa\r\n", "éaab\r\n", Some(&target)).is_err());
+    assert!(selected_edit("éaaa\r\n", "eaaa\r\n", Some(&target)).is_err());
+}
+
+fn preview(
+    workspace: &ActiveWorkspace,
+    private: &[PathBuf],
+    grant: &Grant,
+    manifest: &Manifest,
+    mut changes: std::collections::BTreeMap<String, String>,
+    id: &str,
+    selection: Option<&crate::agent::Captured>,
+) -> io::Result<Preview> {
+    if let Some(target) = selection
+        && (changes.len() != 1
+            || !changes.contains_key(&target.path)
+            || manifest
+                .files
+                .get(&target.path)
+                .is_none_or(|file| file.revision != target.base))
+    {
+        return Err(io::Error::other(
+            "Codex changed a file outside the selected edit target. The private changes were discarded.",
+        ));
+    }
+    let folder = creation::Folder::for_request(workspace, None).ok_or_else(invalid)?;
+    let stage_creation = |path: String, text: String| {
+        grant.check_routed_path(&path)?;
+        creation::Pending::stage(
+            workspace,
+            private,
+            &folder,
+            id,
+            creation::Candidate { path, text },
+        )
+    };
+    let preview = match changes.len() {
+        1 => {
+            let (path, after) = changes.pop_first().unwrap();
+            if let Some(before) = manifest.files.get(&path) {
+                let (_, _, relative) = workspace.route(&path)?;
+                let edit = selected_edit(&before.text, &after, selection)?;
+                let batch = SourceEdits {
+                    profile: PROFILE_VERSION,
+                    edits: vec![edit.clone()],
+                };
+                if batch.apply(&before.text, 16 * 1024 * 1024)? != after {
+                    return Err(invalid());
+                }
+                let proposal = Proposal {
+                    operation_id: id.to_owned(),
+                    path: relative.into(),
+                    base_revision: before.revision.clone(),
+                    profile: PROFILE_VERSION,
+                    hunks: vec![Hunk {
+                        id: "document".into(),
+                        edit,
+                    }],
+                    source_reference: None,
+                };
+                Preview::Edit(path, proposal)
+            } else {
+                Preview::Create(stage_creation(path, after)?)
+            }
+        }
+        2..=changesets::MAX_FILES => {
+            let mut files = vec![];
+            for (path, after) in changes {
+                files.push(if let Some(before) = manifest.files.get(&path) {
+                    if before.text.len() > changesets::MAX_TEXT
+                        || after.len() > changesets::MAX_TEXT
+                    {
+                        return Err(invalid());
+                    }
+                    changesets::Change {
+                        path,
+                        before: Some(before.text.clone()),
+                        after,
+                        base: Some(before.revision.clone()),
+                        parent: None,
+                    }
+                } else {
+                    let new = stage_creation(path, after)?;
+                    changesets::Change {
+                        path: new.path,
+                        before: None,
+                        after: new.text,
+                        base: None,
+                        parent: Some(new.parent),
+                    }
+                });
+            }
+            Preview::Group(changesets::Group {
+                id: id.to_owned(),
+                files,
+            })
+        }
+        _ => return Err(invalid()),
+    };
+
+    Ok(preview)
+}
+
+#[cfg(test)]
 impl<'a> Pending<'a> {
     pub(super) fn stage(
         workspace: &'a ActiveWorkspace,
@@ -37,83 +267,8 @@ impl<'a> Pending<'a> {
         stop: &AtomicBool,
     ) -> io::Result<Self> {
         let id = format!("review-{}", auth::random()?);
-        let mut changes = manifest.changes(tree)?;
-        let folder = creation::Folder::for_request(workspace, None).ok_or_else(invalid)?;
-        let stage_creation = |path: String, text: String| {
-            grant.check_routed_path(&path)?;
-            creation::Pending::stage(
-                workspace,
-                private,
-                &folder,
-                &id,
-                creation::Candidate { path, text },
-            )
-        };
-        let preview = match changes.len() {
-            1 => {
-                let (path, after) = changes.pop_first().unwrap();
-                if let Some(before) = manifest.files.get(&path) {
-                    let (_, _, relative) = workspace.route(&path)?;
-                    let edit = trim_edit(SourceEdit {
-                        from: 0,
-                        to: before.text.len(),
-                        expected: before.text.clone(),
-                        replacement: after.clone(),
-                    });
-                    let batch = SourceEdits {
-                        profile: PROFILE_VERSION,
-                        edits: vec![edit.clone()],
-                    };
-                    if batch.apply(&before.text, 16 * 1024 * 1024)? != after {
-                        return Err(invalid());
-                    }
-                    let proposal = Proposal {
-                        operation_id: id,
-                        path: relative.into(),
-                        base_revision: before.revision.clone(),
-                        profile: PROFILE_VERSION,
-                        hunks: vec![Hunk {
-                            id: "document".into(),
-                            edit,
-                        }],
-                        source_reference: None,
-                    };
-                    Preview::Edit(path, proposal)
-                } else {
-                    Preview::Create(stage_creation(path, after)?)
-                }
-            }
-            2..=changesets::MAX_FILES => {
-                let mut files = vec![];
-                for (path, after) in changes {
-                    files.push(if let Some(before) = manifest.files.get(&path) {
-                        if before.text.len() > changesets::MAX_TEXT
-                            || after.len() > changesets::MAX_TEXT
-                        {
-                            return Err(invalid());
-                        }
-                        changesets::Change {
-                            path,
-                            before: Some(before.text.clone()),
-                            after,
-                            base: Some(before.revision.clone()),
-                            parent: None,
-                        }
-                    } else {
-                        let new = stage_creation(path, after)?;
-                        changesets::Change {
-                            path: new.path,
-                            before: None,
-                            after: new.text,
-                            base: None,
-                            parent: Some(new.parent),
-                        }
-                    });
-                }
-                Preview::Group(changesets::Group { id, files })
-            }
-            _ => return Err(invalid()),
-        };
+        let changes = manifest.changes(tree)?;
+        let preview = preview(workspace, private, grant, &manifest, changes, &id, None)?;
         let pending = Self {
             grant,
             manifest,
@@ -163,6 +318,7 @@ impl<'a> Pending<'a> {
     }
 }
 
+#[cfg(test)]
 pub(super) enum Published {
     Created(creation::Receipt),
     Edited(u64, String),
@@ -175,7 +331,7 @@ fn rejects_stale_and_unexpected_private_changes() {
     let f = Fixture::new();
     let stop = AtomicBool::new(false);
     let tree = f.root.join("view");
-    let manifest = f
+    let (manifest, _) = f
         .grant
         .project(&tree, &stop, Instant::now() + Duration::from_secs(10))
         .unwrap();
@@ -203,7 +359,7 @@ fn local_large_hunk_and_dependent_group_round_trip() {
     let stop = AtomicBool::new(false);
     for group in [false, true] {
         let tree = f.root.join(format!("view-{group}"));
-        let manifest = f
+        let (manifest, _) = f
             .grant
             .project(&tree, &stop, Instant::now() + Duration::from_secs(10))
             .unwrap();

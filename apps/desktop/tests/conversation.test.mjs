@@ -534,7 +534,7 @@ test("Codex identifies the external destination and sends the selected settings"
             case "conversation_history": return [];
             case "chatgpt_connected": return true;
             case "native_fixture_status": return null;
-            case "codex_models": return {capabilities: {driver:"codex",model_selection:true,effort:true,fast:true}, account_specific: true, models: [
+            case "codex_models": return {capabilities: {driver:"codex",model_selection:true,effort:true,fast:true,workspace:{native_reads:true}}, account_specific: true, models: [
                 {model: "sample", name: "Sample model", efforts: ["high"], default_effort: "high", fast: true},
             ]};
             case "send_workspace_turn":
@@ -552,6 +552,8 @@ test("Codex identifies the external destination and sends the selected settings"
     $("conversation-provider").value = "codex";
     await $("conversation-provider").onchange();
     assert.equal($("conversation-model-current").textContent, "Codex · Sample model");
+    assert.equal($("workspace-tool-route").hidden, false);
+    assert.match($("workspace-tool-route").textContent, /private copy.*review/);
     assert.equal($("conversation-fast-label").hidden, false);
     $("conversation-effort").value = "high";
     $("conversation-fast").checked = true;

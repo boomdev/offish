@@ -1,11 +1,8 @@
 """Run after the desktop frontend build on Linux with WebKitGTK, AT-SPI and Sway."""
 
-import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
-import time
 
 WEB = Path(__file__).resolve().parents[3] / "apps/desktop/web"
 
@@ -99,37 +96,9 @@ def run_view():
     print("Read, Source, keyboard return and Preview passed with accessibility events")
 
 
-def desktop():
-    os.environ["AT_SPI_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
-    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
-    sway = subprocess.Popen(["sway", "-c", "/dev/null"])
-    registry = subprocess.Popen(["/usr/lib/at-spi2-registryd"])
-    try:
-        for _ in range(100):
-            socket = next((p for p in runtime.glob("wayland-*") if p.is_socket()), None)
-            if socket:
-                os.environ["WAYLAND_DISPLAY"] = socket.name
-                return run_view()
-            time.sleep(0.05)
-        raise RuntimeError("Private display unavailable")
-    finally:
-        for process in (registry, sway):
-            process.terminate()
-            process.wait(timeout=5)
-
-
-def main():
-    # The session bus and every activated service must inherit the private runtime.
-    with tempfile.TemporaryDirectory() as tmp:
-        env = dict(PATH=os.environ["PATH"], HOME=tmp, XDG_RUNTIME_DIR=tmp,
-                   WLR_BACKENDS="headless", WLR_LIBINPUT_NO_DEVICES="1", WLR_RENDERER="pixman",
-                   GSETTINGS_BACKEND="memory", GIO_USE_VFS="local", GTK_USE_PORTAL="0",
-                   WEBKIT_DISABLE_DMABUF_RENDERER="1", LANG="C.UTF-8")
-        return subprocess.call(["dbus-run-session", "--", sys.executable, "-B", __file__, "--inner"], env=env)
-
-
 if __name__ == "__main__":
     if sys.argv[1:] == ["--inner"]:
-        desktop()
+        run_view()
     else:
-        sys.exit(main())
+        launcher = Path(__file__).with_name("run-headless-session.py")
+        sys.exit(subprocess.call([sys.executable, "-B", launcher, sys.executable, "-B", __file__, "--inner"]))

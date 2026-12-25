@@ -7,7 +7,9 @@ fn main() {
         )),
         _ => None,
     };
-    if let Some((source, output)) = launcher {
+    let bridge = (std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux"))
+        .then_some(("src/agent/codex/pilot_shell.rs", "codex-workspace-shell"));
+    for (source, output) in launcher.into_iter().chain(bridge) {
         println!("cargo:rerun-if-changed={source}");
         println!("cargo:rerun-if-changed=src/agent/codex/relay/limits.rs");
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
@@ -28,7 +30,7 @@ fn main() {
                 .arg("-o")
                 .arg(out.join(output))
                 .status()
-                .expect("compile the relay launcher")
+                .expect("compile the isolated Codex helper")
                 .success()
         );
     }

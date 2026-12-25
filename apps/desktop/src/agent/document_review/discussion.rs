@@ -141,6 +141,7 @@ pub(crate) fn prepare(
                 &mut ContextReader::new(private),
                 selection,
                 Mode::Edit,
+                false,
             )?;
             if targets
                 .iter()

@@ -164,6 +164,7 @@ impl ChatSettings {
             model: (!self.model.is_empty()).then(|| self.model.clone()),
             effort: (!self.effort.is_empty()).then(|| self.effort.clone()),
             fast: self.fast,
+            workspace_tools: false,
         };
         crate::agent::provider::Instance::new(driver, None)
             .model(&settings)
@@ -629,6 +630,24 @@ impl HistoryStore {
         self.bound_followup(provider, account, false, Sha256::digest(legacy).into())
     }
 
+    pub(crate) fn filesystem_followup(&self, account: &str) -> io::Result<(u64, Vec<FollowUp>)> {
+        self.bound_followup(
+            Provider::Codex,
+            Some(account),
+            false,
+            self.filesystem_key(account)?,
+        )
+    }
+
+    fn filesystem_key(&self, account: &str) -> io::Result<[u8; 32]> {
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            "codex-workspace-v1",
+            self.roots_key,
+            account,
+        ))?)
+        .into())
+    }
+
     pub(crate) fn scoped_followup(
         &self,
         route: crate::agent::provider::Route<'_>,
@@ -705,7 +724,15 @@ impl HistoryStore {
         if !chat.open {
             return Err(missing_chat());
         }
-        let messages = if chat.workspace_context == Some(key) && route.instance.subject.is_some() {
+        let same_scope = match (route.instance.driver, route.instance.subject) {
+            (Provider::Codex, Some(account)) if cfg!(target_os = "linux") => {
+                chat.workspace_context == Some(key)
+                    || chat.workspace_context == Some(self.filesystem_key(account)?)
+            }
+            (_, Some(_)) => chat.workspace_context == Some(key),
+            _ => false,
+        };
+        let messages = if same_scope {
             chat.messages
                 .iter()
                 .skip(chat.research_history_start)

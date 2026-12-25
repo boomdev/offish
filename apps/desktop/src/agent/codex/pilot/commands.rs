@@ -22,6 +22,23 @@ impl Commands {
         let listener = UnixListener::bind(dir.join("commands.sock"))?;
         listener.set_nonblocking(true)?;
         let tree = dir.join("view");
+        // Fail before dispatching a question if this machine cannot run
+        // the same isolated shell the provider will use.
+        let probe = if edit {
+            "test -w /workspace && rg --version"
+        } else {
+            "test ! -w /workspace && rg --version"
+        };
+        if !sandboxed_shell(&tree, edit, "/workspace", probe)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success()
+        {
+            return Err(io::Error::other(
+                "Could not start the isolated workspace shell. Check bubblewrap, Bash, ripgrep and the Omarchy x86_64 runtime libraries.",
+            ));
+        }
         let done = Arc::new(AtomicBool::new(false));
         let shutdown = done.clone();
         let worker = thread::Builder::new().spawn(move || {
@@ -81,6 +98,30 @@ fn run(
     {
         return Err(protocol_error());
     }
+    let mut command = sandboxed_shell(tree, edit, cwd, script);
+    command
+        .stdout(Stdio::from(OwnedFd::from(socket.try_clone()?)))
+        .stderr(Stdio::from(OwnedFd::from(socket.try_clone()?)));
+    let mut child = command.spawn()?;
+    loop {
+        if done.load(Ordering::Acquire)
+            || stop.load(Ordering::Acquire)
+            || Instant::now() >= deadline
+        {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(cancelled());
+        }
+        if let Some(exit) = child.try_wait()? {
+            socket.write_all(&[exit.code().unwrap_or(125) as u8])?;
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn sandboxed_shell(tree: &Path, edit: bool, cwd: &str, script: &str) -> Command {
+    use std::os::unix::process::CommandExt;
     let mut command = Command::new("/usr/bin/bwrap");
     command.env_clear().args([
         "--unshare-all",
@@ -111,7 +152,7 @@ fn run(
         "usr/lib",
         "/lib64",
     ]);
-    // Omarchy x86_64 pilot. Refuse missing tools or libraries instead of
+    // Omarchy x86_64. Refuse missing tools or libraries instead of
     // exposing the host's whole /usr, home, /etc or /proc.
     for file in [
         "bash", "cat", "grep", "rg", "sed", "tail", "head", "ls", "wc", "sort", "find", "tr", "cut",
@@ -149,23 +190,26 @@ fn run(
             "-c",
             script,
         ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(OwnedFd::from(socket.try_clone()?)))
-        .stderr(Stdio::from(OwnedFd::from(socket.try_clone()?)));
-    let mut child = command.spawn()?;
-    loop {
-        if done.load(Ordering::Acquire)
-            || stop.load(Ordering::Acquire)
-            || Instant::now() >= deadline
-        {
-            let _ = child.kill();
-            child.wait()?;
-            return Err(cancelled());
-        }
-        if let Some(exit) = child.try_wait()? {
-            socket.write_all(&[exit.code().unwrap_or(125) as u8])?;
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(5));
+        .stdin(Stdio::null());
+    // SAFETY: only async-signal-safe setrlimit and errno access between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            for (resource, limit) in [
+                (libc::RLIMIT_FSIZE, 16 * 1024 * 1024),
+                (libc::RLIMIT_CORE, 0),
+                (libc::RLIMIT_CPU, 120),
+                (libc::RLIMIT_AS, 1024 * 1024 * 1024),
+            ] {
+                let bound = libc::rlimit {
+                    rlim_cur: limit,
+                    rlim_max: limit,
+                };
+                if libc::setrlimit(resource, &bound) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
     }
+    command
 }

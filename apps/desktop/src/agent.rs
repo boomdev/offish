@@ -303,6 +303,30 @@ pub struct Request {
     pdf_correction: Option<PdfCorrectionRequest>,
 }
 
+impl Request {
+    fn configure_workspace(&mut self) {
+        let provider = self.provider;
+        self.settings.workspace_tools = cfg!(target_os = "linux")
+            && provider == Provider::Codex
+            && self.pdf_correction.is_none()
+            && self.review.is_empty();
+        if self.pdf_correction.is_some() {
+            self.research = None;
+        } else if matches!(
+            provider,
+            Provider::Codex | Provider::Cursor | Provider::Opencode
+        ) {
+            self.research = Some(ResearchChoice {
+                scope: "workspace".into(),
+                folder: None,
+                find_target: self.mode == Mode::Edit && self.selection.is_none(),
+            });
+        } else {
+            self.research = None;
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PdfCorrectionRequest {
@@ -391,6 +415,8 @@ pub struct Prepared {
     cursor_approval: Option<cursor::Approval>,
     #[serde(skip)]
     codex_session_account: Option<String>,
+    #[serde(skip)]
+    workspace_account: Option<String>,
     #[serde(skip)]
     opencode_subject: Option<String>,
     selection: Option<Captured>,
@@ -575,6 +601,8 @@ enum Event {
         width: u32,
         height: u32,
     },
+    #[cfg(target_os = "linux")]
+    Workspace(Box<codex::pilot::ResultSet>),
     Candidate(SourceEdit),
     Create(creation::Candidate),
     Group(Vec<GroupCandidate>),
@@ -774,6 +802,8 @@ pub struct Conversation {
     #[cfg(test)]
     test_document_retrieval: bool,
     phase: Phase,
+    #[cfg(target_os = "linux")]
+    workspace_reviews: HashMap<String, codex::pilot::ReviewGuard>,
     creation: Option<creation::Pending>,
     changeset: Option<changesets::Group>,
     receipt: Option<creation::Receipt>,
@@ -1021,20 +1051,7 @@ impl Conversation {
         } else {
             None
         };
-        if request.pdf_correction.is_some() {
-            request.research = None;
-        } else if matches!(
-            provider,
-            Provider::Codex | Provider::Cursor | Provider::Opencode
-        ) {
-            request.research = Some(ResearchChoice {
-                scope: "workspace".into(),
-                folder: None,
-                find_target: request.mode == Mode::Edit && request.selection.is_none(),
-            });
-        } else {
-            request.research = None;
-        }
+        request.configure_workspace();
         let prepared = self.prepare_in_chat_with_policy(
             workspace,
             private,
@@ -1137,13 +1154,23 @@ impl Conversation {
             )?)
         };
         let route = identity.route(workspace_access);
-        let codex_session_account = route.codex_binding();
-        let cursor_disabled = route.cursor_fallback();
-        let (mut generation, mut followup) = if workspace_access {
-            history.scoped_followup(route)?
+        let filesystem = request.settings.workspace_tools;
+        let codex_session_account = if filesystem {
+            None
         } else {
-            history.followup()?
+            route.codex_binding()
         };
+        let cursor_disabled = route.cursor_fallback();
+        let (mut generation, mut followup) =
+            if filesystem {
+                history.filesystem_followup(account.ok_or_else(|| {
+                    io::Error::other("Connect Codex before using workspace tools.")
+                })?)?
+            } else if workspace_access {
+                history.scoped_followup(route)?
+            } else {
+                history.followup()?
+            };
         let cursor = if request.provider == Provider::Cursor {
             let store = cursor_accounts
                 .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
@@ -1230,6 +1257,9 @@ impl Conversation {
             prepared.discussion = Some(context);
         }
         prepared.codex_session_account = codex_session_account;
+        if filesystem {
+            prepared.workspace_account = account.map(str::to_owned);
+        }
         if prepared.provider == Provider::Opencode {
             prepared.opencode_subject = account.map(str::to_owned);
         }
@@ -1378,7 +1408,15 @@ impl Conversation {
             (
                 request
                     .selection
-                    .map(|selection| capture(workspace, &mut reader, selection, request.mode))
+                    .map(|selection| {
+                        capture(
+                            workspace,
+                            &mut reader,
+                            selection,
+                            request.mode,
+                            request.settings.workspace_tools,
+                        )
+                    })
                     .transpose()?,
                 None,
             )
@@ -1508,11 +1546,16 @@ impl Conversation {
                 )
             },
         );
+        let prefix = if request.settings.workspace_tools {
+            "ws-"
+        } else {
+            ""
+        };
         let prepared = Prepared {
             provider: request.provider,
             mode: request.mode,
             settings: request.settings,
-            id: format!("{}-{time}-{serial}", std::process::id()),
+            id: format!("{prefix}{}-{time}-{serial}", std::process::id()),
             prompt,
             stored_prompt,
             discussion:None,
@@ -1522,6 +1565,7 @@ impl Conversation {
             cursor_route: None,
             cursor_approval: None,
             codex_session_account: None,
+            workspace_account:None,
             opencode_subject:None,
             selection,
             files: reader.files,
@@ -1748,7 +1792,9 @@ impl Conversation {
                     Provider::Cursor if prepared.cursor_route != Some(cursor::Route::Resume) => {
                         cursor::PROMPT_LIMIT
                     }
-                    Provider::Codex => codex::MAX_ATTACHMENT_BYTES,
+                    Provider::Codex if !prepared.settings.workspace_tools => {
+                        codex::MAX_ATTACHMENT_BYTES
+                    }
                     _ => 0,
                 };
                 for reference in &grant.documents {
@@ -1814,9 +1860,10 @@ impl Conversation {
             .as_ref()
             .map(cursor::Approval::account)
             .or(prepared.codex_session_account.as_deref())
+            .or(prepared.workspace_account.as_deref())
             .unwrap_or("")
             .to_owned();
-        let dispatch = if prepared.pdf_source.is_some() {
+        let dispatch = if prepared.pdf_source.is_some() || prepared.settings.workspace_tools {
             history.dispatch_ephemeral_turn(
                 prepared.provider,
                 &session_account,
@@ -1891,7 +1938,7 @@ impl Conversation {
             return Err(error);
         }
         let mut research_followup = Vec::new();
-        let codex_session = if prepared.pdf_source.is_some() {
+        let codex_session = if prepared.pdf_source.is_some() || prepared.settings.workspace_tools {
             None
         } else if let Some(account) = prepared.codex_session_account.as_deref() {
             let generation = prepared
@@ -2155,6 +2202,46 @@ impl Conversation {
         let pdf_source = turn.pdf_source.clone();
         let pdf_image = turn.pdf_image.clone();
         let mut staged = match event {
+            #[cfg(target_os = "linux")]
+            Some(Event::Workspace(result)) => {
+                use codex::pilot::review::Preview;
+                let pending = match codex::pilot::review::stage(workspace, private, turn, *result) {
+                    Ok(value) => value,
+                    Err(error) => return self.fail(history, error.to_string()),
+                };
+                let Some((preview, guard)) = pending else {
+                    return self.finish(history, None, true);
+                };
+                let mut creation = None;
+                let mut group = None;
+                let staged = match preview {
+                    Preview::Edit(path, proposal) => Staged::Edit {
+                        path,
+                        proposal,
+                        fixture_chat: None,
+                    },
+                    Preview::Create(new) => {
+                        let staged = Staged::Create {
+                            id: new.id.clone(),
+                            path: new.path.clone(),
+                            text: new.text.clone(),
+                        };
+                        creation = Some(new);
+                        staged
+                    }
+                    Preview::Group(files) => {
+                        group = Some(files.clone());
+                        Staged::Group { group: files }
+                    }
+                };
+                let update = self.finish(history, Some(staged), false)?;
+                if matches!(update, Update::Done { .. }) {
+                    self.creation = creation;
+                    self.changeset = group;
+                    self.workspace_reviews.insert(id.to_owned(), guard);
+                }
+                return Ok(update);
+            }
             Some(Event::Group(candidates)) if turn.mode == Mode::Edit && pdf_source.is_none() => {
                 match stage_changeset(turn, candidates, workspace, private, id) {
                     Ok(group) => {
@@ -2473,6 +2560,33 @@ impl Conversation {
         self.changeset = None;
         self.grant = None;
         self.pdf_reviews.clear();
+        #[cfg(target_os = "linux")]
+        {
+            self.workspace_reviews.clear();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn verify_workspace_review(
+        &self,
+        workspace: &ActiveWorkspace,
+        id: &str,
+        proposal: Option<(&str, &Proposal)>,
+    ) -> io::Result<()> {
+        if !id.starts_with("ws-") {
+            return Ok(());
+        }
+        self.workspace_reviews
+            .get(id)
+            .ok_or_else(|| {
+                io::Error::other("The private review has expired. Request a new change.")
+            })?
+            .verify(workspace, proposal)
+    }
+
+    pub fn clear_workspace_review(&mut self, _id: &str) {
+        #[cfg(target_os = "linux")]
+        self.workspace_reviews.remove(_id);
     }
 
     pub fn verify_pdf_acceptance(
@@ -2564,10 +2678,14 @@ impl Conversation {
             .ok_or_else(|| io::Error::other("This file proposal has expired."))?;
         if !accept {
             self.creation = None;
+            self.clear_workspace_review(id);
             return Ok(None);
         }
+        #[cfg(target_os = "linux")]
+        self.verify_workspace_review(workspace, id, None)?;
         let (created, receipt) = pending.accept(workspace, private)?;
         self.creation = None;
+        self.clear_workspace_review(id);
         self.receipt = Some(receipt);
         Ok(Some(created))
     }
@@ -2599,6 +2717,10 @@ impl Conversation {
         if !history.load()?.iter().any(|message| message.id == id) {
             return Err(io::Error::other("The review does not belong to this chat."));
         }
+        #[cfg(target_os = "linux")]
+        if accept {
+            self.verify_workspace_review(workspace, id, None)?;
+        }
         let group = group.clone();
         let state = if accept { "accepted" } else { "rejected" };
         history.stage_review_intent(id, "group", state, &[], "")?;
@@ -2623,6 +2745,7 @@ impl Conversation {
         };
         history.record_review(Provider::Offline, "", id, "group", state, &[], "")?;
         self.changeset = None;
+        self.clear_workspace_review(id);
         Ok(status)
     }
 
@@ -2989,6 +3112,7 @@ fn capture(
     reader: &mut ContextReader,
     selection: Selection,
     mode: Mode,
+    filesystem: bool,
 ) -> io::Result<Captured> {
     let Selection {
         path,
@@ -3016,7 +3140,7 @@ fn capture(
         }
         _ => return Err(io::Error::other("The selected passage is invalid.")),
     };
-    if range.len() > DOCUMENT_BYTES {
+    if range.len() > DOCUMENT_BYTES && !filesystem {
         return Err(io::Error::other(
             "This context exceeds 48 KiB. Select a smaller passage.",
         ));

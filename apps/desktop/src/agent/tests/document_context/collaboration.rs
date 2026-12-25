@@ -148,6 +148,7 @@ fn amendment(
         &mut ContextReader::new(&project.private),
         req.selection.unwrap(),
         Mode::Edit,
+        false,
     )
 }
 #[test]

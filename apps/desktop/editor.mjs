@@ -797,7 +797,7 @@ $("review-jump").onclick = () => focusReviewHunk(active);
 $("review-close").onclick = () => {
     const item = active;
     const proposal = item?.review;
-    if (proposal?.source_reference && item.reviewChat != null) {
+    if ((proposal?.source_reference || proposal?.operation_id?.startsWith("ws-")) && item.reviewChat != null) {
         invoke("note_review_decision", {
             chatId: item.reviewChat,
             id: proposal.operation_id,

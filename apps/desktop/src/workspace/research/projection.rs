@@ -16,6 +16,13 @@ pub(crate) struct Manifest {
     directories: BTreeMap<String, (u64, u64)>,
 }
 
+/// Retain identities and revisions during review without pinning every file's text.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Baseline {
+    revisions: BTreeMap<String, String>,
+    directories: BTreeMap<String, (u64, u64)>,
+}
+
 fn invalid() -> io::Error {
     io::Error::other(
         "The private workspace contains an unsupported, ambiguous or incomplete change. No edits were imported.",
@@ -43,12 +50,96 @@ fn check_name(path: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Watch the opened directories, including atomic replacements of either
+/// ignore file. A lost watch or an overflowing event queue revokes the turn.
+pub(crate) struct ScopeWatch(File);
+
+impl ScopeWatch {
+    fn new() -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: inotify_init1 returns a fresh descriptor on success.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(unsafe { File::from_raw_fd(fd) }))
+    }
+
+    fn register(&self, directory: &File) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let path = std::ffi::CString::new(descriptor(directory).as_os_str().as_encoded_bytes())?;
+        let mask = libc::IN_MODIFY
+            | libc::IN_ATTRIB
+            | libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MOVE
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF
+            | libc::IN_ONLYDIR;
+        // SAFETY: both descriptors and the terminated path are live until the call returns.
+        if unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), path.as_ptr(), mask) } < 0 {
+            return Err(io::Error::other(format!(
+                "Cannot monitor workspace exclusions. {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> io::Result<()> {
+        let mut buffer = [0; 8192];
+        loop {
+            let count = match (&self.0).read(&mut buffer) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Ok(0) => return Err(changed()),
+                other => other?,
+            };
+            let mut events = &buffer[..count];
+            while !events.is_empty() {
+                let header = size_of::<libc::inotify_event>();
+                if events.len() < header {
+                    return Err(changed());
+                }
+                // SAFETY: at least one full header is available. The byte array has no alignment guarantee.
+                let event = unsafe {
+                    events
+                        .as_ptr()
+                        .cast::<libc::inotify_event>()
+                        .read_unaligned()
+                };
+                let end = header + event.len as usize;
+                let name = events
+                    .get(header..end)
+                    .ok_or_else(changed)?
+                    .split(|b| *b == 0)
+                    .next()
+                    .unwrap_or_default();
+                if event.len == 0 || name == b".offishignore" || name == b".gitignore" {
+                    return Err(io::Error::other(
+                        "Workspace access or exclusion rules changed. Send again to use the current saved files.",
+                    ));
+                }
+                events = &events[end..];
+            }
+        }
+    }
+}
+
 impl Grant {
     pub(crate) fn pilot_access(&self) -> std::sync::Weak<()> {
         self.root_access.clone()
     }
 
     pub(crate) fn snapshot(&self, stop: &AtomicBool, deadline: Instant) -> io::Result<Manifest> {
+        self.capture_files(stop, deadline, None)
+    }
+
+    fn capture_files(
+        &self,
+        stop: &AtomicBool,
+        deadline: Instant,
+        monitor: Option<&ScopeWatch>,
+    ) -> io::Result<Manifest> {
         let mut files = BTreeMap::new();
         let mut directories = BTreeMap::new();
         for index in 0..self.roots.len() {
@@ -58,6 +149,9 @@ impl Grant {
                 stop,
                 deadline,
                 |path, dir| {
+                    if let Some(watch) = monitor {
+                        watch.register(dir)?;
+                    }
                     let name = path.trim_end_matches('/');
                     check_name(name)?;
                     directories.insert(name.to_owned(), identity(&platform::stat(dir)?));
@@ -99,7 +193,7 @@ impl Grant {
         path: &Path,
         stop: &AtomicBool,
         deadline: Instant,
-    ) -> io::Result<Manifest> {
+    ) -> io::Result<(Manifest, ScopeWatch)> {
         let parent = fs::canonicalize(path.parent().ok_or_else(invalid)?)?;
         if self
             .roots
@@ -108,7 +202,8 @@ impl Grant {
         {
             return Err(invalid());
         }
-        let manifest = self.snapshot(stop, deadline)?;
+        let watch = ScopeWatch::new()?;
+        let manifest = self.capture_files(stop, deadline, Some(&watch))?;
         platform::create_private_dir(path, false)?;
         for dir in manifest.directories.keys() {
             self.ready(stop, deadline)?;
@@ -121,11 +216,23 @@ impl Grant {
             fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
         }
         manifest.verify(self, stop, deadline)?;
-        Ok(manifest)
+        watch.check()?;
+        Ok((manifest, watch))
     }
 }
 
 impl Manifest {
+    pub(crate) fn into_baseline(self) -> Baseline {
+        Baseline {
+            revisions: self
+                .files
+                .into_iter()
+                .map(|(path, file)| (path, file.revision))
+                .collect(),
+            directories: self.directories,
+        }
+    }
+
     pub(crate) fn verify(
         &self,
         grant: &Grant,
