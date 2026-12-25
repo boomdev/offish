@@ -279,8 +279,18 @@ impl Contained {
     }
 
     pub(crate) fn drain_workspace(&self) -> io::Result<()> {
-        self.job
-            .terminate_and_wait(Instant::now() + Duration::from_secs(5))
+        let deadline = Instant::now() + Duration::from_secs(5);
+        self.job.terminate_and_wait(deadline)?;
+        let handle = self.process.as_raw_handle() as HANDLE;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let millis = remaining.as_millis().min(u128::from(u32::MAX)) as u32;
+        if unsafe { WaitForSingleObject(handle, millis.max(1)) } != WAIT_OBJECT_0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The native workspace process tree did not exit.",
+            ));
+        }
+        Ok(())
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<i32>> {

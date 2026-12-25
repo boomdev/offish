@@ -125,6 +125,17 @@ pub(super) fn sandbox(
             directory
         }
     };
+    // AppContainer processes cannot write medium-integrity storage, and Codex
+    // 0.180 treats a failed CODEX_HOME canonicalize as fatal for App Server.
+    for directory in [&home, &temp, &codex_home] {
+        sandbox::set_access(
+            directory,
+            &[sandbox::allow(container.sid(), "FA", true).map_err(unavailable)?],
+            true,
+        )
+        .map_err(unavailable)?;
+        sandbox::set_label(directory, true).map_err(unavailable)?;
+    }
     let mut command = Sandbox {
         container,
         program: codex.clone(),
@@ -135,14 +146,7 @@ pub(super) fn sandbox(
         view: None,
     };
     if let Some(state) = state {
-        sandbox::set_access(
-            state,
-            &[sandbox::allow(command.container.sid(), "FA", true)?],
-            true,
-        )
-        .map_err(unavailable)?;
         command.state = Some(state.to_path_buf());
-        sandbox::set_label(state, true).map_err(unavailable)?;
     }
     for name in ["SystemRoot", "SystemDrive", "windir"] {
         if let Some(value) = std::env::var_os(name) {
@@ -210,9 +214,51 @@ fn install_binary(runtime: &Path, binary: &Path) -> io::Result<PathBuf> {
         &metadata.len().to_le_bytes(),
         &modified.to_le_bytes(),
     ]);
-    place(runtime, "codex", &key, |file| {
+    let installed = place(runtime, "codex", &key, |file| {
         io::copy(&mut File::open(binary)?, file).map(|_| ())
-    })
+    })?;
+    install_helpers(runtime, binary)?;
+    Ok(installed)
+}
+
+/// App Server resolves `codex-code-mode-host.exe` beside the launched binary.
+fn install_helpers(runtime: &Path, binary: &Path) -> io::Result<()> {
+    let Some(directory) = binary.parent() else {
+        return Ok(());
+    };
+    for name in ["codex-code-mode-host.exe", "codex-exec-server.exe"] {
+        let source = directory.join(name);
+        let Some(source) = native_executable(&source) else {
+            continue;
+        };
+        let target = runtime.join(name);
+        if fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_file())
+            && fs::metadata(&source)?.len() == fs::metadata(&target)?.len()
+        {
+            grant_runtime_file(&target)?;
+            continue;
+        }
+        let staging = runtime.join(format!(".{name}.{}.pending", std::process::id()));
+        let result = (|| {
+            io::copy(&mut File::open(&source)?, &mut File::create(&staging)?)?;
+            grant_runtime_file(&staging)?;
+            match fs::rename(&staging, &target) {
+                Err(_) if target.is_file() => Ok(()),
+                result => result,
+            }
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&staging);
+        }
+        result?;
+        grant_runtime_file(&target)?;
+    }
+    Ok(())
+}
+
+fn grant_runtime_file(path: &Path) -> io::Result<()> {
+    let capability = sandbox::capability(RUNTIME_CAPABILITY)?;
+    sandbox::set_access(path, &[sandbox::allow(capability, "GRGX", false)?], false)
 }
 
 fn install_launcher(runtime: &Path) -> io::Result<PathBuf> {

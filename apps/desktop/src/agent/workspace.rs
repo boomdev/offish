@@ -428,5 +428,5 @@ pub(in crate::agent) fn private_dir(prefix: &str) -> io::Result<PathBuf> {
             .as_nanos()
     ));
     crate::platform::create_private_dir(&root, false)?;
-    Ok(root)
+    crate::platform::canonicalize(&root)
 }

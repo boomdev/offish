@@ -42,6 +42,7 @@ pub(super) fn launch(
     }
     let _ = super::remove_private_file(&super::auth_file(home));
     let container = Container::create("cursor")?;
+    prepare_home(&container)?;
     if home.is_dir() {
         copy_tree(home, container.folder())?;
     }
@@ -167,6 +168,11 @@ impl Drop for WindowsProcess {
         self.finish_stderr();
         self.copy_back();
     }
+}
+
+fn prepare_home(container: &Container) -> io::Result<()> {
+    sandbox::grant(container.folder(), container.sid(), 0x001F_01FF)?;
+    sandbox::set_label(container.folder(), true)
 }
 
 fn process_env(folder: &Path) -> Vec<(OsString, OsString)> {
@@ -370,10 +376,13 @@ pub(in crate::agent) fn contained_cli_version(binary: &Path) -> io::Result<Strin
     copy_tree(package, &runtime)?;
     let disposable = runtime.join(program.file_name().unwrap_or_default());
     let container = Container::create("cursor-startup")?;
+    prepare_home(&container)?;
     let cursor = sandbox::capability(CURSOR_CAPABILITY)?;
     sandbox::grant(&runtime, cursor, sandbox::READ_EXECUTE)?;
     let launch_args = if args.len() == 2 {
         vec![
+            OsString::from("--preserve-symlinks"),
+            OsString::from("--preserve-symlinks-main"),
             runtime.join("index.js").as_os_str().to_owned(),
             OsString::from("--version"),
         ]
@@ -417,10 +426,14 @@ pub(in crate::agent) fn contained_cli_version(binary: &Path) -> io::Result<Strin
         }
         if std::time::Instant::now() >= deadline {
             child.kill();
+            let reported = output.join().unwrap_or_default();
+            let detail = diagnostics.join().unwrap_or_default();
             let _ = fs::remove_dir_all(&runtime);
-            return Err(io::Error::other(
-                "The contained Cursor CLI did not finish its version check before the deadline.",
-            ));
+            return Err(io::Error::other(format!(
+                "The contained Cursor CLI did not finish its version check before the deadline. {} {}",
+                String::from_utf8_lossy(&reported).trim(),
+                String::from_utf8_lossy(&detail).trim()
+            )));
         }
         thread::sleep(std::time::Duration::from_millis(25));
     };
@@ -475,6 +488,7 @@ pub(super) fn launch_workspace(
     };
     let _ = super::remove_private_file(&super::auth_file(home));
     let container = Container::create("cursor-workspace")?;
+    prepare_home(&container)?;
     if home.is_dir() {
         copy_tree(home, container.folder())?;
     }
@@ -487,6 +501,8 @@ pub(super) fn launch_workspace(
     } else if let Some((node, script)) = node_entry(binary) {
         let mut args = super::workspace::arguments(launch);
         args.insert(0, script);
+        args.insert(0, OsString::from("--preserve-symlinks-main"));
+        args.insert(0, OsString::from("--preserve-symlinks"));
         (node, args)
     } else {
         return Err(io::Error::other(

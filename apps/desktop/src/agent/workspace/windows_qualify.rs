@@ -113,6 +113,29 @@ fn probe_exe() -> PathBuf {
     PathBuf::from(env!("OUT_DIR")).join("windows-workspace-probe.exe")
 }
 
+fn probe_env(folder: &Path) -> Vec<(OsString, OsString)> {
+    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| OsString::from("C:"));
+    let path = PathBuf::from(&system).join("System32");
+    let folder = folder.as_os_str().to_owned();
+    [
+        ("HOME", folder.clone()),
+        ("USERPROFILE", folder.clone()),
+        ("APPDATA", folder.clone()),
+        ("LOCALAPPDATA", folder.clone()),
+        ("TEMP", folder.clone()),
+        ("TMP", folder),
+        ("SystemRoot", system.clone()),
+        ("windir", system),
+        ("SystemDrive", drive),
+        ("PATH", path.into_os_string()),
+        ("PATHEXT", OsString::from(".COM;.EXE;.BAT;.CMD")),
+    ]
+    .into_iter()
+    .map(|(name, value)| (OsString::from(name), value))
+    .collect()
+}
+
 struct LocalEndpoint {
     addr: String,
     _listener: TcpListener,
@@ -141,6 +164,7 @@ fn install_probe(cursor_policy: bool) -> (PathBuf, PathBuf) {
         sandbox::RUNTIME_CAPABILITY
     })
     .unwrap();
+    sandbox::grant(&runtime, capability, sandbox::READ_EXECUTE).unwrap();
     sandbox::set_access(
         &program,
         &[sandbox::allow(capability, "GRGX", false).unwrap()],
@@ -172,7 +196,7 @@ fn run_probe(
         report.as_os_str().to_owned(),
         OsString::from(endpoint),
     ];
-    let env: [(OsString, OsString); 0] = [];
+    let env = probe_env(container.folder());
     let capabilities = if cursor_policy {
         vec![cursor_cap, internet]
     } else {
@@ -807,7 +831,7 @@ fn windows_workspace_cancellation_drains_the_job() {
         ready.as_os_str().to_owned(),
         child_record.as_os_str().to_owned(),
     ];
-    let env: [(OsString, OsString); 0] = [];
+    let env = probe_env(container.folder());
     let capability = sandbox::capability(sandbox::RUNTIME_CAPABILITY).unwrap();
     let mut child = sandbox::spawn(
         &container,
@@ -829,6 +853,9 @@ fn windows_workspace_cancellation_drains_the_job() {
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     while !ready.exists() {
+        if let Some(code) = child.try_wait().unwrap() {
+            panic!("helper exited {code} before becoming ready");
+        }
         assert!(Instant::now() < deadline, "helper never became ready");
         std::thread::sleep(Duration::from_millis(10));
     }

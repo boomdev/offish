@@ -4,7 +4,7 @@ use std::{
     io::{self, Write},
     net::{TcpStream, ToSocketAddrs},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
     thread,
     time::Duration,
 };
@@ -19,11 +19,10 @@ fn main() {
     if mode == "--wait" {
         let ready = PathBuf::from(args.next().expect("ready"));
         let child_record = PathBuf::from(args.next().expect("child"));
+        // Inherit the parent's already-open standard handles. Reopening NUL
+        // from an AppContainer is denied and would prevent the descendant.
         let child = Command::new(env::current_exe().expect("exe"))
             .arg("--child")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .spawn()
             .expect("child");
         fs::write(&child_record, child.id().to_string()).expect("child pid");
