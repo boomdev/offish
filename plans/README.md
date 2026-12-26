@@ -1,5 +1,7 @@
 # Offish project plans
 
+**Highest priority** · Resume [DC-33U universal providers](phases/03-versioning-and-interoperability/UNIVERSAL_PROVIDERS.md) before any other work. Codex owns implementation, validation and acceptance. All other work is paused until acceptance.
+
 The [master plan](MASTER_PLAN.md) defines the product, requirements, architectural direction, and release sequence. Phase plans describe delivery and verification. Use the [phase plan template](templates/PHASE_PLAN_TEMPLATE.md) and [ADR template](templates/ADR_TEMPLATE.md).
 
 | Location | Purpose |

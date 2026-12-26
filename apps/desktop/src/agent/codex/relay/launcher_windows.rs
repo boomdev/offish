@@ -1,6 +1,5 @@
-// Runs inside the turn's AppContainer. Codex speaks HTTP to a loopback port
-// that only this container can reach. The only path out is the per-turn
-// named pipe that Offish created for this container.
+// Runs in the same Job as Codex. The host checks a fresh bearer on mediated
+// turns. Native turns use a separate AppContainer and its restricted pipe.
 mod limits;
 
 use std::env;

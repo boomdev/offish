@@ -270,9 +270,14 @@ use super::provider::ModelChoice;
 
 pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
     let material = accounts.material()?;
-    let binary = binary()?;
+    let binary = binary().map_err(super::provider::runtime_unavailable)?;
     let stop = AtomicBool::new(false);
-    verify_version(&binary, &stop)?;
+    verify_version(&binary, &stop).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("Check the Cursor CLI installation. Version {VERSION} or newer is required."),
+        )
+    })?;
     available_models(accounts, &binary, &material, &stop)
 }
 
@@ -1492,21 +1497,7 @@ fn linux_launch(
             "The isolated Cursor executable could not run. Check bubblewrap and the Cursor CLI.",
         ));
     }
-    let mut command = Command::new("/usr/bin/bwrap");
-    command
-        .env_clear()
-        .arg("--unshare-all")
-        .arg("--share-net")
-        .args([
-            "--die-with-parent",
-            "--new-session",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-        ]);
+    let mut command = crate::platform::provider_command(true);
     for path in ["/usr", "/bin", "/lib", "/lib64"] {
         ro_bind(&mut command, path);
     }

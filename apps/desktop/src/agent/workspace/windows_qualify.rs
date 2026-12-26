@@ -921,7 +921,7 @@ impl Drop for VolumeCanary {
 #[test]
 #[ignore = "starts contained Codex and projects a synthetic Windows workspace"]
 fn windows_workspace_codex_launch() {
-    crate::agent::codex::check_runtime().expect("contained Codex --version");
+    crate::agent::codex::check_runtime().expect("mediated Codex --version");
     let fixture = Fixture::new();
     let view = fixture.root.join("view");
     fixture
@@ -938,5 +938,5 @@ fn windows_workspace_codex_launch() {
 #[test]
 #[ignore = "runs the Windows Codex sign-in preflight without an account"]
 fn windows_workspace_codex_app_server_initializes() {
-    crate::agent::codex::check_app_server().expect("contained Codex App Server preflight");
+    crate::agent::codex::check_app_server().expect("mediated Codex App Server preflight");
 }

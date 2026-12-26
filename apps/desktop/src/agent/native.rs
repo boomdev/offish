@@ -882,7 +882,9 @@ pub(super) fn record_evidence(
         ..evidence
     };
     let bytes = serde_json::to_vec(&evidence).map_err(|_| invalid_binding())?;
-    let directory = open_dir(&turn.root)?;
+    // Access polling sweeps abandoned staging files under this same lock.
+    // Hold it through publication so a live report cannot be swept.
+    let (directory, _lock) = lock_root(&turn.root)?;
     let (mut file, stage) = stage_file(&directory)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
@@ -1474,6 +1476,25 @@ mod tests {
         )
         .unwrap()
         .expect("native ask")
+    }
+
+    #[test]
+    fn polling_access_cannot_remove_an_in_progress_fixture_report() {
+        let harness = Harness::provision(true);
+        let turn = ask(&harness, 1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    check_access(&turn).unwrap();
+                }
+            });
+            for index in 0..20 {
+                record_evidence(&turn, &turn.canary, Some(serde_json::json!(index))).unwrap();
+                let report = read_evidence(&turn.evidence).unwrap();
+                assert!(report.canary_reached);
+                assert_eq!(report.working_state, Some(serde_json::json!(index)));
+            }
+        });
     }
 
     #[test]

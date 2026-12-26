@@ -1,5 +1,7 @@
 # Phase 3 · Document collaboration
 
+**Highest priority** · Resume [DC-33U universal providers](UNIVERSAL_PROVIDERS.md) before any other work. Codex owns implementation, validation and acceptance. All other work is paused until acceptance.
+
 Status · DC-01 through DC-33F accepted. DC-33K and DC-33L accepted on Linux. Windows native qualification remains DC-33M. DC-34 is the next release benchmark. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.

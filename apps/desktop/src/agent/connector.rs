@@ -16,8 +16,30 @@ pub(crate) enum WorkspaceRoute {
     Dedicated,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Features {
+    pub models: bool,
+    pub effort: bool,
+    pub fast: bool,
+    pub image_input: bool,
+    pub context_reporting: bool,
+    pub streaming: bool,
+    pub cancellation: bool,
+    pub session: SessionPolicy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SessionPolicy {
+    #[default]
+    Stateless,
+    BoundWorkspace(&'static str),
+    SavedChat(&'static str),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Declaration {
+    pub features: Features,
+    pub runner_qualified: bool,
     pub driver: Provider,
     pub native_workspace: bool,
     pub isolated_commands: bool,
@@ -101,14 +123,38 @@ impl SessionBinding {
     }
 }
 
-struct CodexBinding(String);
-
 pub(super) trait Connector {
     fn declaration(&self) -> Declaration;
+    fn models(&self, _stores: Stores<'_>) -> io::Result<super::provider::ModelCatalog> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Model discovery is unavailable.",
+        ))
+    }
+    fn research_summary(
+        &self,
+        grant: &crate::workspace::research::Grant,
+        _filesystem: bool,
+    ) -> String {
+        grant.summary("the selected provider")
+    }
+    fn validate_workspace(&self, _workspace: bool, _account: Option<&str>) -> io::Result<()> {
+        Ok(())
+    }
+    fn validate_settings(&self, _settings: &super::provider::Settings) -> io::Result<()> {
+        Ok(())
+    }
+    fn uses_session_fixture(&self) -> bool {
+        false
+    }
+    fn requires_saved_chat(&self) -> bool {
+        false
+    }
+
     fn bind(&self, stores: Stores<'_>) -> io::Result<BoundTurn>;
     fn current_subject(&self, stores: Stores<'_>) -> io::Result<Option<String>>;
     fn revalidate_account(&self, prepared: Option<&str>, stores: Stores<'_>) -> io::Result<()> {
-        if self.declaration().driver == Provider::Codex && super::native::fixture_switch() {
+        if self.uses_session_fixture() {
             return Ok(());
         }
         let current = self.current_subject(stores)?;
@@ -209,474 +255,16 @@ pub(super) trait SessionLifecycle: Send {
     }
 }
 
-struct CodexSession(PathBuf);
-
-impl SessionLifecycle for CodexSession {
-    fn seal_cancel(&self, history: &HistoryStore, account: &str) -> io::Result<()> {
-        history.seal_cancelled_turn(Provider::Codex, account)
-    }
-
-    fn finish(&self, completed: bool) -> io::Result<()> {
-        if completed {
-            Ok(())
-        } else {
-            self.retire_cancelled()
-        }
-    }
-
-    fn retire_cancelled(&self) -> io::Result<()> {
-        super::session_state::remove(&self.0)
-    }
-}
-
-struct CursorSession(cursor::Place);
-
-impl SessionLifecycle for CursorSession {
-    fn seal_cancel(&self, history: &HistoryStore, account: &str) -> io::Result<()> {
-        // Either the ledger seal or the marker can prevent a cancelled resume.
-        let sealed = history.seal_cancelled_turn(Provider::Cursor, account);
-        let marked = cursor::mark_uncertain(&self.0);
-        marked.or(sealed)
-    }
-
-    fn finish(&self, completed: bool) -> io::Result<()> {
-        if completed {
-            let _ = cursor::commit_resumable(&self.0);
-        } else {
-            let _ = self.retire_cancelled();
-        }
-        Ok(())
-    }
-
-    fn retire_cancelled(&self) -> io::Result<()> {
-        cursor::retire_cancelled(&self.0)
-    }
-
-    fn cleanup(&self) {
-        let _ = cursor::retire_for_cleanup(&self.0);
-    }
-}
-
-fn cursor_place(
-    workspace: &ActiveWorkspace,
-    history: &HistoryStore,
-    generation: u64,
-) -> cursor::Place {
-    cursor::Place {
-        root: history.directory().to_owned(),
-        workspace: workspace.record.id,
-        chat: history.chat_id(),
-        generation,
-    }
-}
-
 // Adapter is crate-private; the composition point stays inside the agent module.
 
-struct CodexConnector;
-struct CursorConnector;
-struct OpencodeConnector;
-struct OfflineConnector;
-
-impl Connector for CodexConnector {
-    fn declaration(&self) -> Declaration {
-        Declaration {
-            driver: Provider::Codex,
-            native_workspace: true,
-            isolated_commands: cfg!(target_os = "linux"),
-            mediated_research: true,
-            requires_verified_account: true,
-            allows_turn_only: false,
-            workspace_key: Some("codex-workspace-v1"),
-        }
-    }
-    fn bind(&self, stores: Stores<'_>) -> io::Result<BoundTurn> {
-        let store = stores
-            .codex
-            .ok_or_else(|| io::Error::other("ChatGPT sign-in is unavailable."))?;
-        if super::native::fixture_switch() {
-            return Ok(BoundTurn {
-                subject: None,
-                adapter: Box::new(super::codex::Codex(store.clone())),
-            });
-        }
-        #[cfg(test)]
-        if let Some(subject) = test_codex_subject() {
-            let pinned = super::codex::auth::AccountStore::synthetic(&subject);
-            return Ok(BoundTurn {
-                subject: Some(subject),
-                adapter: Box::new(super::codex::Codex(pinned)),
-            });
-        }
-        let (pinned, subject) = store.bind_turn()?;
-        Ok(BoundTurn {
-            subject: Some(subject),
-            adapter: Box::new(super::codex::Codex(pinned)),
-        })
-    }
-    fn current_subject(&self, stores: Stores<'_>) -> io::Result<Option<String>> {
-        #[cfg(test)]
-        if let Some(subject) = test_codex_subject() {
-            return Ok(Some(subject));
-        }
-        let store = stores
-            .codex
-            .ok_or_else(|| io::Error::other("ChatGPT sign-in is unavailable."))?;
-        Ok(Some(store.bind_turn()?.1))
-    }
-    fn prepare_session(&self, input: SessionInput<'_>) -> io::Result<SessionPrep> {
-        let binding = if !input.filesystem
-            && let Some(account) = input.history_route.codex_binding()
-        {
-            SessionBinding {
-                history_account: Some(account.clone()),
-                private_history: true,
-                state: Some(Arc::new(CodexBinding(account))),
-                ..SessionBinding::default()
-            }
-        } else {
-            SessionBinding::default()
-        };
-        Ok(SessionPrep {
-            generation: input.generation,
-            followup: input.followup,
-            binding,
-        })
-    }
-    fn validate_prepared(
-        &self,
-        prepared: &super::Prepared,
-        workspace: &ActiveWorkspace,
-        history: &HistoryStore,
-    ) -> io::Result<()> {
-        if prepared.document_count != 0
-            && let Some(CodexBinding(account)) = prepared.session.state()
-            && let Some(generation) = prepared.history_revision
-        {
-            history
-                .session_resume(Provider::Codex, account)
-                .and_then(|route| {
-                    if route == SessionResume::Continue {
-                        super::session_state::require_document_tool(
-                            history.directory(),
-                            workspace.record.id,
-                            history.chat_id(),
-                            generation,
-                        )?;
-                    }
-                    Ok(())
-                })?;
-        }
-        Ok(())
-    }
-    fn confirm_under_lease(&self, input: &LeaseInput<'_>) -> io::Result<()> {
-        let prepared = input.prepared;
-        if prepared.document_count != 0
-            && let Some(CodexBinding(account)) = prepared.session.state()
-            && let Some(generation) = prepared.history_revision
-            && input
-                .history
-                .dispatched_session_handle(Provider::Codex, account, input.message_id, generation)?
-                .is_some()
-        {
-            super::session_state::require_document_tool(
-                input.history.directory(),
-                input.workspace.record.id,
-                input.history.chat_id(),
-                generation,
-            )?;
-        }
-        Ok(())
-    }
-    fn allows_inline_documents(&self, _mode: super::Mode, _creating: bool) -> bool {
-        true
-    }
-    fn attachment_budget(&self, prepared: &super::Prepared) -> usize {
-        if native(prepared.workspace_route) {
-            0
-        } else {
-            super::codex::MAX_ATTACHMENT_BYTES
-        }
-    }
-    fn lease_dispatch(&self, input: &LeaseInput<'_>) -> io::Result<Dispatch> {
-        let prepared = input.prepared;
-        let mut research_followup = Vec::new();
-        let codex_session = if prepared.pdf_source.is_some() || native(prepared.workspace_route) {
-            None
-        } else if let Some(CodexBinding(account)) = prepared.session.state() {
-            let generation = prepared
-                .history_revision
-                .ok_or_else(|| io::Error::other("Codex sessions require a saved chat."))?;
-            let handle = input.history.dispatched_session_handle(
-                Provider::Codex,
-                account,
-                input.message_id,
-                generation,
-            )?;
-            if handle.is_some()
-                && prepared.mode == super::Mode::Ask
-                && super::codex::is_workspace_recheck(&prepared.prompt)
-            {
-                research_followup = input.history.recent_codex_research_prompts(generation)?;
-            }
-            let state_dir = super::session_state::prepare(
-                input.history.directory(),
-                input.workspace.record.id,
-                input.history.chat_id(),
-                generation,
-                handle.is_some(),
-            )?;
-            Some(super::codex::ProductionSession { state_dir, handle })
-        } else {
-            super::session_state::clear(
-                input.history.directory(),
-                input.workspace.record.id,
-                input.history.chat_id(),
-            )?;
-            None
-        };
-        let lifecycle = codex_session.as_ref().map(|session| {
-            Box::new(CodexSession(session.state_dir.clone())) as Box<dyn SessionLifecycle>
-        });
-        Ok(Dispatch::new(
-            super::codex::DispatchState {
-                session: codex_session,
-                research_followup,
-            },
-            lifecycle,
-        ))
-    }
-}
-
-impl Connector for CursorConnector {
-    fn declaration(&self) -> Declaration {
-        Declaration {
-            driver: Provider::Cursor,
-            native_workspace: true,
-            isolated_commands: false,
-            mediated_research: true,
-            requires_verified_account: false,
-            allows_turn_only: true,
-            workspace_key: Some("cursor-workspace-v1"),
-        }
-    }
-    fn bind(&self, stores: Stores<'_>) -> io::Result<BoundTurn> {
-        let store = stores
-            .cursor
-            .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
-        Ok(BoundTurn {
-            subject: cursor::verified_account(store)?,
-            adapter: Box::new(cursor::Cursor::new(store.clone())),
-        })
-    }
-    fn current_subject(&self, stores: Stores<'_>) -> io::Result<Option<String>> {
-        let store = stores
-            .cursor
-            .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
-        cursor::verified_account(store)
-    }
-    fn revalidate_account(&self, _prepared: Option<&str>, _stores: Stores<'_>) -> io::Result<()> {
-        // Cursor approval revalidation stays on the existing approved binding,
-        // including the turn-only unverified identity.
-        Ok(())
-    }
-    fn prepare_session(&self, mut input: SessionInput<'_>) -> io::Result<SessionPrep> {
-        let store = input
-            .cursor_accounts
-            .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
-        let mut approval = cursor::Approval::prepare_for_route(
-            cursor_place(input.workspace, input.history, input.generation),
-            store,
-            !input.filesystem,
-        )?;
-        if input.workspace_access && approval.verified_subject() != input.account {
-            return Err(io::Error::other(
-                "The Cursor account changed. Send the message again.",
-            ));
-        }
-        if input.filesystem || input.history_route.cursor_fallback() {
-            approval = approval.without_persistence();
-        } else {
-            if cursor::cancellation_pending(approval.place()) {
-                input
-                    .history
-                    .release_cancelled_session(Provider::Cursor, approval.account())?;
-            }
-            let resume = input
-                .history
-                .session_resume(Provider::Cursor, approval.account())?;
-            if resume == SessionResume::Retired {
-                input.generation = input
-                    .history
-                    .advance_retired_generation(Provider::Cursor, approval.account())?;
-                if !input.workspace_access {
-                    input.followup = input.history.followup()?.1;
-                }
-                approval = cursor::Approval::prepare(
-                    cursor_place(input.workspace, input.history, input.generation),
-                    store,
-                )?;
-                if input
-                    .history
-                    .session_resume(Provider::Cursor, approval.account())?
-                    != SessionResume::Continue
-                    || cursor::cancellation_pending(approval.place())
-                {
-                    approval.suppress_resume();
-                }
-            } else if resume != SessionResume::Continue
-                || cursor::cancellation_pending(approval.place())
-            {
-                approval.suppress_resume();
-            }
-        }
-        if approval.route() == cursor::Route::Resume {
-            input.followup.clear();
-        }
-        let continuity = (approval.route() == cursor::Route::Fresh && !input.followup.is_empty())
-            .then(|| "new_session".into());
-        Ok(SessionPrep {
-            generation: input.generation,
-            followup: input.followup,
-            binding: SessionBinding {
-                cursor_route: Some(approval.route()),
-                history_account: Some(approval.account().to_owned()),
-                continuity,
-                state: Some(Arc::new(approval)),
-                ..SessionBinding::default()
-            },
-        })
-    }
-    fn revalidate_dispatch(
-        &self,
-        prepared: &super::Prepared,
-        workspace: &ActiveWorkspace,
-        history: &HistoryStore,
-        stores: Stores<'_>,
-    ) -> io::Result<()> {
-        let store = stores
-            .cursor
-            .ok_or_else(|| io::Error::other("Cursor sign-in is unavailable."))?;
-        let approved = prepared
-            .session
-            .state::<cursor::Approval>()
-            .ok_or_else(|| io::Error::other("Review the Cursor session before sending."))?;
-        history.generation().and_then(|generation| {
-            let place = cursor_place(workspace, history, generation);
-            let resume = history.session_resume(Provider::Cursor, approved.account())?
-                == SessionResume::Continue
-                && !cursor::cancellation_pending(&place);
-            approved.revalidate(place, store, resume)
-        })
-    }
-    fn confirm_under_lease(&self, input: &LeaseInput<'_>) -> io::Result<()> {
-        let prepared = input.prepared;
-        if !native(prepared.workspace_route)
-            && let Some(approval) = prepared.session.state::<cursor::Approval>()
-            && let Some(generation) = prepared.history_revision
-        {
-            let handle = input.history.dispatched_session_handle(
-                Provider::Cursor,
-                input.session_account,
-                input.message_id,
-                generation,
-            )?;
-            if !approval.matches_handle(handle.as_deref()) {
-                return Err(io::Error::other(
-                    "The saved Cursor session does not match this chat. Send again to start fresh.",
-                ));
-            }
-        }
-        Ok(())
-    }
-    fn allows_inline_documents(&self, mode: super::Mode, creating: bool) -> bool {
-        (mode == super::Mode::Ask || creating) && cursor::inline_enabled()
-    }
-    fn attachment_budget(&self, prepared: &super::Prepared) -> usize {
-        if native(prepared.workspace_route)
-            || prepared.session.cursor_route == Some(cursor::Route::Resume)
-        {
-            0
-        } else {
-            cursor::PROMPT_LIMIT
-        }
-    }
-    fn lease_dispatch(&self, input: &LeaseInput<'_>) -> io::Result<Dispatch> {
-        let Some(approval) = input.prepared.session.state::<cursor::Approval>().cloned() else {
-            return Ok(Dispatch::default());
-        };
-        let lifecycle = approval.persisting().then(|| {
-            Box::new(CursorSession(approval.place().clone())) as Box<dyn SessionLifecycle>
-        });
-        Ok(Dispatch::new(approval, lifecycle))
-    }
-}
-
-impl Connector for OpencodeConnector {
-    fn declaration(&self) -> Declaration {
-        Declaration {
-            driver: Provider::Opencode,
-            native_workspace: false,
-            isolated_commands: false,
-            mediated_research: true,
-            requires_verified_account: true,
-            allows_turn_only: false,
-            workspace_key: None,
-        }
-    }
-    fn bind(&self, _stores: Stores<'_>) -> io::Result<BoundTurn> {
-        #[cfg(target_os = "linux")]
-        {
-            let subject = self.current_subject(_stores)?;
-            let expected = subject
-                .clone()
-                .ok_or_else(|| io::Error::other("Sign in to OpenCode first."))?;
-            Ok(BoundTurn {
-                subject,
-                adapter: Box::new(super::acp::OpenCode::live(&expected)),
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(io::Error::other("OpenCode currently requires Linux."))
-        }
-    }
-    fn current_subject(&self, _stores: Stores<'_>) -> io::Result<Option<String>> {
-        #[cfg(target_os = "linux")]
-        {
-            super::acp::subject().map(Some)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(io::Error::other("OpenCode currently requires Linux."))
-        }
-    }
-}
-
-impl Connector for OfflineConnector {
-    fn declaration(&self) -> Declaration {
-        Declaration {
-            driver: Provider::Offline,
-            native_workspace: false,
-            isolated_commands: false,
-            mediated_research: false,
-            requires_verified_account: false,
-            allows_turn_only: true,
-            workspace_key: None,
-        }
-    }
-    fn bind(&self, _stores: Stores<'_>) -> io::Result<BoundTurn> {
-        Ok(BoundTurn {
-            subject: None,
-            adapter: Box::new(super::Fixture),
-        })
-    }
-    fn current_subject(&self, _stores: Stores<'_>) -> io::Result<Option<String>> {
-        Ok(None)
-    }
-    fn revalidate_account(&self, _prepared: Option<&str>, _stores: Stores<'_>) -> io::Result<()> {
-        Ok(())
-    }
-}
+mod codex_driver;
+mod cursor_driver;
+mod offline_driver;
+mod opencode_driver;
+use codex_driver::CodexConnector;
+use cursor_driver::CursorConnector;
+use offline_driver::OfflineConnector;
+use opencode_driver::OpencodeConnector;
 
 thread_local! {
     static TEST_RUNNER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -725,16 +313,32 @@ impl SessionLifecycle for FixtureSession {
 }
 
 pub(crate) fn native_runner_available(driver: Provider) -> bool {
-    if let Some(forced) = TEST_RUNNER.with(std::cell::Cell::get) {
-        return forced;
+    qualified(declaration(driver))
+}
+
+fn qualified(declaration: Declaration) -> bool {
+    declaration.native_workspace
+        && TEST_RUNNER
+            .with(std::cell::Cell::get)
+            .unwrap_or(declaration.runner_qualified)
+}
+
+/// The desktop requests only a driver. Credentials come from the host.
+pub fn models(
+    driver: Provider,
+    codex: &super::codex::auth::AccountStore,
+    cursor: &cursor::auth::AccountStore,
+) -> io::Result<super::provider::ModelCatalog> {
+    if super::native::fixture_switch() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Account operations are unavailable in fixture mode.",
+        ));
     }
-    if cfg!(target_os = "linux") {
-        return matches!(driver, Provider::Codex | Provider::Cursor);
-    }
-    // Ordinary Windows sends stay on the mediated route. A candidate build
-    // may enable Codex after the offline checks; Cursor stays unqualified
-    // until its AppContainer startup is proven.
-    cfg!(all(windows, feature = "windows-native-workspace-candidate")) && driver == Provider::Codex
+    lookup(driver).models(Stores {
+        codex: Some(codex),
+        cursor: Some(cursor),
+    })
 }
 
 pub(super) fn lookup(driver: Provider) -> Box<dyn Connector> {
@@ -850,7 +454,7 @@ pub(crate) fn declaration(driver: Provider) -> Declaration {
 
 pub(crate) fn potential_workspace(driver: Provider) -> WorkspaceTools {
     let declaration = declaration(driver);
-    if !declaration.native_workspace || !native_runner_available(driver) {
+    if !qualified(declaration) {
         return WorkspaceTools::default();
     }
     WorkspaceTools {
@@ -876,11 +480,7 @@ pub(crate) fn resolve(
         AccountEligibility::TurnOnly => declaration.allows_turn_only,
         AccountEligibility::Unavailable => false,
     };
-    if declaration.native_workspace
-        && native_runner_available(declaration.driver)
-        && grant
-        && account_ok
-    {
+    if qualified(declaration) && grant && account_ok {
         return WorkspaceRoute::Native;
     }
     if declaration.mediated_research && grant {
@@ -949,6 +549,8 @@ pub(super) fn register_test_connector(
 pub(crate) fn fixture_declaration(driver: Provider) -> Declaration {
     Declaration {
         driver,
+        runner_qualified: true,
+        features: Features::default(),
         native_workspace: true,
         isolated_commands: false,
         mediated_research: true,
@@ -968,6 +570,31 @@ mod tests {
             pdf: false,
             review: false,
         }
+    }
+
+    #[test]
+    fn registered_capabilities_override_builtin_identity() {
+        let mut fixture = fixture_declaration(Provider::Codex);
+        fixture.features = Features {
+            models: true,
+            ..Features::default()
+        };
+        fixture.runner_qualified = false;
+        register_test_connector(
+            Some(fixture),
+            Some(Box::new(|_| panic!("no dispatch during discovery"))),
+        );
+        let caps = super::super::provider::Capabilities::for_driver(Provider::Codex);
+        let route = resolve(
+            declaration(Provider::Codex),
+            ordinary(),
+            AccountEligibility::TurnOnly,
+            true,
+        );
+        register_test_connector(None, None);
+        assert!(caps.model_selection);
+        assert!(!caps.effort && !caps.resume && !caps.workspace.native_reads);
+        assert_eq!(route, WorkspaceRoute::Mediated);
     }
 
     #[test]
@@ -1321,15 +948,7 @@ mod tests {
         use super::super::{Conversation, Event, Request, Update};
         use crate::workspace::context::history::HistoryStore;
         register_test_connector(
-            Some(Declaration {
-                driver: Provider::Codex,
-                native_workspace: true,
-                isolated_commands: true,
-                mediated_research: true,
-                requires_verified_account: true,
-                allows_turn_only: false,
-                workspace_key: Some("codex-workspace-v1"),
-            }),
+            Some(CodexConnector.declaration()),
             Some(Box::new(|_context| {
                 Box::new([Event::Text("Dedicated answer.".into()), Event::Complete].into_iter())
             })),

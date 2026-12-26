@@ -2,6 +2,7 @@
 
 pub(crate) mod metadata;
 pub mod process;
+pub(crate) mod provider;
 pub(crate) mod sandbox;
 pub mod secret;
 pub(crate) mod workspace;

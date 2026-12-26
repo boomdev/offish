@@ -202,8 +202,6 @@ fn namespace_probe(bwrap: &Path, scratch: &Path, share_net: bool) -> io::Result<
     command.args([
         "--die-with-parent",
         "--new-session",
-        "--proc",
-        "/proc",
         "--dev",
         "/dev",
         "--tmpfs",
@@ -244,6 +242,38 @@ fn namespace_probe(bwrap: &Path, scratch: &Path, share_net: bool) -> io::Result<
     Err(io::Error::other(format!(
         "bubblewrap {reason} {network}: {stderr}"
     )))
+}
+
+/// Common namespace and lifecycle policy. Connectors add only their required
+/// runtime mounts and explicitly opt into networking when the protocol needs it.
+pub(crate) fn provider_command(network: bool) -> std::process::Command {
+    let mut command = private_namespace(network);
+    command.args(["--proc", "/proc"]);
+    command
+}
+
+/// Work on a private staging tree without /proc or nested user namespaces.
+pub(crate) fn workspace_command(network: bool) -> std::process::Command {
+    let mut command = private_namespace(network);
+    command.args(["--unshare-user", "--disable-userns"]);
+    command
+}
+
+fn private_namespace(network: bool) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/bwrap");
+    command.env_clear().current_dir("/").args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]);
+    if network {
+        command.arg("--share-net");
+    }
+    command
 }
 
 #[cfg(test)]

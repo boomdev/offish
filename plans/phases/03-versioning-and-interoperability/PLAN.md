@@ -1,5 +1,7 @@
 # Phase 3 — Versioning and interoperability
 
+**Highest priority** · Resume [DC-33U universal providers](UNIVERSAL_PROVIDERS.md) before any other work. Codex owns implementation, validation and acceptance. All other work is paused until acceptance.
+
 Status: Draft · 29 November 2026\
 Owner: Project maintainer\
 Master requirements: GIT-01, IO-01, IO-02, SYNC-01, WS-01–WS-03, DOC-01, REF-01, AI-01, AI-02, CHG-01, NFR-01, NFR-03–NFR-06\

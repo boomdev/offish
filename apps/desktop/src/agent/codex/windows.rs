@@ -1,6 +1,6 @@
-//! The Codex app-server in a per-turn AppContainer.
+//! Mediated Codex uses a private user Job. Native workspaces require an AppContainer.
 //!
-//! Codex and the relay launcher run from copies in the Offish runtime
+//! In native mode Codex and the relay launcher run from copies in the Offish runtime
 //! directory, readable only through the Offish runtime capability. The
 //! container's own storage is the Codex home, deleted after the turn.
 
@@ -26,6 +26,99 @@ const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/codex-relay-la
 pub(super) const PROCESS_LIMIT: u32 = 32;
 const HELPERS: [&str; 2] = ["codex-code-mode-host.exe", "codex-exec-server.exe"];
 static STAGING: AtomicU64 = AtomicU64::new(0);
+
+use crate::platform::windows::provider::{self, Profile};
+
+pub(super) struct Mediated {
+    profile: Profile,
+    program: PathBuf,
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+}
+
+impl Mediated {
+    pub(super) fn new(
+        binary: &Path,
+        relay: Option<&relay::Relay>,
+        state: Option<&Path>,
+    ) -> io::Result<Self> {
+        let profile = Profile::create()?;
+        let home = profile.folder();
+        let state = match state {
+            Some(path) => {
+                if !path.is_absolute() || !platform::private_path(path)? {
+                    return Err(io::Error::other("Codex session storage is not private."));
+                }
+                platform::canonicalize(path)?
+            }
+            None => {
+                let fresh = home.join("codex");
+                platform::create_private_dir(&fresh, false)?;
+                fresh
+            }
+        };
+        // Codex refuses to install its helpers beneath the process temp root.
+        let temp = home.join("tmp");
+        platform::create_private_dir(&temp, false)?;
+        let mut env = provider::environment(home);
+        for (name, value) in &mut env {
+            if name == "TEMP" || name == "TMP" {
+                *value = temp.clone().into_os_string();
+            }
+        }
+        env.push(("CODEX_HOME".into(), state.clone().into_os_string()));
+        env.push(("CODEX_SQLITE_HOME".into(), state.into_os_string()));
+        let program = if let Some(relay) = relay {
+            let key = relay
+                .local_key
+                .as_deref()
+                .ok_or_else(super::protocol_error)?;
+            env.push(("ACCESS_TOKEN".into(), key.into()));
+            env.push(("OFFISH_RELAY_ACCEPTS".into(), relay.policy.wire().into()));
+            env.push(("OFFISH_RELAY_PIPE".into(), relay.pipe.clone().into()));
+            env.push(("OFFISH_RELAY_PROGRAM".into(), binary.as_os_str().to_owned()));
+            // The helper inherits the Job and starts the installed executable
+            // in place, keeping package-relative helpers available.
+            let launcher = home.join("relay.exe");
+            io::Write::write_all(&mut File::create_new(&launcher)?, LAUNCHER)?;
+            launcher
+        } else {
+            binary.to_owned()
+        };
+        Ok(Self {
+            profile,
+            program,
+            env,
+            args: Vec::new(),
+        })
+    }
+    pub(super) fn arg(&mut self, value: &str) -> &mut Self {
+        self.args.push(value.into());
+        self
+    }
+    pub(super) fn args(&mut self, values: &[&str]) -> &mut Self {
+        self.args.extend(values.iter().map(OsString::from));
+        self
+    }
+}
+
+impl super::Spawn for Mediated {
+    fn cwd(&self) -> PathBuf {
+        self.profile.folder().to_owned()
+    }
+    fn start(&mut self) -> io::Result<(super::Process, super::Input, super::Output)> {
+        let mut child = self.profile.launch(
+            &self.program,
+            &self.args,
+            &self.env,
+            self.profile.folder(),
+            true,
+        )?;
+        let input = super::Input::new(child.stdin.take().expect("piped input"));
+        let output = super::Output::new(child.stdout.take().expect("piped output"));
+        Ok((super::Process::Contained(child), input, output))
+    }
+}
 
 /// A command for one sandboxed run with the same builder calls as `Command`.
 pub(in crate::agent) struct Sandbox {
@@ -133,7 +226,7 @@ pub(super) fn sandbox(
     let runtime = runtime_dir()?;
     let bundle = install_bundle(&runtime, binary)?;
     let container = match relay {
-        Some(relay) => relay.container.clone(),
+        Some(relay) => relay.container.clone().ok_or_else(super::protocol_error)?,
         None => Arc::new(Container::create("codex")?),
     };
     let home = container.folder().to_path_buf();
@@ -434,9 +527,74 @@ pub(super) fn npm_binaries() -> Vec<PathBuf> {
     let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) else {
         return Vec::new();
     };
-    let package = appdata.join(r"npm\node_modules\@openai\codex\vendor");
-    ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
-        .into_iter()
-        .map(|target| package.join(target).join(r"codex\codex.exe"))
-        .collect()
+    npm_candidates(&appdata.join(r"npm\node_modules\@openai"))
+}
+
+fn npm_candidates(scope: &Path) -> Vec<PathBuf> {
+    let codex = scope.join("codex");
+    let (arch, target) = if cfg!(target_arch = "aarch64") {
+        ("arm64", "aarch64-pc-windows-msvc")
+    } else {
+        ("x64", "x86_64-pc-windows-msvc")
+    };
+    let package = format!("codex-win32-{arch}");
+    [
+        codex.join(r"node_modules\@openai").join(&package),
+        scope.join(package),
+        codex,
+    ]
+    .into_iter()
+    .flat_map(|root| {
+        let vendor = root.join("vendor").join(target);
+        [
+            vendor.join(r"bin\codex.exe"),
+            vendor.join(r"codex\codex.exe"),
+        ]
+    })
+    .collect()
+}
+
+#[test]
+fn mediated_windows_profile_is_private_and_never_uses_workspace_or_account_env() {
+    let binary = std::env::current_exe().unwrap();
+    let command = Mediated::new(&binary, None, None).unwrap();
+    let folder = command.profile.folder().to_owned();
+    let env = |name: &str| {
+        command
+            .env
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| PathBuf::from(v))
+    };
+    assert!(platform::private_path(&folder).unwrap());
+    assert_eq!(env("HOME"), Some(folder.clone()));
+    assert_eq!(env("USERPROFILE"), Some(folder.clone()));
+    let home = env("CODEX_HOME").unwrap();
+    assert!(home.starts_with(&folder) && home.is_dir());
+    assert!(!home.starts_with(env("TEMP").unwrap()));
+    for key in [
+        "ACCESS_TOKEN",
+        "OPENAI_API_KEY",
+        "CURSOR_API_KEY",
+        "OFFISH_RELAY_PIPE",
+    ] {
+        assert!(env(key).is_none());
+    }
+    assert!(
+        command
+            .profile
+            .launch(&binary, &[], &command.env, folder.parent().unwrap(), false)
+            .is_err()
+    );
+    drop(command);
+    assert!(!folder.exists());
+}
+
+#[test]
+fn mediated_windows_resolves_new_and_legacy_npm_layouts() {
+    let scope = Path::new(r"C:\User Files\npm\node_modules\@openai");
+    let paths = npm_candidates(scope);
+    assert!(paths.iter().any(|p| p.ends_with(r"bin\codex.exe")));
+    assert!(paths.iter().any(|p| p.ends_with(r"codex\codex.exe")));
+    assert!(paths.iter().all(|p| p.starts_with(scope)));
 }

@@ -5,12 +5,12 @@
 //! runs as the user in a kill-on-close job instead. Its home, profile, and
 //! temporary directories are a private folder that is deleted with the job.
 //! The environment does not include the real profile or the user `PATH`.
-//! Codex stays in its AppContainer.
+//! Native workspace qualification still uses a separate AppContainer.
 
 use super::{Process, Run, auth::Material};
 use crate::platform::windows::{
     self as platform, MetadataExt,
-    process::{self, Job},
+    provider::{self, Profile},
     sandbox::{
         self, CURSOR_CAPABILITY, Contained, Container, INTERNET_CAPABILITY,
         Launch as SandboxLaunch, Limits, Stream,
@@ -23,7 +23,6 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
@@ -41,18 +40,17 @@ pub(super) fn launch(
         ));
     }
     let _ = super::remove_private_file(&super::auth_file(home));
-    let container = Container::create("cursor")?;
-    prepare_home(&container)?;
+    let profile = Profile::create()?;
     if home.is_dir() {
-        copy_tree(home, container.folder())?;
+        copy_tree(home, profile.folder())?;
     }
-    let staged = super::stage_auth(container.folder(), material)?;
-    let work = container.folder().join("work");
+    let staged = super::stage_auth(profile.folder(), material)?;
+    let work = profile.folder().join("work");
     fs::create_dir_all(&work)?;
-    let (program, args) = command(binary, &work, run)?;
-    let folder = container.folder().to_owned();
+    let (program, args) = command(&platform::canonicalize(binary)?, &work, run)?;
+    let folder = profile.folder().to_owned();
     let env = process_env(&folder);
-    let (mut child, job) = spawn_cli(
+    let mut child = profile.launch(
         &program,
         &args,
         &env,
@@ -65,9 +63,8 @@ pub(super) fn launch(
         thread::spawn(move || collect_stderr(file, &stderr))
     });
     Ok(Box::new(WindowsProcess {
-        container,
+        _profile: profile,
         child,
-        job,
         stderr,
         stderr_thread,
         previous_refresh: material.refresh.clone(),
@@ -79,11 +76,8 @@ pub(super) fn launch(
 }
 
 struct WindowsProcess {
-    /// Kept alive so its drop deletes the private home.
-    #[allow(dead_code)]
-    container: Container,
-    child: Child,
-    job: Job,
+    child: Contained,
+    _profile: Profile,
     stderr: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
     previous_refresh: String,
@@ -112,9 +106,11 @@ impl WindowsProcess {
 }
 
 impl Process for WindowsProcess {
+    fn stop_and_drain(&mut self) -> io::Result<()> {
+        self.child.drain_workspace()
+    }
     fn kill(&mut self) {
-        self.job.terminate();
-        let _ = self.child.kill();
+        self.child.kill();
     }
 
     fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
@@ -125,16 +121,18 @@ impl Process for WindowsProcess {
     }
 
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        Ok(self
-            .child
-            .try_wait()?
-            .map(|status| status.code().unwrap_or(-1)))
+        self.child.try_wait()
     }
 
     fn wait(&mut self) -> io::Result<i32> {
-        let code = self.child.wait().map(|status| status.code().unwrap_or(-1));
-        self.finish_stderr();
-        code
+        loop {
+            if let Some(code) = self.child.try_wait()? {
+                self.child.drain_workspace()?;
+                self.finish_stderr();
+                return Ok(code);
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
 
     fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
@@ -162,9 +160,8 @@ impl Process for WindowsProcess {
 
 impl Drop for WindowsProcess {
     fn drop(&mut self) {
-        self.job.terminate();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill();
+        let _ = self.child.drain_workspace();
         self.finish_stderr();
         self.copy_back();
     }
@@ -176,54 +173,10 @@ fn prepare_home(container: &Container) -> io::Result<()> {
 }
 
 fn process_env(folder: &Path) -> Vec<(OsString, OsString)> {
-    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
-    let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| OsString::from("C:"));
-    let path = PathBuf::from(&system).join("System32");
-    let folder = folder.as_os_str().to_owned();
-    [
-        ("HOME", folder.clone()),
-        ("USERPROFILE", folder.clone()),
-        ("APPDATA", folder.clone()),
-        ("LOCALAPPDATA", folder.clone()),
-        ("TEMP", folder.clone()),
-        ("TMP", folder),
-        ("SystemRoot", system.clone()),
-        ("windir", system),
-        ("SystemDrive", drive),
-        ("PATH", path.as_os_str().to_owned()),
-        ("PATHEXT", OsString::from(".COM;.EXE;.BAT;.CMD")),
-        ("AGENT_CLI_CREDENTIAL_STORE", OsString::from("file")),
-        ("CURSOR_AGENT_DISABLE_DEBUG_LOG", OsString::from("1")),
-    ]
-    .into_iter()
-    .map(|(name, value)| (OsString::from(name), value))
-    .collect()
-}
-
-fn spawn_cli(
-    program: &Path,
-    args: &[OsString],
-    env: &[(OsString, OsString)],
-    directory: &Path,
-    piped_stdin: bool,
-) -> io::Result<(Child, Job)> {
-    let mut command = Command::new(program);
-    command.args(args);
-    command.current_dir(directory);
-    command.env_clear();
-    command.envs(env.iter().map(|(name, value)| (name, value)));
-    command.stdin(if piped_stdin {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    process::spawn_in_job(&mut command).map_err(|error| {
-        io::Error::other(format!(
-            "The Cursor executable could not be started. {error}"
-        ))
-    })
+    let mut env = provider::environment(folder);
+    env.push(("AGENT_CLI_CREDENTIAL_STORE".into(), "file".into()));
+    env.push(("CURSOR_AGENT_DISABLE_DEBUG_LOG".into(), "1".into()));
+    env
 }
 
 fn command(binary: &Path, work: &Path, run: &Run) -> io::Result<(PathBuf, Vec<OsString>)> {
@@ -456,7 +409,7 @@ fn run_startup_probe(
     )
     .map_err(|error| io::Error::other(format!("{step} could not start: {error}")))?;
     let deadline = Instant::now() + Duration::from_secs(8);
-    let mut pipe = process::PolledReader::new(child.stdout.take().expect("piped stdout"));
+    let mut pipe = platform::process::PolledReader::new(child.stdout.take().expect("piped stdout"));
     let mut output = Vec::new();
     let mut eof = false;
     loop {

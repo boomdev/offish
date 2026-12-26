@@ -35,14 +35,16 @@ const UPLOAD_LIMIT: u64 = 110;
 mod limits;
 pub(super) use limits::Policy;
 
+type Handler<T = Vec<u8>> = Arc<dyn Fn(&[u8]) -> io::Result<T> + Send + Sync>;
+
 enum Upstream {
     Live,
-    Fixture(Arc<dyn Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync>),
+    Fixture(Handler),
     #[cfg(test)]
-    Synthetic(Arc<dyn Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync>),
+    Synthetic(Handler),
     #[cfg(test)]
     #[cfg_attr(windows, allow(dead_code))]
-    Staged(Arc<dyn Fn(&[u8]) -> io::Result<StagedResponse> + Send + Sync>),
+    Staged(Handler<StagedResponse>),
 }
 
 #[cfg(test)]
@@ -77,7 +79,9 @@ pub(super) struct Relay {
     #[cfg(windows)]
     pub(super) pipe: String,
     #[cfg(windows)]
-    pub(super) container: Arc<Container>,
+    pub(super) container: Option<Arc<Container>>,
+    // The local key is unique to this relay. It never authenticates upstream.
+    pub(super) local_key: Option<String>,
     pub(super) policy: Policy,
     #[cfg(test)]
     pub(super) done: Arc<AtomicBool>,
@@ -89,6 +93,49 @@ pub(super) struct Relay {
     owned: Option<OwnedDir>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ToolScope {
+    None,
+    Workspace,
+    WorkspaceAndDocuments,
+}
+
+impl ToolScope {
+    fn policy(self) -> Policy {
+        match self {
+            Self::None => Policy::Ordinary,
+            Self::Workspace | Self::WorkspaceAndDocuments => Policy::Research,
+        }
+    }
+
+    pub(super) fn declarations(self) -> Value {
+        match self {
+            Self::None => json!([]),
+            Self::Workspace => super::dynamic_tools(false),
+            Self::WorkspaceAndDocuments => super::dynamic_tools(true),
+        }
+    }
+}
+
+struct LocalAuthorization {
+    key: String,
+    tools: Value,
+}
+impl LocalAuthorization {
+    fn new(scope: ToolScope) -> io::Result<Self> {
+        let mut tools = scope.declarations();
+        for tool in tools.as_array_mut().expect("host tool declarations") {
+            tool["parameters"] = tool["inputSchema"].take();
+            tool.as_object_mut().unwrap().remove("inputSchema");
+            tool["strict"] = json!(false);
+        }
+        Ok(Self {
+            key: auth::random()?,
+            tools,
+        })
+    }
+}
+
 impl Relay {
     pub(super) fn start(
         token: &str,
@@ -96,14 +143,15 @@ impl Relay {
         stop: Arc<AtomicBool>,
         policy: Policy,
     ) -> io::Result<Self> {
-        Self::build(token, policy, deadline, Upstream::Live, stop)
+        Self::build(token, policy, deadline, Upstream::Live, stop, None)
     }
 
+    #[cfg(all(test, windows))]
     pub(super) fn start_fixture(
         policy: Policy,
         deadline: Instant,
         stop: Arc<AtomicBool>,
-        upstream: Arc<dyn Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync>,
+        upstream: Handler,
     ) -> io::Result<Self> {
         Self::build(
             "synthetic",
@@ -111,6 +159,7 @@ impl Relay {
             deadline,
             Upstream::Fixture(upstream),
             stop,
+            None,
         )
     }
 
@@ -119,7 +168,7 @@ impl Relay {
         policy: Policy,
         deadline: Instant,
         stop: Arc<AtomicBool>,
-        upstream: Arc<dyn Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync>,
+        upstream: Handler,
     ) -> io::Result<Self> {
         Self::build(
             "synthetic",
@@ -127,6 +176,7 @@ impl Relay {
             deadline,
             Upstream::Synthetic(upstream),
             stop,
+            None,
         )
     }
 
@@ -136,7 +186,7 @@ impl Relay {
         policy: Policy,
         deadline: Instant,
         stop: Arc<AtomicBool>,
-        upstream: Arc<dyn Fn(&[u8]) -> io::Result<StagedResponse> + Send + Sync>,
+        upstream: Handler<StagedResponse>,
     ) -> io::Result<Self> {
         Self::build(
             "synthetic",
@@ -144,6 +194,39 @@ impl Relay {
             deadline,
             Upstream::Staged(upstream),
             stop,
+            None,
+        )
+    }
+
+    pub(super) fn mediated(
+        token: &str,
+        deadline: Instant,
+        stop: Arc<AtomicBool>,
+        scope: ToolScope,
+    ) -> io::Result<Self> {
+        Self::build(
+            token,
+            scope.policy(),
+            deadline,
+            Upstream::Live,
+            stop,
+            Some(LocalAuthorization::new(scope)?),
+        )
+    }
+
+    pub(super) fn mediated_fixture(
+        scope: ToolScope,
+        deadline: Instant,
+        stop: Arc<AtomicBool>,
+        upstream: Handler,
+    ) -> io::Result<Self> {
+        Self::build(
+            "synthetic",
+            scope.policy(),
+            deadline,
+            Upstream::Fixture(upstream),
+            stop,
+            Some(LocalAuthorization::new(scope)?),
         )
     }
 
@@ -153,6 +236,7 @@ impl Relay {
         deadline: Instant,
         upstream: Upstream,
         stop: Arc<AtomicBool>,
+        local: Option<LocalAuthorization>,
     ) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         let (owned, listener) = {
@@ -163,14 +247,19 @@ impl Relay {
         };
         #[cfg(windows)]
         let (container, pipe, listener) = {
-            let container = Arc::new(Container::create("turn")?);
+            let container = if local.is_some() {
+                None
+            } else {
+                Some(Arc::new(Container::create("turn")?))
+            };
             let pipe = format!(r"\\.\pipe\offish-turn-{}", auth::random()?);
-            let listener = PipeServer::create(&pipe, container.sid())?;
+            let listener = PipeServer::create(&pipe, container.as_ref().map(|c| c.sid()))?;
             (container, pipe, listener)
         };
         let done = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut relay = Self {
+            local_key: local.as_ref().map(|auth| auth.key.clone()),
             #[cfg(target_os = "linux")]
             dir: owned.0.clone(),
             #[cfg(windows)]
@@ -191,7 +280,16 @@ impl Relay {
         relay.worker = Some(thread::Builder::new().spawn(move || {
             let _finished = Finish(done);
             serve(
-                listener, policy, deadline, &token, &stop, &shutdown, upstream,
+                listener,
+                policy,
+                deadline,
+                Credentials {
+                    upstream: &token,
+                    local: local.as_ref(),
+                },
+                &stop,
+                &shutdown,
+                upstream,
             );
         })?);
         Ok(relay)
@@ -240,11 +338,17 @@ fn accept(listener: &mut Listener, more: bool) -> io::Result<Stream> {
     listener.accept(more)
 }
 
+#[derive(Clone, Copy)]
+struct Credentials<'a> {
+    upstream: &'a str,
+    local: Option<&'a LocalAuthorization>,
+}
+
 fn serve(
     mut listener: Listener,
     policy: Policy,
     deadline: Instant,
-    token: &str,
+    credentials: Credentials<'_>,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
     mut upstream: Upstream,
@@ -266,7 +370,7 @@ fn serve(
         };
         if forward(
             stream,
-            token,
+            credentials,
             stop,
             shutdown,
             deadline,
@@ -306,6 +410,7 @@ fn request(
     shutdown: &AtomicBool,
     deadline: Instant,
     request_limit: usize,
+    local_key: Option<&str>,
 ) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     let mut stall = None;
@@ -347,6 +452,17 @@ fn request(
         || req.path != Some("/v1/responses")
     {
         return Err(protocol_error());
+    }
+    if let Some(key) = local_key {
+        let mut headers = req
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("Authorization"));
+        let expected = format!("Bearer {key}");
+        if headers.next().map(|h| h.value) != Some(expected.as_bytes()) || headers.next().is_some()
+        {
+            return Err(protocol_error());
+        }
     }
     let mut len = None;
     for header in req.headers.iter() {
@@ -408,9 +524,30 @@ fn http_failed(response: &[u8]) -> bool {
     matches!(code.first(), Some(b'4' | b'5'))
 }
 
+// App Server can advertise new built-ins independently of the CLI flags.
+// Only Offish functions are offered on mediated turns. The host still checks
+// the grant, thread, document IDs and current revisions on every invocation.
+fn mediated_body(body: Vec<u8>, limit: usize, local: &LocalAuthorization) -> io::Result<Vec<u8>> {
+    let mut request: Value = serde_json::from_slice(&body).map_err(|_| protocol_error())?;
+    // Recent App Servers send incremental tools inside input, including a
+    // JavaScript executor. Use the same function schemas as thread/start.
+    let input = request
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(protocol_error)?;
+    input.retain(|item| item["type"] != "additional_tools");
+    request["tools"] = local.tools.clone();
+    request["tool_choice"] = json!("auto");
+    let filtered = serde_json::to_vec(&request).map_err(|_| protocol_error())?;
+    if filtered.len() > limit {
+        return Err(protocol_error());
+    }
+    Ok(filtered)
+}
+
 fn forward(
     #[allow(unused_mut)] mut stream: Stream,
-    token: &str,
+    credentials: Credentials<'_>,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
     deadline: Instant,
@@ -429,10 +566,23 @@ fn forward(
         shutdown,
         deadline,
         request_limit,
+        credentials.local.map(|local| local.key.as_str()),
     )?;
+    let body = if let Some(local) = credentials.local {
+        mediated_body(body, request_limit, local)?
+    } else {
+        body
+    };
     ready(deadline, stop, shutdown)?;
     match upstream {
-        Upstream::Live => upload_live(stream, token, &body, stop, shutdown, deadline)?,
+        Upstream::Live => upload_live(
+            stream,
+            credentials.upstream,
+            &body,
+            stop,
+            shutdown,
+            deadline,
+        )?,
         Upstream::Fixture(handler) => {
             let response = handler(&body)?;
             ready(deadline, stop, shutdown)?;
@@ -621,6 +771,72 @@ mod tests {
     }
 
     #[test]
+    fn only_host_research_tools_are_offered_by_mediated_turns() {
+        let request = json!({"input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"functions"}]},
+            {"type":"message","content":"untouched"}],"tools":[
+            {"type":"function","name":"read_excerpt"},{"type":"shell"},
+            {"type":"function","name":"apply_patch"},{"type":"custom","name":"read_document"},
+            {"type":"function","name":"read_file"},{"type":"web_search"}
+        ]});
+        for (scope, count) in [
+            (ToolScope::None, 0),
+            (ToolScope::Workspace, 2),
+            (ToolScope::WorkspaceAndDocuments, 6),
+        ] {
+            let auth = LocalAuthorization::new(scope).unwrap();
+            let filtered =
+                mediated_body(request.to_string().into_bytes(), MAX_BODY, &auth).unwrap();
+            let got: Value = serde_json::from_slice(&filtered).unwrap();
+            assert_eq!(
+                got["input"],
+                json!([{"type":"message","content":"untouched"}])
+            );
+            let tools = got["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), count);
+            for (tool, name) in tools.iter().zip(crate::agent::provider::RESEARCH) {
+                assert_eq!(tool["name"], *name);
+                assert_eq!(tool["type"], "function");
+                assert!(tool["parameters"].is_object());
+                assert!(tool.get("inputSchema").is_none());
+            }
+            assert!(mediated_body(br#"{"input":{}}"#.to_vec(), MAX_BODY, &auth).is_err());
+        }
+    }
+
+    #[test]
+    fn mediated_relay_requires_exactly_one_turn_key_before_reading_the_body() {
+        for (headers, ok) in [
+            ("", false),
+            ("Authorization: Bearer offish-local-relay\r\n", false),
+            ("Authorization: Bearer other\r\n", false),
+            (
+                "Authorization: Bearer current\r\nauthorization: Bearer current\r\n",
+                false,
+            ),
+            ("authorization: Bearer current\r\n", true),
+        ] {
+            let raw =
+                format!("POST /v1/responses HTTP/1.1\r\n{headers}Content-Length: 2\r\n\r\n{{}}");
+            let mut input = raw.as_bytes();
+            assert_eq!(
+                request(
+                    &mut input,
+                    &AtomicBool::new(false),
+                    &AtomicBool::new(false),
+                    future(),
+                    MAX_BODY,
+                    Some("current")
+                )
+                .is_ok(),
+                ok
+            );
+            if !ok {
+                assert_eq!(input, b"{}");
+            }
+        }
+    }
+
+    #[test]
     fn accepts_one_bounded_responses_body() {
         for (head, accepted) in [
             ("POST /v1/responses HTTP/1.1\r\nContent-Length: 2", true),
@@ -654,6 +870,7 @@ mod tests {
                 &AtomicBool::new(false),
                 future(),
                 MAX_BODY,
+                None,
             );
             assert_eq!(got.ok(), accepted.then(|| b"{}".to_vec()), "{head}");
         }
@@ -668,6 +885,7 @@ mod tests {
             &AtomicBool::new(false),
             future(),
             3,
+            None,
         );
         assert!(got.is_err());
     }
@@ -748,7 +966,7 @@ mod tests {
 
     #[cfg(windows)]
     fn storage(relay: &Relay) -> PathBuf {
-        relay.container.folder().to_path_buf()
+        relay.container.as_ref().unwrap().folder().to_path_buf()
     }
 
     #[cfg(target_os = "linux")]

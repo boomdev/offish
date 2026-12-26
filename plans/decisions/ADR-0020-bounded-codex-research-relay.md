@@ -1,5 +1,7 @@
 # ADR-0020 — Bound sequential Responses requests to one research turn
 
+[ADR-0039](ADR-0039-universal-providers.md) keeps this relay and changes how mediated Windows Codex reaches it. The user Job provides process cleanup. It cannot enforce exclusive network access.
+
 Status: Relay implementation verified for P3-13b2a. Research grant integration remains P3-13b2b.  
 Date: 2026-12-01  
 Requirements: AI-01, AI-02, NFR-04, NFR-06 · P3-T11b

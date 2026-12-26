@@ -57,13 +57,12 @@ pub fn check_runtime() -> io::Result<()> {
     verify_version(&binary()?, &AtomicBool::new(false))
 }
 
-/// Verify that Windows App Server starts before opening the sign-in flow.
-#[cfg(windows)]
+/// Initialize without starting a thread or sending credentials before browser sign-in.
 pub fn check_app_server() -> io::Result<()> {
     let binary = binary()?;
     let stop = AtomicBool::new(false);
     verify_version(&binary, &stop)?;
-    let mut command = sandbox(&binary, None)?;
+    let mut command = mediated_command(&binary, None, None)?;
     let mut server = Transport::spawn(
         command.args(CONFIG),
         &stop,
@@ -80,22 +79,28 @@ use super::provider::ModelChoice;
 pub fn models(accounts: &auth::AccountStore) -> io::Result<ModelCatalog> {
     let token = accounts.access_token()?;
     let stop = AtomicBool::new(false);
-    let binary = binary()?;
-    verify_version(&binary, &stop)?;
+    let binary = binary().map_err(super::provider::runtime_unavailable)?;
+    verify_version(&binary, &stop).map_err(super::provider::runtime_unavailable)?;
     available_models(&binary, &token, &stop)
 }
 
-fn available_models(binary: &Path, token: &str, stop: &AtomicBool) -> io::Result<ModelCatalog> {
-    let mut command = sandbox(binary, None)?;
+fn local_catalog(binary: &Path, stop: &AtomicBool) -> io::Result<Value> {
+    let mut command =
+        mediated_command(binary, None, None).map_err(super::provider::runtime_unavailable)?;
     let mut server = Transport::spawn(
         command.args(CONFIG),
         stop,
         Instant::now() + Duration::from_secs(8),
-    )?;
-    initialize(&mut server, false)?;
+    )
+    .map_err(super::provider::runtime_unavailable)?;
+    initialize(&mut server, false).map_err(super::provider::runtime_unavailable)?;
     server
         .send(json!({"id":2,"method":"model/list","params":{"limit":100,"includeHidden":false}}))?;
-    let catalog = server.result(2)?;
+    server.result(2)
+}
+
+fn available_models(binary: &Path, token: &str, stop: &AtomicBool) -> io::Result<ModelCatalog> {
+    let catalog = local_catalog(binary, stop)?;
     let account = auth::model_catalog(token).ok();
     Ok(ModelCatalog::new(
         super::Provider::Codex,
@@ -678,11 +683,39 @@ fn native_executable(path: &Path) -> Option<PathBuf> {
     (magic == *b"\x7fELF").then_some(path)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 type Sandbox = Command;
 #[cfg(windows)]
 use windows::Sandbox;
 
+#[cfg(windows)]
+use windows::Mediated as MediatedCommand;
+#[cfg(windows)]
+fn mediated_command(
+    binary: &Path,
+    relay: Option<&relay::Relay>,
+    state: Option<&Path>,
+) -> io::Result<MediatedCommand> {
+    MediatedCommand::new(binary, relay, state)
+}
+
+#[cfg(target_os = "linux")]
+fn mediated_command(
+    binary: &Path,
+    relay: Option<&relay::Relay>,
+    state: Option<&Path>,
+) -> io::Result<Command> {
+    let mut command = sandbox_in(binary, relay, state)?;
+    if let Some(relay) = relay {
+        command.env(
+            "ACCESS_TOKEN",
+            relay.local_key.as_deref().unwrap_or(RELAY_PLACEHOLDER),
+        );
+    }
+    Ok(command)
+}
+
+#[cfg(any(windows, test))]
 fn sandbox(binary: &Path, relay: Option<&relay::Relay>) -> io::Result<Sandbox> {
     sandbox_in(binary, relay, None)
 }
@@ -719,18 +752,9 @@ fn sandbox_with_mounts(
     .into_iter()
     .find(|file| Path::new(file).is_file())
     .ok_or_else(|| io::Error::other("The system TLS certificate bundle is unavailable."))?;
-    let mut command = Command::new("/usr/bin/bwrap");
-    command.env_clear().arg("--unshare-all");
+    let mut command = crate::platform::provider_command(false);
     command
         .args([
-            "--die-with-parent",
-            "--new-session",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
             "--dir",
             "/tmp/codex",
             "--chdir",
@@ -827,11 +851,10 @@ const RELAY_PLACEHOLDER: &str = "offish-local-relay";
 const SANDBOX_FAILED: &str =
     "The isolated Codex executable could not run. Check bubblewrap and the static Linux binary.";
 #[cfg(windows)]
-const SANDBOX_FAILED: &str =
-    "The isolated Codex executable could not run in its Windows AppContainer.";
+const SANDBOX_FAILED: &str = "The Codex executable could not start in its private Windows profile.";
 
 fn verify_version(binary: &Path, stop: &AtomicBool) -> io::Result<()> {
-    let mut command = sandbox(binary, None)?;
+    let mut command = mediated_command(binary, None, None)?;
     let mut server = Transport::spawn(
         command.arg("--version"),
         stop,
@@ -1114,22 +1137,18 @@ fn turn_with_image(
         };
     let relay = if let Some(native) = native {
         let turn = native.clone();
-        relay::Relay::start_fixture(
-            relay::Policy::Ordinary,
+        relay::Relay::mediated_fixture(
+            relay::ToolScope::None,
             deadline,
             Arc::clone(stop),
             Arc::new(move |body| simulated_reply(&turn, body)),
         )?
     } else {
-        relay::Relay::start(
+        relay::Relay::mediated(
             token,
             deadline,
             Arc::clone(stop),
-            if research.is_some() {
-                relay::Policy::Research
-            } else {
-                relay::Policy::Ordinary
-            },
+            tool_scope(research.as_ref(), production.is_some()),
         )?
     };
     turn_with_relay_image(
@@ -1227,12 +1246,8 @@ fn turn_with_relay_image(
     } else {
         None
     };
-    let mut command = sandbox_in(binary, Some(relay), state)?;
-    let mut server = Transport::spawn(
-        command.env("ACCESS_TOKEN", RELAY_PLACEHOLDER).args(CONFIG),
-        stop,
-        deadline,
-    )?;
+    let mut command = mediated_command(binary, Some(relay), state)?;
+    let mut server = Transport::spawn(command.args(CONFIG), stop, deadline)?;
     let (model, effort, tier) = settings;
     let find_target = research
         .as_ref()
@@ -1261,7 +1276,8 @@ fn turn_with_relay_image(
         production.is_some() && !pdf_correction,
     )?;
     let thread = accepted_thread(&thread, expected)?;
-    if !pdf_correction {
+    // Ephemeral thread IDs must never replace a saved chat binding.
+    if persistent {
         bound(&thread);
     }
     if let Some(native) = native {
@@ -1423,7 +1439,7 @@ fn open_thread_with_mode(
     if let Some(thread_id) = resume {
         let mut params = json!({
             "threadId": thread_id,
-            "cwd": "/tmp",
+            "cwd": server.cwd,
             "sandbox": "read-only",
             "approvalPolicy": "never"
         });
@@ -1436,28 +1452,50 @@ fn open_thread_with_mode(
         return thread_result(server, 2, true);
     }
     let mut params = json!({
-        "model":model, "cwd":"/tmp", "ephemeral": ephemeral, "sandbox":"read-only", "approvalPolicy":"never",
+        "model":model, "cwd":server.cwd, "ephemeral": ephemeral, "sandbox":"read-only", "approvalPolicy":"never",
         "baseInstructions": instructions
     });
     if research {
-        params["dynamicTools"] = json!([
-            {"type":"function","name":"search_text","description":"Search the approved scope for literal text or list entries with a routed folder query ending in a slash.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"case_sensitive":{"type":"boolean"},"cursor":{"type":"string"}},"required":["query"],"additionalProperties":false}},
-            {"type":"function","name":"read_excerpt","description":"Read a line range from a routed path returned by search.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"offset":{"type":"integer","minimum":0}},"required":["path","start_line","end_line"],"additionalProperties":false}}
-        ]);
-        // Native threads retain their initial tool set across resumes. A call
-        // still needs a reference issued for the current turn.
-        if documents || production {
-            let tools = params["dynamicTools"].as_array_mut().expect("tool array");
-            tools.push(json!({
+        params["dynamicTools"] = tool_scope(server.research.as_ref(), production).declarations();
+    }
+    server.send(json!({"id":2,"method":"thread/start","params": params}))?;
+    thread_result(server, 2, false)
+}
+
+fn tool_scope(
+    research: Option<&Arc<Mutex<crate::workspace::research::Grant>>>,
+    production: bool,
+) -> relay::ToolScope {
+    match research {
+        None => relay::ToolScope::None,
+        Some(grant)
+            if production || grant.lock().is_ok_and(|grant| !grant.documents.is_empty()) =>
+        {
+            relay::ToolScope::WorkspaceAndDocuments
+        }
+        Some(_) => relay::ToolScope::Workspace,
+    }
+}
+
+fn dynamic_tools(include_documents: bool) -> Value {
+    let mut declarations = json!([
+        {"type":"function","name":"search_text","description":"Search the approved scope for literal text or list entries with a routed folder query ending in a slash.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"case_sensitive":{"type":"boolean"},"cursor":{"type":"string"}},"required":["query"],"additionalProperties":false}},
+        {"type":"function","name":"read_excerpt","description":"Read a line range from a routed path returned by search.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"offset":{"type":"integer","minimum":0}},"required":["path","start_line","end_line"],"additionalProperties":false}}
+    ]);
+    // Native threads retain their initial tool set across resumes. A call
+    // still needs a reference issued for the current turn.
+    if include_documents {
+        let tools = declarations.as_array_mut().expect("tool array");
+        tools.push(json!({
                 "type":"function", "name":"read_document",
                 "description":"Read an attached text reference. Use zero-based UTF-8 byte offsets [start,end), up to bytes. Avoid splitting Unicode or CRLF. Each result includes actual start and end, text, next (null at EOF) and truncated.",
                 "inputSchema":{"type":"object","properties":{
                     "id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0}
                 },"required":["id","start","end"],"additionalProperties":false}
             }));
-            let offset = json!({"type":"integer","minimum":0});
-            let id = json!({"type":"string"});
-            tools.extend([
+        let offset = json!({"type":"integer","minimum":0});
+        let id = json!({"type":"string"});
+        tools.extend([
                 json!({"type":"function","name":"document_outline",
                     "description":"List headings and section byte spans for a current document ID. Continue with from=next.",
                     "inputSchema":{"type":"object","properties":{"id":id,"from":offset},"required":["id"],"additionalProperties":false}}),
@@ -1468,10 +1506,8 @@ fn open_thread_with_mode(
                     "description":"Find headings by title or clause identifier. Include visited section starts in trail to detect cycles.",
                     "inputSchema":{"type":"object","properties":{"id":id,"target":{"type":"string"},"trail":{"type":"array","items":offset},"from":offset},"required":["id","target"],"additionalProperties":false}}),
             ]);
-        }
     }
-    server.send(json!({"id":2,"method":"thread/start","params": params}))?;
-    thread_result(server, 2, false)
+    declarations
 }
 
 fn thread_result(server: &mut Transport<'_>, id: u64, resume: bool) -> io::Result<Value> {
@@ -1527,8 +1563,8 @@ pub(super) fn compact_fixture(turn: &super::native::Turn) -> io::Result<()> {
         let binary = binary()?;
         verify_version(&binary, &stop)?;
         let deadline = Instant::now() + Duration::from_secs(30);
-        let relay = relay::Relay::start_fixture(
-            relay::Policy::Ordinary,
+        let relay = relay::Relay::mediated_fixture(
+            relay::ToolScope::None,
             deadline,
             Arc::clone(&stop),
             Arc::new(|_| {
@@ -1538,12 +1574,8 @@ pub(super) fn compact_fixture(turn: &super::native::Turn) -> io::Result<()> {
             }),
         )?;
         let state = mounted_state(turn)?;
-        let mut command = sandbox_in(&binary, Some(&relay), Some(&state))?;
-        let mut server = Transport::spawn(
-            command.env("ACCESS_TOKEN", RELAY_PLACEHOLDER).args(CONFIG),
-            &stop,
-            deadline,
-        )?;
+        let mut command = mediated_command(&binary, Some(&relay), Some(&state))?;
+        let mut server = Transport::spawn(command.args(CONFIG), &stop, deadline)?;
         let thread = open_thread(
             &mut server,
             MODEL,
@@ -2363,6 +2395,9 @@ fn finish_turn(
 
 /// A started app-server with stdio that never blocks the turn loop.
 trait Spawn {
+    fn cwd(&self) -> PathBuf {
+        PathBuf::from("/tmp")
+    }
     fn start(&mut self) -> io::Result<(Process, Input, Output)>;
 }
 
@@ -2430,6 +2465,7 @@ impl Spawn for Command {
 }
 
 struct Transport<'a> {
+    cwd: PathBuf,
     child: Process,
     input: Input,
     output: Output,
@@ -2497,6 +2533,7 @@ impl<'a> Transport<'a> {
             (child, stderr.map(startup_diagnostic))
         };
         Ok(Self {
+            cwd: command.cwd(),
             child,
             input,
             output,
@@ -2531,7 +2568,7 @@ impl<'a> Transport<'a> {
                 return io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!(
-                        "This Codex App Server could not resolve its private CODEX_HOME inside Windows AppContainer{status}."
+                        "This Codex App Server could not resolve its private CODEX_HOME in its Windows profile{status}."
                     ),
                 );
             }
@@ -2672,7 +2709,9 @@ impl Drop for Transport<'_> {
         }
         #[cfg(windows)]
         match &mut self.child {
-            Process::Contained(child) => child.kill(),
+            Process::Contained(child) => {
+                let _ = child.drain_workspace();
+            }
             Process::Plain(child, job) => {
                 job.terminate();
                 let _ = child.wait();

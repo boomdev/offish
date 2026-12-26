@@ -1,5 +1,7 @@
 # Offish master plan
 
+**Highest priority** · Resume [DC-33U universal providers](phases/03-versioning-and-interoperability/UNIVERSAL_PROVIDERS.md) before any other work. Codex owns implementation, validation and acceptance. All other work is paused until acceptance.
+
 Status: Proposed · 26 November 2026
 
 ## Vision and users

@@ -22,7 +22,7 @@ mod desktop {
     use offish::markdown::table_cell::{self, TableCell, TableCellAddress};
     use offish::pdf;
     use offish::workspace::context::history::{
-        ChatAction, ChatList, ChatSettings, HistoryStore, Message,
+        ChatAction, ChatList, ChatSettings, HistoryStore, Message, Provider,
     };
     use offish::workspace::git::{GitCommitOutcome, GitFileDetails};
     use offish::workspace::review::{Acceptance, Proposal, ReviewHistory};
@@ -864,36 +864,42 @@ mod desktop {
 
     #[derive(serde::Serialize)]
     #[serde(untagged)]
-    enum CodexModelsError {
+    enum DiscoveryError {
         Message(String),
         RuntimeUnavailable { runtime_unavailable: String },
     }
 
     #[tauri::command]
-    async fn codex_models(
+    async fn provider_models(
         state: State<'_, Current>,
-    ) -> Result<offish::agent::codex::ModelCatalog, CodexModelsError> {
-        account_operation(state, |accounts| Ok(offish::agent::codex::models(accounts)))
-            .await
-            .map_err(CodexModelsError::Message)?
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::Unsupported {
-                    CodexModelsError::RuntimeUnavailable {
-                        runtime_unavailable: error.to_string(),
-                    }
-                } else {
-                    CodexModelsError::Message(error.to_string())
+        driver: Provider,
+    ) -> Result<offish::agent::provider::ModelCatalog, DiscoveryError> {
+        let (codex, cursor) = {
+            let current = state
+                .lock()
+                .map_err(|_| DiscoveryError::Message("Provider state is unavailable.".into()))?;
+            (current.accounts.clone(), current.cursor_accounts.clone())
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            offish::agent::connector::models(driver, &codex, &cursor)
+        })
+        .await
+        .map_err(|_| DiscoveryError::Message("Model discovery failed.".into()))?
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::Unsupported {
+                DiscoveryError::RuntimeUnavailable {
+                    runtime_unavailable: error.to_string(),
                 }
-            })
+            } else {
+                DiscoveryError::Message(error.to_string())
+            }
+        })
     }
 
     #[tauri::command]
     async fn connect_chatgpt(state: State<'_, Current>) -> Response<()> {
         account_operation(state, |accounts| {
-            #[cfg(windows)]
             offish::agent::codex::check_app_server()?;
-            #[cfg(not(windows))]
-            offish::agent::codex::check_runtime()?;
             accounts.connect()
         })
         .await
@@ -1009,28 +1015,8 @@ mod desktop {
     }
 
     #[tauri::command]
-    async fn opencode_models() -> Response<offish::agent::provider::ModelCatalog> {
-        #[cfg(target_os = "linux")]
-        {
-            tauri::async_runtime::spawn_blocking(offish::agent::acp::models)
-                .await
-                .map_err(|_| "OpenCode discovery failed.")?
-                .map_err(|e| e.to_string())
-        }
-        #[cfg(not(target_os = "linux"))]
-        Err("OpenCode currently requires Linux.".into())
-    }
-
-    #[tauri::command]
     async fn cursor_connected(state: State<'_, Current>) -> Response<bool> {
         cursor_account_operation(state, CursorAccountStore::connected).await
-    }
-
-    #[tauri::command]
-    async fn cursor_models(
-        state: State<'_, Current>,
-    ) -> Response<offish::agent::cursor::ModelCatalog> {
-        cursor_account_operation(state, offish::agent::cursor::models).await
     }
 
     #[tauri::command]
@@ -3237,7 +3223,7 @@ mod desktop {
                 native_fixture_status,
                 revoke_native_fixture_access,
                 chatgpt_connected,
-                codex_models,
+                provider_models,
                 connect_chatgpt,
                 disconnect_chatgpt,
                 opencode_connected,
@@ -3246,9 +3232,7 @@ mod desktop {
                 cancel_opencode_login,
                 use_public_opencode,
                 disconnect_opencode,
-                opencode_models,
                 cursor_connected,
-                cursor_models,
                 connect_cursor,
                 disconnect_cursor,
                 list_directory,

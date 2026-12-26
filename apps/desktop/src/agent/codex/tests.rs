@@ -456,9 +456,8 @@ fn unsolicited_server_requests_and_late_frames_are_refused() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires the pinned static Codex binary and a Linux bubblewrap installation"]
+#[ignore = "requires installed Codex App Server, no live credentials"]
 fn pinned_research_turn_uses_the_production_transport_offline() {
     use crate::{
         workspace::research::Grant,
@@ -490,62 +489,77 @@ fn pinned_research_turn_uses_the_production_transport_offline() {
         Grant::prepare(&workspace, &[], "workspace", None, false).unwrap(),
     ));
 
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "../../plans/phases/03-versioning-and-interoperability/check-codex-research-transport.py",
-    );
-    let fixture = Command::new("python3")
-        .arg("-B")
-        .arg("-c")
-        .arg(r#"
-import json, runpy, sys
-f = runpy.run_path(sys.argv[1])
-responses = [
-    f["function_call"]("search_text", {"query": "Launch note"}, "search"),
-    f["function_call"]("read_excerpt", {"path": "root-0/beta.md", "start_line": 1, "end_line": 1}, "read"),
-    f["final_message"](json.dumps({
-        "summary": "The launch note points to BETA-KEY, which confirms 14 December (root-0/alpha.md:1, root-0/beta.md:1).",
-        "requires_edit": False,
-    })),
-]
-print(json.dumps([reply.decode() for reply in responses]))
-"#)
-        .arg(script)
-        .output()
-        .unwrap();
-    assert!(fixture.status.success());
-    let responses: Vec<String> = serde_json::from_slice(&fixture.stdout).unwrap();
+    let function = |name: &str, arguments: Value, id: &str| {
+        let item = json!({"type":"function_call","id":format!("fc_{id}"),"call_id":id,"name":name,
+            "arguments":arguments.to_string(),"status":"completed"});
+        let mut initial = item.clone();
+        initial["arguments"] = json!("");
+        let body = sse(&[
+            (
+                "response.output_item.added",
+                json!({"type":"response.output_item.added","output_index":0,"item":initial}),
+            ),
+            (
+                "response.function_call_arguments.done",
+                json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":item["id"],"arguments":item["arguments"]}),
+            ),
+            (
+                "response.output_item.done",
+                json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            ),
+            (
+                "response.completed",
+                json!({"type":"response.completed","response":{"id":format!("resp_{id}"),"status":"completed","output":[item]}}),
+            ),
+        ]);
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+        )
+        .into_bytes()
+    };
+    let responses = [
+        function("search_text", json!({"query":"Launch note"}), "search"),
+        function(
+            "read_excerpt",
+            json!({"path":"root-0/beta.md","start_line":1,"end_line":1}),
+            "read",
+        ),
+        scripted_http(
+            json!({"summary":"The launch note points to BETA-KEY, which confirms 14 December (root-0/alpha.md:1, root-0/beta.md:1).","requires_edit":false}),
+        ),
+    ];
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = calls.clone();
     let stop = Arc::new(AtomicBool::new(false));
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let relay = relay::Relay::start_synthetic(
-        relay::Policy::Research,
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let relay = relay::Relay::mediated_fixture(
+        relay::ToolScope::Workspace,
         deadline,
         stop.clone(),
         Arc::new(move |body| {
+            let req: Value = serde_json::from_slice(body).unwrap();
+            let tools = req["tools"].as_array().unwrap();
+            for name in ["search_text", "read_excerpt"] {
+                assert!(
+                    tools.iter().any(|tool| tool["name"] == name),
+                    "missing {name}"
+                );
+            }
             let body = String::from_utf8_lossy(body);
             let index = observed.fetch_add(1, Ordering::AcqRel);
             match index {
-                0 if body.contains("search_text") && !body.contains("BETA-KEY") => (),
-                1 if body.contains("root-0/alpha.md") && body.contains("follow BETA-KEY") => (),
+                0 if body.contains("search_text") && !body.contains("BETA-KEY") => {}
+                1 if body.contains("root-0/alpha.md") && body.contains("follow BETA-KEY") => {}
                 2 if body.contains("root-0/beta.md")
-                    && body.contains("BETA-KEY confirms 14 December") =>
-                {
-                    ()
-                }
+                    && body.contains("BETA-KEY confirms 14 December") => {}
                 _ => return Err(protocol_error()),
             }
-            Ok(responses[index].as_bytes().to_vec())
+            Ok(responses[index].clone())
         }),
     )
     .unwrap();
-    let mut command = sandbox(&binary().unwrap(), Some(&relay)).unwrap();
-    let mut server = Transport::spawn(
-        command.env("ACCESS_TOKEN", "synthetic").args(CONFIG),
-        &stop,
-        deadline,
-    )
-    .unwrap();
+    let mut command = mediated_command(&binary().unwrap(), Some(&relay), None).unwrap();
+    let mut server = Transport::spawn(command.args(CONFIG), &stop, deadline).unwrap();
     server.research = Some(grant.clone());
     let start = open_thread(
         &mut server,
@@ -1005,8 +1019,8 @@ fn pdf_correction_synthetic_upstream_sends_single_page_image_and_body_only() {
     let captured_body = Arc::new(Mutex::new(Vec::new()));
     let body_sink = Arc::clone(&captured_body);
     let deadline = Instant::now() + Duration::from_secs(60);
-    let relay = relay::Relay::start_fixture(
-        relay::Policy::Ordinary,
+    let relay = relay::Relay::mediated_fixture(
+        relay::ToolScope::None,
         deadline,
         Arc::clone(&stop),
         Arc::new(move |body| {
@@ -1082,8 +1096,8 @@ fn pdf_correction_synthetic_upstream_sends_single_page_image_and_body_only() {
     // Verify unreadable / unable-to-correct reply leaves replacement null and emits Event::Complete
     let stop2 = Arc::new(AtomicBool::new(false));
     let deadline2 = Instant::now() + Duration::from_secs(60);
-    let relay2 = relay::Relay::start_fixture(
-        relay::Policy::Ordinary,
+    let relay2 = relay::Relay::mediated_fixture(
+        relay::ToolScope::None,
         deadline2,
         Arc::clone(&stop2),
         Arc::new(move |_| {
@@ -1250,9 +1264,8 @@ fn explicit_documents_fit_as_whole_escaped_bodies_or_remain_references() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires the installed Codex app-server and Linux bubblewrap"]
+#[ignore = "requires the installed Codex app-server and local relay"]
 fn native_edit_forwards_complete_explicit_document_to_synthetic_relay() {
     let stop = Arc::new(AtomicBool::new(false));
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -1265,8 +1278,8 @@ fn native_edit_forwards_complete_explicit_document_to_synthetic_relay() {
         "document_references":[{"id":"a","label":"pilot/contract.md","bytes":text.len()}]
     });
     attach_documents(&mut input, &[("a".into(), text.clone())]);
-    let relay = relay::Relay::start_synthetic(
-        relay::Policy::Research,
+    let relay = relay::Relay::mediated_fixture(
+        relay::ToolScope::Workspace,
         deadline,
         stop.clone(),
         Arc::new(move |body| {
@@ -2362,7 +2375,7 @@ fn fresh_review_batches_use_ordinary_relay() {
     verify_version(&binary, &stop).unwrap();
     for i in 0..2 {
         let deadline = Instant::now() + Duration::from_secs(20);
-        let relay=relay::Relay::start_synthetic(relay::Policy::Ordinary,deadline,stop.clone(),Arc::new(move |body|{
+        let relay=relay::Relay::mediated_fixture(relay::ToolScope::None,deadline,stop.clone(),Arc::new(move |body|{
             let req:Value=serde_json::from_slice(body).unwrap();
             let input=req["input"].to_string();
             assert!(input.contains(&format!("ONLY-BATCH-{i}")));
@@ -2388,7 +2401,7 @@ impl Adapter for ScriptedAmendments {
         let stop = Arc::new(AtomicBool::new(false));
         verify_version(&binary, &stop).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
-        let relay=relay::Relay::start_synthetic(relay::Policy::Ordinary,deadline,stop.clone(),Arc::new(|body|{
+        let relay=relay::Relay::mediated_fixture(relay::ToolScope::None,deadline,stop.clone(),Arc::new(|body|{
             let req:Value=serde_json::from_slice(body).unwrap();
             let input=req["input"].to_string();
             assert!(input.contains("review.json") && input.contains("Alpha") && input.contains("Bravo"));
@@ -2422,5 +2435,71 @@ impl Adapter for ScriptedAmendments {
         )
         .unwrap();
         Box::new([Event::Answer(reply.summary), event].into_iter())
+    }
+}
+
+/// Drives the installed CLI without a live account. Exercise the same launcher,
+/// cwd and relay as the ordinary desktop on each supported OS.
+#[test]
+#[ignore = "requires installed Codex App Server, no live credentials"]
+fn mediated_installed_server_discovery_and_resume() {
+    check_app_server().unwrap();
+    let binary = binary().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let catalog = local_catalog(&binary, &stop).unwrap();
+    assert!(catalog["data"].is_array());
+    let state = crate::agent::workspace::private_dir("offish session with spaces").unwrap();
+    let _cleanup = Cleanup(state.clone());
+    let mut session = ProductionSession {
+        state_dir: state,
+        handle: None,
+    };
+    for index in 0..2 {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let relay = relay::Relay::mediated_fixture(
+            relay::ToolScope::None,
+            deadline,
+            stop.clone(),
+            Arc::new(move |body| {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                let input = req["input"].to_string();
+                assert!(input.contains(&format!("QUESTION-{index}")));
+                if index == 1 {
+                    assert!(input.contains("QUESTION-0"));
+                }
+                assert!(!input.contains("account-token-sentinel"));
+                assert!(req["tools"].as_array().is_none_or(|tools| tools.is_empty()));
+                Ok(scripted_http(
+                    json!({"summary":format!("Answer {index}"),"requires_edit":false}),
+                ))
+            }),
+        )
+        .unwrap();
+        let mut progress = NativeProgress::NotStarted;
+        let reply = turn_with_relay(
+            &binary,
+            "account-token-sentinel",
+            json!({"request":format!("QUESTION-{index}")}),
+            Mode::Ask,
+            (MODEL.into(), None, "default".into()),
+            &stop,
+            None,
+            |_| {},
+            None,
+            Some(&session),
+            &mut progress,
+            &mut |_| {},
+            &relay,
+            deadline,
+        )
+        .unwrap();
+        assert_eq!(reply.summary, format!("Answer {index}"));
+        let NativeProgress::Completed(handle) = progress else {
+            panic!("missing session")
+        };
+        if let Some(previous) = &session.handle {
+            assert_eq!(previous, &handle);
+        }
+        session.handle = Some(handle);
     }
 }

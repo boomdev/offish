@@ -1,6 +1,14 @@
 //! A model selection belongs to a configured driver, not to the session key.
-use super::Provider;
+use super::{
+    Provider,
+    connector::{self, SessionPolicy},
+};
 use serde::{Deserialize, Serialize};
+
+// Failures before a connector initializes also block default-model sends.
+pub(super) fn runtime_unavailable(error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, error)
+}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -39,16 +47,13 @@ impl<'a> Instance<'a> {
         }
     }
     pub fn route(self, workspace: bool) -> Route<'a> {
-        let native = match self.driver {
-            Provider::Codex => {
-                workspace
-                    && self.subject.is_some()
-                    && std::env::var("OFFISH_DISABLE_CODEX_NATIVE_SESSIONS").as_deref() != Ok("1")
+        let enabled = |key| std::env::var(key).as_deref() != Ok("1");
+        let native = match connector::declaration(self.driver).features.session {
+            SessionPolicy::BoundWorkspace(key) => {
+                workspace && self.subject.is_some() && enabled(key)
             }
-            Provider::Cursor => {
-                std::env::var("OFFISH_DISABLE_CURSOR_NATIVE_SESSIONS").as_deref() != Ok("1")
-            }
-            Provider::Offline | Provider::Opencode => false,
+            SessionPolicy::SavedChat(key) => enabled(key),
+            SessionPolicy::Stateless => false,
         };
         Route {
             instance: self,
@@ -147,7 +152,7 @@ pub(crate) struct Capabilities {
     pub steering: bool,
 }
 
-const RESEARCH: &[&str] = &[
+pub(super) const RESEARCH: &[&str] = &[
     "search_text",
     "read_excerpt",
     "read_document",
@@ -158,24 +163,24 @@ const RESEARCH: &[&str] = &[
 
 impl Capabilities {
     pub fn for_driver(driver: Provider) -> Self {
-        let cloud = matches!(driver, Provider::Codex | Provider::Cursor);
-        let codex = driver == Provider::Codex;
+        let declaration = connector::declaration(driver);
+        let features = declaration.features;
         Self {
             driver,
             workspace: WorkspaceTools::for_driver(driver),
-            tools: if cloud || driver == Provider::Opencode {
+            tools: if declaration.mediated_research {
                 RESEARCH
             } else {
                 &[]
             },
-            model_selection: cloud || driver == Provider::Opencode,
-            effort: codex,
-            fast: codex,
-            image_input: codex && cfg!(target_os = "linux"),
-            context_reporting: codex || driver == Provider::Opencode,
-            streaming: cloud,
-            cancellation: cloud || driver == Provider::Opencode,
-            resume: cloud,
+            model_selection: features.models,
+            effort: features.effort,
+            fast: features.fast,
+            image_input: features.image_input,
+            context_reporting: features.context_reporting,
+            streaming: features.streaming,
+            cancellation: features.cancellation,
+            resume: features.session != SessionPolicy::Stateless,
             branching: false,
             steering: false,
         }
@@ -287,14 +292,13 @@ fn capability_defaults_and_catalog_limits() {
             caps["context_reporting"],
             matches!(driver, Provider::Codex | Provider::Opencode)
         );
-        let filesystem =
-            cfg!(target_os = "linux") && matches!(driver, Provider::Codex | Provider::Cursor);
+        let filesystem = connector::native_runner_available(driver);
         for key in ["native_reads", "private_writes", "native_events"] {
             assert_eq!(caps["workspace"][key], filesystem);
         }
         assert_eq!(
             caps["workspace"]["isolated_commands"],
-            filesystem && driver == Provider::Codex
+            filesystem && driver == Provider::Codex && cfg!(target_os = "linux")
         );
         assert_eq!(caps["workspace"]["native_resume"], false);
         for key in ["branching", "steering", "unknown"] {

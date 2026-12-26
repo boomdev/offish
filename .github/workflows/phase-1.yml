@@ -150,3 +150,33 @@ jobs:
         env:
           RUSTFLAGS: -Dwarnings
         run: cargo build --locked -p offish
+      - name: Test mediated provider startup and chat with Codex 0.180.0
+        shell: pwsh
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Join-Path $env:RUNNER_TEMP 'Codex regression'
+          New-Item -ItemType Directory -Path $package | Out-Null
+          $archive = Join-Path $package 'codex.tgz'
+          Invoke-WebRequest 'https://registry.npmjs.org/@openai/codex/-/codex-0.180.0-win32-x64.tgz' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA512).Hash -ne '77696f2fcf4f1b622a50ea05eba11e18e50ff6cc215dc5c3ae370452a7f4a04c1aea35166c61a98baa67656ba0af852caac1cd70f80c940e499c720d447ea0d1') {
+            throw 'Unexpected Codex regression package'
+          }
+          tar -xzf $archive -C $package
+          if ($LASTEXITCODE) { throw 'Codex extraction failed' }
+          $env:OFFISH_CODEX_BINARY = Join-Path $package 'package/vendor/x86_64-pc-windows-msvc/bin/codex.exe'
+          $profiles = cargo test --locked --no-default-features --lib mediated_windows_
+          $profiles | Write-Host
+          if ($LASTEXITCODE -ne 0 -or $profiles -notcontains 'running 3 tests') { throw 'Windows profile checks failed' }
+          $cases = @(
+            'mediated_installed_server_discovery_and_resume',
+            'pinned_research_turn_uses_the_production_transport_offline',
+            'native_edit_forwards_complete_explicit_document_to_synthetic_relay',
+            'fresh_review_batches_use_ordinary_relay'
+          )
+          $output = cargo test --locked --no-default-features --lib -- --ignored --test-threads=1 @cases
+          $output | Write-Host
+          if ($LASTEXITCODE -ne 0 -or $output -notcontains 'running 4 tests') {
+            throw 'Expected four passing offline Codex regression tests'
+          }

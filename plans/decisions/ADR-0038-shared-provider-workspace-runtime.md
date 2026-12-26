@@ -1,5 +1,7 @@
 # ADR-0038 — Shared provider workspace runtime
 
+[ADR-0039](ADR-0039-universal-providers.md) extends the shared runtime to mediated providers. Native filesystem access still requires independent OS isolation and qualification.
+
 Phase 3 · DC-33K through DC-33M · AI-01/02, WS-02, CHG-01/02, NFR-03/04.
 
 ## Decision

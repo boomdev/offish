@@ -1,5 +1,7 @@
 # Working on Offish
 
+**Highest priority** · Resume [DC-33U universal providers](plans/phases/03-versioning-and-interoperability/UNIVERSAL_PROVIDERS.md) before any other work. Codex owns implementation, validation and acceptance. All other work is paused until acceptance.
+
 - Follow the applicable phase plan and accepted decisions. Surface conflicts before changing behavior or architecture.
 - Prefer open standards and maintained open-source components. Assess licensing, portability and maintenance before adding dependencies.
 - Preserve user edits and keep changes scoped. Write project documentation in English.

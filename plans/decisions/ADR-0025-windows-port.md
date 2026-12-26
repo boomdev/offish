@@ -1,5 +1,7 @@
 # ADR-0025 — Port Offish to Windows with AppContainer isolation
 
+[ADR-0039](ADR-0039-universal-providers.md) supersedes the AppContainer requirement for mediated Windows Codex. Converter and native workspace isolation still apply.
+
 Status: Proposed\
 Date: 2026-12-08\
 Owner and reviewers: Project maintainer\

@@ -51,7 +51,7 @@ pub(super) fn validate_model(id: Option<&str>) -> io::Result<()> {
 }
 
 pub fn models() -> io::Result<ModelCatalog> {
-    available()?;
+    available().map_err(super::provider::runtime_unavailable)?;
     let account = auth::account(true)?;
     let expected = identity(account.as_ref());
     let mut session = Session::configured(
@@ -95,7 +95,7 @@ use std::sync::{
 };
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::{Duration, Instant},
@@ -136,11 +136,8 @@ impl Session {
     ) -> io::Result<Self> {
         // No workspace, user home or CLI plugins. Only explicit Zen turns
         // and Console discovery share networking. Test peers remain offline.
-        let mut sandbox = Command::new("/usr/bin/bwrap");
-        sandbox.env_clear().current_dir("/").args([
-            "--unshare-all",
-            "--die-with-parent",
-            "--new-session",
+        let mut sandbox = crate::platform::provider_command(network);
+        sandbox.args([
             "--setenv",
             "HOME",
             "/home/test",
@@ -168,12 +165,6 @@ impl Session {
             "--symlink",
             "usr/lib",
             "/lib64",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
             "--dir",
             "/home/test",
             "--tmpfs",
@@ -195,7 +186,7 @@ impl Session {
             if command != OPENCODE || (model.is_none() && account.is_none()) {
                 return Err(invalid());
             }
-            sandbox.arg("--share-net");
+
             for path in [
                 "/etc/resolv.conf",
                 "/etc/hosts",

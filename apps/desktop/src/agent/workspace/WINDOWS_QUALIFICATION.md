@@ -2,6 +2,40 @@
 
 Run from native Windows PowerShell under a regular Windows user account. Use a disposable workspace and synthetic fixtures. A local editor window opened on the Windows checkout can run the PowerShell commands. Use WSL for Linux checks with a separate Cargo target directory. Keep credentials, raw provider frames, and user document content out of the report.
 
+## Ordinary Windows provider regression (DC-33U)
+
+Run the following on the standard build before considering native qualification. Use a disposable folder. These tests use installed Codex with a local synthetic upstream and require no sign-in. They exercise private profile cleanup, initialization, catalog, resumed Ask, authorized search and reads, and Edit proposals. The Windows CI job pins the previously failing 0.180.0 for regression coverage only.
+
+```powershell
+$env:RUSTFLAGS = '-Dwarnings'
+cargo test --locked --no-default-features --lib mediated_windows_
+cargo test --locked --no-default-features --lib -- --ignored --test-threads=1 mediated_installed_server_discovery_and_resume pinned_research_turn_uses_the_production_transport_offline native_edit_forwards_complete_explicit_document_to_synthetic_relay fresh_review_batches_use_ordinary_relay
+```
+
+Expect three profile, installation and process cleanup tests and four installed-runtime tests. Stop on any failure. Record the [DC-33U](../../../../../plans/phases/03-versioning-and-interoperability/UNIVERSAL_PROVIDERS.md) signed-in cases separately. Do not enable the native candidate for these checks.
+
+### Ordinary desktop acceptance
+
+Run the standard desktop bundle and Rust suite on Windows before signing in. Use the same CLI installation for the focused checks and desktop. From the repository root in PowerShell, check each exit status before continuing.
+
+```powershell
+Push-Location apps/desktop
+npm ci --ignore-scripts --no-audit --no-fund
+npm run build
+node --test
+Pop-Location
+cargo test --locked --no-default-features
+cargo build --locked -p offish
+```
+
+Use an authorized test account and a new disposable workspace with no existing chats or personal files. Repeat for Codex and Cursor in a clean chat. Record only the outcome, OS, build and CLI versions.
+
+1. Make `notes.md` contain the single line `Delivery is on Tuesday.` and save it. Connect, open model settings and confirm discovery works. Send an Ask using the default where available and another using an explicit model. Confirm the route uses Offish tools.
+2. Ask which day delivery is scheduled for and request a citation. Check the citation opens the correct file and line. Ask a follow-up after restarting Offish. Confirm a different chat does not inherit that conversation.
+3. In Edit, request changing Tuesday to Friday. Verify the saved file is byte-identical while previewing and after Reject. Repeat, accept and verify that only the requested change was saved. Make another proposal, modify the source externally before acceptance and check that Offish protects the newer revision.
+4. Cancel a running request and confirm no later output or proposal is applied. Check the provider process tree exits and the temporary profile is removed. Persistent chat state has its own lifecycle. Disconnect and confirm a new send requires reconnection.
+5. If sign-in, model discovery or sending fails, capture the failed step and sanitized diagnostic. Distinguish an unavailable runtime, a failed catalog request and an account error. Do not retry by enabling the native candidate.
+
 ## Prerequisites
 
 - Windows 10 or 11 with AppContainer support and the repository's Windows MSVC Rust toolchain.
@@ -56,7 +90,7 @@ For the non-ignored route test, omit `--ignored`. Repeat it with `--features win
 - Access. The contained probe starts and reads the private view. Ask cannot write. The host and credential canaries stay unread. The host control reaches the local endpoint first. Loopback denial establishes local reachability only.
 - Scope. The projection excludes the junction or refuses the snapshot, excludes hidden and ignored files, and contains no alternate stream on the projected contract. Case aliases produce one projected file or a refusal. On a distinct second volume, the host reads the canary and the contained probe cannot.
 - Lifetime. The helper signals readiness. Cancellation stops the root and descendant before the test releases the workspace. Record confirmed descendant termination and the conversation's lease and saved-file assertions.
-- Codex. The contained version and projection test passes. The sign-in preflight initializes App Server without an account. In the offline conversation App Server uses the production launch and relay, the synthetic upstream observes a file-tool result, the late citation is exact, a selected-range edit preserves surrounding bytes, Reject preserves originals, Accept uses workspace review validation, and stale-source Accept is refused. Cancellation must reach a running turn before it exercises the lease and cleanup assertions.
+- Codex. The mediated version and projection test passes. The sign-in preflight initializes App Server without an account. In the offline conversation App Server uses the production launch and relay, the synthetic upstream observes a file-tool result, the late citation is exact, a selected-range edit preserves surrounding bytes, Reject preserves originals, Accept uses workspace review validation, and stale-source Accept is refused. Cancellation must reach a running turn before it exercises the lease and cleanup assertions.
 - Cursor. The installed CLI reports an accepted version on the host. The fixture copies the Node package to a disposable folder and grants read and execute access only on the copy. Bare Node and the Cursor version command each complete inside the Job within their respective deadlines. On failure report whether discovery, the host control, Node or the version command failed. Qualification also needs separate evidence for the real CLI's outbound network and credential boundaries.
 
 ## Candidate desktop build
@@ -75,6 +109,6 @@ This feature is temporary and build-only. Confirm the native workspace route in 
 
 ## Installed provider results
 
-On Windows build 26200, Codex CLI 0.180.0 passes the contained version check. App Server exits with code 1 before initialization when it cannot canonicalize the private `CODEX_HOME` inside AppContainer. This blocks the sign-in preflight, model lookup for existing accounts, ordinary mediated turns, and the offline native conversation cases. Re-run the sign-in preflight and offline cases with an AppContainer-compatible App Server before launching the desktop candidate. [Upstream Codex issue](https://github.com/openai/codex/issues/45871)
+On Windows build 26200, Codex CLI 0.180.0 passes the contained version check. App Server exits with code 1 before initialization when it cannot canonicalize the private `CODEX_HOME` inside AppContainer. At de27b74 this blocked all Windows Codex calls. DC-33U moves ordinary sign-in, discovery and turns to a private user Job. The native candidate still requires AppContainer. Re-run the sign-in preflight and offline cases with an AppContainer-compatible App Server before launching the desktop candidate. [Upstream Codex issue](https://github.com/openai/codex/issues/45871)
 
 With Cursor CLI `2026.12.10-bbb5732`, the installed CLI version control and contained bare Node probe pass. The contained Cursor entry point times out during the offline version check. Re-run the startup case when a compatible CLI is available. Both native provider pairings remain unqualified. The separate-volume case is pending on this machine.

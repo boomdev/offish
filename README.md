@@ -286,7 +286,15 @@ winget install JohnMacFarlane.Pandoc oschwartz10612.Poppler UB-Mannheim.Tesserac
 
 Offish finds these tools on `PATH` or in their default install folders. On
 first use, it may add a read and execute entry for its converter sandbox to
-a tool folder. Codex and the converters run in per-task AppContainers.
+a tool folder. Converters run in per-task AppContainers.
+
+On Windows, ordinary Codex and Cursor chats use Offish tools. Install a
+trusted CLI. Offish starts the provider with your Windows permissions in
+a managed Job with a private profile. Offish checks requests for document
+content and asks you to review proposed edits before applying them.
+Windows does not prevent the provider executable itself from accessing
+other files or the network. The optional native workspace candidate
+still requires separate AppContainer qualification.
 
 The Windows build preserves the security descriptor, file attributes,
 extended attributes and alternate data streams. It refuses saves of files

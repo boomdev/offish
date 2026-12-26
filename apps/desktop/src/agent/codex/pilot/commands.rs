@@ -122,17 +122,8 @@ fn run(
 
 fn sandboxed_shell(tree: &Path, edit: bool, cwd: &str, script: &str) -> Command {
     use std::os::unix::process::CommandExt;
-    let mut command = Command::new("/usr/bin/bwrap");
-    command.env_clear().args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--new-session",
-        "--unshare-user",
-        "--disable-userns",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
+    let mut command = crate::platform::workspace_command(false);
+    command.args([
         "--setenv",
         "HOME",
         "/tmp",

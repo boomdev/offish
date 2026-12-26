@@ -214,6 +214,8 @@ fn prepare_permissions(home: &Path, mode: Mode) -> io::Result<()> {
         "WebFetch(*)",
         "WebSearch(*)",
         "Mcp(*:*)",
+        "Read(/proc/**)",
+        "Write(/proc/**)",
         "Write(/tmp/**)",
         "Write(/app/**)",
     ];
@@ -283,24 +285,17 @@ pub(super) fn distribution(binary: &Path) -> io::Result<PathBuf> {
 }
 
 fn namespace(package: &Path, home: &Path, material: &Material, tree: &Path, mode: Mode) -> Command {
-    let mut command = Command::new("/usr/bin/bwrap");
-    command
-        .env_clear()
-        .env("CURSOR_AUTH_TOKEN", &material.token)
-        .args([
-            "--unshare-all",
-            "--share-net",
-            "--unshare-user",
-            "--disable-userns",
-            "--die-with-parent",
-            "--new-session",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-        ]);
+    let mut command = crate::platform::workspace_command(true);
+    command.env("CURSOR_AUTH_TOKEN", &material.token);
+    if mode == Mode::Edit {
+        // Cursor opens each path component through its own directory handles.
+        // Exec Node in the process that owns the bind, otherwise the handles
+        // would belong to bubblewrap's PID 1 reaper. Keep other procfs entries
+        // (especially environ) out of the namespace.
+        command.args(["--as-pid-1", "--ro-bind", "/proc/self/fd", "/proc/self/fd"]);
+    }
     // Bind only Node's runtime libraries and the CLI package. System
-    // executables, /proc, the host profile and filesystem sockets are absent.
+    // executables, the host profile and filesystem sockets are absent.
     for directory in [
         "/lib",
         "/lib64",
@@ -484,6 +479,11 @@ mod tests {
                 const fs = require('node:fs');
                 const assert = require('node:assert/strict');
                 assert(process.env.CURSOR_AUTH_TOKEN === 'native-cursor-fixture');
+                const config = JSON.parse(fs.readFileSync(process.env.HOME+'/.cursor/cli-config.json'));
+                assert.equal(config.approvalMode, 'allowlist');
+                for (const rule of ['Read(/proc/**)', 'Write(/proc/**)', 'Shell(*)']) {
+                    assert(config.permissions.deny.includes(rule));
+                }
                 for (const p of ['/proc/self/environ', '/bin/bash', '/usr/bin/curl',
                     '/tmp/offish/.config/cursor/auth.json',
                     'root-0/.hidden.md', 'root-0/secret.md', process.argv[1]]) {
@@ -492,9 +492,27 @@ mod tests {
                 const file = 'root-0/Contract.md';
                 assert(fs.readFileSync(file, 'utf8').endsWith('Notice period is 41 days.\n'));
                 if (process.argv[2] === 'ask') {
+                    assert(!fs.existsSync('/proc/self/fd'));
                     assert.throws(() => fs.writeFileSync(file, 'bad'), {code:'EROFS'});
                 } else {
-                    fs.writeFileSync('root-0/Comments.md', 'Notice: 41 days.\n');
+                    // Cursor verifies each component relative to a directory
+                    // descriptor, including the final file after opening it.
+                    const fd = '/proc/self/fd';
+                    assert(fs.lstatSync(fd).isDirectory());
+                    assert.deepEqual(fs.readdirSync('/proc'), ['self']);
+                    assert.deepEqual(fs.readdirSync('/proc/self'), ['fd']);
+                    const flags = fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+                    const base = fs.openSync('/workspace', flags);
+                    const dir = fs.openSync(fd+'/'+base+'/root-0', flags);
+                    assert.equal(fs.readlinkSync(fd+'/'+dir), '/workspace/root-0');
+                    const existing = fs.openSync(fd+'/'+dir+'/Contract.md',
+                        fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW);
+                    assert.equal(fs.readlinkSync(fd+'/'+existing), '/workspace/'+file);
+                    fs.writeSync(existing, 'Added line.\n');
+                    fs.closeSync(existing);
+                    fs.writeFileSync(fd+'/'+dir+'/Comments.md', 'Notice: 41 days.\n', {flag:'wx'});
+                    fs.closeSync(dir);
+                    fs.closeSync(base);
                 }
             "#;
             let output = namespace(&package, &home, &material, &tree, mode)
@@ -512,6 +530,10 @@ mod tests {
             if mode == Mode::Ask {
                 assert!(changes.is_empty());
             } else {
+                assert_eq!(
+                    changes["root-0/Contract.md"],
+                    format!("{contract}Added line.\n")
+                );
                 assert_eq!(changes["root-0/Comments.md"], "Notice: 41 days.\n");
             }
             assert!(!saved.join("Comments.md").exists());
@@ -560,10 +582,11 @@ mod chat_tests {
           const context = JSON.parse(input.split('Current request and context as JSON:\n')[1]);
           assert(!input.includes('Notice period is 41 days.'));
           assert(!input.includes('research_results') && !input.includes('document_references'));
-          assert(context.attached_paths.includes('root-0/Contract.md'));
-          const file = 'root-0/Contract.md';
+          const poem = context.request === 'Add 3 lines to the poem in ToDo/poem.md';
+          const file = poem ? 'root-0/poem.md' : 'root-0/Contract.md';
+          assert(context.attached_paths.includes(file));
           const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
-          assert(lines.at(-1) === 'Notice period is 41 days.');
+          assert.equal(lines.at(-1), poem ? 'Three' : 'Notice period is 41 days.');
           const emit = frame => console.log(JSON.stringify(frame));
           const tool = (id, operation, path) => {
             const call = {[operation]:{args:{path}}, hookAdditionalContexts:[],
@@ -573,13 +596,21 @@ mod chat_tests {
               tool_call:{...call,completedAtMs:'2000'}});
           };
           tool('1', 'readToolCall', file);
+          if (poem) {
+            const dir = fs.openSync('root-0', fs.constants.O_DIRECTORY);
+            const path = '/proc/self/fd/'+dir+'/poem.md';
+            assert.equal(fs.readFileSync(path, 'utf8'), 'One\nTwo\nThree\n');
+            fs.appendFileSync(path, 'Four\nFive\nSix\n');
+            fs.closeSync(dir);
+            tool('2', 'editToolCall', file);
+          }
           if (context.request === 'Write comments') {
             assert(context.conversation_history.length > 0);
             fs.writeFileSync('root-0/Comments.md', 'Proposed comment.\n');
             tool('2', 'editToolCall', 'root-0/Comments.md');
           }
           const answer = JSON.stringify({
-            summary:'The notice period is 41 days.', requires_edit:false,
+            summary:poem ? 'Added three lines.' : 'The notice period is 41 days.', requires_edit:false,
             citations:[{path:file,line:lines.length,quote:lines.at(-1)}]
           });
           emit({type:'assistant',message:{role:'assistant',content:[{type:'text',text:answer}]}});
@@ -628,8 +659,11 @@ mod chat_tests {
             // SAFETY: this test is run in isolation and holds ENV_LOCK.
             unsafe { env::set_var(key, value) };
         }
-        let saved = temp.0.join("saved");
+        let saved = temp.0.join("ToDo");
         fs::create_dir(&saved).unwrap();
+        let poem = saved.join("poem.md");
+        let original = "One\nTwo\nThree\n";
+        fs::write(&poem, original).unwrap();
         fs::write(
             saved.join("Contract.md"),
             format!(
@@ -654,14 +688,22 @@ mod chat_tests {
         let codex = codex::auth::AccountStore::new(temp.0.join("codex"));
         let mut chat = Conversation::default();
 
+        let extend = "Add 3 lines to the poem in ToDo/poem.md";
         for (mode, task, accept) in [
             ("ask", "What notice period applies?", false),
+            ("edit", extend, false),
+            ("edit", extend, true),
             ("edit", "Write comments", false),
             ("edit", "Write comments", true),
         ] {
+            let file = if task == extend {
+                "root-0/poem.md"
+            } else {
+                "root-0/Contract.md"
+            };
             let request: Request = serde_json::from_value(json!({
                 "provider":"cursor","mode":mode,"prompt":task,
-                "mentions":[{"path":"root-0/Contract.md","directory":false}],
+                "mentions":[{"path":file,"directory":false}],
                 "settings":{"model":"sample-model"}
             }))
             .unwrap();
@@ -674,6 +716,9 @@ mod chat_tests {
             loop {
                 assert!(Instant::now() < deadline);
                 assert!(!saved.join("Comments.md").exists());
+                if task == extend {
+                    assert_eq!(fs::read_to_string(&poem).unwrap(), original);
+                }
                 match chat.poll(&message.id, &workspace, &[], &history).unwrap() {
                     Update::Waiting => thread::sleep(Duration::from_millis(10)),
                     Update::Delta { activity, .. } => {
@@ -681,9 +726,54 @@ mod chat_tests {
                     }
                     Update::Done { message, staged } => {
                         assert!(observed);
-                        assert_eq!(message.sources[0].line, 100_002);
+                        assert_eq!(
+                            message.sources[0].line,
+                            if task == extend { 3 } else { 100_002 }
+                        );
                         if mode == "ask" {
                             assert!(staged.is_none());
+                        } else if task == extend {
+                            let Some(Staged::Edit { path, proposal, .. }) = staged else {
+                                panic!("expected an edit preview for the existing poem");
+                            };
+                            assert_eq!(path, "root-0/poem.md");
+                            assert_eq!(fs::read_to_string(&poem).unwrap(), original);
+                            chat.verify_workspace_review(
+                                &workspace,
+                                &message.id,
+                                Some((&path, &proposal)),
+                            )
+                            .unwrap();
+                            if accept {
+                                let (_, root, _) = workspace.route(&path).unwrap();
+                                crate::agent::accept_chat_hunk(
+                                    &history,
+                                    root,
+                                    &proposal,
+                                    &proposal.hunks[0].id,
+                                    &path,
+                                )
+                                .unwrap();
+                            } else {
+                                crate::agent::note_review_decision(
+                                    &history,
+                                    &message.id,
+                                    &proposal.base_revision,
+                                    "rejected",
+                                    &[],
+                                    &path,
+                                )
+                                .unwrap();
+                            }
+                            chat.clear_workspace_review(&message.id);
+                            assert_eq!(
+                                fs::read_to_string(&poem).unwrap(),
+                                if accept {
+                                    "One\nTwo\nThree\nFour\nFive\nSix\n"
+                                } else {
+                                    original
+                                }
+                            );
                         } else {
                             assert!(
                                 matches!(staged, Some(Staged::Create { text, .. }) if text == "Proposed comment.\n")

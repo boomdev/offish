@@ -338,7 +338,7 @@ impl Drop for Contained {
     }
 }
 
-fn job_for(limits: Limits) -> io::Result<Job> {
+fn job_for(limits: Limits, isolated: bool) -> io::Result<Job> {
     let job = Job::new()?;
     let mut extended: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     extended.BasicLimitInformation.LimitFlags =
@@ -352,17 +352,21 @@ fn job_for(limits: Limits) -> io::Result<Job> {
         extended.BasicLimitInformation.ActiveProcessLimit = processes;
     }
     job.set(JobObjectExtendedLimitInformation, &extended)?;
-    let interface = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-        UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
-            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
-            | JOB_OBJECT_UILIMIT_EXITWINDOWS
-            | JOB_OBJECT_UILIMIT_GLOBALATOMS
-            | JOB_OBJECT_UILIMIT_HANDLES
-            | JOB_OBJECT_UILIMIT_READCLIPBOARD
-            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
-            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
-    };
-    job.set(JobObjectBasicUIRestrictions, &interface)?;
+    // A user job may be nested inside a parent such as a CI runner.
+    // AssignProcessToJobObject forbids UI limits on nested jobs.
+    if isolated {
+        let interface = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                | JOB_OBJECT_UILIMIT_HANDLES
+                | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        };
+        job.set(JobObjectBasicUIRestrictions, &interface)?;
+    }
     if let Some(rate) = limits.cpu_rate {
         let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { std::mem::zeroed() };
         cpu.ControlFlags =
@@ -496,7 +500,22 @@ impl Drop for Attributes {
 
 /// Start a program in the container, suspended until it is in its job.
 pub fn spawn(container: &Container, launch: &Launch) -> io::Result<Contained> {
-    let job = job_for(launch.limits)?;
+    spawn_job(Some(container), launch)
+}
+
+/// Start a trusted provider under the current user. This does not isolate files
+/// or networking. The suspended launch makes Job assignment precede all code.
+pub(super) fn spawn_user_job(launch: &Launch) -> io::Result<Contained> {
+    if !launch.capabilities.is_empty() {
+        return Err(io::Error::other(
+            "A user job cannot grant container capabilities.",
+        ));
+    }
+    spawn_job(None, launch)
+}
+
+fn spawn_job(container: Option<&Container>, launch: &Launch) -> io::Result<Contained> {
+    let job = job_for(launch.limits, container.is_some())?;
     let mut ours = [None, None, None];
     let mut theirs = Vec::with_capacity(3);
     for (index, stream) in [launch.stdin, launch.stdout, launch.stderr]
@@ -521,7 +540,7 @@ pub fn spawn(container: &Container, launch: &Launch) -> io::Result<Contained> {
             Attributes: SE_GROUP_ENABLED,
         })
         .collect();
-    let security = SECURITY_CAPABILITIES {
+    let security = container.map(|container| SECURITY_CAPABILITIES {
         AppContainerSid: container.sid.as_psid(),
         Capabilities: if capabilities.is_empty() {
             std::ptr::null_mut()
@@ -530,17 +549,19 @@ pub fn spawn(container: &Container, launch: &Launch) -> io::Result<Contained> {
         },
         CapabilityCount: capabilities.len() as u32,
         Reserved: 0,
-    };
+    });
     let handles: Vec<HANDLE> = theirs
         .iter()
         .map(|handle| handle.as_raw_handle() as HANDLE)
         .collect();
-    let mut attributes = Attributes::new(2)?;
-    attributes.update(
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-        &security,
-        size_of::<SECURITY_CAPABILITIES>(),
-    )?;
+    let mut attributes = Attributes::new(1 + u32::from(security.is_some()))?;
+    if let Some(security) = security.as_ref() {
+        attributes.update(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+            security,
+            size_of::<SECURITY_CAPABILITIES>(),
+        )?;
+    }
     attributes.update(
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
         handles.as_ptr(),
@@ -780,15 +801,18 @@ pub struct PipeServer {
 unsafe impl Send for PipeServer {}
 
 impl PipeServer {
-    pub fn create(name: &str, container: &Sid) -> io::Result<Self> {
+    pub fn create(name: &str, container: Option<&Sid>) -> io::Result<Self> {
         if !name.starts_with(r"\\.\pipe\") {
             return Err(io::Error::other("Invalid pipe name."));
         }
         let user = current_user()?.string()?;
-        let descriptor = Descriptor::parse(&format!(
-            "D:P(A;;GA;;;{user})(A;;GRGW;;;{})S:(ML;;NW;;;LW)",
-            container.string()?
-        ))?;
+        let descriptor = match container {
+            Some(sid) => Descriptor::parse(&format!(
+                "D:P(A;;GA;;;{user})(A;;GRGW;;;{})S:(ML;;NW;;;LW)",
+                sid.string()?
+            ))?,
+            None => Descriptor::parse(&format!("D:P(A;;GA;;;{user})"))?,
+        };
         let mut server = Self {
             name: wide(OsStr::new(name)),
             descriptor,

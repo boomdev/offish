@@ -534,7 +534,7 @@ test("Codex identifies the external destination and sends the selected settings"
             case "conversation_history": return [];
             case "chatgpt_connected": return true;
             case "native_fixture_status": return null;
-            case "codex_models": return {capabilities: {driver:"codex",model_selection:true,effort:true,fast:true,workspace:{native_reads:true}}, account_specific: true, models: [
+            case "provider_models": return {capabilities: {driver:"codex",model_selection:true,effort:true,fast:true,workspace:{native_reads:true}}, account_specific: true, models: [
                 {model: "sample", name: "Sample model", efforts: ["high"], default_effort: "high", fast: true},
             ]};
             case "send_workspace_turn":
@@ -577,7 +577,7 @@ test("Cursor retry sends the previous user draft without a context approval", as
             case "conversation_history": return [];
             case "cursor_connected": return true;
             case "native_fixture_status": return null;
-            case "cursor_models": return {capabilities: {driver:"cursor",model_selection:true,workspace:{native_reads:false}}, account_specific: true, models: [
+            case "provider_models": return {capabilities: {driver:"cursor",model_selection:true,workspace:{native_reads:false}}, account_specific: true, models: [
                 {model: "grok-4.7", name: "Grok 4.7", efforts: [], default_effort: null, fast: false},
             ]};
             case "send_workspace_turn":
@@ -1004,7 +1004,7 @@ test("PDF correction checks image capability and sends single-page turn through 
                 case "conversation_history": return [];
                 case "native_fixture_status": return null;
                 case "chatgpt_connected": return true;
-                case "codex_models": return {
+                case "provider_models": return {
                     capabilities: {driver:"codex",model_selection:true,effort:true,image_input:true},
                     account_specific: true,
                     models: [
@@ -1100,7 +1100,7 @@ test("workspace Ask follows saved tabs, blocks dirty context and respects overri
             case "conversation_history": return [];
             case "native_fixture_status": return null;
             case "chatgpt_connected": return true;
-            case "codex_models": return {models: []};
+            case "provider_models": return {models: []};
             case "send_workspace_turn":
                 sent.push(args.request);
                 throw new Error("Synthetic refusal keeps the draft");
@@ -1194,7 +1194,7 @@ test("Ask separates local preparation from research and model limits without res
             case "conversation_history": return [];
             case "chatgpt_connected": return true;
             case "native_fixture_status": return null;
-            case "codex_models": return {models: []};
+            case "provider_models": return {models: []};
             case "send_workspace_turn":
                 sends++;
                 if (!failure) throw "The active document changed on disk. Reopen it or remove it from Ask.";
@@ -1246,7 +1246,7 @@ test("model changes clear disallowed settings and failed discovery keeps default
             case "conversation_history": return [];
             case "native_fixture_status": return null;
             case "chatgpt_connected": return true;
-            case "codex_models":
+            case "provider_models":
                 if (catalogError) throw catalogError;
                 return {capabilities:{driver:"codex",model_selection:true,effort:true,fast:true},account_specific:true,
                     models:[{model:"rich",efforts:["high"],fast:true},{model:"basic",efforts:[],fast:false}]};
@@ -1297,13 +1297,14 @@ test("a late catalog cannot restore another driver's settings", async t => {
         capabilities: {driver, model_selection:true, fast:driver === "codex"},
         account_specific:true, models:[{model:"same",name:driver,efforts:[],fast:true}],
     });
-    const invoke = async command => {
+    const invoke = async (command, args) => {
         switch (command) {
             case "conversation_history": return [];
             case "native_fixture_status": return null;
             case "chatgpt_connected": case "cursor_connected": return true;
-            case "codex_models": started.resolve(); return delayed.promise;
-            case "cursor_models": return catalog("cursor");
+            case "provider_models":
+                if (args.driver === "cursor") return catalog(args.driver);
+                started.resolve(); return delayed.promise;
             default: assert.fail(command);
         }
     };
@@ -1329,7 +1330,7 @@ test("legacy Cursor overrides are cleared with an explanation", async t => {
             case "chat_settings": return {provider:"cursor",model:"same",effort:"high",fast:true,mode:"ask"};
             case "save_chat_settings": case "native_fixture_status": return null;
             case "cursor_connected": return true;
-            case "cursor_models": return {account_specific:true,capabilities:{driver:"cursor",model_selection:true},
+            case "provider_models": return {account_specific:true,capabilities:{driver:"cursor",model_selection:true},
                 models:[{model:"same",name:"Shared"}]};
             default: assert.fail(command);
         }
@@ -1348,7 +1349,7 @@ test("review comments stay local, removable and separate from the active documen
             case "conversation_history":return [];
             case "native_fixture_status":return null;
             case "chatgpt_connected":return true;
-            case "codex_models":return {models:[]};
+            case "provider_models":return {models:[]};
             case "saved_document_review":return {path:"old.md",revision:"r",summary:{
                 review_id:"report",completed:1,total:1,processed_bytes:3,total_bytes:3,
                 omissions:[],unresolved:[],findings:[{id:"f",finding:{note:"risk",quote:"abc"},batches:[0],evidence:[{start:0,end:3,revision:"r"}]}]}};
@@ -1405,9 +1406,8 @@ for (const [source,destination] of [["cursor","codex"],["codex","cursor"],["open
                 case "conversation_history":return [{id:"source",provider:source,prompt:"Objective",answer:"Private answer",outcome:"complete"}];
                 case "native_fixture_status":return null;
                 case "cursor_connected":case "chatgpt_connected":return true;
-                case "cursor_models":case "codex_models":return {models:[]};
                 case "opencode_connected":return true;
-                case "opencode_models":return {capabilities:{driver:"opencode",model_selection:true},models:[{model:"opencode/example"}]};
+                case "provider_models":if(args.driver !== "opencode") return {models:[]}; return {capabilities:{driver:"opencode",model_selection:true},models:[{model:"opencode/example"}]};
                 case "preview_provider_transfer":
                     assert.deepEqual(args.request.inline,[]);
                     return {token:"nonce",destination,context,skipped_sources:1};
@@ -1456,7 +1456,7 @@ test("OpenCode discovers Zen models and sends the selected model without Codex o
             case "native_fixture_status": return null;
             case "chatgpt_connected": return false;
             case "opencode_connected": return true;
-            case "opencode_models": return {
+            case "provider_models": return {
                 capabilities: {driver:"opencode",model_selection:true}, account_specific:true,
                 models: ["a","b"].map(name => ({model:"opencode/"+name,name})),
             };
@@ -1496,7 +1496,7 @@ test("OpenCode waits for browser approval and keeps public access explicit", asy
                 return new Promise(resolve => {finish=resolve;});
             case "cancel_opencode_login": assert.deepEqual(args,{id:42});finish(false);return;
             case "use_public_opencode": case "disconnect_opencode": return;
-            case "opencode_models": return {
+            case "provider_models": return {
                 capabilities:{driver:"opencode",model_selection:true},account_specific:!calls.includes("use_public_opencode"),
                 models:[{model:"opencode/model"}]
             };
@@ -1508,7 +1508,7 @@ test("OpenCode waits for browser approval and keeps public access explicit", asy
     await $("conversation-provider").onchange();
     assert.equal($("conversation-connect").textContent,"Continue with OpenCode");
     assert.equal($("conversation-send").disabled,true);
-    assert.equal(calls.includes("opencode_models"),false);
+    assert.equal(calls.includes("provider_models"),false);
     const cancelled=$("conversation-connect").click();
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal($("opencode-login").open,true);
@@ -1516,7 +1516,7 @@ test("OpenCode waits for browser approval and keeps public access explicit", asy
     await $("opencode-login-cancel").click();
     await cancelled;
     assert.equal($("opencode-login-code").textContent,"");
-    assert.equal(calls.includes("opencode_models"),false);
+    assert.equal(calls.includes("provider_models"),false);
     const connected=$("conversation-connect").click();
     await new Promise(resolve=>setImmediate(resolve));
     finish(true);
@@ -1526,12 +1526,39 @@ test("OpenCode waits for browser approval and keeps public access explicit", asy
     assert.equal($("opencode-access").textContent,"Console connected");
     assert.equal($("opencode-public").hidden,true);
     assert.equal($("conversation-connect").textContent,"Reconnect OpenCode");
-    assert.equal(calls.at(-1),"opencode_models");
+    assert.equal(calls.at(-1),"provider_models");
     await $("conversation-disconnect").click();
     assert.equal($("conversation-send").disabled,true);
     assert.equal($("opencode-public").hidden,false);
     assert.equal(calls.includes("use_public_opencode"),false);
     await $("opencode-public").click();
-    assert.deepEqual(calls.slice(-2),["use_public_opencode","opencode_models"]);
+    assert.deepEqual(calls.slice(-2),["use_public_opencode","provider_models"]);
     assert.equal($("opencode-access").textContent,"Public access");
 });
+
+for (const driver of ["codex", "cursor", "opencode"]) {
+    test(driver + " unavailable runtime blocks Send, then recovers on refresh", async t => {
+        const $ = fixtureDOM(t);
+        let blocked = true;
+        const invoke = async (command, args) => {
+            switch (command) {
+                case "conversation_history": return [];
+                case "native_fixture_status": return null;
+                case "chatgpt_connected": case "cursor_connected": case "opencode_connected": return true;
+                case "provider_models":
+                    if (args.driver === driver && blocked) throw {runtime_unavailable:"Check installation."};
+                    return {capabilities:{driver:args.driver,model_selection:true},models:[{model:"example"}]};
+                default: assert.fail(command);
+            }
+        };
+        await setupConversation({...setting, invoke})(true);
+        const picker = $("conversation-provider");
+        picker.value = driver;
+        await picker.onchange();
+        assert.match($("conversation-status").textContent, /cannot start.*Check installation/);
+        assert.ok($("conversation-send").disabled);
+        blocked = false;
+        await picker.onchange();
+        assert.ok(!$("conversation-send").disabled);
+    });
+}

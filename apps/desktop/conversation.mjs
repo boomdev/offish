@@ -16,7 +16,8 @@ const PROVIDERS = {
         fallback: "Pilot default",
         destination: "OpenAI via your ChatGPT plan",
         connectedCommand: "chatgpt_connected",
-        modelsCommand: "codex_models",
+        supportsFixture: true,
+        accountName: "ChatGPT",
         connectCommand: "connect_chatgpt",
         disconnectCommand: "disconnect_chatgpt",
         connectLabel: "Continue with ChatGPT",
@@ -34,7 +35,8 @@ const PROVIDERS = {
         fallback: "Choose a Zen model",
         destination: "OpenCode Zen and its model providers (including chat titles)",
         connectedCommand: "opencode_connected",
-        modelsCommand: "opencode_models",
+        requiresModel: true,
+        publicAccess: true,
         connectCommand: "connect_opencode",
         disconnectCommand: "disconnect_opencode",
         connectLabel: "Continue with OpenCode",
@@ -52,7 +54,7 @@ const PROVIDERS = {
         fallback: "Account default",
         destination: "Cursor via your Cursor account",
         connectedCommand: "cursor_connected",
-        modelsCommand: "cursor_models",
+        retrySession: true,
         connectCommand: "connect_cursor",
         disconnectCommand: "disconnect_cursor",
         connectLabel: "Continue with Cursor",
@@ -164,7 +166,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     let deletion = null;
     let accountBusy = false;
     let connected = false;
-    let codexRuntimeUnavailable = false;
+    let runtimeUnavailable = false;
     let fixtureStatus = null;
     let models = [];
     let catalogRequest = 0;
@@ -295,7 +297,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             const cloud = PROVIDERS[provider.value];
             if (!source?.base || !cloud || fixtureStatus !== null || !connected || !chat.id || pending || chat.running) return null;
             return {scope, chatId: chat.id, path: source.path, revision: source.base,
-                provider: provider.value, model: provider.value === "opencode" ? selectedModel()?.model : undefined,
+                provider: provider.value, model: PROVIDERS[provider.value]?.requiresModel ? selectedModel()?.model : undefined,
                 destination: cloud.destination};
         }
     });
@@ -343,22 +345,22 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         send.disabled = locked || (cloud && !canSendCloud());
         send.hidden = Boolean(chat.running);
         const retry = $("conversation-cursor-retry");
-        retry.hidden = !chat.cursorRetry || Boolean(chat.running) || provider.value !== "cursor";
+        retry.hidden = !chat.cursorRetry || Boolean(chat.running) || !cloud?.retrySession;
         retry.disabled = locked || !canSendCloud();
         $("conversation-model-options").hidden = !cloud || !connected || !models.length;
         $("conversation-account").hidden = !cloud || fixtureStatus !== null;
         $("conversation-connect").disabled = locked || accountBusy;
         if (cloud) $("conversation-connect").textContent = connected ? cloud.reconnectLabel : cloud.connectLabel;
-        $("opencode-public").hidden = provider.value !== "opencode" || connected;
+        $("opencode-public").hidden = !cloud?.publicAccess || connected;
         $("opencode-public").disabled = accountBusy || locked;
-        $("conversation-disconnect").textContent = "Disconnect " + (provider.value === "codex" ? "ChatGPT" : cloud?.name);
+        $("conversation-disconnect").textContent = "Disconnect " + (cloud?.accountName ?? cloud?.name);
         $("conversation-disconnect").hidden = !connected || !cloud?.disconnectCommand;
         $("conversation-disconnect").disabled = locked || accountBusy;
         prompt.setAttribute("aria-label", cloud?.label ?? "Message to Codex");
         composer.setEditable(!locked);
         $("conversation-target-open").hidden = Boolean(chat.comments.length) ||
             (mode.value !== "edit" && fixtureStatus !== "editing");
-        $("fixture-grants").hidden = provider.value !== "codex" || fixtureStatus !== "editing";
+        $("fixture-grants").hidden = !cloud?.supportsFixture || fixtureStatus !== "editing";
         $("conversation-target-open").disabled = locked;
         $("conversation-target-clear").disabled = locked;
         $("conversation-cancel").hidden = !chat.running;
@@ -813,9 +815,9 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
 
     function canSendCloud() {
         if (accountBusy) return false;
-        if (provider.value === "opencode") return fixtureStatus === null && connected && Boolean(selectedModel());
-        if (provider.value === "cursor") return fixtureStatus === null && connected;
-        if (fixtureStatus === null) return connected && !codexRuntimeUnavailable;
+        const cloud = PROVIDERS[provider.value];
+        if (fixtureStatus === null) return connected && !runtimeUnavailable && (!cloud?.requiresModel || Boolean(selectedModel()));
+        if (!cloud?.supportsFixture) return false;
         if (fixtureStatus === "editing") {
             return mode.value === "ask" || Boolean(target);
         }
@@ -828,7 +830,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         const owner = chat;
         const token = ++catalogRequest;
         const valid = () => token === catalogRequest && current === generation && driver === provider.value && owner === chat;
-        if (driver === "codex") codexRuntimeUnavailable = false;
+        runtimeUnavailable = false;
         catalogDriver = driver;
         models = [];
         $("opencode-access").hidden = true;
@@ -841,16 +843,16 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         updateEffort();
         if (!cloud || fixtureStatus !== null || !connected) return;
         try {
-            const catalog = await invoke(cloud.modelsCommand);
+            const catalog = await invoke("provider_models", {driver});
             if (!valid()) return;
             models = declaredModels(catalog, driver);
             catalogWorkspace = catalog.capabilities?.driver === driver ? catalog.capabilities.workspace : null;
             updateRouteLabel();
             if (!models.length) {
-                status(driver === "opencode" ? "No OpenCode Zen models available. Reopen settings to retry." : "Model options unavailable. Using the provider default.");
+                status(cloud.requiresModel ? "No OpenCode Zen models available. Reopen settings to retry." : "Model options unavailable. Using the provider default.");
                 return;
             }
-            if (driver === "opencode") {
+            if (cloud.publicAccess) {
                 $("opencode-access").textContent = catalog.account_specific ? "Console connected" : "Public access";
                 $("opencode-access").hidden = false;
             }
@@ -859,7 +861,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             const preferred = chat.controls?.provider === driver ? chat.controls.model : null;
             const fallback = models.find(entry => entry.model === cloud.preferredModel)?.model ?? models[0]?.model ?? "";
             // A missing saved Zen model must never silently select another paid model.
-            const needsChoice = driver === "opencode" && (preferred || catalog.account_specific);
+            const needsChoice = cloud.requiresModel && (preferred || catalog.account_specific);
             model.value = models.some(entry => entry.model === preferred) ? preferred : needsChoice ? "" : fallback;
             updateEffort();
             const chosen = models.find(entry => entry.model === model.value);
@@ -870,21 +872,21 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 }
                 if (chosen.fast) fast.checked = Boolean(chat.controls.fast);
             }
-            if (driver === "opencode" && !chosen) status((preferred ? "Saved model unavailable. " : "") +
+            if (cloud.requiresModel && !chosen) status((preferred ? "Saved model unavailable. " : "") +
                 "Choose a Zen model before sending. Usage may incur charges.");
             else if (preferred && preferred !== model.value) status("Saved model unavailable. Selected " + chosen.name + ".");
             else if (chosen && preferred === model.value &&
                 ((chat.controls.effort && effort.value !== chat.controls.effort) || (chat.controls.fast && !fast.checked))) {
                 status("This model no longer lists all saved options. Unsupported effort or fast settings were cleared.");
             } else if (!catalog.account_specific) status(cloud.catalogNotice);
-            else if (driver === "opencode") status("OpenCode Console connected. Usage may incur charges.");
+            else if (cloud.requiresModel) status("OpenCode Console connected. Usage may incur charges.");
         } catch (error) {
             if (!valid()) return;
-            if (driver === "codex" && typeof error?.runtime_unavailable === "string") {
-                codexRuntimeUnavailable = true;
-                status("Codex cannot start on this machine. " + error.runtime_unavailable);
+            if (typeof error?.runtime_unavailable === "string") {
+                runtimeUnavailable = true;
+                status(cloud.name + " cannot start on this machine. " + error.runtime_unavailable);
             } else {
-                status((driver === "opencode" ? "OpenCode models unavailable. " :
+                status((cloud.requiresModel ? "OpenCode models unavailable. " :
                     "Model options unavailable. Using the provider default. ") + String(error));
             }
         }
@@ -1040,14 +1042,14 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     async function manageAccount(connect, usePublic = false) {
         const cloud = PROVIDERS[provider.value];
         if (!cloud || fixtureStatus !== null || chat.id === null || busy || pending || chat.running || accountBusy) return;
-        if (usePublic && (provider.value !== "opencode" || connected)) return;
+        if (usePublic && (!cloud?.publicAccess || connected)) return;
         const current = generation;
         accountBusy = true;
         if (connect && !usePublic) status(cloud.signingIn);
         render();
         try {
             if (usePublic) await invoke("use_public_opencode");
-            else if (connect && provider.value === "opencode") {
+            else if (connect && cloud.publicAccess) {
                 if (!await consoleLogin(current)) {
                     if (current === generation) status("OpenCode sign-in cancelled.");
                     return;

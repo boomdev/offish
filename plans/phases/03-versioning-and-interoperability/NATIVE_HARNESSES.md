@@ -1,5 +1,7 @@
 # Native workspace tools with reviewed changes
 
+**Highest priority** · Resume [DC-33U universal providers](UNIVERSAL_PROVIDERS.md) before any other work. Codex owns implementation, validation and acceptance. All other work is paused until acceptance.
+
 **Phase 3 document collaboration · implementation in progress** · 25 December 2026 · Codex planning and acceptance · AI-01/02, WS-01/02, CHG-01/02, NFR-01/02/03/04/06
 
 **Current desktop behavior.** Ordinary Codex and Cursor Ask and Edit on Linux use a fresh, private filesystem view of the authorized workspace by default. [ADR-0036](../../decisions/ADR-0036-codex-native-workspace.md) and [ADR-0037](../../decisions/ADR-0037-cursor-native-workspace.md) govern these routes. Offish checks the final changes and publishes only what the user accepts. Other platforms and providers use the existing routes.
