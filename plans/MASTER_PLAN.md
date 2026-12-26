@@ -1,7 +1,5 @@
 # Offish master plan
 
-**Highest priority** · Resume [DC-33U universal providers](phases/03-versioning-and-interoperability/UNIVERSAL_PROVIDERS.md) before any other work. Codex owns implementation, validation and acceptance. All other work is paused until acceptance.
-
 Status: Proposed · 26 November 2026
 
 ## Vision and users
@@ -104,7 +102,7 @@ Offish tools operate on a staged representation. External agents that need a sub
 
 Ordinary Linux Codex and Cursor workspace chat uses native tools over private snapshots. Offish verifies cited lines and reviews proposed changes before publication. See [ADR-0036](decisions/ADR-0036-codex-native-workspace.md) and [ADR-0037](decisions/ADR-0037-cursor-native-workspace.md).
 
-Use one Offish-owned workspace lifecycle for provider turns. Provider connectors handle sign-in, model discovery and provider protocols. Offish owns scope, containment, verified evidence and reviewed publication. Qualify each connector and platform runner pairing before enabling native workspace access. See [ADR-0038](decisions/ADR-0038-shared-provider-workspace-runtime.md).
+Follow [ADR-0039](decisions/ADR-0039-universal-providers.md) for all providers and operating systems. Use one Offish-owned workspace lifecycle for provider turns. Standard Windows builds use the same Codex and Cursor connectors with Offish-mediated workspace access. Provider connectors handle sign-in, model discovery and provider protocols. Offish owns scope, containment, verified evidence and reviewed publication. Qualify each connector and platform runner pairing before enabling native workspace access. See [ADR-0038](decisions/ADR-0038-shared-provider-workspace-runtime.md).
 
 ### Interoperability, Git, and sync
 

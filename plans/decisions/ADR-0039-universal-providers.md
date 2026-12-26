@@ -1,8 +1,10 @@
 # ADR-0039 · Universal provider integration and mediated process trust
 
-Accepted direction, 26 December 2026 · [DC-33U](../phases/03-versioning-and-interoperability/UNIVERSAL_PROVIDERS.md). Extends ADR-0030 and ADR-0038. Supersedes the mandatory offline AppContainer and exclusive OS network boundary in ADR-0025 and ADR-0020 for **mediated Windows Codex only**. Linux isolation, Windows converters and native workspace isolation remain in force.
+Accepted, 26 December 2026 · [DC-33U](../phases/03-versioning-and-interoperability/UNIVERSAL_PROVIDERS.md). Extends ADR-0030 and ADR-0038. Supersedes the mandatory offline AppContainer and exclusive OS network boundary in ADR-0025 and ADR-0020 for **mediated Windows Codex only**. Linux isolation, Windows converters and native workspace isolation remain in force.
 
 ## Decision
+
+Use the same provider interface on every operating system. Each provider has one connector across platforms. The shared router selects workspace access using the operation, provider capabilities, platform qualification, account and grant. For ordinary authorized Ask and Edit, Codex and Cursor use native tools on a private snapshot on Linux and Offish-mediated access on standard Windows builds. Both routes use the same Offish review and publication rules.
 
 Offish owns the conversation lifecycle, account and grant checks, allowed document tools, evidence, staged changes and publication. Only Offish applies accepted proposals after revision checks. Connectors own protocol, account binding, supported settings, launch requirements and event translation. Platform services own process creation, profile isolation, paths and tree cleanup. Use one capability contract for every driver and platform. Desktop UI and dispatch must respect actual available capabilities. Unsupported native permission modes stay unavailable. No provider gets broader rights as an automatic retry.
 

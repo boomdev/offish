@@ -1,8 +1,6 @@
 # Phase 3 · Document collaboration
 
-**Highest priority** · Resume [DC-33U universal providers](UNIVERSAL_PROVIDERS.md) before any other work. Codex owns implementation, validation and acceptance. All other work is paused until acceptance.
-
-Status · DC-01 through DC-33F accepted. DC-33K and DC-33L accepted on Linux. Windows native qualification remains DC-33M. DC-34 is the next release benchmark. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33F accepted. DC-33K and DC-33L accepted on Linux. [DC-33U](UNIVERSAL_PROVIDERS.md) closed on 26 December 2026 after Codex and Cursor passed Ask and Edit on Linux and Windows. [ADR-0039](../../decisions/ADR-0039-universal-providers.md) governs future integrations. [DC-33M Windows native workspace access](NATIVE_HARNESSES.md#dc-33m-deferred-windows-native-workspace-access) is deferred. DC-34 is the next release benchmark. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -149,7 +147,7 @@ Depends on A–E. AI-01, AI-02, IO-01, CHG-01, NFR-02–NFR-06. Keep each route 
 | DC-33J | H / H / H | Enable native Cursor file tools in ordinary Linux Ask and Edit. Verify draft isolation, private file changes, citations, account-scoped follow-up and Accept or Reject. Track signed-in and Windows evidence separately. See [ADR-0037](../../decisions/ADR-0037-cursor-native-workspace.md). |
 | DC-33K | H / M / H | Extract the shared native workspace lifecycle and review from Codex ownership. Preserve Linux Codex and Cursor behavior and verify both through the common path. |
 | DC-33L | H / M / H | Resolve routes from capabilities and the qualified runner through the common adapter contract. Verify registration, continuity, effective disclosures and cancellation. |
-| DC-33M | H / H / H | Qualify the common Windows runner and each connector using the [native workspace acceptance matrix](NATIVE_HARNESSES.md#acceptance-matrix). |
+| DC-33M | H / H / H | Deferred. When resumed, follow the [seven-step Windows plan](NATIVE_HARNESSES.md#dc-33m-deferred-windows-native-workspace-access). Assess Codex and Cursor separately against the [native workspace acceptance matrix](NATIVE_HARNESSES.md#acceptance-matrix) under the documented trust model. |
 | DC-34 | M / M / M | Run the benchmark below on Omarchy with the signed-in Codex product provider using authorized synthetic data. Record model, build, results and gaps. |
 | DC-35 | M / M / M | Repeat with the Cursor product provider and verify consented switching. Track parity gaps separately. |
 | DC-36 | M / M / H | Run integrated regression and recovery checks, review containment and document rollout switches, downgrade behavior and platform gaps. Require evidence before enabling each qualified path. |

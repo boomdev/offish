@@ -1,7 +1,5 @@
 # Phase 3 — Versioning and interoperability
 
-**Highest priority** · Resume [DC-33U universal providers](UNIVERSAL_PROVIDERS.md) before any other work. Codex owns implementation, validation and acceptance. All other work is paused until acceptance.
-
 Status: Draft · 29 November 2026\
 Owner: Project maintainer\
 Master requirements: GIT-01, IO-01, IO-02, SYNC-01, WS-01–WS-03, DOC-01, REF-01, AI-01, AI-02, CHG-01, NFR-01, NFR-03–NFR-06\
@@ -28,9 +26,9 @@ The [native provider sessions plan](AI_PROVIDER_SESSIONS.md) follows
 P3-16. The architecture is approved for prototyping under
 [ADR-0022](../../decisions/ADR-0022-native-provider-sessions.md) and has
 separate implementation and rollout gates.
-Current work covers Cursor's production rollout controls and an ordinary
-workspace path for native Codex sessions. Signed-in tests, review and
-platform qualification govern which paths can become defaults.
+[DC-33U](UNIVERSAL_PROVIDERS.md) established the shared provider
+interface for all platforms. Follow [ADR-0039](../../decisions/ADR-0039-universal-providers.md)
+for new integrations and qualify native workspace access separately.
 The [workspace AI access plan](WORKSPACE_AI_ACCESS.md) governs folder
 disclosure, default workspace research, and reviewed changes.
 

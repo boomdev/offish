@@ -1,8 +1,7 @@
 # Working on Offish
 
-**Highest priority** · Resume [DC-33U universal providers](plans/phases/03-versioning-and-interoperability/UNIVERSAL_PROVIDERS.md) before any other work. Codex owns implementation, validation and acceptance. All other work is paused until acceptance.
-
 - Follow the applicable phase plan and accepted decisions. Surface conflicts before changing behavior or architecture.
+- Follow [ADR-0039](plans/decisions/ADR-0039-universal-providers.md) for AI integrations. Share conversation and review logic across platforms. Keep provider protocols in connectors and OS-specific execution in platform services.
 - Prefer open standards and maintained open-source components. Assess licensing, portability and maintenance before adding dependencies.
 - Preserve user edits and keep changes scoped. Write project documentation in English.
 - Test implemented behavior, run the specified checks and record results.
