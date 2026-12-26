@@ -477,7 +477,9 @@ fn pinned_research_turn_uses_the_production_transport_offline() {
     let workspace = ActiveWorkspace::open(
         SavedWorkspace {
             id: 1,
-            roots: vec![notes],
+            // Temporary paths can be aliases, including Windows short names.
+            // Use the same canonical roots as the desktop folder picker.
+            roots: crate::workspaces::canonical_roots(vec![notes]).unwrap(),
             custom_name: None,
             retired_root_ids: Default::default(),
             open_documents: Vec::new(),

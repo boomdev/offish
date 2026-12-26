@@ -162,8 +162,10 @@ impl Session {
             "--symlink",
             "usr/lib",
             "/lib",
-            "--symlink",
-            "usr/lib",
+            // Ubuntu's loader lives under /lib64 and points into the
+            // multiarch directory. Arch aliases /lib64 to /usr/lib.
+            "--ro-bind-try",
+            "/lib64",
             "/lib64",
             "--dir",
             "/home/test",

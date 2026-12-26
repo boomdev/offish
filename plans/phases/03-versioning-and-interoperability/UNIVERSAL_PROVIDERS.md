@@ -2,7 +2,7 @@
 
 **Highest priority, 26 December 2026.** The maintainer directed Codex to do all planning, implementation, correction, tests and acceptance. No Cursor handoff. Pause every other workstream, including DC-34, unrelated DC-33M experiments and feature work, until this is accepted. Resume here after any interruption. Continue through the next incomplete step without waiting for a new handoff. Keep the priority visible while platform evidence is outstanding.
 
-[Decision 0039](../../decisions/ADR-0039-universal-providers.md) · [Phase 3](DOCUMENT_COLLABORATION.md) · AI-01/02, WS-02, CHG-01/02, NFR-03/04/06. Starting point `de27b74` on main, clean checkout. The maintainer reproduced Codex 0.180.0 failing to canonicalize CODEX_HOME before sign-in in AppContainer. The latest preflight diagnoses this but cannot restore chat. Choosing a default model cannot help a dead runtime.
+[Decision 0039](../../decisions/ADR-0039-universal-providers.md) · [Phase 3](DOCUMENT_COLLABORATION.md) · AI-01/02, WS-02, CHG-01/02, NFR-03/04/06. Starting point `de27b74` on main, clean checkout. The maintainer reproduced Codex 0.180.0 failing to canonicalize CODEX_HOME before sign-in in AppContainer. The preflight at that revision diagnosed the failure but could not restore chat. Choosing a default model cannot help a dead runtime.
 
 ## Intent to preserve
 
@@ -34,7 +34,28 @@ Use the [DC model table](DOCUMENT_COLLABORATION.md#model-assignments) and direct
 
 Read this section, ADR-0039 and the current diff first. Compare `git status --short`, `git diff`, `git diff --cached` and commits since `de27b74`. Preserve any concurrent changes. Update this section at each milestone with paths, tests and outstanding dependencies. A written plan, cross-build or passing synthetic provider alone does not establish live Windows acceptance.
 
-**U6 in progress. Resume on a native Windows host.** The implementation is in the working tree. Windows runtime acceptance and signed-in testing are open. Keep the priority in place until the acceptance matrix is complete. Codex owns corrections directly. No change of model was available inside this session.
+**U6 in progress.** The provider implementation and Linux Cursor fix are in `9cab0e6`. The maintainer confirmed all eight ordinary Ask and Edit combinations on 26 December 2026. Preserve these results when resuming. Check the CI follow-up and remaining acceptance items below. Codex owns corrections directly.
+
+### Maintainer verification · 26 December 2026
+
+| Operating system | Provider | Ask | Edit |
+|---|---|---|---|
+| Linux | Codex | Passed | Passed |
+| Linux | Cursor | Passed | Passed |
+| Windows | Codex | Passed | Passed |
+| Windows | Cursor | Passed | Passed |
+
+This resolves the reported Windows Codex connection blocker and Linux Cursor editing failure for ordinary use. The report did not specify exact provider versions, individual review actions, or the experimental Windows native workspace build. Keep those claims separate.
+
+### CI follow-up
+
+[Run 52012423237](https://github.com/boomdev/offish/actions/runs/52012423237) on `9cab0e6` built the Windows desktop and passed six of seven focused checks. The research fixture failed before contacting App Server. Linux failed the OpenCode account-switch fixture and PDF rendering prerequisite. The three Windows profile, installation and Job checks passed, along with discovery and resume, document delivery and review. The fourth App Server case stopped when the saved root did not open.
+
+- The research test now uses the desktop folder picker’s canonical root handling. An aliased temporary path reproduced the exact failure on Linux before the correction and passed afterwards. The actual alias on the Windows runner was not logged.
+- OpenCode’s ACP launcher now mounts the host’s `/lib64` read-only when available. The previous mapping to `/usr/lib` prevented Python from starting in a simulated Ubuntu multiarch layout. The account-switch test passed under that layout with the correction.
+- The Ubuntu job now installs `poppler-utils` for `pdfinfo` and `pdftoppm`. Production workspace validation and the CI test selection are unchanged.
+
+Local follow-up passed 347 Rust tests with DOCX isolation required, all four installed Codex regression cases, the aliased path repeat, four ACP offline cases and the simulated Ubuntu loader check. Formatting, workflow YAML, desktop check, build and diff checks passed. Clippy completed with warnings. The hosted rerun is still pending.
 
 ### Implementation map
 
@@ -52,7 +73,7 @@ The maintainer reported a denied edit of an existing Markdown file in native Cur
 
 Implemented in `apps/desktop/src/agent/cursor/workspace.rs`. Linux native Cursor Edit uses a read-only bind of `/proc/self/fd` and [Bubblewrap's PID 1 option](https://github.com/containers/bubblewrap/blob/main/bubblewrap.c) so the directory belongs to the process executing Node. Ask and the native Codex command sandbox keep procfs absent. No Windows launcher or model approval change is required.
 
-On 26 December 2026 both focused tests failed before the fix with missing descriptor paths and passed after it. An independent temporary offline probe of the installed Cursor 2026.12.23-045d656 writer reproduced the verification refusal, then extended a three-line Markdown file to six lines and created another file inside the actual Offish namespace with Bubblewrap 0.13.1. The committed tests exercise the descriptor operations without depending on private CLI module names. Desktop chat with a scripted CLI verified citations, unchanged originals on preview and Reject, and six lines after Accept. Repeat with `cargo test --locked --no-default-features --lib agent::cursor::workspace:: -- --ignored --test-threads=1`. The follow-up also passed 347 Rust tests, 132 frontend tests, formatting, desktop check and build, and diff checks. Clippy completed with the existing warnings. A signed-in model turn remains a separate gate.
+On 26 December 2026 both focused tests failed before the fix with missing descriptor paths and passed after it. An independent temporary offline probe of the installed Cursor 2026.12.23-045d656 writer reproduced the verification refusal, then extended a three-line Markdown file to six lines and created another file inside the actual Offish namespace with Bubblewrap 0.13.1. The committed tests exercise the descriptor operations without depending on private CLI module names. Desktop chat with a scripted CLI verified citations, unchanged originals on preview and Reject, and six lines after Accept. Repeat with `cargo test --locked --no-default-features --lib agent::cursor::workspace:: -- --ignored --test-threads=1`. The follow-up also passed 347 Rust tests, 132 frontend tests, formatting, desktop check and build, and diff checks. Clippy completed with the existing warnings. The maintainer subsequently confirmed live Cursor Edit on Linux.
 
 ### Evidence and next actions
 
@@ -60,17 +81,16 @@ On 26 December 2026 both focused tests failed before the fix with missing descri
 - Linux Rust verification passed with 311 unit, 11 Markdown and 25 workspace tests, plus 32 ignored by default. Run `cargo test --locked --offline --no-default-features -- --test-threads=2` with the host systemd user bus available for the PDF checks. The first sandboxed run lacked that bus and also reported a history lease error. Both full host reruns passed. The ACP feature run passed five tests plus four separately selected offline cases. Formatting, locked desktop check, build, Node tests, YAML parsing and whitespace checks passed. System Clippy completed with warnings, including existing type complexity and style findings.
 - Repeating the restart case uncovered a second fixture issue. A polling reader swept a temporary evidence file before publication. A focused concurrent polling test failed with a missing file before the correction. `agent/native.rs` now holds the same directory lock for staging and publication as for cleanup. The focused case passed 20 repetitions. One installed App Server startup ended early under concurrent cross-build load when temporary storage also reached quota. After freeing temporary storage, all 20 consecutive restart and review cycles passed in a separate run. No product retries were added.
 - Windows x86_64 GNU cross-checks from Linux passed with warnings denied for the ordinary and native candidate test targets, default desktop check and linking the ordinary library test executable. The latest link passed with incremental compilation disabled after clearing temporary cross-build caches. No Windows executable ran on Linux. No macOS host exists in this checkout. OpenCode remains Linux-only. No new application dependency.
-- Use [Windows qualification](../../../apps/desktop/src/agent/workspace/WINDOWS_QUALIFICATION.md#ordinary-windows-provider-regression-dc-33u) first on Windows. The Windows job in `.github/workflows/phase-1.yml` installs the SHA-512 pinned 0.180.0 x64 package into a temporary path with spaces. It must report three profile, installation and Job checks and four offline App Server scenarios. The workflow has not run on this local change. Do not equate cross-compilation with that gate.
-- After those checks, build and launch the standard desktop, test with a disposable workspace and an authorized account, and record each row below. Record the OS, package version, build, pass or failing step and sanitized diagnostic. Never commit tokens, raw prompts, personal paths or the contents of provider state. A failed gate takes priority over all subsequent feature work. Reproduce in a focused fixture, correct the shared layer or connector responsible, repeat the gate and update this checkpoint.
+- Use the [Windows runbook](../../../apps/desktop/src/agent/workspace/WINDOWS_QUALIFICATION.md#ordinary-windows-provider-regression-dc-33u) for the remaining checks. The Windows job in `.github/workflows/phase-1.yml` pins 0.180.0 for the seven focused tests. Check a fresh run containing the CI corrections. Rerunning the previous commit would exercise the old fixture.
+- Record only missing evidence. Keep tokens, raw prompts, personal paths and provider state out of the report. Record the OS, package version, build and any sanitized diagnostic when available.
 
 | Remaining gate | Status |
 |---|---|
-| Native Windows MSVC build, ordinary suite and seven focused checks using Codex 0.180.0 | Awaiting Windows |
-| Windows Codex sign-in, discovery, default, Ask, cited read, Edit preview with original unchanged, Reject, Accept, cancel, restart and disconnect | Awaiting Windows and authorized account |
-| Windows Cursor ordinary route, equivalent supported scenarios and account cleanup | Awaiting Windows and authorized account |
-| Linux live verification of supported routes for Codex, Cursor and opt-in OpenCode | Awaiting authorized live tests |
-| Final acceptance | Review the evidence above, update this checkpoint and remove the temporary priority notices together. Native Windows workspace access stays separately gated by DC-33M. |
-
+| CI with corrections | Awaiting a new run on Windows and Ubuntu. The previous Windows build passed. |
+| Windows ordinary Rust suite | Results for the current implementation have not been reported. |
+| Codex and Cursor on Windows and Linux | Ask and Edit passed for both providers on both systems. Fresh sign-in, model list and default, citations, unchanged original at preview, Reject, Accept, cancel, restart and disconnect were not reported separately. |
+| Opt-in OpenCode on Linux | Offline cases passed. Live verification remains open. |
+| Final acceptance | Review outstanding evidence before removing the priority notices. Native Windows workspace access stays separately gated by DC-33M. |
 
 ### Reproduce offline Linux checks
 

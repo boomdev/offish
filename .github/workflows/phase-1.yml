@@ -26,6 +26,7 @@ jobs:
             bubblewrap \
             build-essential \
             dbus-user-session \
+            poppler-utils \
             python3
           archive="$(mktemp)"
           trap 'rm -f "$archive"' EXIT
