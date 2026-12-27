@@ -1,4 +1,4 @@
-# Offish Sheet v1
+# Offish Sheet v1 and v2
 
 [ADR-0034](../../decisions/ADR-0034-spreadsheet-format.md) selects this format for the [Phase 4 MVP](PLAN.md). Sections 1–6 define the file and its interpretation. Sections 7–8 describe editor and review behavior. Section 9 separates current evidence from future work. Examples use [sparse.sheet](fixtures/sparse.sheet) and [budget.sheet](fixtures/budget.sheet).
 
@@ -37,10 +37,11 @@ D1 evaluates to 180 and D8 to 200. B8 contains the text `002`. The two holes on 
 
 | Top-level key | Type | Meaning |
 | --- | --- | --- |
-| `version` | Required integer, exactly 1 | Offish schema version, independent of the TOON specification version |
+| `version` | Required integer, 1 or 2 | Offish schema version, independent of the TOON specification version |
 | `data` | Optional object | Standalone values and named tables |
 | `formulas` | Optional object | One expression per occupied formula address |
-| `layout` | Optional object | Merge rectangles and per-cell styles |
+| `layout` | Optional object | Merge rectangles, per-cell styles, and v2 axis sizes |
+| `namedRanges` | Optional v2 object | Sheet-local names mapped to an A1 address or rectangle |
 
 Use full key names. Write new sections in the order above and omit unused sections. Readers must accept other section orders and preserve them. Reject duplicate keys at every level, including duplicates after decoding quoted keys. No last-write-wins behavior. Unknown versions open read-only with the original bytes intact. Never guess a downgrade. A migration requires a preview, user acceptance and a recovery checkpoint.
 
@@ -83,15 +84,20 @@ Use finite binary64 numbers, a decimal point and no grouping separators. Follow 
 
 Each key in `formulas` is one address. Its value must be a string beginning with `=`. Writers quote expressions. Preserve the author's original expression instead of serializing an engine reconstruction. References resolve against the entire sheet, including later records and other formulas.
 
-The initial evaluator accepts decimal constants, same-sheet A1 references, parentheses, unary signs, binary `+ - * /` and `SUM` of one inclusive rectangular range. Use English function names, a period for decimals and ordinary arithmetic precedence. A compact grammar for the supported evaluator follows. Spaces may separate tokens. Formula references and function names are case insensitive.
+The evaluator accepts decimal constants, same-sheet A1 references, mixed and absolute markers, parentheses, unary signs, binary `+ - * /`, `SUM` of one inclusive rectangular range, `VLOOKUP`, quoted strings, `TRUE`/`FALSE`, and on v2 sheet-local names and workspace file references. Use English function names, a period for decimals and ordinary arithmetic precedence. A compact grammar for the supported evaluator follows. Spaces may separate tokens. Formula references and function names are case insensitive.
 
 ```text
 formula    = "=" expression
 expression = term { ("+" | "-") term }
 term       = factor { ("*" | "/") factor }
-factor     = ("+" | "-") factor | "(" expression ")" | decimal | address
+factor     = ("+" | "-") factor | "(" expression ")" | decimal | string
+           | address | name | file "!" address [ ":" address ]
            | "SUM(" address ":" address ")"
+           | "VLOOKUP(" expression "," table "," expression [ "," expression ] ")"
+table      = address ":" address | name | file "!" address ":" address
+address    = [ "$" ] column [ "$" ] row
 decimal    = digits [ "." digits ]
+string     = '"' { character | '""' } '"'
 ```
 
 Use typed engine setters. Validate the entire expression against the supported grammar before sending it to the engine. Never execute scripts, macros, shell commands, volatile functions, network requests or external references. Recalculate affected dependencies after a committed edit. Results, dependency graphs, errors, viewport and selection stay out of the file.
@@ -185,4 +191,28 @@ The [experiment](spikes/toon/README.md) covers existing-value replacement, stric
 | Break a table width, switch tabs and return | Keep the invalid source draft for repair |
 | Open an unknown future version | Read-only, no conversion or write |
 
-**Deferred recommendations.** A future fill rule could assign `"D2:D10001"` the expression `"=B2*C2"` anchored at D2, adjusting relative references per row. Define absolute references, exceptions, overlap handling and the effect of editing one result before introducing range keys. V1 accepts single formula addresses only. Implicit row numbering, multiple sheets, named ranges, date types, structural moves and reference rewriting, charts, conditional formatting and exchange formats need separate designs. Preserve v1 files through explicit migrations when compatibility changes.
+## 10. Offish Sheet v2
+
+Version 2 is a compatible superset of version 1. Existing valid v1 files open, edit and save as v1. Unknown versions remain read-only. A v1 operation that needs v2 shows the version change with the requested edit and requires explicit acceptance. Publishing an upgrade of a saved file uses the existing recovery checkpoint against the saved revision. Cancelling leaves the draft unchanged. Source edits cannot bypass that acceptance on save.
+
+### Named ranges
+
+`namedRanges` maps a sheet-local name to a quoted A1 address or inclusive rectangle. Names are case-insensitive. A name starts with a letter or underscore and continues with letters, digits, underscores or periods. Names cannot match an A1 or R1C1 address, `TRUE`, `FALSE`, `R`, `C`, `SUM` or `VLOOKUP`. Formulas resolve names in the engine. Rename rewrites matching formula tokens and leaves strings, function names and lookalike names unchanged.
+
+### Axis sizes
+
+`layout.rowHeights` maps row numbers to positive pixel heights. `layout.columnWidths` maps column letters to positive pixel widths. Persist only non-default sizes. Defaults are 28 px rows and 114 px columns. Resize is clamped to 16–240 px for rows and 32–480 px for columns.
+
+### File links
+
+v2 formulas may reference another saved `.sheet` file with a workspace-root-relative path: `='inputs/rates.sheet'!B2` and `=SUM('inputs/rates.sheet'!$B$2:$B$5)`. Double a quote inside the path. Reject traversal, absolute paths, drive or UNC paths, URL schemes and symlink escapes. Linked cells read saved values, including when the target has an unsaved draft. Structural edits and workspace moves do not rewrite formulas in other files. Missing or invalid targets become reference errors. Cycles become circular-reference errors.
+
+### Clipboard
+
+Copy writes tabular Unicode text, an HTML table and a versioned Offish payload with typed cells, formulas, source coordinates and supported styles. Paste All, Values Only, Formulas Only and Format Only apply at the selected top-left cell. Plain text that looks like a formula stays text when the origin is ambiguous.
+
+### Styles and number formats
+
+The editor renders validated `#RRGGBB` colors, bold, bounded font sizes, `left`/`center`/`right` alignment and the number formats `0`, `0.0`, `0.00`, `#,##0`, `#,##0.00` and `yyyy-mm-dd`. Formatting changes display only. Unknown properties stay inert and preserved.
+
+**Deferred recommendations.** V1 accepts single formula addresses only. Implicit row numbering, multiple sheets, charts, conditional formatting, XLSX exchange and new merge or formatting tools need separate designs. Preserve v1 files through explicit migrations when compatibility changes.

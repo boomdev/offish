@@ -203,6 +203,9 @@ enum ReviewAction {
         checkpoint_id: u64,
         chain: u64,
     },
+    Upgrade {
+        chain: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -406,6 +409,16 @@ impl Store {
                             .retain(|checkpoint| checkpoint.id < checkpoint_id);
                         chain
                     }
+                    ReviewAction::Upgrade { chain } => {
+                        state.keep(Checkpoint {
+                            id: pending.id,
+                            chain: Some(chain),
+                            operation_id: "upgrade".into(),
+                            hunk_ids: vec!["upgrade".into()],
+                            before: pending.before,
+                        });
+                        chain
+                    }
                 };
                 state.head = Some(Head {
                     revision: pending.after,
@@ -536,18 +549,59 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn publish_sheet_upgrade(&self, path: &str, base: &str, text: &str) -> io::Result<Save> {
+        let locked = self.locked_document(path)?;
+        let captured = ReviewSnapshot::read(&locked)?;
+        if captured.revision != base {
+            return Ok(Save::Conflict {
+                disk: captured.into_document(),
+            });
+        }
+        let source = std::str::from_utf8(&captured.bytes).map_err(io::Error::other)?;
+        crate::sheet::validate_upgrade(source, text)?;
+        let private = self.review_private()?;
+        let store = self
+            .review_store(&locked, &private, true)?
+            .expect("created review store");
+        let mut state = store.load()?;
+        require_resolved(store.reconcile(&locked, &mut state, Some(&captured.revision))?)?;
+        self.clear_committed_journal(&locked.directory, &locked.name, &private)?;
+        let checkpoint_id = state.next_id;
+        let chain = state.head.as_ref().map_or(checkpoint_id, |head| head.chain);
+        replace_with_checkpoint(
+            &locked,
+            &store,
+            &mut state,
+            &captured,
+            text,
+            ReviewAction::Upgrade { chain },
+            || Ok(()),
+            |_| Ok(()),
+        )
+    }
+
     pub fn accept_proposal(
         &self,
         proposal: &Proposal,
         selected: &[String],
     ) -> io::Result<Acceptance> {
-        self.accept_with_hook(proposal, selected, |_| Ok(()))
+        self.accept_with_hook(proposal, selected, None, |_| Ok(()))
+    }
+
+    pub fn accept_proposal_with_dependencies(
+        &self,
+        proposal: &Proposal,
+        selected: &[String],
+        dependencies: &[crate::sheet::LinkStamp],
+    ) -> io::Result<Acceptance> {
+        self.accept_with_hook(proposal, selected, Some(dependencies), |_| Ok(()))
     }
 
     fn accept_with_hook(
         &self,
         proposal: &Proposal,
         selected: &[String],
+        expected: Option<&[crate::sheet::LinkStamp]>,
         hook: impl FnMut(SaveStep) -> io::Result<()>,
     ) -> io::Result<Acceptance> {
         let locked = self.locked_document(&proposal.path)?;
@@ -559,11 +613,25 @@ impl Workspace {
         }
         let source = std::str::from_utf8(&captured.bytes).map_err(io::Error::other)?;
         let (output, remaining) = proposal.select(source, selected)?;
+        let mut reviewed_stamps = None;
         if is_sheet(&locked.name) {
             if proposal.hunks.len() != 1 {
                 return Err(invalid("Expected one spreadsheet batch."));
             }
-            crate::sheet::review(source, &output)?;
+            let read = |link: &str| match self.read(link) {
+                Ok(document) => Ok(document.text.map(|text| (text, document.revision))),
+                Err(_) => Ok(None),
+            };
+            let (links, stamps) = crate::sheet::load_link_graph_snapshot(&[source, &output], read)?;
+            if let Some(expected) = expected
+                && !crate::sheet::stamps_match(expected, &stamps)
+            {
+                return Err(invalid(
+                    "A linked spreadsheet changed. Review the current revision.",
+                ));
+            }
+            crate::sheet::review_linked(source, &output, &links)?;
+            reviewed_stamps = Some(stamps);
         }
         let private = self.review_private()?;
         let store = self
@@ -579,8 +647,33 @@ impl Workspace {
             hunk_ids: selected.into(),
             chain,
         };
+        let publish_source = source.to_string();
+        let publish_output = output.clone();
         match replace_with_checkpoint(
-            &locked, &store, &mut state, &captured, &output, action, hook,
+            &locked,
+            &store,
+            &mut state,
+            &captured,
+            &output,
+            action,
+            || {
+                if let Some(expected) = reviewed_stamps.as_deref() {
+                    let (_, published) = crate::sheet::load_link_graph_snapshot(
+                        &[&publish_source, &publish_output],
+                        |link| match self.read(link) {
+                            Ok(document) => Ok(document.text.map(|text| (text, document.revision))),
+                            Err(_) => Ok(None),
+                        },
+                    )?;
+                    if !crate::sheet::stamps_match(expected, &published) {
+                        return Err(invalid(
+                            "A linked spreadsheet changed. Review the current revision.",
+                        ));
+                    }
+                }
+                Ok(())
+            },
+            hook,
         )? {
             Save::Conflict { disk } => Ok(Acceptance::Conflict { disk }),
             Save::Saved { revision } => Ok(Acceptance::Accepted {
@@ -852,7 +945,14 @@ impl Workspace {
         };
         self.clear_committed_journal(&locked.directory, &locked.name, &private)?;
         let result = replace_with_checkpoint(
-            &locked, &store, &mut state, &captured, &output, action, hook,
+            &locked,
+            &store,
+            &mut state,
+            &captured,
+            &output,
+            action,
+            || Ok(()),
+            hook,
         )?;
         let text = matches!(result, Save::Saved { .. }).then_some(output);
         Ok((result, text))
@@ -926,6 +1026,7 @@ impl Workspace {
                     .clone();
                 (operation_id, Vec::new())
             }
+            ReviewAction::Upgrade { .. } => ("upgrade".into(), vec!["upgrade".into()]),
         };
         state.head = None;
         state.keep(Checkpoint {
@@ -1004,9 +1105,10 @@ fn replace_with_checkpoint(
     captured: &ReviewSnapshot,
     after: &str,
     action: ReviewAction,
+    mut publish_guard: impl FnMut() -> io::Result<()>,
     mut hook: impl FnMut(SaveStep) -> io::Result<()>,
 ) -> io::Result<Save> {
-    if is_sheet(&locked.name) {
+    if is_sheet(&locked.name) && !matches!(action, ReviewAction::Upgrade { .. }) {
         crate::sheet::validate_save(
             std::str::from_utf8(&captured.bytes).map_err(io::Error::other)?,
             after,
@@ -1019,6 +1121,7 @@ fn replace_with_checkpoint(
         after,
         |step, postimage, staged_name| {
             if step == SaveStep::JournalSynced {
+                publish_guard()?;
                 store.begin(
                     state,
                     PendingReview {

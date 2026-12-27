@@ -17,6 +17,8 @@ pub struct Draft {
     source: String,
     sheet: Sheet,
     calculated: Calculation,
+    links: Vec<crate::calc::LinkedSheet>,
+    identity: Option<String>,
 }
 
 impl Draft {
@@ -28,17 +30,45 @@ impl Draft {
             source,
             sheet,
             calculated,
+            links: Vec::new(),
+            identity: None,
         })
     }
 
     pub fn desktop(source: String) -> Result<Self> {
+        Self::desktop_linked(source, &[])
+    }
+
+    pub fn desktop_linked(source: String, links: &[crate::calc::LinkedSheet]) -> Result<Self> {
+        Self::desktop_linked_at(source, links, None)
+    }
+
+    pub fn desktop_linked_at(
+        source: String,
+        links: &[crate::calc::LinkedSheet],
+        identity: Option<String>,
+    ) -> Result<Self> {
         let sheet = crate::parse_document(&source)?;
-        let calculated = calculate(&sheet)?;
+        let calculated = crate::calc::calculate_linked_at(&sheet, links, identity.as_deref())?;
         Ok(Self {
             source,
             sheet,
             calculated,
+            links: links.to_vec(),
+            identity,
         })
+    }
+
+    pub fn links(&self) -> &[crate::calc::LinkedSheet] {
+        &self.links
+    }
+
+    pub fn identity(&self) -> Option<&str> {
+        self.identity.as_deref()
+    }
+
+    pub fn reopen(&self, source: String) -> Result<Self> {
+        Self::desktop_linked_at(source, &self.links, self.identity.clone())
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {

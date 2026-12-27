@@ -5,7 +5,8 @@ use toon_format::{DecodeOptions, ToonError, decode};
 
 use crate::address::{Address, MergeRange};
 use crate::error::{Error, Result};
-use crate::formula::validate_formula;
+use crate::formula::{Features, validate_formula_with};
+use crate::names::{NamedRange, canonical_name, valid_range_name};
 use crate::token::{Primitive, Span, parse_key, parse_row_cells, parse_value};
 
 const INDENT: usize = 2;
@@ -32,11 +33,28 @@ pub struct Cell {
 #[derive(Debug, Clone)]
 pub struct Sheet {
     pub source_len: usize,
+    pub version: u32,
     pub cells: BTreeMap<Address, Cell>,
     // Only a unique table hole can safely be reused when inserting a value.
     pub(crate) holes: BTreeMap<Address, Option<Span>>,
     pub merges: Vec<MergeRange>,
     pub styles: Value,
+    pub named_ranges: Vec<NamedRange>,
+    pub row_heights: BTreeMap<u32, f64>,
+    pub column_widths: BTreeMap<u32, f64>,
+}
+
+impl Sheet {
+    pub fn features(&self) -> Features {
+        Features::for_version(self.version)
+    }
+
+    pub fn named_range(&self, name: &str) -> Option<&NamedRange> {
+        let key = canonical_name(name);
+        self.named_ranges
+            .iter()
+            .find(|item| canonical_name(&item.name) == key)
+    }
 }
 
 impl Sheet {
@@ -52,7 +70,7 @@ pub fn parse_sheet(source: &str) -> Result<Sheet> {
     let sheet = parse_document(source)?;
     for cell in sheet.cells.values() {
         if let CellKind::Formula(formula) = &cell.kind {
-            validate_formula(&cell.address.to_a1(), formula)?;
+            validate_formula_with(&cell.address.to_a1(), formula, sheet.features())?;
         }
     }
     Ok(sheet)
@@ -88,9 +106,13 @@ struct Scan {
     cells: Vec<ScannedCell>,
     holes: BTreeMap<Address, Option<Span>>,
     merges: Vec<MergeRange>,
+    named_ranges: Vec<NamedRange>,
+    row_heights: BTreeMap<u32, f64>,
+    column_widths: BTreeMap<u32, f64>,
     seen_data: bool,
     seen_formulas: bool,
     seen_layout: bool,
+    seen_names: bool,
 }
 
 #[derive(Debug)]
@@ -114,9 +136,13 @@ fn scan_source(source: &str) -> Result<Scan> {
         cells: Vec::new(),
         merges: Vec::new(),
         holes: BTreeMap::new(),
+        named_ranges: Vec::new(),
+        row_heights: BTreeMap::new(),
+        column_widths: BTreeMap::new(),
         seen_data: false,
         seen_formulas: false,
         seen_layout: false,
+        seen_names: false,
     };
     let mut i = 0;
     let mut seen_keys = HashSet::new();
@@ -187,6 +213,19 @@ fn scan_source(source: &str) -> Result<Scan> {
                     return Err(Error::line(line.number, "layout must be a nested object"));
                 }
                 i = scan_layout(&lines, i + 1, &mut scan)?;
+            }
+            "namedRanges" => {
+                if scan.seen_names {
+                    return Err(Error::line(line.number, "duplicate key namedRanges"));
+                }
+                scan.seen_names = true;
+                if !rest.trim().is_empty() {
+                    return Err(Error::line(
+                        line.number,
+                        "namedRanges must be a nested object",
+                    ));
+                }
+                i = scan_named_ranges(&lines, i + 1, &mut scan)?;
             }
             other => {
                 return Err(Error::line(
@@ -559,6 +598,26 @@ fn scan_layout(lines: &[Line<'_>], mut i: usize, scan: &mut Scan) -> Result<usiz
                 }
                 i = skip_subtree(lines, i + 1, 1)?;
             }
+            "rowHeights" => {
+                let rest = content[key_end..].trim_start_matches(' ');
+                if rest != ":" {
+                    return Err(Error::line(
+                        line.number,
+                        "rowHeights must be a nested object",
+                    ));
+                }
+                i = scan_sizes(lines, i + 1, true, scan)?;
+            }
+            "columnWidths" => {
+                let rest = content[key_end..].trim_start_matches(' ');
+                if rest != ":" {
+                    return Err(Error::line(
+                        line.number,
+                        "columnWidths must be a nested object",
+                    ));
+                }
+                i = scan_sizes(lines, i + 1, false, scan)?;
+            }
             other => {
                 return Err(Error::line(
                     line.number,
@@ -617,6 +676,112 @@ fn scan_merges(lines: &[Line<'_>], header_index: usize, scan: &mut Scan) -> Resu
     Ok(header_index + 1)
 }
 
+fn scan_named_ranges(lines: &[Line<'_>], mut i: usize, scan: &mut Scan) -> Result<usize> {
+    let mut seen = HashSet::new();
+    while i < lines.len() {
+        let line = &lines[i];
+        if is_ignorable(line.raw) {
+            i += 1;
+            continue;
+        }
+        let depth = indent_depth(line)?;
+        if depth < 1 {
+            break;
+        }
+        if depth != 1 {
+            return Err(Error::line(
+                line.number,
+                "namedRanges entries must be at depth 1",
+            ));
+        }
+        let content = strip_indent(line.raw, 1)?;
+        let (key, key_end) = parse_key(content, line.number)?;
+        if !valid_range_name(&key) {
+            return Err(Error::line(
+                line.number,
+                format!("invalid named range {key}"),
+            ));
+        }
+        if !seen.insert(canonical_name(&key)) {
+            return Err(Error::line(
+                line.number,
+                format!("duplicate named range {key}"),
+            ));
+        }
+        let rest = content[key_end..].trim_start_matches(' ');
+        let Some(value_text) = rest.strip_prefix(':') else {
+            return Err(Error::line(line.number, "expected ':' after named range"));
+        };
+        let (value, _, _) = parse_value(value_text, slice_offset(line, value_text)?, line.number)?;
+        let Primitive::String(target) = value else {
+            return Err(Error::line(
+                line.number,
+                "named range targets must be quoted A1 addresses or rectangles",
+            ));
+        };
+        scan.named_ranges.push(NamedRange::parse(&key, &target)?);
+        i += 1;
+    }
+    Ok(i)
+}
+
+fn scan_sizes(lines: &[Line<'_>], mut i: usize, rows: bool, scan: &mut Scan) -> Result<usize> {
+    let mut seen = HashSet::new();
+    while i < lines.len() {
+        let line = &lines[i];
+        if is_ignorable(line.raw) {
+            i += 1;
+            continue;
+        }
+        let depth = indent_depth(line)?;
+        if depth < 2 {
+            break;
+        }
+        if depth != 2 {
+            return Err(Error::line(line.number, "size entries must be at depth 2"));
+        }
+        let content = strip_indent(line.raw, 2)?;
+        let (key, key_end) = parse_key(content, line.number)?;
+        if !seen.insert(key.clone()) {
+            return Err(Error::line(line.number, format!("duplicate key {key}")));
+        }
+        let rest = content[key_end..].trim_start_matches(' ');
+        let Some(value_text) = rest.strip_prefix(':') else {
+            return Err(Error::line(line.number, "expected ':' after size key"));
+        };
+        let (value, _, _) = parse_value(value_text, slice_offset(line, value_text)?, line.number)?;
+        let Primitive::Number(size) = value else {
+            return Err(Error::line(line.number, "sizes must be positive numbers"));
+        };
+        if rows {
+            let row = parse_row_key(&key).map_err(|reason| Error::line(line.number, reason))?;
+            scan.row_heights.insert(row, size);
+        } else {
+            let column = crate::address::column_index(&key)
+                .map_err(|reason| Error::line(line.number, reason))?;
+            scan.column_widths.insert(column, size);
+        }
+        i += 1;
+    }
+    Ok(i)
+}
+
+fn parse_row_key(key: &str) -> std::result::Result<u32, String> {
+    if key.is_empty() || key.starts_with('0') || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("row keys must be positive integers without leading zeroes".into());
+    }
+    let row: u32 = key
+        .parse()
+        .map_err(|_| "row number is too large".to_string())?;
+    if !(1..=crate::address::MAX_ROW).contains(&row) {
+        return Err(format!(
+            "row must be between 1 and {}",
+            crate::address::MAX_ROW
+        ));
+    }
+    Ok(row)
+}
+
 fn skip_subtree(lines: &[Line<'_>], mut i: usize, parent_depth: usize) -> Result<usize> {
     while i < lines.len() {
         let line = &lines[i];
@@ -637,31 +802,32 @@ fn validate_schema(decoded: &Value, scanned: &Scan, source_len: usize) -> Result
     let object = decoded
         .as_object()
         .ok_or_else(|| Error::new("document", "sheet must be a TOON object"))?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "version" | "data" | "formulas" | "layout") {
-            return Err(Error::new(key, format!("unknown top-level field {key}")));
-        }
-    }
-    let version = object
-        .get("version")
-        .ok_or_else(|| Error::new("version", "missing version"))?;
-    match version {
-        Value::Number(n) if n.as_u64() == Some(1) || n.as_f64() == Some(1.0) => {}
-        Value::Number(n) => {
+    let version_number = match object.get("version") {
+        Some(Value::Number(n)) if n.as_u64() == Some(1) || n.as_f64() == Some(1.0) => 1,
+        Some(Value::Number(n)) if n.as_u64() == Some(2) || n.as_f64() == Some(2.0) => 2,
+        Some(Value::Number(n)) => {
             return Err(Error::new(
                 "version",
                 format!("unsupported version {n}; refusing to rewrite"),
             ));
         }
-        other => {
+        Some(other) => {
             return Err(Error::new(
                 "version",
-                format!("version must be the number 1, found {other}"),
+                format!("version must be the number 1 or 2, found {other}"),
             ));
+        }
+        None => return Err(Error::new("version", "missing version")),
+    };
+    for key in object.keys() {
+        let allowed = matches!(key.as_str(), "version" | "data" | "formulas" | "layout")
+            || (version_number == 2 && key == "namedRanges");
+        if !allowed {
+            return Err(Error::new(key, format!("unknown top-level field {key}")));
         }
     }
     if let Some((Primitive::Number(n), line)) = &scanned.version {
-        if *n != 1.0 {
+        if *n != f64::from(version_number) {
             return Err(Error::line(
                 *line,
                 format!("unsupported version {n}; refusing to rewrite"),
@@ -669,6 +835,12 @@ fn validate_schema(decoded: &Value, scanned: &Scan, source_len: usize) -> Result
         }
     } else {
         return Err(Error::new("version", "missing version"));
+    }
+    if version_number == 1 && (scanned.seen_names || object.contains_key("namedRanges")) {
+        return Err(Error::new(
+            "namedRanges",
+            "named ranges require Offish Sheet v2",
+        ));
     }
 
     let mut occupied: BTreeMap<Address, ScannedCell> = BTreeMap::new();
@@ -733,6 +905,41 @@ fn validate_schema(decoded: &Value, scanned: &Scan, source_len: usize) -> Result
         }
     }
 
+    if let Some(layout) = decoded.get("layout") {
+        let Some(object) = layout.as_object() else {
+            return Err(Error::new("layout", "layout must be an object"));
+        };
+        for key in object.keys() {
+            let allowed = matches!(key.as_str(), "merges" | "styles")
+                || (version_number == 2 && matches!(key.as_str(), "rowHeights" | "columnWidths"));
+            if !allowed {
+                return Err(Error::new(
+                    format!("layout.{key}"),
+                    format!("unknown layout field {key}"),
+                ));
+            }
+        }
+    }
+    let (row_heights, column_widths) = decoded_sizes(decoded, version_number)?;
+    if row_heights != scanned.row_heights || column_widths != scanned.column_widths {
+        return Err(Error::new(
+            "layout",
+            "scanner and decoder disagree on axis sizes",
+        ));
+    }
+    let named_ranges = decoded_named_ranges(decoded, version_number)?;
+    if named_ranges.len() != scanned.named_ranges.len()
+        || named_ranges
+            .iter()
+            .zip(scanned.named_ranges.iter())
+            .any(|(a, b)| canonical_name(&a.name) != canonical_name(&b.name) || a.range != b.range)
+    {
+        return Err(Error::new(
+            "namedRanges",
+            "scanner and decoder disagree on named ranges",
+        ));
+    }
+
     let styles = decoded
         .get("layout")
         .and_then(|layout| layout.get("styles"))
@@ -756,10 +963,99 @@ fn validate_schema(decoded: &Value, scanned: &Scan, source_len: usize) -> Result
     Ok(Sheet {
         holes: scanned.holes.clone(),
         source_len,
+        version: version_number,
         cells,
         merges,
         styles,
+        named_ranges,
+        row_heights,
+        column_widths,
     })
+}
+
+fn decoded_named_ranges(decoded: &Value, version: u32) -> Result<Vec<NamedRange>> {
+    let Some(names) = decoded.get("namedRanges") else {
+        return Ok(Vec::new());
+    };
+    if version < 2 {
+        return Err(Error::new(
+            "namedRanges",
+            "named ranges require Offish Sheet v2",
+        ));
+    }
+    let Some(object) = names.as_object() else {
+        return Err(Error::new("namedRanges", "namedRanges must be an object"));
+    };
+    let mut seen = HashSet::new();
+    let mut ranges = Vec::new();
+    for (name, value) in object {
+        if !seen.insert(canonical_name(name)) {
+            return Err(Error::new(name, "duplicate named range"));
+        }
+        let target = value
+            .as_str()
+            .ok_or_else(|| Error::new(name, "named range targets must be strings"))?;
+        ranges.push(NamedRange::parse(name, target)?);
+    }
+    Ok(ranges)
+}
+
+fn decoded_sizes(
+    decoded: &Value,
+    version: u32,
+) -> Result<(BTreeMap<u32, f64>, BTreeMap<u32, f64>)> {
+    let mut rows = BTreeMap::new();
+    let mut columns = BTreeMap::new();
+    let Some(layout) = decoded.get("layout") else {
+        return Ok((rows, columns));
+    };
+    if let Some(heights) = layout.get("rowHeights") {
+        if version < 2 {
+            return Err(Error::new(
+                "layout.rowHeights",
+                "axis sizes require Offish Sheet v2",
+            ));
+        }
+        let object = heights
+            .as_object()
+            .ok_or_else(|| Error::new("layout.rowHeights", "rowHeights must be an object"))?;
+        for (key, value) in object {
+            let row = parse_row_key(key).map_err(|reason| Error::new(key, reason))?;
+            let size = size_value(value, "layout.rowHeights")?;
+            rows.insert(row, size);
+        }
+    }
+    if let Some(widths) = layout.get("columnWidths") {
+        if version < 2 {
+            return Err(Error::new(
+                "layout.columnWidths",
+                "axis sizes require Offish Sheet v2",
+            ));
+        }
+        let object = widths
+            .as_object()
+            .ok_or_else(|| Error::new("layout.columnWidths", "columnWidths must be an object"))?;
+        for (key, value) in object {
+            let column =
+                crate::address::column_index(key).map_err(|reason| Error::new(key, reason))?;
+            let size = size_value(value, "layout.columnWidths")?;
+            columns.insert(column, size);
+        }
+    }
+    Ok((rows, columns))
+}
+
+fn size_value(value: &Value, location: &str) -> Result<f64> {
+    let size = value
+        .as_f64()
+        .ok_or_else(|| Error::new(location, "sizes must be positive numbers"))?;
+    if !size.is_finite() || size <= 0.0 {
+        return Err(Error::new(
+            location,
+            "sizes must be positive finite numbers",
+        ));
+    }
+    Ok(size)
 }
 
 fn decoded_merges(decoded: &Value) -> Result<Vec<MergeRange>> {

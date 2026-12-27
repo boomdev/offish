@@ -2277,6 +2277,67 @@ mod desktop {
             .ok_or_else(|| String::from("Clipboard is unavailable."))?
     }
 
+    #[cfg(target_os = "linux")]
+    fn write_linux_clipboard(
+        text: &str,
+        html: Option<&str>,
+        offish: Option<&str>,
+    ) -> Result<(), String> {
+        use gtk::gdk::Atom;
+        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+        let text = text.to_string();
+        let html = html.unwrap_or("").to_string();
+        let offish = offish.unwrap_or("").to_string();
+        let targets = [
+            gtk::TargetEntry::new("UTF8_STRING", gtk::TargetFlags::empty(), 0),
+            gtk::TargetEntry::new("text/plain", gtk::TargetFlags::empty(), 0),
+            gtk::TargetEntry::new("text/html", gtk::TargetFlags::empty(), 1),
+            gtk::TargetEntry::new("application/x-offish-sheet", gtk::TargetFlags::empty(), 2),
+        ];
+        clipboard.set_with_data(&targets, move |_, selection, info| match info {
+            1 if !html.is_empty() => {
+                selection.set(&Atom::intern("text/html"), 8, html.as_bytes());
+            }
+            2 if !offish.is_empty() => {
+                selection.set(
+                    &Atom::intern("application/x-offish-sheet"),
+                    8,
+                    offish.as_bytes(),
+                );
+            }
+            _ => {
+                selection.set_text(&text);
+            }
+        });
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_clipboard(done: impl FnOnce(serde_json::Value) + 'static) {
+        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+        clipboard.request_contents(&gtk::gdk::Atom::intern("application/x-offish-sheet"), {
+            let clipboard = clipboard.clone();
+            move |_, offish| {
+                let offish = String::from_utf8(offish.data().to_vec())
+                    .ok()
+                    .filter(|text| !text.is_empty());
+                let html_clipboard = clipboard.clone();
+                clipboard.request_contents(&gtk::gdk::Atom::intern("text/html"), move |_, html| {
+                    let html = String::from_utf8(html.data().to_vec())
+                        .ok()
+                        .filter(|text| !text.is_empty());
+                    html_clipboard.request_text(move |_, text| {
+                        done(serde_json::json!({
+                            "text": text.unwrap_or(""),
+                            "html": html,
+                            "offish": offish,
+                        }));
+                    });
+                });
+            }
+        });
+    }
+
     #[derive(serde::Serialize)]
     struct WorkspaceState {
         name: Option<String>,
@@ -2602,23 +2663,231 @@ mod desktop {
         .map_err(|_| "Could not finish the Git commit.")?
     }
 
+    fn sheet_links(
+        app: &AppHandle,
+        path: Option<&str>,
+        source: &str,
+    ) -> io::Result<(
+        Vec<offish_sheet::LinkedSheet>,
+        Vec<offish::sheet::LinkStamp>,
+    )> {
+        let Some(path) = path else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        if !source.contains('!') {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let root = with_root(app.state(), path, |root, _relative| root.try_clone())
+            .map_err(io::Error::other)?;
+        offish::sheet::load_link_graph(source, |link| {
+            Ok(root
+                .read(link)
+                .ok()
+                .and_then(|document| document.text.map(|text| (text, document.revision))))
+        })
+    }
+
     #[tauri::command]
-    async fn sheet_review(source: String, candidate: String) -> Response<offish::sheet::Review> {
-        tauri::async_runtime::spawn_blocking(move || offish::sheet::review(&source, &candidate))
-            .await
-            .map_err(|_| "Spreadsheet review failed.")?
-            .map_err(|error| error.to_string())
+    async fn sheet_review(
+        app: AppHandle,
+        source: String,
+        candidate: String,
+        path: Option<String>,
+    ) -> Response<offish::sheet::Review> {
+        tauri::async_runtime::spawn_blocking(move || -> std::io::Result<offish::sheet::Review> {
+            let (links, stamps) = if let Some(path) = path.as_deref() {
+                with_root(app.state(), path, |root, _relative| {
+                    offish::sheet::load_link_graph_snapshot(&[&source, &candidate], |link| {
+                        match root.read(link) {
+                            Ok(document) => Ok(document.text.map(|text| (text, document.revision))),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                            Err(_) => Ok(None),
+                        }
+                    })
+                })
+                .map_err(io::Error::other)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let mut review = offish::sheet::review_linked(&source, &candidate, &links)?;
+            review.dependencies = stamps;
+            Ok(review)
+        })
+        .await
+        .map_err(|_| "Spreadsheet review failed.")?
+        .map_err(|error| error.to_string())
     }
 
     #[tauri::command]
     async fn sheet_view(
+        app: AppHandle,
         source: String,
         edit: Option<offish::sheet::GridEdit>,
+        operation: Option<serde_json::Value>,
+        path: Option<String>,
     ) -> Response<offish::sheet::View> {
-        tauri::async_runtime::spawn_blocking(move || offish::sheet::inspect(source, edit))
+        tauri::async_runtime::spawn_blocking(move || -> std::io::Result<offish::sheet::View> {
+            let identity = path.as_ref().and_then(|value| {
+                value
+                    .split_once('/')
+                    .map(|(_, relative)| relative.to_string())
+            });
+            let (links, stamps) = sheet_links(&app, path.as_deref(), &source)?;
+            let view = offish::sheet::inspect_linked_at(
+                source,
+                edit,
+                operation,
+                &links,
+                identity.clone(),
+            )?;
+            offish::sheet::complete_sheet_view(view, stamps, |candidate| {
+                let (next_links, next_stamps) = sheet_links(&app, path.as_deref(), candidate)?;
+                let refreshed = offish::sheet::inspect_linked_at(
+                    candidate.to_string(),
+                    None,
+                    None,
+                    &next_links,
+                    identity.clone(),
+                )?;
+                Ok((refreshed, next_stamps))
+            })
+        })
+        .await
+        .map_err(|_| "Spreadsheet calculation failed.")?
+        .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    async fn sheet_clipboard_write(
+        app: AppHandle,
+        text: String,
+        html: Option<String>,
+        offish: Option<String>,
+    ) -> Response<()> {
+        let (send, mut receive) = tauri::async_runtime::channel(1);
+        #[cfg(windows)]
+        let window = app
+            .get_webview_window("main")
+            .ok_or("Clipboard is unavailable.")?;
+        app.run_on_main_thread(move || {
+            #[cfg(target_os = "linux")]
+            let result = write_linux_clipboard(&text, html.as_deref(), offish.as_deref());
+            #[cfg(windows)]
+            let result = window
+                .hwnd()
+                .map_err(|error| error.to_string())
+                .and_then(|owner| {
+                    crate::windows_shell::set_clipboard_rich(
+                        owner,
+                        &text,
+                        html.as_deref(),
+                        offish.as_deref(),
+                    )
+                });
+            let _ = send.try_send(result);
+        })
+        .map_err(|error| error.to_string())?;
+        receive
+            .recv()
             .await
-            .map_err(|_| "Spreadsheet calculation failed.")?
-            .map_err(|error| error.to_string())
+            .ok_or_else(|| String::from("Clipboard is unavailable."))?
+    }
+
+    #[tauri::command]
+    async fn sheet_clipboard_read(app: AppHandle) -> Response<serde_json::Value> {
+        let (send, mut receive) = tauri::async_runtime::channel(1);
+        #[cfg(windows)]
+        let window = app
+            .get_webview_window("main")
+            .ok_or("Clipboard is unavailable.")?;
+        app.run_on_main_thread(move || {
+            #[cfg(target_os = "linux")]
+            read_linux_clipboard(move |payload| {
+                let _ = send.try_send(Ok(payload));
+            });
+            #[cfg(windows)]
+            {
+                let payload = window
+                    .hwnd()
+                    .map_err(|error| error.to_string())
+                    .and_then(crate::windows_shell::clipboard_rich)
+                    .unwrap_or((None, None, None));
+                let _ = send.try_send(Ok(serde_json::json!({
+                    "text": payload.0.unwrap_or_default(),
+                    "html": payload.1,
+                    "offish": payload.2,
+                })));
+            }
+        })
+        .map_err(|error| error.to_string())?;
+        receive
+            .recv()
+            .await
+            .ok_or_else(|| String::from("Clipboard is unavailable."))?
+    }
+
+    #[tauri::command]
+    fn publish_sheet_upgrade(
+        state: State<'_, Current>,
+        path: String,
+        base: String,
+        text: String,
+    ) -> Response<Save> {
+        with_root(state, &path, |root, relative| {
+            root.publish_sheet_upgrade(relative, &base, &text)
+        })
+    }
+
+    #[tauri::command]
+    async fn sheet_stamps(
+        app: AppHandle,
+        path: String,
+        source: String,
+    ) -> Response<Vec<offish::sheet::LinkStamp>> {
+        tauri::async_runtime::spawn_blocking(move || {
+            sheet_links(&app, Some(&path), &source).map(|(_, stamps)| stamps)
+        })
+        .await
+        .map_err(|_| "Could not check linked spreadsheets.")?
+        .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    fn sheet_formula(formula: String) -> Response<serde_json::Value> {
+        let scan = offish_sheet::scan_formula_tolerant(&formula);
+        Ok(serde_json::json!({
+            "refs": scan.refs.iter().map(|item| match item {
+                offish_sheet::RefTarget::Cell(cell) => serde_json::json!({
+                    "kind": "cell",
+                    "text": cell.a1(),
+                    "start": cell.start,
+                    "end": cell.end,
+                    "file": cell.file,
+                    "column": cell.column,
+                    "row": cell.row,
+                }),
+                offish_sheet::RefTarget::Range { start, end, span_start, span_end } => serde_json::json!({
+                    "kind": "range",
+                    "start": start.a1(),
+                    "end": end.a1(),
+                    "span_start": span_start,
+                    "span_end": span_end,
+                    "file": start.file,
+                    "left": start.column.min(end.column),
+                    "top": start.row.min(end.row),
+                    "right": start.column.max(end.column),
+                    "bottom": start.row.max(end.row),
+                }),
+                offish_sheet::RefTarget::Name { name, start, end } => serde_json::json!({
+                    "kind": "name",
+                    "name": name,
+                    "start": start,
+                    "end": end,
+                }),
+            }).collect::<Vec<_>>(),
+            "files": scan.files,
+            "names": scan.names,
+        }))
     }
 
     #[tauri::command]
@@ -2803,6 +3072,7 @@ mod desktop {
         hunk_id: String,
         chat_id: Option<u32>,
         fixture_chat: Option<u32>,
+        dependencies: Option<Vec<offish::sheet::LinkStamp>>,
     ) -> Response<Acceptance> {
         let mut current = state
             .lock()
@@ -2813,12 +3083,13 @@ mod desktop {
             let history = HistoryStore::new(&current.chat, workspace)
                 .map_err(|error| error.to_string())?
                 .for_chat(fixture_chat.unwrap_or(0));
-            let result = offish::agent::resolve_fixture_review(
+            let result = offish::agent::resolve_fixture_review_with_dependencies(
                 workspace,
                 &history,
                 &path,
                 &proposal,
                 Some(hunk_id.clone()),
+                dependencies.as_deref(),
             )
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "No fixture edit was applied.".to_owned())?;
@@ -2876,8 +3147,15 @@ mod desktop {
         } else {
             None
         };
-        let result = offish::agent::accept_chat_hunk(&history, root, &proposal, &hunk_id, &path)
-            .map_err(|error| error.to_string())?;
+        let result = offish::agent::accept_chat_hunk_with_dependencies(
+            &history,
+            root,
+            &proposal,
+            &hunk_id,
+            &path,
+            dependencies.as_deref(),
+        )
+        .map_err(|error| error.to_string())?;
         if matches!(&result, Acceptance::Accepted { .. })
             && let Some(conversation) = current.conversations.get_mut(&chat_id)
         {
@@ -3292,6 +3570,11 @@ mod desktop {
                 git_commit_saved_file,
                 sheet_view,
                 sheet_review,
+                sheet_clipboard_write,
+                sheet_clipboard_read,
+                sheet_formula,
+                sheet_stamps,
+                publish_sheet_upgrade,
                 save_document,
                 save_source_edits,
                 accept_review_hunk,

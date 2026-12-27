@@ -792,8 +792,24 @@ dialog::backdrop { background: #0006; }
 .sheet-row .gridcell:is([data-kind=number],[data-kind=formula]) { text-align:right; }
 .sheet-row .gridcell[data-kind=formula] { color:var(--accent); font-weight:550; }
 .sheet-row .gridcell.cell-error { color:light-dark(#a03224,#ffab98); }
-.sheet-row .gridcell[aria-selected=true] { outline:2px solid var(--accent); outline-offset:-2px; background:color-mix(in srgb,var(--accent) 7%,var(--surface)); }
-.sheet-scroll:focus .gridcell[aria-selected=true] { background:color-mix(in srgb,var(--accent) 13%,var(--surface)); }
 .sheet-foot { color:var(--muted); background:var(--rail); border-top:1px solid var(--line); font-size:.82rem; padding:.35rem .8rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .sheet-results { white-space:pre-wrap; overflow-wrap:anywhere; max-height:9rem; overflow:auto; margin:.25rem 0 .65rem; font-variant-numeric:tabular-nums; }
 #editor:has(> .sheet-panel) > .cm-editor { display: none !important; }
+#editor:has(> .sheet-review) { display:flex; flex-direction:column; }
+.sheet-review { order:-1; border-bottom:1px solid var(--line); background:var(--surface); padding:.7rem .9rem; position:sticky; top:0; z-index:5; }
+.sheet-review .review-actions { display:flex; gap:.5rem; margin-top:.5rem; }
+.sheet-review [data-review-accept] { font-weight:700; }
+.sheet-legend { color:var(--muted); font-size:.8rem; padding:.2rem .7rem; border-bottom:1px solid var(--line); }
+.sheet-names-button { height:2rem; }
+.sheet-selection-outline,.sheet-reference-outline { position:absolute; z-index:1; border:2px solid var(--accent); pointer-events:none; }
+.sheet-reference-outline { border-color:#3b82f6; }
+.sheet-row .gridcell.dependent { box-shadow:inset 0 0 0 2px #d97706; }
+.sheet-row .gridcell.fill-preview { background:color-mix(in srgb,var(--accent) 18%,var(--surface)); }
+.sheet-fill { position:absolute; width:8px; height:8px; background:var(--accent); z-index:4; cursor:crosshair; }
+.sheet-col-resize,.sheet-row-resize { position:absolute; z-index:4; }
+.sheet-col-resize { right:0; top:0; width:6px; height:100%; cursor:col-resize; }
+.sheet-row-resize { left:0; bottom:0; width:100%; height:6px; cursor:row-resize; }
+.sheet-menu { position:fixed; z-index:6; background:var(--surface); border:1px solid var(--line); display:flex; flex-direction:column; min-width:10rem; max-height:100vh; overflow:auto; }
+.sheet-menu-item { text-align:left; padding:.35rem .6rem; background:none; border:0; color:inherit; }
+.sheet-menu[hidden] { display:none; }
+#editor:has(> .sheet-panel):has(> .sheet-review) > .cm-editor { display: none !important; }

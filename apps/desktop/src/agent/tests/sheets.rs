@@ -299,13 +299,89 @@ fn sheet_workspace_lifecycle_and_conflicts() {
     ));
     let disk = root.read(file).unwrap();
     assert_eq!(disk.text.as_deref(), Some(SHEET));
-    fs::write(project.root().join(file), "version: 2\nextra: new").unwrap();
+    fs::write(project.root().join(file), "version: 3\nextra: new").unwrap();
     assert!(matches!(
         root.save(file, &disk.revision, SHEET).unwrap(),
         crate::workspace::Save::Conflict { .. }
     ));
     let newer = root.read(file).unwrap();
     assert!(root.save(file, &newer.revision, SHEET).is_err());
+}
+
+#[test]
+fn linked_sheet_chat_accept_records_history_and_rejects_stale_dependencies() {
+    let project = Project::new();
+    let book = project.root().join("book.sheet");
+    let rates = project.root().join("rates.sheet");
+    let source = "version: 2\nformulas:\n  A1: \"='rates.sheet'!B2\"\ndata:\n  C1: 1\n";
+    fs::write(&book, source).unwrap();
+    fs::write(&rates, "version: 2\ndata:\n  B2: 4\n").unwrap();
+    let history = project.history();
+    let (_, root, file) = project.workspace.route("root-0/book.sheet").unwrap();
+    let candidate = "version: 2\nformulas:\n  A1: \"='rates.sheet'!B2\"\ndata:\n  C1: 2\n";
+    let from = source.find("C1: 1").unwrap();
+    let proposal = crate::workspace::review::Proposal {
+        operation_id: "linked-sheet".into(),
+        path: file.into(),
+        base_revision: root.read(file).unwrap().revision,
+        profile: crate::markdown::PROFILE_VERSION,
+        hunks: vec![crate::workspace::review::Hunk {
+            id: "document".into(),
+            edit: crate::markdown::SourceEdit {
+                from,
+                to: from + "C1: 1".len(),
+                expected: "C1: 1".into(),
+                replacement: "C1: 2".into(),
+            },
+        }],
+        source_reference: None,
+    };
+    let (_, stamps) = crate::sheet::load_link_graph(source, |path| {
+        Ok(root
+            .read(path)
+            .ok()
+            .and_then(|document| document.text.map(|text| (text, document.revision))))
+    })
+    .unwrap();
+    fs::write(&rates, "version: 2\ndata:\n  B2: 8\n").unwrap();
+    assert!(
+        accept_chat_hunk_with_dependencies(
+            &history,
+            root,
+            &proposal,
+            "document",
+            "root-0/book.sheet",
+            Some(&stamps),
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&book).unwrap(), source);
+    fs::write(&rates, "version: 2\ndata:\n  B2: 4\n").unwrap();
+    let (_, fresh) = crate::sheet::load_link_graph(source, |path| {
+        Ok(root
+            .read(path)
+            .ok()
+            .and_then(|document| document.text.map(|text| (text, document.revision))))
+    })
+    .unwrap();
+    let result = accept_chat_hunk_with_dependencies(
+        &history,
+        root,
+        &proposal,
+        "document",
+        "root-0/book.sheet",
+        Some(&fresh),
+    )
+    .unwrap();
+    assert!(matches!(result, Acceptance::Accepted { .. }));
+    assert_eq!(fs::read_to_string(&book).unwrap(), candidate);
+    assert!(
+        history
+            .review_decisions()
+            .unwrap()
+            .iter()
+            .any(|item| item.0 == "linked-sheet" && item.2 == "accepted")
+    );
 }
 
 #[test]

@@ -1,15 +1,21 @@
 import {isSaveShortcut} from "./save-shortcut.mjs";
 
 export const isSheet = path => /\.sheet$/i.test(path);
+export function sheetVersion(source) {
+    const versions = /^(?:"version"|version) *: *(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?) *\r?$/gm;
+    for (const [, version] of source.matchAll(versions)) return Number(version);
+    return null;
+}
 export function futureSheet(source) {
     const versions = /^(?:"version"|version) *: *(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?) *\r?$/gm;
     for (const [, version] of source.matchAll(versions)) {
-        if (Number(version) !== 1) return true;
+        const n = Number(version);
+        if (n !== 1 && n !== 2) return true;
     }
     return false;
 }
 const MAX_COLUMN = 16384, MAX_ROW = 1048576;
-const width = 114, height = 28, gutter = 68;
+const defaultWidth = 114, defaultHeight = 28, gutter = 68;
 export function columnName(n) {
     let name = "";
     for (; n > 0; n = Math.floor((n - 1) / 26)) name = String.fromCharCode(65 + (n - 1) % 26) + name;
@@ -22,6 +28,59 @@ export function coordinates(address) {
     const r = Number(parts[2]);
     return c <= MAX_COLUMN && r <= MAX_ROW ? [c, r] : null;
 }
+export function rangeLabel(anchor, end) {
+    const a = columnName(anchor[0]) + anchor[1], b = columnName(end[0]) + end[1];
+    return a === b ? a : `${columnName(Math.min(anchor[0], end[0]))}${Math.min(anchor[1], end[1])}:${columnName(Math.max(anchor[0], end[0]))}${Math.max(anchor[1], end[1])}`;
+}
+export function normalizeRange(anchor, end) {
+    return {
+        left: Math.min(anchor[0], end[0]),
+        top: Math.min(anchor[1], end[1]),
+        right: Math.max(anchor[0], end[0]),
+        bottom: Math.max(anchor[1], end[1]),
+    };
+}
+export function parseTsv(text) {
+    const rows = [];
+    let row = [], field = "", quoted = false;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (quoted) {
+            if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
+            else if (ch === '"') quoted = false;
+            else field += ch;
+        } else if (ch === '"') quoted = true;
+        else if (ch === "\t") { row.push(field); field = ""; }
+        else if (ch === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
+        else if (ch !== "\r") field += ch;
+    }
+    if (field || row.length) { row.push(field); rows.push(row); }
+    return rows;
+}
+export function fillSeries(values) {
+    if (values.length >= 2 && values.every(v => v !== "" && Number.isFinite(Number(v)))) {
+        const step = Number(values[1]) - Number(values[0]);
+        if (values.every((v, i) => i === 0 || Number(v) - Number(values[i - 1]) === step)) {
+            return {kind: "number", start: Number(values[0]), step};
+        }
+    }
+    const iso = /^\d{4}-\d{2}-\d{2}$/;
+    if (values.length >= 2 && values.every(v => iso.test(v))) {
+        const days = values.map(v => Date.parse(v + "T00:00:00Z") / 86400000);
+        const step = days[1] - days[0];
+        return {kind: "date", start: days[0], step};
+    }
+    return {kind: "repeat"};
+}
+export function formulaTokens(formula) {
+    const tokens = [];
+    const re = /'(?:[^']|'')+'!\$?[A-Z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Z]{1,3}\$?[1-9]\d{0,6})?|\$?[A-Z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Z]{1,3}\$?[1-9]\d{0,6})?|[A-Za-z_][A-Za-z0-9_.]*/g;
+    for (const match of formula.matchAll(re)) tokens.push({text: match[0], start: match.index, end: match.index + match[0].length});
+    return tokens;
+}
+export function mergeBox(merges, x, y) {
+    return merges.find(([l, t, r, b]) => x >= l && x <= r && y >= t && y <= b) ?? null;
+}
 
 function element(tag, parent, cls, text = "") {
     const el = document.createElement(tag);
@@ -31,197 +90,813 @@ function element(tag, parent, cls, text = "") {
     return el;
 }
 
-// Keep focus on the grid while recycling only the visible cell nodes.
-// Spreadsheet contents never enter HTML, CSS or the JS expression evaluator.
-export function sheetGrid(parent, item, {commit, cancel, changed, save, history, report}) {
+export function headerTarget(headerSel, clicked) {
+    if (clicked && headerSel && headerSel.axis === clicked.axis) {
+        const start = Math.min(headerSel.start, headerSel.end);
+        const end = Math.max(headerSel.start, headerSel.end);
+        if (clicked.index >= start && clicked.index <= end) return {axis: headerSel.axis, start, end, count: end - start + 1};
+    }
+    if (clicked) return {axis: clicked.axis, start: clicked.index, end: clicked.index, count: 1};
+    return null;
+}
+export function sheetGrid(parent, item, {commit, cancel, changed, save, history, report, operate, clipboardWrite, clipboardRead, formulaScan}) {
     const panel = element("div", parent, "sheet-panel");
     const bar = element("div", panel, "sheet-bar");
     const name = element("input", bar, "sheet-name");
-    name.ariaLabel = "Go to cell";
+    name.ariaLabel = "Name box";
     name.spellcheck = false;
+    const namesButton = element("button", bar, "sheet-names-button", "Names");
+    namesButton.type = "button";
+    namesButton.ariaLabel = "Named ranges";
     element("span", bar, "sheet-fx", "ƒx");
     const input = element("textarea", bar, "sheet-input");
     input.rows = 1;
     input.spellcheck = false;
     input.ariaLabel = "Formula or value";
     input.placeholder = "Enter a value or start a formula with =";
+    const legend = element("div", panel, "sheet-legend");
+    legend.hidden = true;
     const grid = element("div", panel, "sheet-scroll");
     grid.tabIndex = 0;
     grid.setAttribute("role", "grid");
     grid.ariaLabel = "Spreadsheet";
     const canvas = element("div", grid, "sheet-canvas");
+    const menu = element("div", panel, "sheet-menu");
+    menu.hidden = true;
+    menu.setAttribute("role", "menu");
     const foot = element("div", panel, "sheet-foot");
     foot.setAttribute("role", "status");
-    let [col,row] = item.sheetSelection ?? [1,1];
-    let cells = new Map(), merges = [], busy = false, calculating = false;
-    let columns = 26, rows = 100;
-    const address = () => columnName(col) + row;
+    let [col, row] = item.sheetSelection ?? [1, 1];
+    let anchor = item.sheetAnchor ?? [col, row];
+    let cells = new Map(), merges = [], busy = false, calculating = false, readOnly = false;
+    let columns = 26, rows = 100, names = [], rowHeights = {}, columnWidths = {};
+    let selecting = false, filling = false, fillTarget = null, fillAxis = null, resizing = null, pick = null;
+    let headerSel = null, pickDrag = null, scanTicket = 0;
+    let lastScan = null;
+    const address = () => {
+        const merge = mergeBox(merges, col, row);
+        return merge ? columnName(merge[0]) + merge[1] : columnName(col) + row;
+    };
     const value = () => cells.get(address())?.input ?? "";
-    const rangeAt = (x,y) => merges.find(([l,t,r,b]) => x >= l && x <= r && y >= t && y <= b);
+    const axisBounds = () => {
+        if (!headerSel) return null;
+        const start = Math.min(headerSel.start, headerSel.end);
+        const end = Math.max(headerSel.start, headerSel.end);
+        return headerSel.axis === "row"
+            ? {left: 1, top: start, right: MAX_COLUMN, bottom: end}
+            : {left: start, top: 1, right: end, bottom: MAX_ROW};
+    };
+    const selection = () => {
+        const box = bounds();
+        return rangeLabel([box.left, box.top], [box.right, box.bottom]);
+    };
+    const bounds = () => axisBounds() ?? expandMerges(anchor, [col, row]);
+    const colWidth = x => Number(columnWidths[columnName(x)] ?? columnWidths[x] ?? defaultWidth);
+    const rowHeight = y => Number(rowHeights[y] ?? defaultHeight);
+    const colOffset = x => {
+        let left = defaultWidth * (x - 1);
+        for (const [key, size] of Object.entries(columnWidths)) {
+            const column = typeof key === "number" ? key : [...String(key)].reduce((n, ch) => 26 * n + ch.charCodeAt(0) - 64, 0);
+            if (column > 0 && column < x) left += Number(size) - defaultWidth;
+        }
+        return left;
+    };
+    const rowOffset = y => {
+        let top = defaultHeight * (y - 1);
+        for (const [key, size] of Object.entries(rowHeights)) {
+            const row = Number(key);
+            if (row > 0 && row < y) top += Number(size) - defaultHeight;
+        }
+        return top;
+    };
+    function hitColumn(offset) {
+        let low = 1, high = MAX_COLUMN;
+        while (low < high) {
+            const mid = Math.ceil((low + high) / 2);
+            if (colOffset(mid) <= offset) low = mid;
+            else high = mid - 1;
+        }
+        return low;
+    }
+    function hitRow(offset) {
+        let low = 1, high = MAX_ROW;
+        while (low < high) {
+            const mid = Math.ceil((low + high) / 2);
+            if (rowOffset(mid) <= offset) low = mid;
+            else high = mid - 1;
+        }
+        return low;
+    }
     function size() {
-        columns = Math.min(MAX_COLUMN, Math.max(columns,col+5));
-        rows = Math.min(MAX_ROW, Math.max(rows,row+20));
-        canvas.style.width = (gutter + width * columns) + "px";
-        canvas.style.height = ((rows + 1) * height) + "px";
+        columns = Math.min(MAX_COLUMN, Math.max(columns, col + 5, anchor[0] + 5));
+        rows = Math.min(MAX_ROW, Math.max(rows, row + 20, anchor[1] + 20));
+        canvas.style.width = (gutter + colOffset(columns + 1)) + "px";
+        canvas.style.height = (rowOffset(rows + 1) + defaultHeight) + "px";
         grid.setAttribute("aria-rowcount", rows);
         grid.setAttribute("aria-colcount", columns);
     }
-    function draw() {
-        const {scrollLeft: left, scrollTop: top, clientWidth: w, clientHeight: h} = grid;
-        const x0 = Math.floor(left / width) + 1, y0 = Math.floor(top / height) + 1;
-        const x1 = Math.min(columns, Math.ceil((left+w) / width));
-        const y1 = Math.min(rows, Math.ceil((top+h) / height));
-        const fragment = document.createDocumentFragment();
-        function box(host, x, y, role, text) {
-            const node = element("div",host,role,text);
-            node.setAttribute("role",role);
-            node.style.left = (x ? gutter + (x-1)*width : left) + "px";
-            node.style.top = (y ? y*height : top) + "px";
-            node.style.width = (x ? width : gutter) + "px";
-            node.style.height = height + "px";
-            return node;
-        }
-        const headers = element("div",fragment,"sheet-row");
-        headers.setAttribute("role","row");
-        for (let x=x0; x<=x1; x++) {
-            box(headers,x,0,"columnheader",columnName(x)).classList.toggle("current",x===col);
-        }
-        box(headers,0,0,"presentation","");
-        for (let y=y0; y<=y1; y++) {
-            const line = element("div",fragment,"sheet-row");
-            line.setAttribute("role","row");
-            line.setAttribute("aria-rowindex",y);
-            box(line,0,y,"rowheader",y).classList.toggle("current",y===row);
-            for (let x=x0; x<=x1; x++) {
-                const addr = columnName(x)+y;
-                const cell = cells.get(addr);
-                const node = box(line,x,y,"gridcell",cell?.value ?? "");
-                node.dataset.address = addr;
-                node.id = "sheet-" + addr;
-                node.setAttribute("aria-colindex",x);
-                node.setAttribute("aria-selected",x===col && y===row);
-                node.ariaLabel = addr + " " + (cell?.value ?? "blank");
-                if (cell) {
-                    node.dataset.kind = cell.kind;
-                    node.title = cell.input;
-                    node.classList.toggle("cell-error",cell.error);
+    function expandMerges(nextAnchor, nextEnd) {
+        let box = normalizeRange(nextAnchor, nextEnd);
+        let changedMerge = true;
+        while (changedMerge) {
+            changedMerge = false;
+            for (const merge of merges) {
+                if (box.left <= merge[2] && merge[0] <= box.right && box.top <= merge[3] && merge[1] <= box.bottom) {
+                    if (merge[0] < box.left || merge[1] < box.top || merge[2] > box.right || merge[3] > box.bottom) {
+                        box = {
+                            left: Math.min(box.left, merge[0]),
+                            top: Math.min(box.top, merge[1]),
+                            right: Math.max(box.right, merge[2]),
+                            bottom: Math.max(box.bottom, merge[3]),
+                        };
+                        changedMerge = true;
+                    }
                 }
             }
         }
+        return box;
+    }
+    function draw() {
+        const {scrollLeft: left, scrollTop: top, clientWidth: w, clientHeight: h} = grid;
+        const x0 = hitColumn(left), y0 = hitRow(top);
+        const x1 = Math.min(columns, hitColumn(left + w) + 1);
+        const y1 = Math.min(rows, hitRow(top + h) + 1);
+        const box = bounds();
+        const fragment = document.createDocumentFragment();
+        function place(host, x, y, role, text, spanX = 1, spanY = 1) {
+            const node = element("div", host, role, text);
+            node.setAttribute("role", role);
+            node.style.left = (x ? gutter + colOffset(x) : left) + "px";
+            node.style.top = (y ? rowOffset(y) + defaultHeight : top) + "px";
+            node.style.width = (x ? colOffset(x + spanX) - colOffset(x) : gutter) + "px";
+            node.style.height = (y ? rowOffset(y + spanY) - rowOffset(y) : defaultHeight) + "px";
+            if (spanX > 1 || spanY > 1) node.setAttribute("aria-rowspan", spanY), node.setAttribute("aria-colspan", spanX);
+            return node;
+        }
+        const headers = element("div", fragment, "sheet-row");
+        headers.setAttribute("role", "row");
+        for (let x = x0; x <= x1; x++) {
+            const header = place(headers, x, 0, "columnheader", columnName(x));
+            header.dataset.column = x;
+            header.classList.toggle("current", x >= box.left && x <= box.right);
+            const grip = element("div", header, "sheet-col-resize");
+            grip.dataset.resize = "column";
+            grip.dataset.index = x;
+        }
+        place(headers, 0, 0, "presentation", "");
+        const drawn = new Set();
+        for (let y = y0; y <= y1; y++) {
+            const line = element("div", fragment, "sheet-row");
+            line.setAttribute("role", "row");
+            line.setAttribute("aria-rowindex", y);
+            const rowHead = place(line, 0, y, "rowheader", y);
+            rowHead.dataset.row = y;
+            rowHead.classList.toggle("current", y >= box.top && y <= box.bottom);
+            const grip = element("div", rowHead, "sheet-row-resize");
+            grip.dataset.resize = "row";
+            grip.dataset.index = y;
+            for (let x = x0; x <= x1; x++) {
+                const merge = mergeBox(merges, x, y);
+                const ax = merge ? merge[0] : x, ay = merge ? merge[1] : y;
+                const addr = columnName(ax) + ay;
+                // Render the full merged rectangle once, even if its anchor is off-screen.
+                if (drawn.has(addr)) continue;
+                drawn.add(addr);
+                const cell = cells.get(addr);
+                const spanX = merge ? merge[2] - merge[0] + 1 : 1;
+                const spanY = merge ? merge[3] - merge[1] + 1 : 1;
+                const node = place(line, ax, ay, "gridcell", cell?.value ?? "", spanX, spanY);
+                node.dataset.address = addr;
+                node.id = "sheet-" + addr;
+                node.setAttribute("aria-colindex", ax);
+                const selected = ax >= box.left && ax <= box.right && ay >= box.top && ay <= box.bottom;
+                node.setAttribute("aria-selected", selected);
+                node.ariaLabel = addr + " " + (cell?.value ?? "blank") + (merge ? " merged" : "");
+                if (cell) {
+                    node.dataset.kind = cell.kind;
+                    node.title = cell.input;
+                    node.classList.toggle("cell-error", cell.error);
+                    applyStyle(node, cell.style);
+                }
+                if (pick?.dependents?.has(addr)) node.classList.add("dependent");
+                if (fillTarget && ax >= fillTarget.left && ax <= fillTarget.right && ay >= fillTarget.top && ay <= fillTarget.bottom) {
+                    node.classList.add("fill-preview");
+                }
+            }
+        }
+        function drawOutline(range, className) {
+            const rangeLeft = gutter + colOffset(range.left);
+            const rangeTop = defaultHeight + rowOffset(range.top);
+            const rangeRight = gutter + colOffset(range.right + 1);
+            const rangeBottom = defaultHeight + rowOffset(range.bottom + 1);
+            const visibleLeft = Math.max(left, rangeLeft);
+            const visibleTop = Math.max(top, rangeTop);
+            const visibleRight = Math.min(left + w, rangeRight);
+            const visibleBottom = Math.min(top + h, rangeBottom);
+            if (visibleRight <= visibleLeft || visibleBottom <= visibleTop) return;
+            const outline = element("div", fragment, className);
+            outline.setAttribute("aria-hidden", "true");
+            outline.style.left = visibleLeft + "px";
+            outline.style.top = visibleTop + "px";
+            outline.style.width = (visibleRight - visibleLeft) + "px";
+            outline.style.height = (visibleBottom - visibleTop) + "px";
+            if (visibleLeft !== rangeLeft) outline.style.borderLeftWidth = "0";
+            if (visibleTop !== rangeTop) outline.style.borderTopWidth = "0";
+            if (visibleRight !== rangeRight) outline.style.borderRightWidth = "0";
+            if (visibleBottom !== rangeBottom) outline.style.borderBottomWidth = "0";
+            if (visibleRight === rangeRight && visibleBottom === rangeBottom) {
+                return {right: rangeRight, bottom: rangeBottom};
+            }
+        }
+        for (const range of pick?.ranges ?? []) {
+            if (range.file) continue;
+            const singleCell = range.left === range.right && range.top === range.bottom;
+            const merge = singleCell ? mergeBox(merges, range.left, range.top) : null;
+            const visibleRange = merge
+                ? {left: merge[0], top: merge[1], right: merge[2], bottom: merge[3]}
+                : range;
+            drawOutline(visibleRange, "sheet-reference-outline");
+        }
+        const corner = drawOutline(box, "sheet-selection-outline");
+        if (!headerSel && corner) {
+            const handle = element("div", fragment, "sheet-fill");
+            handle.style.left = (corner.right - 5) + "px";
+            handle.style.top = (corner.bottom - 5) + "px";
+            handle.ariaLabel = "Fill handle";
+        }
         canvas.replaceChildren(fragment);
     }
-    function select(x,y,focus=true) {
-        col = Math.max(1, Math.min(MAX_COLUMN,x));
-        row = Math.max(1, Math.min(MAX_ROW,y));
-        item.sheetSelection = [col,row];
-        name.value = address();
+    function applyStyle(node, style) {
+        if (!style) return;
+        if (/^#[0-9A-Fa-f]{6}$/.test(style.background ?? "")) node.style.background = style.background;
+        if (/^#[0-9A-Fa-f]{6}$/.test(style.color ?? "")) node.style.color = style.color;
+        if (style.bold) node.style.fontWeight = "700";
+        if (style.align === "left" || style.align === "center" || style.align === "right") node.style.textAlign = style.align;
+        if (Number(style.fontSize) > 0 && Number(style.fontSize) <= 72) node.style.fontSize = style.fontSize + "pt";
+    }
+    function select(x, y, focus = true, extend = false) {
+        const merge = mergeBox(merges, x, y);
+        if (merge && !extend) { x = merge[0]; y = merge[1]; }
+        col = Math.max(1, Math.min(MAX_COLUMN, x));
+        row = Math.max(1, Math.min(MAX_ROW, y));
+        if (!extend) { anchor = [col, row]; headerSel = null; }
+        const box = bounds();
+        if (!extend && merge && !headerSel) {
+            anchor = [box.left, box.top];
+            col = box.left;
+            row = box.top;
+        }
+        item.sheetSelection = [col, row];
+        item.sheetAnchor = anchor;
+        name.value = selection();
         input.value = item.cellDraft?.value ?? value();
-        grid.setAttribute("aria-activedescendant","sheet-"+address());
-        const merge = rangeAt(col,row);
+        grid.setAttribute("aria-activedescendant", "sheet-" + address());
+        grid.ariaLabel = `Spreadsheet selection ${selection()}, active cell ${address()}`;
         const cell = cells.get(address());
-        foot.textContent = merge && (merge[0]!==col || merge[1]!==row)
-            ? "Merged cell · Edit " + columnName(merge[0])+merge[1]
+        foot.textContent = merge && (merge[0] !== col || merge[1] !== row)
+            ? "Merged cell · Edit " + columnName(merge[0]) + merge[1]
             : cell?.error ? "Formula error · " + cell.value + " · Press F2 to edit"
             : cell?.kind === "formula" ? "Formula · " + cell.input + "  →  " + cell.value
             : "F2 to edit  ·  Enter or Tab to commit  ·  Esc to cancel";
+        requestScan();
+        updateLegend();
         size();
-        const left = (col-1)*width, top = (row-1)*height;
-        grid.scrollLeft = Math.min(left,Math.max(grid.scrollLeft,left+width+gutter-grid.clientWidth));
-        grid.scrollTop = Math.min(top,Math.max(grid.scrollTop,top+2*height-grid.clientHeight));
+        if (!headerSel) {
+            const left = colOffset(col), top = rowOffset(row);
+            grid.scrollLeft = Math.min(left, Math.max(grid.scrollLeft, left + colWidth(col) + gutter - grid.clientWidth));
+            grid.scrollTop = Math.min(top, Math.max(grid.scrollTop, top + rowHeight(row) + defaultHeight - grid.clientHeight));
+        }
         draw();
-        if (focus) grid.focus({preventScroll:true});
+        if (focus) grid.focus({preventScroll: true});
+    }
+    function resolveName(name) {
+        const named = names.find(item => item.name.toLowerCase() === name.toLowerCase());
+        if (!named) return null;
+        const [start, end] = named.range.split(":");
+        const a = coordinates(start), b = coordinates(end ?? start);
+        if (!a || !b) return null;
+        return {left: Math.min(a[0], b[0]), top: Math.min(a[1], b[1]), right: Math.max(a[0], b[0]), bottom: Math.max(a[1], b[1]), label: named.name};
+    }
+    function rangeFromRef(ref) {
+        if (ref.kind === "name") return resolveName(ref.name);
+        const left = ref.left ?? ref.column, right = ref.right ?? ref.column;
+        const top = ref.top ?? ref.row, bottom = ref.bottom ?? ref.row;
+        if (!left || !top) return null;
+        const label = ref.file
+            ? `${ref.file}!${columnName(left)}${top}${left === right && top === bottom ? "" : ":" + columnName(right) + bottom}`
+            : (left === right && top === bottom ? columnName(left) + top : `${columnName(left)}${top}:${columnName(right)}${bottom}`);
+        return {left, top, right, bottom, file: ref.file ?? null, label};
+    }
+    function covers(range, x, y) {
+        return !range.file && x >= range.left && x <= range.right && y >= range.top && y <= range.bottom;
+    }
+    function requestScan() {
+        const ticket = ++scanTicket;
+        const formula = document.activeElement === input ? input.value : value();
+        if (!formulaScan || !formula.startsWith("=") || document.activeElement !== input) {
+            if (document.activeElement !== input) {
+                legend.hidden = true;
+                pick = null;
+            }
+            return;
+        }
+        if (formula === value() || lastScan?.formula === formula) return;
+        const owner = address();
+        const source = formula;
+        formulaScan(source).then(scan => {
+            if (ticket !== scanTicket || owner !== address() || (document.activeElement === input ? input.value : value()) !== source) return;
+            lastScan = {formula, refs: scan.refs};
+            updateLegend();
+            draw();
+        }).catch(() => {});
+    }
+    function updateLegend() {
+        const formula = (document.activeElement === input ? input.value : value());
+        if (!formula.startsWith("=") || document.activeElement !== input) {
+            legend.hidden = true;
+            pick = null;
+            return;
+        }
+        const refs = formula === value()
+            ? cells.get(address())?.refs
+            : lastScan?.formula === formula ? lastScan.refs : null;
+        const ranges = (refs ?? []).map(rangeFromRef).filter(Boolean);
+        const dependents = new Set();
+        for (const cell of cells.values()) {
+            if (cell.kind !== "formula") continue;
+            const refs = (cell.refs ?? []).map(rangeFromRef).filter(Boolean);
+            if (refs.some(range => covers(range, col, row))) dependents.add(cell.address);
+        }
+        pick = {ranges, dependents, owner: address()};
+        legend.hidden = false;
+        legend.textContent = `Precedents: ${ranges.map(range => range.label).join(", ") || "none"} · Dependents: ${[...dependents].join(", ") || "none"}`;
     }
     function type() {
-        const draft = item.cellDraft ??= {sheet:true, original:value(), source:item.text, address:address()};
+        const draft = item.cellDraft ??= {sheet: true, original: value(), source: item.text, address: address()};
         draft.value = input.value;
         changed();
+        requestScan();
+        updateLegend();
+        draw();
     }
     function begin(replace) {
-        if (busy || calculating) return;
+        if (busy || calculating || readOnly || item.review || item.reviewBusy) return;
         input.focus();
-        if (replace !== undefined) {input.value = replace; type();}
-        input.setSelectionRange(input.value.length,input.value.length);
+        if (replace !== undefined) { input.value = replace; type(); }
+        input.setSelectionRange(input.value.length, input.value.length);
+        requestScan();
+        updateLegend();
     }
-    async function move(x,y) {
+    function stepFrom(x, y, dx, dy) {
+        const merge = mergeBox(merges, x, y);
+        if (merge) {
+            if (dx > 0) x = merge[2];
+            if (dx < 0) x = merge[0];
+            if (dy > 0) y = merge[3];
+            if (dy < 0) y = merge[1];
+        }
+        return [x + dx, y + dy];
+    }
+    async function move(x, y, extend = false) {
         if (busy || calculating) return;
         busy = true;
         input.readOnly = true;
         try {
             await commit();
-            if (panel.isConnected) select(x,y);
+            if (panel.isConnected) select(x, y, true, extend);
         } catch (error) {
             report(error);
             foot.textContent = String(error);
             input.focus();
-        } finally {busy = false; input.readOnly = calculating;}
+        } finally { busy = false; input.readOnly = calculating || readOnly; }
+    }
+    async function run(operation) {
+        if (busy || calculating || readOnly || item.review || item.reviewBusy) return;
+        busy = true;
+        const source = item.text;
+        const path = item.path;
+        const updating = "Updating spreadsheet…";
+        const previousStatus = foot.textContent;
+        try {
+            const committed = await commit();
+            if (!panel.isConnected || item.path !== path || item.text !== (committed?.source ?? source)) return;
+            foot.textContent = updating;
+            await operate(operation);
+        } catch (error) {
+            report(error);
+            foot.textContent = String(error);
+        } finally {
+            if (foot.textContent === updating) foot.textContent = previousStatus;
+            busy = false;
+        }
+    }
+    function captureTarget() {
+        const box = bounds();
+        return {
+            path: item.path,
+            source: item.text,
+            range: selection(),
+            origin: columnName(box.left) + box.top,
+        };
+    }
+    function targetUnchanged(target) {
+        return item.path === target.path && item.text === target.source;
+    }
+    async function copy() {
+        const target = captureTarget();
+        const payload = await operate({type: "copy", range: target.range}, true);
+        if (!payload || !targetUnchanged(target)) return;
+        await clipboardWrite(payload);
+        if (targetUnchanged(target)) foot.textContent = "Copied " + target.range;
+    }
+    async function paste(mode = "all") {
+        const target = captureTarget();
+        const payload = await clipboardRead();
+        if (!targetUnchanged(target)) return;
+        await run({type: "paste", origin: target.origin, mode, payload});
     }
     input.oninput = type;
+    input.onfocus = () => { requestScan(); updateLegend(); draw(); };
+    input.onblur = () => {
+        legend.hidden = true;
+        scanTicket++;
+        if (pick) {
+            pick = null;
+            draw();
+        }
+    };
     name.onfocus = () => name.select();
     name.onkeydown = e => {
-        if (e.key === "Escape") {name.value = address(); grid.focus();}
+        if (e.key === "Escape") { name.value = selection(); grid.focus(); }
         if (e.key !== "Enter") return;
-        const point = coordinates(name.value);
-        if (point) move(...point);
+        const named = names.find(item => item.name.toLowerCase() === name.value.trim().toLowerCase());
+            if (named) {
+                const [start, end] = named.range.split(":");
+                const a = coordinates(start), b = coordinates(end ?? start);
+                if (a && b) { anchor = a; move(...b, true); }
+                return;
+            }
+            const [start, end] = name.value.split(":");
+            const point = coordinates(start);
+            const last = coordinates(end ?? start);
+            if (point && last) { anchor = point; move(...last, Boolean(end)); }
         else foot.textContent = "Enter an address from A1 to XFD1048576.";
     };
-    grid.onscroll = draw;
-    grid.onmousedown = e => {
+    namesButton.onclick = () => showNames();
+    function showNames() {
+        const action = prompt("Named ranges: Create, Go to, Rename, or Change. Current: " + (names.map(n => n.name + "=" + n.range).join(", ") || "none"));
+        if (!action) return;
+        const kind = action.trim().toLowerCase();
+        if (kind.startsWith("create")) {
+            const label = prompt("Name", "Range1");
+            if (label) run({type: "nameCreate", name: label, range: selection()});
+        } else if (kind.startsWith("rename")) {
+            const from = prompt("Current name");
+            const to = prompt("New name");
+            if (from && to) run({type: "nameRename", from, to});
+        } else if (kind.startsWith("change")) {
+            const label = prompt("Name");
+            if (label) run({type: "nameRetarget", name: label, range: selection()});
+        } else if (kind.startsWith("go")) {
+            const label = prompt("Name");
+            const named = names.find(item => item.name.toLowerCase() === label?.toLowerCase());
+            if (named) name.value = named.range, name.onkeydown({key: "Enter"});
+        }
+    }
+    grid.onscroll = () => { menu.hidden = true; draw(); };
+    const dismissMenu = e => { if (!menu.contains(e.target)) menu.hidden = true; };
+    document.addEventListener?.("pointerdown", dismissMenu, true);
+    function hitAddress(e) {
+        const rect = grid.getBoundingClientRect();
+        const x = hitColumn(Math.max(0, e.clientX - rect.left + grid.scrollLeft - gutter));
+        const y = hitRow(Math.max(0, e.clientY - rect.top + grid.scrollTop - defaultHeight));
+        return [x, y];
+    }
+    function endDrag() {
+        selecting = false;
+        filling = false;
+        fillAxis = null;
+        fillTarget = null;
+        pickDrag = null;
+        resizing = null;
+    }
+    grid.onpointerdown = e => {
+        if (e.button !== 0) return;
+        grid.setPointerCapture?.(e.pointerId);
+        if (e.target.dataset.resize) {
+            resizing = {axis: e.target.dataset.resize, index: Number(e.target.dataset.index), start: e.target.dataset.resize === "column" ? e.clientX : e.clientY};
+            e.preventDefault();
+            return;
+        }
+        if (e.target.classList.contains("sheet-fill")) {
+            filling = true;
+            e.preventDefault();
+            return;
+        }
+        if (e.target.dataset.column) {
+            const x = Number(e.target.dataset.column);
+            const start = e.shiftKey && headerSel?.axis === "column" ? headerSel.start : x;
+            headerSel = {axis: "column", start: Math.min(start, x), end: Math.max(start, x)};
+            anchor = [x, row];
+            select(x, row, true, true);
+            headerSel = {axis: "column", start: Math.min(start, x), end: Math.max(start, x)};
+            draw();
+            return;
+        }
+        if (e.target.dataset.row) {
+            const y = Number(e.target.dataset.row);
+            const start = e.shiftKey && headerSel?.axis === "row" ? headerSel.start : y;
+            headerSel = {axis: "row", start: Math.min(start, y), end: Math.max(start, y)};
+            anchor = [col, y];
+            select(col, y, true, true);
+            headerSel = {axis: "row", start: Math.min(start, y), end: Math.max(start, y)};
+            draw();
+            return;
+        }
         const addr = e.target.dataset.address;
-        if (!addr || e.button !== 0) return;
+        if (!addr) return;
         e.preventDefault();
+        const point = coordinates(addr);
+        if (document.activeElement === input && input.value.startsWith("=")) {
+            if (readOnly || item.review || item.reviewBusy) return;
+            pickDrag = {owner: pick?.owner ?? address(), start: addr, caret: input.selectionStart ?? input.value.length, end: input.selectionEnd ?? input.value.length};
+            e.preventDefault();
+            return;
+        }
         if (addr === address() && e.detail >= 2) begin();
-        else move(...coordinates(addr));
+        else {
+            selecting = true;
+            if (headerSel || !e.shiftKey) anchor = point;
+            headerSel = null;
+            move(...point, e.shiftKey || selecting);
+        }
+    };
+    grid.onpointermove = e => {
+        if (!selecting && !filling && !pickDrag && !resizing) return;
+        if (!e.target?.dataset?.address) {
+            const point = hitAddress(e);
+            e = { ...e, target: { dataset: { address: columnName(point[0]) + point[1] } }, clientX: e.clientX, clientY: e.clientY, pointerId: e.pointerId };
+        }
+        if (resizing) {
+            const delta = (resizing.axis === "column" ? e.clientX : e.clientY) - resizing.start;
+            foot.textContent = `Resize ${resizing.axis} ${resizing.index}: ${Math.round((resizing.axis === "column" ? colWidth(resizing.index) : rowHeight(resizing.index)) + delta)} px`;
+            return;
+        }
+        const addr = e.target.dataset?.address;
+        if (pickDrag && addr) {
+            pickDrag.current = addr;
+            foot.textContent = "Insert " + rangeLabel(coordinates(pickDrag.start), coordinates(addr));
+            return;
+        }
+        if (filling && addr) {
+            const point = coordinates(addr);
+            const box = bounds();
+            const dx = Math.abs(point[0] - box.right), dy = Math.abs(point[1] - box.bottom);
+            fillAxis ??= dx >= dy ? "column" : "row";
+            fillTarget = fillAxis === "column"
+                ? {left: box.left, top: box.top, right: Math.max(box.right, point[0]), bottom: box.bottom}
+                : {left: box.left, top: box.top, right: box.right, bottom: Math.max(box.bottom, point[1])};
+            draw();
+            return;
+        }
+        if (!selecting || !addr) return;
+        const edge = 24;
+        if (e.clientX > grid.getBoundingClientRect().right - edge) grid.scrollLeft += 16;
+        if (e.clientY > grid.getBoundingClientRect().bottom - edge) grid.scrollTop += 16;
+        select(...coordinates(addr), false, true);
+    };
+    let finishing = false;
+    function cancelGesture() {
+        endDrag();
+        draw();
+    }
+    grid.onpointerup = async e => {
+        finishing = true;
+        try {
+        if (resizing) {
+            const delta = (resizing.axis === "column" ? e.clientX : e.clientY) - resizing.start;
+            const size = (resizing.axis === "column" ? colWidth(resizing.index) : rowHeight(resizing.index)) + delta;
+            const op = {type: "resize", axis: resizing.axis, index: resizing.index, size};
+            resizing = null;
+            await run(op);
+            return;
+        }
+        if (pickDrag) {
+            const end = pickDrag.current ?? pickDrag.start;
+            const text = rangeLabel(coordinates(pickDrag.start), coordinates(end));
+            input.value = input.value.slice(0, pickDrag.caret) + text + input.value.slice(pickDrag.end);
+            input.setSelectionRange(pickDrag.caret + text.length, pickDrag.caret + text.length);
+            pickDrag = null;
+            type();
+            input.focus();
+            return;
+        }
+        if (filling) {
+            const targetBox = fillTarget;
+            filling = false;
+            fillAxis = null;
+            fillTarget = null;
+            if (targetBox) {
+                const origin = selection();
+                const target = `${columnName(targetBox.left)}${targetBox.top}:${columnName(targetBox.right)}${targetBox.bottom}`;
+                await run({type: "fill", origin, target});
+            }
+            return;
+        }
+        endDrag();
+        } finally {
+            finishing = false;
+            try {
+                grid.releasePointerCapture?.(e.pointerId);
+            } catch { /* already released */ }
+        }
+    };
+    grid.onpointercancel = cancelGesture;
+    grid.onlostpointercapture = () => {
+        if (!finishing && (selecting || filling || pickDrag || resizing)) cancelGesture();
+    };
+    function insertReference(addr, extend) {
+        const start = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? start;
+        const text = extend ? selection() : addr;
+        input.value = input.value.slice(0, start) + text + input.value.slice(end);
+        input.setSelectionRange(start + text.length, start + text.length);
+        type();
+        input.focus();
+    }
+    grid.oncontextmenu = e => {
+        e.preventDefault();
+        const target = e.target?.closest?.(".columnheader,.rowheader,.gridcell") ?? e.target ?? {};
+        const clicked = target.dataset?.row ? {axis: "row", index: Number(target.dataset.row)}
+            : target.dataset?.column ? {axis: "column", index: Number(target.dataset.column)}
+            : null;
+        const point = target.dataset?.address && coordinates(target.dataset.address);
+        if (point) {
+            const box = bounds();
+            if (headerSel || point[0] < box.left || point[0] > box.right || point[1] < box.top || point[1] > box.bottom) {
+                select(...point, false);
+            }
+        }
+        const axisSel = headerTarget(headerSel, clicked)
+            ?? (!e.target && headerSel ? headerTarget(headerSel, {axis: headerSel.axis, index: headerSel.end}) : null);
+        if (clicked) {
+            headerSel = axisSel;
+            if (clicked.axis === "row") { select(col, clicked.index, true, true); }
+            else { select(clicked.index, row, true, true); }
+        }
+        const canEdit = !readOnly && !item.review && !item.reviewBusy;
+        const items = [
+            ["Paste all", () => paste("all")],
+            ["Paste values", () => paste("values")],
+            ["Paste formulas", () => paste("formulas")],
+            ["Paste format", () => paste("format")],
+        ];
+        if (canEdit && axisSel) {
+            items.push(
+                [`Insert ${axisSel.axis}`, () => run({type: "insert", axis: axisSel.axis, index: axisSel.start, count: axisSel.count})],
+                [`Delete ${axisSel.axis}`, () => run({type: "delete", axis: axisSel.axis, index: axisSel.start, count: axisSel.count})],
+            );
+        } else if (canEdit && !headerSel) {
+            const {left, top, right, bottom} = bounds();
+            const range = selection();
+            if (merges.some(([l, t, r, b]) => l <= right && r >= left && t <= bottom && b >= top)) {
+                items.push(["Unmerge cells", () => run({type: "unmerge", range})]);
+            } else if (left !== right || top !== bottom) {
+                items.push(["Merge cells", () => run({type: "merge", range})]);
+            }
+        }
+        menu.replaceChildren();
+        let firstButton;
+        for (const [label, action] of items) {
+            const button = element("button", menu, "sheet-menu-item", label);
+            button.type = "button";
+            button.disabled = !canEdit;
+            firstButton ??= button;
+            button.onclick = async () => {
+                menu.hidden = true;
+                grid.focus({preventScroll: true});
+                try {
+                    await action();
+                } catch (error) {
+                    report(error);
+                    foot.textContent = String(error);
+                }
+            };
+        }
+        const anchorRect = target.getBoundingClientRect?.() ?? grid.getBoundingClientRect();
+        const x = e.clientX ?? anchorRect.left;
+        const y = e.clientY ?? anchorRect.bottom;
+        menu.hidden = false;
+        const viewport = document.documentElement ?? panel.getBoundingClientRect();
+        const {width, height} = menu.getBoundingClientRect();
+        menu.style.left = Math.max(0, Math.min(x, (viewport.clientWidth ?? viewport.width) - width)) + "px";
+        menu.style.top = Math.max(0, Math.min(y, (viewport.clientHeight ?? viewport.height) - height)) + "px";
+        if (e.clientX === undefined) firstButton?.focus({preventScroll: true});
     };
     panel.onkeydown = e => {
         if (e.isComposing || e.altKey) return;
         const key = e.key;
-        if (isSaveShortcut(e)) {e.preventDefault(); save().catch(report); return;}
-        if (busy || e.target === name) return;
-        if (e.ctrlKey || e.metaKey) {
-            if (e.target === grid && ["z","y"].includes(key.toLowerCase())) {
-                e.preventDefault();
-                history(e.shiftKey || key.toLowerCase()==="y");
-            }
+        if (key === "Escape" && !menu.hidden) {
+            e.preventDefault();
+            menu.hidden = true;
+            grid.focus({preventScroll: true});
             return;
         }
-        if (calculating) return;
+        if (isSaveShortcut(e)) { e.preventDefault(); save().catch(report); return; }
+        if (busy || e.target === name) return;
+        if (e.ctrlKey || e.metaKey) {
+            const lower = key.toLowerCase();
+            if (e.target !== grid) return;
+            if (readOnly || item.review || item.reviewBusy) {
+                if (lower === "c") { e.preventDefault(); return copy().catch(error => { report(error); foot.textContent = String(error); }); }
+                return;
+            }
+            if (["z", "y"].includes(lower)) {
+                e.preventDefault();
+                history(e.shiftKey || lower === "y");
+            } else if (lower === "c") { e.preventDefault(); return copy().catch(error => { report(error); foot.textContent = String(error); }); }
+            else if (lower === "v") { e.preventDefault(); return paste(e.shiftKey ? "values" : "all").catch(error => { report(error); foot.textContent = String(error); }); }
+            return;
+        }
+        if (calculating || (e.target !== grid && e.target !== input)) return;
         const sign = e.shiftKey ? -1 : 1;
-        if (key === "Escape") {cancel(); select(col,row);}
-        else if (key === "Enter") move(col,row+sign);
-        else if (key === "Tab") move(col+sign,row);
+        const navigate = (dx, dy, extend = false) => {
+            e.preventDefault();
+            return move(...stepFrom(col, row, dx, dy), extend);
+        };
+        if (key === "Escape") { cancel(); select(col, row); pick = null; }
+        else if (key === "Enter") return navigate(0, sign);
+        else if (key === "Tab") return navigate(sign, 0);
         else if (e.target !== grid) return;
-        else if (key === "ArrowRight") move(col+1,row);
-        else if (key === "ArrowLeft") move(col-1,row);
-        else if (key === "ArrowUp") move(col,row-1);
-        else if (key === "ArrowDown") move(col,row+1);
+        else if (key === "ArrowRight") return navigate(1, 0, e.shiftKey);
+        else if (key === "ArrowLeft") return navigate(-1, 0, e.shiftKey);
+        else if (key === "ArrowUp") return navigate(0, -1, e.shiftKey);
+        else if (key === "ArrowDown") return navigate(0, 1, e.shiftKey);
         else if (key === "F2") begin();
-        else if (key === "Delete" || key === "Backspace") {input.value = ""; type(); move(col,row);}
-        else if ([...key].length === 1) begin(key);
+        else if (key === "Delete" || key === "Backspace") {
+            if (readOnly || item.review || item.reviewBusy) return;
+            e.preventDefault();
+            const {left, top, right, bottom} = bounds();
+            if (left !== right || top !== bottom) return run({type: "clear", range: selection()});
+            input.value = "";
+            type();
+            return move(col, row);
+        }
+        else if (key === "ContextMenu" || (e.shiftKey && key === "F10")) {
+            const active = headerSel?.axis === "row" ? grid.querySelector(`[data-row="${row}"]`)
+                : headerSel?.axis === "column" ? grid.querySelector(`[data-column="${col}"]`)
+                : grid.querySelector(`[data-address="${address()}"]`);
+            grid.oncontextmenu({preventDefault() {}, target: active});
+        }
+        else if ([...key].length === 1) { if (readOnly || item.review || item.reviewBusy) return; begin(key); }
         else return;
         e.preventDefault();
     };
+    grid.addEventListener("copy", e => {
+        e.preventDefault();
+        copy();
+    });
+    grid.addEventListener("paste", e => {
+        e.preventDefault();
+        paste("all");
+    });
     const observer = new ResizeObserver(draw);
     observer.observe(grid);
     function pending(value) {
         calculating = value;
-        input.readOnly = busy || calculating;
+        input.readOnly = busy || calculating || readOnly;
         grid.setAttribute("aria-busy", String(value));
         if (value) foot.textContent = "Recalculating…";
     }
     return {
         pending,
-        update(view) {
+        update(view, options = {}) {
             pending(false);
-            cells = new Map(view.cells.map(c=>[c.address,c]));
-            merges = view.merges;
+            readOnly = Boolean(options.readOnly);
+            input.readOnly = readOnly;
+            cells = new Map(view.cells.map(c => [c.address, c]));
+            merges = view.merges ?? [];
+            names = view.names ?? [];
+            rowHeights = view.row_heights ?? {};
+            columnWidths = view.column_widths ?? {};
             for (const cell of view.cells) {
-                const [x,y] = coordinates(cell.address);
-                columns = Math.max(columns,x);
-                rows = Math.max(rows,y);
+                const point = coordinates(cell.address);
+                if (!point) continue;
+                columns = Math.max(columns, point[0]);
+                rows = Math.max(rows, point[1]);
             }
-            select(col,row,false);
+            for (const [, , lastColumn, lastRow] of merges) {
+                columns = Math.max(columns, lastColumn);
+                rows = Math.max(rows, lastRow);
+            }
+            const keepHeader = headerSel;
+            select(col, row, false, anchor[0] !== col || anchor[1] !== row || Boolean(keepHeader));
+            headerSel = keepHeader;
+            if (keepHeader) draw();
         },
-        focus() {grid.focus({preventScroll:true});},
-        destroy() {observer.disconnect(); panel.remove();}
+        focus() { grid.focus({preventScroll: true}); },
+        destroy() { document.removeEventListener?.("pointerdown", dismissMenu, true); observer.disconnect(); panel.remove(); },
+        selection,
+        address,
     };
 }

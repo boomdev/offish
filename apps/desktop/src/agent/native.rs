@@ -349,6 +349,7 @@ pub(super) fn review_decision(
     path: &str,
     proposal: &crate::workspace::review::Proposal,
     hunk_id: Option<String>,
+    dependencies: Option<&[crate::sheet::LinkStamp]>,
 ) -> io::Result<Option<crate::workspace::review::Acceptance>> {
     use crate::workspace::review::Acceptance;
     let (_, root, relative) = workspace.route(path)?;
@@ -358,7 +359,14 @@ pub(super) fn review_decision(
     let apply = || {
         hunk_id
             .as_ref()
-            .map(|id| root.accept_proposal(proposal, std::slice::from_ref(id)))
+            .map(|id| match dependencies {
+                Some(dependencies) => root.accept_proposal_with_dependencies(
+                    proposal,
+                    std::slice::from_ref(id),
+                    dependencies,
+                ),
+                None => root.accept_proposal(proposal, std::slice::from_ref(id)),
+            })
             .transpose()
     };
     #[cfg(any(test, debug_assertions))]
@@ -702,6 +710,7 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
             &path,
             &proposal,
             accepting.then(|| "document".into()),
+            None,
         )?;
         if accepting
             && !matches!(

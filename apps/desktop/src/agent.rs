@@ -147,6 +147,17 @@ pub fn accept_chat_hunk(
     hunk_id: &str,
     path: &str,
 ) -> io::Result<crate::workspace::review::Acceptance> {
+    accept_chat_hunk_with_dependencies(history, root, proposal, hunk_id, path, None)
+}
+
+pub fn accept_chat_hunk_with_dependencies(
+    history: &HistoryStore,
+    root: &crate::workspace::Workspace,
+    proposal: &Proposal,
+    hunk_id: &str,
+    path: &str,
+    dependencies: Option<&[crate::sheet::LinkStamp]>,
+) -> io::Result<crate::workspace::review::Acceptance> {
     let selected = [hunk_id.to_owned()];
     history.stage_review_intent(
         &proposal.operation_id,
@@ -171,7 +182,12 @@ pub fn accept_chat_hunk(
         }
         return Ok(recovered);
     }
-    let result = root.accept_proposal(proposal, &selected)?;
+    let result = match dependencies {
+        Some(dependencies) => {
+            root.accept_proposal_with_dependencies(proposal, &selected, dependencies)?
+        }
+        None => root.accept_proposal(proposal, &selected)?,
+    };
     match &result {
         crate::workspace::review::Acceptance::Accepted { revision, .. } => {
             history
@@ -250,7 +266,18 @@ pub fn resolve_fixture_review(
     proposal: &Proposal,
     hunk_id: Option<String>,
 ) -> io::Result<Option<crate::workspace::review::Acceptance>> {
-    native::review_decision(workspace, history, path, proposal, hunk_id)
+    resolve_fixture_review_with_dependencies(workspace, history, path, proposal, hunk_id, None)
+}
+
+pub fn resolve_fixture_review_with_dependencies(
+    workspace: &ActiveWorkspace,
+    history: &HistoryStore,
+    path: &str,
+    proposal: &Proposal,
+    hunk_id: Option<String>,
+    dependencies: Option<&[crate::sheet::LinkStamp]>,
+) -> io::Result<Option<crate::workspace::review::Acceptance>> {
+    native::review_decision(workspace, history, path, proposal, hunk_id, dependencies)
 }
 
 pub fn startup_driver() -> Option<i32> {

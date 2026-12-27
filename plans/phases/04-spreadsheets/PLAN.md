@@ -2,6 +2,8 @@
 
 **First desktop draft** · P4-01 through P4-04 · Codex implementation and verification · 27 December 2026
 
+The [spreadsheet editing and interoperability follow-up](#12-spreadsheet-editing-and-interoperability) adds P4-05 through P4-08. Cursor implements and validates this work package. Codex reviews and accepts it.
+
 [ADR-0034](../../decisions/ADR-0034-spreadsheet-format.md) selects the [Offish Sheet v1 specification](FORMAT.md) and IronCalc for the first [Phase 4](../../MASTER_PLAN.md) desktop slice. The [isolated Rust experiment](spikes/toon/README.md) established feasibility. The [shared Rust engine](../../../crates/sheet) now powers desktop editing and AI proposals. Keep the [first release checks](../../MASTER_PLAN.md#first-release-sequence) after feature work.
 
 ## 1. Objectives
@@ -29,7 +31,7 @@ Blank rows are omitted here for readability. The grid retains the original coord
 
 ## 3. Out of scope
 
-Defer multiple sheets, row and column insertion, formatting, charts, sorting, named ranges, CSV/XLSX exchange and broad Excel compatibility. The local demo needs no provider. AI file creation and cross-file spreadsheet proposals remain future work.
+The first desktop draft deferred multiple sheets, row and column insertion, formatting, charts, sorting, named ranges, CSV/XLSX exchange and broad Excel compatibility. Section 12 defines the requested follow-up. The local demo needs no provider. AI file creation and cross-file spreadsheet proposals remain future work.
 
 ## 4. Prerequisites and dependencies
 
@@ -129,3 +131,152 @@ The maintainer requested removal of the single-cell and 48 KiB AI limits. Extend
 On Omarchy, the offline Rust suite passed 356 tests with 32 ignored using two test threads and the host user service bus. The frontend passed 135 tests and the original P4-01 fixture suite passed 20. The frontend and desktop builds, Cargo check, formatting and diff checks passed. Clippy completed with the existing desktop warnings. Scripted connector tests used a budget with more than 60,000 bytes of source and an equally large calculated text result. The overview stayed below 5,000 bytes. A batch changing B5 to 3 and C6 to 60 produced D5 = 450, D6 = 240 and D9 = 1440. Rejection left disk unchanged and restoring after acceptance recovered every byte. Additional tests reassembled a large Unicode value at XFD1000000, checked ranges, search, direct formula inputs and stale reads, and rejected overlapping or malformed batches. The UI test checked both batch controls and ensured unchanged text between edits was not marked as removed.
 
 For the remaining Windows and live provider checks above, also exercise the two-input example and request a cell outside the first page of a saved sheet larger than 48 KiB. No signed-in calls or native Windows run were performed for this extension.
+
+## 12. Spreadsheet editing and interoperability
+
+| Task | Requirements | Planned behavior and acceptance |
+| --- | --- | --- |
+| P4-05 | SHEET-01, ED-01, NFR-03/05 | Implemented · Range selection, clipboard modes and fill |
+| P4-06 | SHEET-01, ED-01, WS-02, NFR-03/05 | Implemented · Named ranges, headers, merges, styles and axis sizes |
+| P4-07 | SHEET-01, WS-02, NFR-03/04 | Implemented · Formula picking, VLOOKUP and saved workspace links |
+| P4-08 | AI-02, CHG-01/02, ED-01 | Implemented · Shared spreadsheet review in Preview and Source |
+
+Keep one worksheet per file, TOON source authority and IronCalc under ADR-0034. [ADR-0040](../../decisions/ADR-0040-spreadsheet-layout-and-links.md) proposes the versioned extension for persistent names, axis sizes and workspace-relative file links, with an explicit upgrade preview and checkpoint for existing files. Provider reads and writes stay scoped to the saved target under ADR-0039. The follow-up covers spreadsheet clipboard exchange. XLSX file exchange, charts, sorting, and multi-file writes remain deferred.
+
+Run the repository checks in the development workflow and exercise the spreadsheet acceptance cases on temporary fixtures. Verify the native grid and clipboard on Omarchy and Windows where available. Record actual Excel paste and copy results by platform and version, plus any unverified paths, before acceptance.
+
+### P4-05 through P4-08 implementation record · 27 December 2026
+
+Cursor implemented the follow-up against baseline `d525f64f4e1a22d642bcd139031c0791a61dd4fe`. The shared engine now accepts v1 and v2, named ranges, sparse axis sizes, mixed references, VLOOKUP and confined file links. The desktop grid adds range selection, clipboard modes, fill, headers, resize, formula picking and a shared review panel.
+
+On Omarchy Linux with the repository checks:
+
+- `npm --prefix apps/desktop ci --ignore-scripts --no-audit --no-fund` added 15 packages.
+- `npm --prefix apps/desktop run build` succeeded.
+- `node --test apps/desktop/tests/*.test.mjs` passed 145 tests.
+- `cargo fmt --all --check` passed.
+- `cargo test --locked -p offish-sheet` passed 4 desktop tests and 7 interaction tests.
+- `cargo test --locked --no-default-features` passed 323 library tests with 31 ignored, plus 11 markdown and 25 workspace tests with 1 ignored.
+- `cargo build --locked` succeeded.
+- `git diff --check` passed.
+
+The budget fixture still opens with D9 = 1250. Native Excel copy/paste, a live desktop pointer run, Windows, and signed-in providers were not executed in this implementation pass.
+
+### Independent review · correction required
+
+The frontend build, 145 Node tests, all 11 shared-engine tests, the native Linux build, formatting and the diff check passed. The desktop Rust run stopped on two PDF isolation tests requiring the host systemd user bus. With those tests excluded, 321 library, 11 Markdown and 25 workspace tests passed. Native Excel exchange and Windows remain unverified.
+
+Acceptance remains open for P4-05 through P4-08. A focused check confirmed that the shared Accept control throws before the publication command. Review also found missing rich Windows clipboard handling, incorrect range anchors and header actions, incomplete link recalculation and revision checks, and missing v1 upgrade checkpoints. The correction work package records the affected paths and acceptance cases.
+
+### Correction 1 · 27 December 2026
+
+Cursor applied `.codex/work/spreadsheet-interaction-correction-1.md`. The shared review panel now resolves the full hunk before Accept or Reject. Link loading gates paths before the confined reader, recalculates edited drafts with the saved snapshot, and rechecks linked sheets at acceptance. Structural deletes shrink surviving ranges and write `#REF!` for removed names. Version upgrades publish through a checkpointed host path.
+
+On Omarchy Linux:
+
+- `npm --prefix apps/desktop run build` succeeded.
+- `node --test apps/desktop/tests/*.test.mjs` passed 146 tests.
+- `cargo fmt --all --check` passed.
+- `cargo test --locked -p offish-sheet` passed 4 desktop tests and 11 interaction tests.
+- `cargo test --locked --no-default-features` passed 323 library tests with 31 ignored, plus 11 markdown and 25 workspace tests with 1 ignored. The host user bus was available.
+- `cargo build --locked` succeeded.
+- `git diff --check` passed.
+
+VLOOKUP exact text, case, wildcards and missing keys matched the pinned engine. Column index 0 returned a reference error. Native Excel copy/paste, a live desktop pointer run, Windows runtime, and signed-in providers remain unverified. Windows rich clipboard code is present but was not executed on Windows.
+
+### Independent review of correction 1 · correction required
+
+The Linux builds, 146 Node tests, 15 shared-engine tests, formatting and the diff check passed. The sandboxed Rust suite passed 321 library, 11 Markdown and 25 workspace tests with two PDF isolation tests excluded because they require the host systemd user bus.
+
+Focused checks confirmed that Accept reaches the host and that an unrelated edit preserves transitive calculations. Header actions can still target the wrong axis, structural insertion can mutate literal text and remove a boundary merge, and formatting paste can rewrite unrelated layout. The Windows clipboard module imports a constant absent from its pinned dependency. Linked proposal acceptance still lacks the snapshot it must compare with current dependency revisions. P4-05 through P4-08 remain open.
+
+### Correction 2 · 27 December 2026
+
+Cursor applied `.codex/work/spreadsheet-interaction-correction-2.md`. Header right-click now selects the clicked row or column and labels Insert/Delete with that axis. Pointer capture uses pointer events. Column insertion no longer rewrites `{row,A}` inside literal text, and a merge that would pass XFD is rejected. Format paste decodes CSS instead of treating `font-weight` as bold, and it patches style blocks without rewriting layout comments. Spreadsheet acceptance compares the reviewed dependency stamps with the current saved revisions. The first edit that adds a file link reloads that graph before returning the view.
+
+On Omarchy Linux:
+
+- `npm --prefix apps/desktop ci --ignore-scripts --no-audit --no-fund` completed.
+- `npm --prefix apps/desktop run build` succeeded.
+- `node --test apps/desktop/tests/*.test.mjs` passed 147 tests.
+- `cargo fmt --all --check` passed.
+- `cargo test --locked -p offish-sheet` passed 4 desktop tests and 13 interaction tests.
+- `cargo test --locked --no-default-features` passed 323 library tests with 31 ignored, plus 11 markdown and 25 workspace tests with 1 ignored.
+- `cargo build --locked` succeeded.
+- `git diff --check` passed.
+
+The Windows clipboard module no longer imports `CF_HTML`. Native Excel interchange, a live WebView pointer run, Windows compilation on a Windows host, and signed-in providers remain unverified.
+
+### Independent review of correction 2 · correction required
+
+The Linux builds, 147 Node tests, 17 shared-engine tests, 11 Markdown tests, 25 workspace tests, formatting and the diff check passed. The desktop library run passed 321 tests and encountered two PDF isolation failures from the sandboxed systemd user bus.
+
+Focused checks confirmed that row context menus target the clicked axis, column insertion preserves literal table-like text, and insertion rejects an overflowing merge. Copy still sends clipboard JSON through the worksheet parser, cancelled fill applies edits, and linked-sheet refresh compares cached stamps without reading current revisions. Live spreadsheet acceptance also skips recoverable chat decision handling. P4-05 through P4-08 remain open.
+
+### Correction 3 · 27 December 2026
+
+Cursor applied `.codex/work/spreadsheet-interaction-correction-3.md`. Copy now returns a typed clipboard payload and never enters the candidate-source reload. Pointer cancel and lost capture reset fill, resize and reference picking without writing. Header selection keeps the clicked cell and scroll position. The open grid reloads current linked-sheet stamps through the confined reader. Spreadsheet Accept uses the recoverable chat and fixture decision path with the reviewed dependency stamps, and review graphs come from one read per linked path. Format paste patches only changed style addresses. Formula highlights use parsed ranges, named ranges and identity-guarded scans. Paste upgrades only when All or Formulas Only would write a parsed file link. Upgrade publication skips the ordinary v1 save gate and still rechecks the saved revision.
+
+On Omarchy Linux:
+
+- `npm --prefix apps/desktop ci --ignore-scripts --no-audit --no-fund` completed.
+- `npm --prefix apps/desktop run build` succeeded.
+- `node --test apps/desktop/tests/*.test.mjs` passed 151 tests.
+- `cargo fmt --all --check` passed.
+- `cargo test --locked -p offish-sheet` passed 4 desktop tests and 14 interaction tests.
+- `cargo test --locked --no-default-features` passed 328 library tests with 31 ignored, plus 11 markdown and 25 workspace tests with 1 ignored.
+- `cargo build --locked` succeeded.
+- `git diff --check` passed.
+
+A GTK clipboard write of plain text succeeded on this host. Rich HTML and Offish channels were not written through a live Offish window. LibreOffice is installed, but native Excel or LibreOffice interchange was not exercised. A real WebView pointer run, Windows compilation on a Windows host, and signed-in providers remain unverified.
+
+### Independent review of correction 3 · correction required
+
+The Linux builds, 151 Node tests, 18 shared-engine tests, 11 Markdown tests, 25 workspace tests, formatting and the diff check passed. The desktop library run passed 326 tests and failed two PDF isolation tests because the sandbox lacked the host systemd user bus.
+
+In an isolated Wayland session with WebKitGTK 2.54.3, the normal Offish build published Unicode TSV, HTML and Offish clipboard formats for B5:C5 after a pointer selection. Separate native paste checks saved TSV values and Offish clipboard data containing a formula and bold formatting. A saved dependency change refreshed an open sheet from 4321 to 7890. Native Excel and Windows remain unverified.
+
+Delayed clipboard writes can still cause Cut to clear the wrong selection. Keyboard navigation can stop at a merge, HTML paste can lose line breaks and blank-cell semantics, and the dependency recheck precedes the final guarded publication step. P4-05 through P4-08 remain open.
+
+### Correction 4 · 27 December 2026
+
+Cursor applied `.codex/work/spreadsheet-interaction-correction-4.md`. The unused Cut binding was removed. Paste now captures its target before the clipboard read and aborts if the document or source changes. Keyboard navigation leaves merged cells, and selection, copy and clear use the merge-expanded bounds. HTML paste keeps line breaks and treats empty cells as blank, while Offish format paste can reset a default-formatted destination. Reviewed spreadsheet acceptance rechecks linked revisions after staging and before the journal is published.
+
+On Omarchy Linux:
+
+- `npm --prefix apps/desktop ci --ignore-scripts --no-audit --no-fund` completed.
+- `npm --prefix apps/desktop run build` succeeded.
+- `node --test apps/desktop/tests/*.test.mjs` passed 154 tests.
+- `cargo fmt --all --check` passed.
+- `cargo test --locked -p offish-sheet` passed 4 desktop tests and 16 interaction tests.
+- `cargo test --locked --no-default-features` passed 329 library tests with 31 ignored, plus 11 markdown and 25 workspace tests with 1 ignored.
+- `cargo build --locked` succeeded.
+- `git diff --check` passed.
+
+This correction run did not repeat the earlier native Wayland clipboard or live dependency-refresh session. Microsoft Excel exchange and a Windows build remain unverified.
+
+### Independent review of correction 4 · correction required
+
+The Linux builds, 154 Node tests, 20 spreadsheet engine tests, 11 Markdown tests, 25 workspace tests, formatting and the diff check passed. The desktop library run passed 327 tests and encountered two PDF isolation failures from the sandboxed systemd user bus.
+
+The wrong-target Cut no longer runs, navigation leaves a merge, and a linked dependency edit during staging blocks acceptance. Independent live Linux checks again passed for rich Offish clipboard paste and open-sheet dependency refresh. Clipboard probes still found first-child style patches failing, default format reset removing inert metadata, and mixed HTML header and data cells collapsing. Grid moves now leave the native keyboard default enabled. The follow-up remains open.
+
+### Direct clipboard and keyboard correction · 27 December 2026
+
+The maintainer assigned the remaining P4-05 and P4-06 corrections directly to Codex. Format paste now locates decoded TOON keys and patches only changed style tokens or blocks. A reset removes supported display properties while retaining inert properties. HTML paste keeps header and data cells in separate columns, respects quoted attributes, and preserves line breaks, blank positions and explicit numeric values. Grid navigation and range deletion consume their keyboard events before the asynchronous operation.
+
+In an isolated Wayland session with WebKitGTK 2.54.3, the final desktop build moved past the title merge with Right, pasted an HTML header and styled number into successive cells, then saved. The saved source kept the line break, the numeric type, the original merge and the inert property in the first layout style block. Regression tests compare all four paste modes on a CRLF fixture with an explicit style reset and a quoted style key at EOF. They also cover multiline HTML paste and keyboard event handling.
+
+The Linux builds, 154 Node tests, 22 spreadsheet engine tests, formatting and the diff check passed. The full offline Rust suite passed with access to the host systemd user bus, including the two PDF isolation tests. It passed 329 desktop library tests, 11 Markdown tests and 25 workspace tests, with 32 ignored. Microsoft Excel exchange, a Windows build and signed-in provider checks remain open for release qualification.
+
+The merged-cell renderer now draws the anchor over the full merged area, so the grid lines follow its perimeter and leave the interior clear. The sheet viewport includes the merge even when covered cells are blank. The maintainer deferred testing this visual correction.
+
+Range selection now draws one outline around the merge-expanded bounds and keeps the normal grid lines and cell backgrounds visible inside. A live Linux check confirmed the outline and fill handle for a pointer selection from B5 to D7. All 154 Node tests and 22 spreadsheet engine tests passed. The frontend and locked desktop builds passed, and the desktop build emitted no warnings.
+
+### Grid operations and responsiveness · P4-06 follow-up
+
+A right-click menu opens at the pointer and stays within the window. It offers Merge cells for a rectangular selection without existing merges and Unmerge cells for a selection containing merges. Layout edits preserve source and undo history. Merge refuses occupied non-anchor cells, including formulas, so the operation cannot discard data. Row and column selections draw only the visible section of their outline. Ordinary local edits reuse their calculated view, and linked revision checks run off the UI thread.
+
+On Linux with WebKitGTK, the normal desktop build placed the row menu at the pointer, inserted and saved row 5, then merged and unmerged B5:C5 through the grid menu. The original title merge remained intact. The frontend and locked desktop builds, 155 Node tests and all 24 spreadsheet engine tests passed. The host Rust suite also passed 330 desktop library, 11 Markdown and 25 workspace tests, with 32 ignored. Formatting and the diff check passed.
+
+While the formula bar has focus, each referenced range draws a single outline around its perimeter. The formula parser reports range endpoints separately only when the formula also refers to them individually. An isolated Wayland run of the rebuilt desktop app showed one blue outline around D5:D7 with the usual grid lines inside. Both builds, 156 Node tests, all 25 spreadsheet engine tests, and the host Rust suite passed. Formatting and the diff check passed.

@@ -1,0 +1,321 @@
+use serde_json::Value;
+
+use crate::clipboard::{ClipboardPayload, PasteMode, copy_range, paste_range};
+use crate::error::{Error, Result};
+use crate::formula::rewrite_formula;
+use crate::names::{NamedRange, canonical_name, valid_range_name};
+use crate::parse::CellKind;
+use crate::source::{ensure_v2, upsert_block};
+use crate::{Address, Draft, MergeRange, grid_input};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone)]
+pub enum SheetOp {
+    Cell {
+        address: String,
+        input: String,
+    },
+    Clear {
+        range: String,
+    },
+    Merge {
+        range: String,
+    },
+    Unmerge {
+        range: String,
+    },
+    Paste {
+        origin: String,
+        mode: String,
+        payload: ClipboardPayload,
+    },
+    Fill {
+        origin: String,
+        target: String,
+    },
+    NameCreate {
+        name: String,
+        range: String,
+    },
+    NameRename {
+        from: String,
+        to: String,
+    },
+    NameRetarget {
+        name: String,
+        range: String,
+    },
+    Insert {
+        axis: String,
+        index: u32,
+        count: u32,
+    },
+    Delete {
+        axis: String,
+        index: u32,
+        count: u32,
+    },
+    Resize {
+        axis: String,
+        index: u32,
+        size: f64,
+    },
+    Upgrade,
+}
+
+impl SheetOp {
+    pub fn from_value(value: &Value) -> Result<Self> {
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::new("operation", "missing operation type"))?;
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| Error::new(kind, format!("missing {key}")))
+        };
+        let number = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| Error::new(kind, format!("missing {key}")))
+        };
+        Ok(match kind {
+            "cell" => Self::Cell {
+                address: text("address")?,
+                input: text("input")?,
+            },
+            "clear" => Self::Clear {
+                range: text("range")?,
+            },
+            "merge" => Self::Merge {
+                range: text("range")?,
+            },
+            "unmerge" => Self::Unmerge {
+                range: text("range")?,
+            },
+            "paste" => Self::Paste {
+                origin: text("origin")?,
+                mode: text("mode")?,
+                payload: ClipboardPayload::from_value(
+                    value
+                        .get("payload")
+                        .ok_or_else(|| Error::new(kind, "missing payload"))?,
+                ),
+            },
+            "fill" => Self::Fill {
+                origin: text("origin")?,
+                target: text("target")?,
+            },
+            "nameCreate" => Self::NameCreate {
+                name: text("name")?,
+                range: text("range")?,
+            },
+            "nameRename" => Self::NameRename {
+                from: text("from")?,
+                to: text("to")?,
+            },
+            "nameRetarget" => Self::NameRetarget {
+                name: text("name")?,
+                range: text("range")?,
+            },
+            "insert" => Self::Insert {
+                axis: text("axis")?,
+                index: number("index")?,
+                count: number("count")?,
+            },
+            "delete" => Self::Delete {
+                axis: text("axis")?,
+                index: number("index")?,
+                count: number("count")?,
+            },
+            "resize" => Self::Resize {
+                axis: text("axis")?,
+                index: number("index")?,
+                size: value
+                    .get("size")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| Error::new(kind, "missing size"))?,
+            },
+            "upgrade" => Self::Upgrade,
+            other => return Err(Error::new(other, "unknown spreadsheet operation")),
+        })
+    }
+}
+
+impl SheetOp {
+    pub fn needs_v2(&self) -> bool {
+        matches!(
+            self,
+            Self::NameCreate { .. }
+                | Self::NameRename { .. }
+                | Self::NameRetarget { .. }
+                | Self::Resize { .. }
+                | Self::Upgrade
+        )
+    }
+}
+
+impl Draft {
+    pub fn apply_op(&self, op: &SheetOp) -> Result<Self> {
+        match op {
+            SheetOp::Cell { address, input } => self.edited(address, grid_input(input)),
+            SheetOp::Clear { range } => self.cleared(range),
+            SheetOp::Merge { range } => self.merge_cells(parse_rect(range)?),
+            SheetOp::Unmerge { range } => self.unmerge_cells(parse_rect(range)?),
+            SheetOp::Paste {
+                origin,
+                mode,
+                payload,
+            } => paste_range(self, origin, PasteMode::parse(mode)?, payload),
+            SheetOp::Fill { origin, target } => self.filled(origin, target),
+            SheetOp::NameCreate { name, range } => self.name_create(name, range),
+            SheetOp::NameRename { from, to } => self.name_rename(from, to),
+            SheetOp::NameRetarget { name, range } => self.name_retarget(name, range),
+            SheetOp::Insert { axis, index, count } => self.insert_axis(axis, *index, *count),
+            SheetOp::Delete { axis, index, count } => self.delete_axis(axis, *index, *count),
+            SheetOp::Resize { axis, index, size } => self.resized(axis, *index, *size),
+            SheetOp::Upgrade => self.reopen(ensure_v2(self.source())?),
+        }
+    }
+
+    pub fn cleared(&self, range: &str) -> Result<Self> {
+        let area = parse_rect(range)?;
+        let mut edits = BTreeMap::new();
+        for address in self.sheet().cells.keys() {
+            if area.contains(*address) {
+                edits.insert(*address, None);
+            }
+        }
+        if edits.is_empty() {
+            return Ok(self.clone());
+        }
+        self.edited_batch(&edits)
+    }
+
+    fn name_create(&self, name: &str, range: &str) -> Result<Self> {
+        if !valid_range_name(name) {
+            return Err(Error::new(name, "invalid named range"));
+        }
+        if self.sheet().named_range(name).is_some() {
+            return Err(Error::new(name, "named range already exists"));
+        }
+        let mut names = self.sheet().named_ranges.clone();
+        names.push(NamedRange::parse(name, range)?);
+        write_names(&self.reopen(ensure_v2(self.source())?)?, &names)
+    }
+
+    fn name_rename(&self, from: &str, to: &str) -> Result<Self> {
+        if !valid_range_name(to) {
+            return Err(Error::new(to, "invalid named range"));
+        }
+        if self.sheet().named_range(to).is_some() && canonical_name(from) != canonical_name(to) {
+            return Err(Error::new(to, "named range already exists"));
+        }
+        let mut names = self.sheet().named_ranges.clone();
+        let Some(item) = names
+            .iter_mut()
+            .find(|item| canonical_name(&item.name) == canonical_name(from))
+        else {
+            return Err(Error::new(from, "named range not found"));
+        };
+        item.name = to.to_string();
+        let renamed = write_names(self, &names)?;
+        rewrite_name_tokens(&renamed, from, to)
+    }
+
+    fn name_retarget(&self, name: &str, range: &str) -> Result<Self> {
+        let mut names = self.sheet().named_ranges.clone();
+        let Some(item) = names
+            .iter_mut()
+            .find(|item| canonical_name(&item.name) == canonical_name(name))
+        else {
+            return Err(Error::new(name, "named range not found"));
+        };
+        *item = NamedRange::parse(&item.name, range)?;
+        write_names(self, &names)
+    }
+}
+
+fn write_names(draft: &Draft, names: &[NamedRange]) -> Result<Draft> {
+    let source = ensure_v2(draft.source())?;
+    let lines = names
+        .iter()
+        .map(|item| format!("  {}: \"{}\"", item.name, item.target()))
+        .collect::<Vec<_>>();
+    draft.reopen(upsert_block(&source, "namedRanges", &lines, &["layout"])?)
+}
+
+fn rewrite_name_tokens(draft: &Draft, from: &str, to: &str) -> Result<Draft> {
+    let mut edits = BTreeMap::new();
+    for cell in draft.sheet().cells.values() {
+        let CellKind::Formula(formula) = &cell.kind else {
+            continue;
+        };
+        let rewritten = rewrite_formula(
+            formula,
+            |cell| Some(cell.clone()),
+            |name| (canonical_name(name) == canonical_name(from)).then(|| to.to_string()),
+        )?;
+        if rewritten != *formula {
+            edits.insert(cell.address, Some(crate::CellEdit::Formula(rewritten)));
+        }
+    }
+    if edits.is_empty() {
+        Ok(draft.clone())
+    } else {
+        draft.edited_batch(&edits)
+    }
+}
+
+fn parse_rect(text: &str) -> Result<MergeRange> {
+    if text.contains(':') {
+        MergeRange::parse(text)
+    } else {
+        let address = Address::parse(text)?;
+        Ok(MergeRange {
+            start: address,
+            end: address,
+        })
+    }
+}
+
+pub fn operation_needs_upgrade(source: &str, op: &SheetOp) -> Result<bool> {
+    op.needs_upgrade(crate::parse_document(source)?.version)
+}
+
+impl SheetOp {
+    pub fn needs_upgrade(&self, version: u32) -> Result<bool> {
+        if version >= 2 {
+            return Ok(false);
+        }
+        if self.needs_v2() {
+            return Ok(true);
+        }
+        if let SheetOp::Cell { input, .. } = self
+            && input.starts_with('=')
+            && !crate::formula::file_links(input).is_empty()
+        {
+            return Ok(true);
+        }
+        if let SheetOp::Paste { mode, payload, .. } = self {
+            let paste_mode = match mode.as_str() {
+                "values" => crate::clipboard::PasteMode::Values,
+                "formulas" => crate::clipboard::PasteMode::Formulas,
+                "format" => crate::clipboard::PasteMode::Format,
+                _ => crate::clipboard::PasteMode::All,
+            };
+            if crate::clipboard::paste_writes_file_links(paste_mode, payload)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub fn copy_selection(draft: &Draft, range: &str) -> Result<ClipboardPayload> {
+    copy_range(draft, range)
+}

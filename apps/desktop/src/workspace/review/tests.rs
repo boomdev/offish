@@ -347,7 +347,7 @@ fn crash_fixture() {
     match std::env::var("OFFISH_REVIEW_OPERATION").unwrap().as_str() {
         "accept" => {
             workspace
-                .accept_with_hook(&proposal(&workspace), &["seats".into()], hook)
+                .accept_with_hook(&proposal(&workspace), &["seats".into()], None, hook)
                 .unwrap();
         }
         "restore" => {
@@ -652,4 +652,163 @@ fn a_destination_created_after_preparation_cancels_only_the_move() {
     );
     assert_eq!(fs::read_to_string(occupied).unwrap(), "External file\n");
     assert_eq!(workspace.read(PATH).unwrap().text.as_deref(), Some(PARTIAL));
+}
+
+#[test]
+fn linked_sheet_accept_rejects_changed_dependencies_and_keeps_checkpoints() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("workspace");
+    fs::write(root.join("rates.sheet"), "version: 2\ndata:\n  B2: 4\n").unwrap();
+    let source = "version: 2\nformulas:\n  A1: \"='rates.sheet'!B2\"\ndata:\n  C1: 1\n";
+    let candidate = "version: 2\nformulas:\n  A1: \"='rates.sheet'!B2\"\ndata:\n  C1: 2\n";
+    fs::write(root.join("book.sheet"), source).unwrap();
+    let workspace = fixture.open();
+    let proposal = Proposal {
+        operation_id: "sheet-link".into(),
+        path: "book.sheet".into(),
+        base_revision: workspace.read("book.sheet").unwrap().revision,
+        profile: PROFILE_VERSION,
+        hunks: vec![hunk(source, "c1", "C1: 1", "C1: 2")],
+        source_reference: None,
+    };
+    let (_, stamps) = crate::sheet::load_link_graph(source, |path| {
+        Ok(workspace
+            .read(path)
+            .ok()
+            .and_then(|document| document.text.map(|text| (text, document.revision))))
+    })
+    .unwrap();
+    fs::write(root.join("rates.sheet"), "version: 2\ndata:\n  B2: 9\n").unwrap();
+    let error =
+        match workspace.accept_proposal_with_dependencies(&proposal, &["c1".into()], &stamps) {
+            Ok(_) => panic!("stale dependency stamps must not publish"),
+            Err(error) => error,
+        };
+    assert!(error.to_string().contains("linked spreadsheet changed"));
+    assert_eq!(
+        workspace.read("book.sheet").unwrap().text.as_deref(),
+        Some(source)
+    );
+    assert!(
+        workspace
+            .review_history("book.sheet")
+            .unwrap()
+            .checkpoints
+            .is_empty()
+    );
+    fs::write(root.join("rates.sheet"), "version: 2\ndata:\n  B2: 4\n").unwrap();
+    let (_, fresh) = crate::sheet::load_link_graph(source, |path| {
+        Ok(workspace
+            .read(path)
+            .ok()
+            .and_then(|document| document.text.map(|text| (text, document.revision))))
+    })
+    .unwrap();
+    match workspace
+        .accept_proposal_with_dependencies(&proposal, &["c1".into()], &fresh)
+        .unwrap()
+    {
+        Acceptance::Accepted {
+            revision,
+            checkpoint_id,
+            ..
+        } => {
+            assert_eq!(
+                workspace.read("book.sheet").unwrap().text.as_deref(),
+                Some(candidate)
+            );
+            workspace
+                .restore_checkpoint("book.sheet", &revision, checkpoint_id)
+                .unwrap();
+            assert_eq!(
+                workspace.read("book.sheet").unwrap().text.as_deref(),
+                Some(source)
+            );
+        }
+        Acceptance::Conflict { .. } => panic!("unexpected conflict"),
+    }
+}
+
+#[test]
+fn linked_sheet_accept_rechecks_dependencies_during_staging() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("workspace");
+    fs::write(root.join("rates.sheet"), "version: 2\ndata:\n  B2: 4\n").unwrap();
+    let source = "version: 2\nformulas:\n  A1: \"='rates.sheet'!B2\"\ndata:\n  C1: 1\n";
+    fs::write(root.join("book.sheet"), source).unwrap();
+    let workspace = fixture.open();
+    let proposal = Proposal {
+        operation_id: "sheet-stage".into(),
+        path: "book.sheet".into(),
+        base_revision: workspace.read("book.sheet").unwrap().revision,
+        profile: PROFILE_VERSION,
+        hunks: vec![hunk(source, "c1", "C1: 1", "C1: 2")],
+        source_reference: None,
+    };
+    let (_, stamps) = crate::sheet::load_link_graph(source, |path| {
+        Ok(workspace
+            .read(path)
+            .ok()
+            .and_then(|document| document.text.map(|text| (text, document.revision))))
+    })
+    .unwrap();
+    let error = match workspace.accept_with_hook(&proposal, &["c1".into()], Some(&stamps), |step| {
+        if step == SaveStep::StageWrite {
+            fs::write(root.join("rates.sheet"), "version: 2\ndata:\n  B2: 9\n")?;
+        }
+        Ok(())
+    }) {
+        Ok(_) => panic!("a dependency change during staging must not publish"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("linked spreadsheet changed"));
+    assert_eq!(
+        workspace.read("book.sheet").unwrap().text.as_deref(),
+        Some(source)
+    );
+    assert!(
+        workspace
+            .review_history("book.sheet")
+            .unwrap()
+            .checkpoints
+            .is_empty()
+    );
+}
+
+#[test]
+fn sheet_upgrade_publication_rechecks_the_saved_revision() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("workspace");
+    let source = "version: 1\ndata:\n  A1: 1\n";
+    fs::write(root.join("book.sheet"), source).unwrap();
+    let workspace = fixture.open();
+    let revision = workspace.read("book.sheet").unwrap().revision;
+    let upgraded = "version: 2\ndata:\n  A1: 1\n";
+    assert!(matches!(
+        workspace
+            .publish_sheet_upgrade("book.sheet", "stale", upgraded)
+            .unwrap(),
+        Save::Conflict { .. }
+    ));
+    assert_eq!(
+        workspace.read("book.sheet").unwrap().text.as_deref(),
+        Some(source)
+    );
+    match workspace
+        .publish_sheet_upgrade("book.sheet", &revision, upgraded)
+        .unwrap()
+    {
+        Save::Saved { revision } => {
+            let history = workspace.review_history("book.sheet").unwrap();
+            assert_eq!(history.checkpoints.len(), 1);
+            workspace
+                .restore_checkpoint("book.sheet", &revision, history.checkpoints[0].id)
+                .unwrap();
+            assert_eq!(
+                workspace.read("book.sheet").unwrap().text.as_deref(),
+                Some(source)
+            );
+        }
+        Save::Conflict { .. } => panic!("upgrade conflict"),
+    }
 }

@@ -27,7 +27,7 @@ use windows_sys::Win32::{
     System::{
         DataExchange::{
             CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-            OpenClipboard, SetClipboardData,
+            OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::CF_UNICODETEXT,
@@ -126,30 +126,119 @@ impl Drop for Clipboard {
 }
 
 pub fn set_clipboard(owner: HWND, text: &str) -> Result<(), String> {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    set_clipboard_rich(owner, text, None, None)
+}
+
+pub fn set_clipboard_rich(
+    owner: HWND,
+    text: &str,
+    html: Option<&str>,
+    offish: Option<&str>,
+) -> Result<(), String> {
     let _clipboard = Clipboard::open(owner)?;
     unsafe {
         if EmptyClipboard() == 0 {
             return Err("Clipboard is unavailable.".into());
         }
-        let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
-        if memory.is_null() {
-            return Err("Clipboard is unavailable.".into());
+        set_bytes(CF_UNICODETEXT.into(), &utf16_bytes(text))?;
+        if let Some(html) = html.filter(|value| !value.is_empty()) {
+            let format = RegisterClipboardFormatW(wide("HTML Format").as_ptr());
+            if format != 0 {
+                set_bytes(format, cf_html(html).as_bytes())?;
+            }
         }
-        let target = GlobalLock(memory) as *mut u16;
-        if target.is_null() {
-            GlobalFree(memory);
-            return Err("Clipboard is unavailable.".into());
+        if let Some(offish) = offish.filter(|value| !value.is_empty()) {
+            let format = RegisterClipboardFormatW(wide("Offish Sheet Clipboard").as_ptr());
+            if format != 0 {
+                set_bytes(format, offish.as_bytes())?;
+            }
         }
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+    }
+    Ok(())
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn utf16_bytes(text: &str) -> Vec<u8> {
+    wide(text)
+        .into_iter()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect()
+}
+
+fn cf_html(html: &str) -> String {
+    let body = format!("<html><body><!--StartFragment-->{html}<!--EndFragment--></body></html>");
+    let header = |start_html, end_html, start_frag, end_frag| {
+        format!(
+            "Version:0.9\r\nStartHTML:{start_html:08}\r\nEndHTML:{end_html:08}\r\nStartFragment:{start_frag:08}\r\nEndFragment:{end_frag:08}\r\n"
+        )
+    };
+    let dummy = header(0, 0, 0, 0);
+    let start_html = dummy.len();
+    let start_frag =
+        start_html + body.find("<!--StartFragment-->").unwrap() + "<!--StartFragment-->".len();
+    let end_frag = start_html + body.find("<!--EndFragment-->").unwrap();
+    let end_html = start_html + body.len();
+    format!(
+        "{}{body}",
+        header(start_html, end_html, start_frag, end_frag)
+    )
+}
+
+unsafe fn set_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len() + 1) };
+    if memory.is_null() {
+        return Err("Clipboard is unavailable.".into());
+    }
+    let target = unsafe { GlobalLock(memory) } as *mut u8;
+    if target.is_null() {
+        unsafe { GlobalFree(memory) };
+        return Err("Clipboard is unavailable.".into());
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
+        *target.add(bytes.len()) = 0;
         GlobalUnlock(memory);
-        // The clipboard owns the memory once SetClipboardData succeeds.
-        if SetClipboardData(CF_UNICODETEXT.into(), memory).is_null() {
+        if SetClipboardData(format, memory).is_null() {
             GlobalFree(memory);
             return Err("Clipboard is unavailable.".into());
         }
     }
     Ok(())
+}
+
+pub fn clipboard_rich(
+    owner: HWND,
+) -> Result<(Option<String>, Option<String>, Option<String>), String> {
+    let text = clipboard_text(owner)?;
+    let html = clipboard_format(owner, "HTML Format")?;
+    let offish = clipboard_format(owner, "Offish Sheet Clipboard")?;
+    Ok((text, html, offish))
+}
+
+fn clipboard_format(owner: HWND, name: &str) -> Result<Option<String>, String> {
+    let format = unsafe { RegisterClipboardFormatW(wide(name).as_ptr()) };
+    if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
+        return Ok(None);
+    }
+    let _clipboard = Clipboard::open(owner)?;
+    unsafe {
+        let memory = GetClipboardData(format);
+        if memory.is_null() {
+            return Ok(None);
+        }
+        let source = GlobalLock(memory) as *const u8;
+        if source.is_null() {
+            return Ok(None);
+        }
+        let bytes = std::slice::from_raw_parts(source, GlobalSize(memory));
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let text = String::from_utf8_lossy(&bytes[..end]).into_owned();
+        GlobalUnlock(memory);
+        Ok(Some(text))
+    }
 }
 
 pub fn clipboard_text(owner: HWND) -> Result<Option<String>, String> {

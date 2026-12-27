@@ -56,8 +56,9 @@ fn unsupported_stays_inert_and_can_be_repaired() {
         edit(&draft, "A1", "=5").calculated().number("A2").unwrap(),
         6.
     );
-    assert!(is_future_version("unknown: true\nversion: 2\n"));
+    assert!(is_future_version("unknown: true\nversion: 3\n"));
     assert!(!is_future_version(BUDGET));
+    assert!(!is_future_version("version: 2\n"));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {coordinates, columnName, futureSheet, isSheet} from "../sheet.mjs";
+import {coordinates, columnName, futureSheet, isSheet, rangeLabel, normalizeRange, parseTsv, fillSeries, formulaTokens, mergeBox, sheetVersion, headerTarget, sheetGrid} from "../sheet.mjs";
 
 test("grid navigation uses sparse A1 coordinates including the last row and column",()=>{
     for (const i of [1,26,27,52,702,703,16384]) {
@@ -16,8 +16,447 @@ test("grid navigation uses sparse A1 coordinates including the last row and colu
 test("future versions open in Source even with unfamiliar sections",()=>{
     assert.ok(isSheet("root-0/users/BUDGET.SHEET"));
     assert.ok(!isSheet("sheet.md"));
-    assert.ok(futureSheet('other: field\r\n"version": 2\r\n'));
-    assert.ok(futureSheet("version: 2e0"));
+    assert.ok(!futureSheet('other: field\r\n"version": 2\r\n'));
+    assert.ok(!futureSheet("version: 2e0"));
+    assert.ok(futureSheet("version: 3"));
     assert.ok(!futureSheet("version: 1e0"));
     assert.ok(!futureSheet("version: 1\ndata:\n  A2: version"));
+});
+
+test("range anchors keep one rectangle in every drag direction",()=>{
+    assert.equal(rangeLabel([2,5],[4,7]), "B5:D7");
+    assert.equal(rangeLabel([4,7],[2,5]), "B5:D7");
+    assert.deepEqual(normalizeRange([4,7],[2,5]), {left:2, top:5, right:4, bottom:7});
+});
+
+test("clipboard parsing keeps quoted tabs and blank cells",()=>{
+    assert.deepEqual(parseTsv("a\tb\n\"c\td\"\t"), [["a","b"],["c\td",""]]);
+});
+
+test("fill continues arithmetic series and repeats other seeds",()=>{
+    assert.deepEqual(fillSeries(["1","2"]), {kind:"number", start:1, step:1});
+    assert.equal(fillSeries(["Desk"]).kind, "repeat");
+});
+
+test("formula tokens include mixed references at the caret",()=>{
+    const tokens = formulaTokens("=SUM($B$2:C6)+Qty");
+    assert.ok(tokens.some(token => token.text === "$B$2:C6"));
+    assert.ok(tokens.some(token => token.text === "Qty"));
+});
+
+test("parsed sheet versions accept quoted and scientific spellings",()=>{
+    assert.equal(sheetVersion('version: 1\n'), 1);
+    assert.equal(sheetVersion('"version": 2\n'), 2);
+    assert.equal(sheetVersion("version: 2e0\n"), 2);
+});
+
+test("right-clicking a header uses that axis unless it is already in the span",()=>{
+    assert.deepEqual(headerTarget(null, {axis:"row", index:5}), {axis:"row", start:5, end:5, count:1});
+    assert.deepEqual(headerTarget({axis:"row", start:4, end:6}, {axis:"row", index:5}), {axis:"row", start:4, end:6, count:3});
+    assert.deepEqual(headerTarget({axis:"row", start:5, end:5}, {axis:"column", index:3}), {axis:"column", start:3, end:3, count:1});
+});
+
+test("visible merge geometry covers every spanned coordinate",()=>{
+    const merges = [[1,1,4,1],[1,5,1,7]];
+    assert.deepEqual(mergeBox(merges, 3, 1), [1,1,4,1]);
+    assert.equal(mergeBox(merges, 2, 2), null);
+});
+
+function sheetDom() {
+    const nodes = [];
+    function element(tag = "div") {
+        const node = {
+            tag, children: [], dataset: {}, style: {}, className: "", textContent: "", hidden: false,
+            classList: {
+                values: new Set(),
+                owner: null,
+                names() {
+                    return new Set([...(this.owner?.className ?? "").split(/\s+/).filter(Boolean), ...this.values]);
+                },
+                add(...names) { names.forEach(name => this.values.add(name)); },
+                remove(...names) { names.forEach(name => this.values.delete(name)); },
+                toggle(name, force) {
+                    if (force === undefined) force = !this.names().has(name);
+                    if (force) this.values.add(name); else this.values.delete(name);
+                    return force;
+                },
+                contains(name) { return this.names().has(name); },
+            },
+            append(...items) {
+                for (const item of items) {
+                    if (item?.tag === "fragment") this.append(...item.children);
+                    else { this.children.push(item); item.parent = this; }
+                }
+            },
+            replaceChildren(...items) { this.children = []; this.append(...items); },
+            setAttribute(name, value) { this[name] = value; },
+            addEventListener(name, handler) { this["on" + name] = handler; },
+            focus() { document.activeElement = this; },
+            getBoundingClientRect() {
+                if (this.className === "sheet-menu") return {width: 160, height: 140};
+                return {left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600};
+            },
+            setPointerCapture() {},
+            releasePointerCapture() {},
+            querySelector() { return null; },
+            contains() { return true; },
+            remove() { this.removed = true; },
+            isConnected: true,
+            scrollLeft: 0, scrollTop: 0, clientWidth: 800, clientHeight: 600,
+            value: "", selectionStart: 0, selectionEnd: 0,
+            setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
+        };
+        node.classList.owner = node;
+        nodes.push(node);
+        return node;
+    }
+    const document = {
+        activeElement: null,
+        createElement: tag => element(tag),
+        createDocumentFragment: () => element("fragment"),
+    };
+    return {document, nodes, element};
+}
+
+async function withGrid(run, options = {}) {
+    const previous = {
+        document: globalThis.document,
+        ResizeObserver: globalThis.ResizeObserver,
+    };
+    const {document} = sheetDom();
+    globalThis.document = document;
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+    const parent = document.createElement("div");
+    const operations = [];
+    const item = {text: "version: 1\n", path: "book.sheet", sheetSelection: [1, 1], sheetAnchor: [1, 1]};
+    const grid = sheetGrid(parent, item, {
+        commit: async () => {},
+        cancel() {},
+        changed() {},
+        save: async () => {},
+        history() {},
+        report() {},
+        operate: async operation => { operations.push(operation); return operation.type === "copy" ? {text: "42"} : null; },
+        clipboardWrite: options.clipboardWrite ?? (async () => {}),
+        clipboardRead: options.clipboardRead ?? (async () => ({text: "9"})),
+        formulaScan: options.formulaScan ?? (async formula => ({refs: formula.includes("A1:C10") ? [{kind: "range", left: 1, top: 1, right: 3, bottom: 10}] : formula.includes("Qty") ? [{kind: "name", name: "Qty"}] : []})),
+    });
+    grid.update({
+        cells: options.cells ?? [
+            {address: "A1", input: "1", value: "1", kind: "number"},
+            {address: "A2", input: "2", value: "2", kind: "number"},
+            {address: "B2", input: "3", value: "3", kind: "number"},
+            {address: "D9", input: "=SUM(A1:C10)", value: "3", kind: "formula", refs: [{kind: "range", left: 1, top: 1, right: 3, bottom: 10}]},
+        ],
+        names: [{name: "Qty", range: "B5"}],
+        merges: options.merges ?? [],
+    });
+    try {
+        await run({grid, parent, operations, item, document});
+    } finally {
+        grid.destroy();
+        globalThis.document = previous.document;
+        globalThis.ResizeObserver = previous.ResizeObserver;
+    }
+}
+
+function find(node, match) {
+    if (match(node)) return node;
+    for (const child of node.children ?? []) {
+        const found = find(child, match);
+        if (found) return found;
+    }
+    return null;
+}
+
+test("sheetGrid commits a released fill once and ignores cancel or lost capture", async () => {
+    await withGrid(async ({parent, operations}) => {
+        const panel = parent.children[0];
+        const scroll = panel.children.find(node => node.className === "sheet-scroll");
+        const fill = find(scroll, node => node.className === "sheet-fill");
+        const cell = find(scroll, node => node.dataset?.address === "A3") ?? {dataset: {address: "A3"}};
+        scroll.onpointerdown({button: 0, pointerId: 1, target: fill, preventDefault() {}});
+        scroll.onpointermove({pointerId: 1, target: cell, clientX: 80, clientY: 90});
+        await scroll.onpointerup({pointerId: 1, clientX: 80, clientY: 90});
+        assert.equal(operations.filter(item => item.type === "fill").length, 1);
+        operations.length = 0;
+        scroll.onpointerdown({button: 0, pointerId: 2, target: fill, preventDefault() {}});
+        scroll.onpointermove({pointerId: 2, target: cell, clientX: 80, clientY: 90});
+        scroll.onpointercancel({pointerId: 2});
+        await scroll.onpointerup({pointerId: 2, clientX: 80, clientY: 90});
+        assert.equal(operations.filter(item => item.type === "fill").length, 0);
+        scroll.onpointerdown({button: 0, pointerId: 3, target: fill, preventDefault() {}});
+        scroll.onpointermove({pointerId: 3, target: cell, clientX: 80, clientY: 90});
+        scroll.onlostpointercapture({pointerId: 3});
+        await scroll.onpointerup({pointerId: 3, clientX: 80, clientY: 90});
+        assert.equal(operations.filter(item => item.type === "fill").length, 0);
+        const grip = find(scroll, node => node.className === "sheet-col-resize" && node.dataset.resize === "column");
+        scroll.onpointerdown({button: 0, pointerId: 4, target: grip, clientX: 100, preventDefault() {}});
+        scroll.onpointercancel({pointerId: 4, clientX: 140});
+        await scroll.onpointerup({pointerId: 4, clientX: 140});
+        assert.equal(operations.filter(item => item.type === "resize").length, 0);
+        const input = panel.children[0].children.find(node => node.className === "sheet-input");
+        document.activeElement = input;
+        input.value = "=";
+        input.selectionStart = 1;
+        input.selectionEnd = 1;
+        const a2 = find(scroll, node => node.dataset?.address === "A2");
+        scroll.onpointerdown({button: 0, pointerId: 5, target: a2, preventDefault() {}, detail: 1});
+        scroll.onpointercancel({pointerId: 5});
+        await scroll.onpointerup({pointerId: 5});
+        assert.equal(input.value, "=");
+    });
+});
+
+test("sheetGrid keeps the clicked row header without jumping to the far edge", async () => {
+    await withGrid(async ({parent, grid}) => {
+        const panel = parent.children[0];
+        const scroll = panel.children.find(node => node.className === "sheet-scroll");
+        const before = scroll.scrollLeft;
+        const header = find(scroll, node => node.dataset?.row === "5") ?? {dataset: {row: "5"}, classList: {contains() { return false; }}};
+        scroll.onpointerdown({button: 0, pointerId: 1, target: header, preventDefault() {}, shiftKey: false});
+        assert.equal(grid.selection(), "A5:XFD5");
+        assert.equal(scroll.scrollLeft, before);
+        const outline = find(scroll, node => node.className === "sheet-selection-outline");
+        assert.ok(parseFloat(outline.style.width) <= scroll.clientWidth);
+        assert.equal(outline.style.borderRightWidth, "0");
+        assert.equal(find(scroll, node => node.className === "sheet-fill"), null);
+        const menuEvent = {preventDefault() {}, offsetX: 40, offsetY: 40};
+        scroll.oncontextmenu(menuEvent);
+        const menu = panel.children.find(node => node.className === "sheet-menu");
+        assert.ok(menu.children.some(node => node.textContent === "Delete row"));
+    });
+});
+
+test("sheetGrid context menus follow the pointer and offer range merge actions", async () => {
+    await withGrid(async ({parent, grid, operations}) => {
+        const panel = parent.children[0];
+        const scroll = find(panel, node => node.className === "sheet-scroll");
+        const menu = find(panel, node => node.className === "sheet-menu");
+        function pointerDown(target) {
+            scroll.onpointerdown({button: 0, pointerId: 1, target, preventDefault() {}, shiftKey: false});
+        }
+        pointerDown(find(scroll, node => Number(node.dataset?.row) === 1));
+        await scroll.onpointerup({pointerId: 1});
+        pointerDown(find(scroll, node => node.dataset?.address === "A1"));
+        await Promise.resolve();
+        await Promise.resolve();
+        scroll.onpointermove({target: find(scroll, node => node.dataset?.address === "B1")});
+        await scroll.onpointerup({pointerId: 1});
+        function openMenu(address, clientX, clientY) {
+            scroll.oncontextmenu({
+                target: find(scroll, node => node.dataset?.address === address),
+                clientX, clientY, offsetX: 2, offsetY: 3, preventDefault() {},
+            });
+        }
+        openMenu("B1", 210, 160);
+        assert.equal(grid.selection(), "A1:B1");
+        assert.equal(menu.style.left, "210px");
+        assert.equal(menu.style.top, "160px");
+        await find(menu, node => node.textContent === "Merge cells").onclick();
+        assert.deepEqual(operations.at(-1), {type: "merge", range: "A1:B1"});
+        grid.update({cells: [], merges: [[1, 1, 2, 1]]});
+        assert.equal(grid.address(), "A1");
+        openMenu("A1", 780, 590);
+        assert.equal(menu.style.left, "640px");
+        assert.equal(menu.style.top, "460px");
+        await find(menu, node => node.textContent === "Unmerge cells").onclick();
+        assert.deepEqual(operations.at(-1), {type: "unmerge", range: "A1:B1"});
+        openMenu("A2", 140, 180);
+        assert.equal(grid.selection(), "A2");
+        assert.ok(!find(menu, node => node.textContent === "Merge cells"));
+    });
+});
+
+test("sheetGrid formula highlights use parsed ranges and ignore stale scans", async () => {
+    await withGrid(async ({parent, document}) => {
+        const panel = parent.children[0];
+        const input = panel.children[0].children.find(node => node.className === "sheet-input");
+        const legend = panel.children.find(node => node.className === "sheet-legend");
+        document.activeElement = input;
+        input.value = "=SUM(A1:C10)";
+        input.onfocus();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.match(legend.textContent, /A1:C10/);
+        assert.doesNotMatch(legend.textContent, /A1, A2, A3/);
+        input.value = "=";
+        input.oninput();
+        await Promise.resolve();
+        assert.match(legend.textContent, /none/);
+    });
+});
+
+test("sheetGrid outlines each formula reference and clips off-screen edges", async () => {
+    await withGrid(async ({parent, document}) => {
+        const panel = parent.children[0];
+        const input = find(panel, node => node.className === "sheet-input");
+        const scroll = find(panel, node => node.className === "sheet-scroll");
+        const outlines = () => scroll.children[0].children.filter(node => node.className === "sheet-reference-outline");
+        input.focus();
+        input.onfocus();
+        await Promise.resolve();
+        assert.equal(outlines().length, 2);
+        const [range, single] = outlines();
+        const cell = find(scroll, node => node.dataset?.address === "A1");
+        assert.equal(range.style.left, cell.style.left);
+        assert.equal(range.style.top, cell.style.top);
+        assert.equal(parseFloat(range.style.width), 3 * parseFloat(cell.style.width));
+        assert.equal(parseFloat(range.style.height), 10 * parseFloat(cell.style.height));
+        assert.equal(single.style.width, cell.style.width);
+        assert.equal(single.style.height, cell.style.height);
+        scroll.scrollTop = 90;
+        scroll.onscroll();
+        assert.equal(outlines().length, 1);
+        assert.equal(outlines()[0].style.top, "90px");
+        assert.equal(outlines()[0].style.borderTopWidth, "0");
+        assert.equal(outlines()[0].style.borderBottomWidth, undefined);
+        document.activeElement = scroll;
+        input.onblur();
+        assert.equal(outlines().length, 0);
+    }, {
+        cells: [{
+            address: "A1", input: "=SUM(A1:C10)+E1", value: "", kind: "formula",
+            refs: [
+                {kind: "range", left: 1, top: 1, right: 3, bottom: 10},
+                {kind: "cell", column: 5, row: 1},
+                {kind: "cell", column: 2, row: 2, file: "rates.sheet"},
+            ],
+        }],
+        formulaScan: () => assert.fail("saved references are already available"),
+    });
+});
+
+test("sheetGrid ignores out-of-order formula scans and labels a large range", async () => {
+    const previous = {document: globalThis.document, ResizeObserver: globalThis.ResizeObserver};
+    const {document} = sheetDom();
+    globalThis.document = document;
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+    const parent = document.createElement("div");
+    let resolveFirst;
+    const first = new Promise(resolve => { resolveFirst = resolve; });
+    const item = {text: "version: 1\n", path: "book.sheet"};
+    const grid = sheetGrid(parent, item, {
+        commit: async () => {}, cancel() {}, changed() {}, save: async () => {}, history() {}, report() {},
+        operate: async () => null, clipboardWrite: async () => {}, clipboardRead: async () => ({text: ""}),
+        formulaScan: formula => formula.includes("Z90") ? first.then(() => ({refs: [{kind: "cell", column: 1, row: 1}]})) : Promise.resolve({refs: [{kind: "range", left: 1, top: 1, right: 3, bottom: 10}]}),
+    });
+    grid.update({cells: [{address: "A1", input: "1", value: "1", kind: "number"}], merges: [], names: []});
+    const panel = parent.children[0];
+    const input = panel.children[0].children.find(node => node.className === "sheet-input");
+    const legend = panel.children.find(node => node.className === "sheet-legend");
+    const scroll = panel.children.find(node => node.className === "sheet-scroll");
+    try {
+        document.activeElement = input;
+        input.value = "=Z90";
+        input.onfocus();
+        input.value = "=SUM(A1:C10)";
+        input.oninput();
+        await Promise.resolve();
+        resolveFirst();
+        await first;
+        await Promise.resolve();
+        assert.match(legend.textContent, /A1:C10/);
+        assert.doesNotMatch(legend.textContent, /Z90|A1,/);
+        scroll.scrollTop = 2000;
+        scroll.onscroll();
+        assert.match(legend.textContent, /A1:C10/);
+    } finally {
+        grid.destroy();
+        globalThis.document = previous.document;
+        globalThis.ResizeObserver = previous.ResizeObserver;
+    }
+});
+
+test("sheetGrid keeps delayed paste on the captured target and ignores source changes", async () => {
+    let release;
+    await withGrid(async ({parent, operations, item}) => {
+        const panel = parent.children[0];
+        const scroll = panel.children.find(node => node.className === "sheet-scroll");
+        const paste = panel.onkeydown({ctrlKey: true, key: "v", target: scroll, preventDefault() {}, altKey: false, isComposing: false});
+        await panel.onkeydown({key: "ArrowRight", target: scroll, preventDefault() {}, shiftKey: false, altKey: false, isComposing: false});
+        release({text: "9"});
+        await paste;
+        assert.equal(operations.find(entry => entry.type === "paste")?.origin, "A1");
+        operations.length = 0;
+        const blocked = panel.onkeydown({ctrlKey: true, key: "v", target: scroll, preventDefault() {}, altKey: false, isComposing: false});
+        item.path = "other.sheet";
+        release({text: "8"});
+        await blocked;
+        assert.equal(operations.filter(entry => entry.type === "paste").length, 0);
+        item.path = "book.sheet";
+        const edited = panel.onkeydown({ctrlKey: true, key: "v", target: scroll, preventDefault() {}, altKey: false, isComposing: false});
+        item.text = "version: 1\ndata:\n  A1: 9\n";
+        release({text: "7"});
+        await edited;
+        assert.equal(operations.filter(entry => entry.type === "paste").length, 0);
+    }, {
+        clipboardRead: () => new Promise(resolve => { release = resolve; }),
+    });
+});
+
+test("sheetGrid arrows leave a merge and keep expanded copy bounds", async () => {
+    await withGrid(async ({grid, parent, operations}) => {
+        const panel = parent.children[0];
+        const scroll = panel.children.find(node => node.className === "sheet-scroll");
+        const b2 = find(scroll, node => node.dataset?.address === "B2") ?? {dataset: {address: "B2"}, classList: {contains() { return false; }}};
+        scroll.onpointerdown({button: 0, pointerId: 1, target: b2, preventDefault() {}, detail: 1, shiftKey: false});
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(grid.address(), "B2");
+        assert.equal(grid.selection(), "B2:D2");
+        await panel.onkeydown({key: "ArrowRight", target: scroll, preventDefault() {}, shiftKey: false, altKey: false, isComposing: false});
+        assert.equal(grid.address(), "E2");
+        await panel.onkeydown({key: "ArrowLeft", target: scroll, preventDefault() {}, shiftKey: false, altKey: false, isComposing: false});
+        assert.equal(grid.address(), "B2");
+        await panel.onkeydown({key: "ArrowDown", target: scroll, preventDefault() {}, shiftKey: true, altKey: false, isComposing: false});
+        assert.equal(grid.selection(), "B2:D3");
+        await panel.onkeydown({key: "ArrowUp", target: scroll, preventDefault() {}, shiftKey: true, altKey: false, isComposing: false});
+        assert.equal(grid.selection(), "B2:D2");
+        await panel.onkeydown({key: "Delete", target: scroll, preventDefault() {}, altKey: false, isComposing: false});
+        assert.equal(operations.find(item => item.type === "clear")?.range, "B2:D2");
+        await panel.onkeydown({ctrlKey: true, key: "c", target: scroll, preventDefault() {}, altKey: false, isComposing: false});
+        assert.equal(operations.find(item => item.type === "copy")?.range, "B2:D2");
+    }, {merges: [[2, 2, 4, 2]], cells: [{address: "B2", input: "Title", value: "Title", kind: "text"}]});
+});
+
+test("sheetGrid moves beyond the budget title merge", async () => {
+    await withGrid(async ({grid, parent, operations}) => {
+        const panel = parent.children[0];
+        const scroll = panel.children.find(node => node.className === "sheet-scroll");
+        async function command(key, shiftKey = false) {
+            let prevented = false;
+            const result = panel.onkeydown({key, target: scroll, shiftKey, preventDefault() { prevented = true; }});
+            assert.ok(prevented, `${key} must cancel the browser default synchronously`);
+            await result;
+        }
+        assert.equal(grid.selection(), "A1:D1");
+        await command("ArrowRight", true);
+        assert.equal(grid.selection(), "A1:E1");
+        const outline = find(scroll, node => node.className === "sheet-selection-outline");
+        const first = find(scroll, node => node.dataset?.address === "A1");
+        const last = find(scroll, node => node.dataset?.address === "E1");
+        assert.equal(outline.style.left, first.style.left);
+        assert.equal(outline.style.top, first.style.top);
+        assert.equal(parseFloat(outline.style.left) + parseFloat(outline.style.width),
+            parseFloat(last.style.left) + parseFloat(last.style.width));
+        assert.equal(outline.style.height, last.style.height);
+        assert.equal(first["aria-selected"], true);
+        assert.equal(last["aria-selected"], true);
+        await command("Delete");
+        assert.deepEqual(operations.at(-1), {type: "clear", range: "A1:E1"});
+        await command("ArrowLeft");
+        assert.equal(grid.address(), "A1");
+        await command("ArrowRight");
+        assert.equal(grid.address(), "E1");
+        await command("Tab", true);
+        assert.equal(grid.address(), "A1");
+        await command("Enter");
+        assert.equal(grid.address(), "A2");
+        const input = find(panel, node => node.className === "sheet-input");
+        panel.onkeydown({key: "ArrowLeft", target: input, preventDefault() { assert.fail("formula caret navigation must stay native"); }});
+        const names = find(panel, node => node.className === "sheet-names-button");
+        panel.onkeydown({key: "Enter", target: names, preventDefault() { assert.fail("button activation must stay native"); }});
+        assert.equal(grid.address(), "A2");
+    }, {merges: [[1, 1, 4, 1]], cells: [{address: "A1", input: "Budget", value: "Budget", kind: "text"}]});
 });

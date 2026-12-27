@@ -11,7 +11,7 @@ import { markdownPreview } from "./markdown-preview.mjs";
 import {createExportTemplatePicker} from "./export-templates.mjs";
 import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
-import { isSheet, futureSheet, sheetGrid } from "./sheet.mjs";
+import { isSheet, futureSheet, sheetGrid, sheetVersion } from "./sheet.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
 
 import { sourceExcerpt } from "./composer.mjs";
@@ -335,7 +335,7 @@ function labelFor(item) {
 
 const canPreview = item => item?.kind === "markdown" && !item.readOnly;
 const documentModes = {
-    sheet: [["live", "Live View"], ["source", "Source"]],
+    sheet: [["live", "Preview"], ["source", "Source"]],
     markdown: [["preview", "Preview"], ["source", "Source"]],
     svg: [["preview", "Preview"], ["source", "Source"]],
 };
@@ -350,7 +350,7 @@ function wysiwygPreview(item) {
 }
 
 function activeDocumentMode() {
-    if (active?.kind === "sheet" && !active.readOnly) return {kind:"sheet", value:active.review ? "source" : active.sheetMode ?? "live"};
+    if (active?.kind === "sheet" && !active.readOnly) return {kind:"sheet", value:active.sheetMode ?? "live"};
     if (canPreview(active)) return {kind: "markdown", value: markdownView(active)};
     if (active && isSvg(active.path)) return {kind: "svg", value: active.svgMode ?? "preview"};
     return null;
@@ -364,7 +364,7 @@ function renderDocumentMode() {
     const options = documentModes[current.kind];
     const label = options.find(([value]) => value === current.value)?.[1] ?? options[0][1];
     button.textContent = label;
-    button.disabled = Boolean(active?.review || active?.reviewBusy);
+    button.disabled = Boolean(active?.reviewBusy);
     button.setAttribute("aria-label", `${label}. Switch mode`);
 }
 
@@ -430,7 +430,13 @@ async function applyCell(item, draft = item.cellDraft) {
     draft.pending = (async () => {
         const sheet = draft.sheet ? await invoke("sheet_view", {
             source:draft.source, edit:{address:draft.address, input:replacement},
+            operation:null, path:item.path,
         }) : null;
+        if (sheet?.upgrade) {
+            const accepted = confirm(`This change needs Offish Sheet v2.\n\n${draft.source.split("\n")[0]} → version: 2\n\nAccept the upgrade and apply the change?`);
+            if (!accepted) throw new Error("The version upgrade was cancelled.");
+            sheet.source = sheet.upgrade.source;
+        }
         const {from, to, text} = sheet ? {from:0, to:item.editorState.doc.length, text:sheet.source} : await invoke("edit_table_cell", {
             source: draft.source, address: draft.address, replacement,
         });
@@ -460,6 +466,83 @@ async function applyCell(item, draft = item.cellDraft) {
     })();
     try { return await draft.pending; }
     finally { draft.pending = null; }
+}
+
+async function applySheetOperation(item, operation, copyOnly = false) {
+    if (!copyOnly && (item.review || item.reviewBusy)) throw new Error("Finish the spreadsheet review first.");
+    const source = item.text;
+    const view = await invoke("sheet_view", {source, edit: null, operation, path: item.path});
+    if (documents.get(item.path) !== item || item.text !== source || (!copyOnly && (item.review || item.reviewBusy))) {
+        throw new Error("The spreadsheet changed during validation. Try again.");
+    }
+    if (copyOnly) return view.clipboard;
+    if (view.upgrade) {
+        const accepted = confirm(`This change needs Offish Sheet v2.\n\n${source.split("\n")[0]} → version: 2\n${view.upgrade.trigger ?? operation.type ?? "edit"} ${operation.address ?? operation.range ?? operation.origin ?? ""}\n\nAccept the upgrade and apply the change?`);
+        if (!accepted) return;
+        return applySheetSource(item, view.upgrade.source, view);
+    }
+    if (!view.source || view.source === source) return view;
+    return applySheetSource(item, view.source, view);
+}
+
+function applySheetSource(item, source, view) {
+    const transaction = {
+        changes: {from: 0, to: item.editorState.doc.length, insert: source},
+        annotations: isolateHistory.of("full"),
+        userEvent: "input.table",
+    };
+    if (active === item) {
+        item.nextSheetView = view;
+        editor.dispatch(transaction);
+    } else {
+        item.editorState = item.editorState.update(transaction).state;
+        item.text = (item.text.startsWith("\uFEFF") ? "\uFEFF" : "") + item.editorState.sliceDoc();
+        renderTabs();
+    }
+    return view;
+}
+
+function renderSheetReview(item) {
+    const host = $("editor");
+    const existing = host.querySelector(".sheet-review");
+    if (item?.kind !== "sheet" || !item.review) {
+        existing?.remove();
+        return;
+    }
+    const key = `${item.review.operation_id}:${item.reviewBusy ? 1 : 0}:${JSON.stringify(item.sheetReview ?? {})}`;
+    if (existing?.dataset.key === key) return;
+    existing?.remove();
+    const panel = document.createElement("div");
+    panel.className = "sheet-review";
+    panel.dataset.key = key;
+    panel.setAttribute("role", "region");
+    panel.ariaLabel = "Spreadsheet review";
+    const summary = item.sheetReview ?? {direct: [], recalculated: []};
+    const title = document.createElement("strong");
+    title.textContent = "Proposed spreadsheet changes";
+    const direct = document.createElement("div");
+    direct.className = "sheet-results";
+    direct.textContent = (summary.direct ?? []).join("\n") || "No cell changes";
+    const recalc = document.createElement("div");
+    recalc.className = "sheet-results";
+    recalc.textContent = "Recalculated\n" + ((summary.recalculated ?? []).join("\n") || "No other results changed");
+    const actions = document.createElement("div");
+    actions.className = "review-actions";
+    const hunk = item.editorState ? reviewHunks(item.editorState, item.text, item.review)[0] : {id: item.review.hunks[0]?.id};
+    const accept = document.createElement("button");
+    accept.type = "button";
+    accept.textContent = "Accept";
+    accept.disabled = Boolean(item.reviewBusy);
+    accept.dataset.reviewAccept = hunk.id ?? "document";
+    accept.onclick = () => decideReview(item, true, hunk).catch(report);
+    const reject = document.createElement("button");
+    reject.type = "button";
+    reject.textContent = "Reject";
+    reject.disabled = Boolean(item.reviewBusy);
+    reject.onclick = () => decideReview(item, false, hunk).catch(report);
+    actions.append(accept, reject);
+    panel.append(title, direct, recalc, actions);
+    host.append(panel);
 }
 
 function tableActions(item) {
@@ -615,7 +698,9 @@ function reviewFor(item, state) {
         error: "",
     }) : null;
     const hunks = reviewHunks(state, item.text, item.review);
-    if (item.kind === "sheet") hunks[0].sheet = item.sheetReview;
+    if (item.kind === "sheet") {
+        return [EditorState.readOnly.of(true), EditorView.editable.of(false)];
+    }
     return inlineReview(hunks, item.reviewBusy,
         (accept, hunk) => decideReview(item, accept, hunk).catch(report),
         index => focusReviewHunk(item, index), reference);
@@ -706,6 +791,13 @@ function focusReviewHunk(item, index = 0) {
     }
     const view = editor;
     const proposal = item.review;
+    if (item.kind === "sheet") {
+        requestAnimationFrame(() => {
+            if (proposal !== item.review || item.reviewBusy) return;
+            ($("editor").querySelector("[data-review-accept]") ?? $("review-jump")).focus();
+        });
+        return;
+    }
     const hunks = reviewHunks(view.state, item.text, proposal);
     const {id, anchor} = hunks[Math.min(index, hunks.length - 1)];
     view.dispatch({effects: EditorView.scrollIntoView(anchor, {y: "center"})});
@@ -765,6 +857,9 @@ async function confirmCheckpoint(action, id, message) {
 async function decideReview(item, accept, hunk) {
     const proposal = item.review;
     if (!proposal || item.saving || active !== item) return;
+    if (item.kind === "sheet" && item.editorState) {
+        hunk = reviewHunks(item.editorState, item.text, proposal).find(entry => entry.id === hunk.id) ?? hunk;
+    }
     const index = proposal.hunks.findIndex(({id}) => id === hunk.id);
     if (index === -1) return;
     const fixtureChat = item.fixtureReview?.operation === proposal.operation_id ? item.fixtureReview.chat : undefined;
@@ -811,6 +906,7 @@ async function decideReview(item, accept, hunk) {
             const text = item.text.slice(0, hunk.start) + hunk.edit.replacement + item.text.slice(hunk.end);
             const result = await invoke("accept_review_hunk", {
                 path, proposal, hunkId: hunk.id, fixtureChat, chatId: item.reviewChat,
+                dependencies: item.kind === "sheet" ? item.sheetReview?.dependencies ?? [] : null,
             });
             if (result.status === "conflict") {
                 installReviewVersion(item, result.disk);
@@ -996,7 +1092,7 @@ function syncSheet(item, focus = false) {
     const ticket = item.sheetTicket = {};
     const view = editor;
     const current = () => item.sheetTicket === ticket && editor === view && item.text === source;
-    const live = !item.readOnly && item.sheetMode !== "source" && !item.review;
+    const live = !item.readOnly && item.sheetMode !== "source";
     function showSource() {
         grid?.destroy();
         grid = null;
@@ -1005,21 +1101,29 @@ function syncSheet(item, focus = false) {
     }
     if (!live) showSource();
     renderDocumentMode();
-    if (item.readOnly || item.review) return;
+    renderSheetReview(item);
+    if (item.readOnly) return;
     function paint(data) {
         if (!current()) return;
+        item.sheetDependencies = data.dependencies ?? [];
+        item.sheetWatch = JSON.stringify(item.sheetDependencies);
         if (item.sheetProblem) {
             item.sheetProblem = null;
             resetConversation.refreshDocument();
         }
         renderDetails();
+        renderSheetReview(item);
         if (!live) return;
         grid ??= sheetGrid($("editor"),item,{
             commit:()=>applyCell(item), cancel:()=>finishCell(item,item.cellDraft),
             changed:()=>{renderTabs(); renderDetails();}, save, report,
             history:redoing=>(redoing ? redo : undo)(view),
+            operate:(operation, copyOnly=false)=>applySheetOperation(item, operation, copyOnly),
+            clipboardWrite: payload => invoke("sheet_clipboard_write", payload),
+            clipboardRead: () => invoke("sheet_clipboard_read"),
+            formulaScan: formula => invoke("sheet_formula", {formula}),
         });
-        grid.update(data);
+        grid.update(data, {readOnly: Boolean(item.review || item.reviewBusy)});
         if (focus || document.activeElement === document.body && view.hasFocus) grid.focus();
     }
     if (item.nextSheetView?.source === source) {
@@ -1030,7 +1134,7 @@ function syncSheet(item, focus = false) {
     }
     clearTimeout(item.sheetTimer);
     grid?.pending(true);
-    const validate = () => invoke("sheet_view",{source,edit:null}).then(paint).catch(error=>{
+    const validate = () => invoke("sheet_view",{source,edit:null,operation:null,path:item.path}).then(paint).catch(error=>{
         if (!current()) return;
         item.sheetProblem = String(error);
         resetConversation.refreshDocument();
@@ -1437,10 +1541,16 @@ async function save(base = active?.base) {
     await applyCell(item);
     if (choosing || mutating || active !== item || item.saving || !dirty(item)) return;
     const text = item.text;
+    const upgrading = item.kind === "sheet" && sheetVersion(item.base.text ?? "") === 1 && sheetVersion(text) === 2;
+    if (upgrading) {
+        if (!confirm(`Saving publishes an Offish Sheet v2 upgrade.\n\n${(item.base.text ?? "").split("\n")[0]} → version: 2\n\nA recovery checkpoint will be kept. Continue?`)) return;
+    }
     item.saving = true;
     renderDetails();
     try {
-        const result = usePreview(item) && base === item.base ?
+        const result = upgrading ?
+            await invoke("publish_sheet_upgrade", {path: item.path, base: base.revision, text}) :
+            usePreview(item) && base === item.base ?
             await invoke("save_source_edits", {path: item.path, base: base.revision, batch: sourceEditBatch(base.text, text)}) :
             await invoke("save_document", {path: item.path, base: base.revision, text});
         if (result.status === "conflict") {
@@ -1480,6 +1590,18 @@ async function refresh() {
             if (!item.readOnly) item.problem = null;
             if (disk.revision === base.revision) {
                 item.conflict = null;
+                if (item.kind === "sheet" && item === active && !item.reviewBusy) {
+                    const source = item.text;
+                    const current = source.includes("!") ? await invoke("sheet_stamps", {path, source}) : [];
+                    if (epoch !== viewEpoch || mutating) return;
+                    if (item.saving || item.cellDraft || item.base !== base || item.path !== path || item.text !== source) continue;
+                    const stamps = JSON.stringify(current ?? []);
+                    if (item.sheetWatch !== stamps) {
+                        item.sheetDependencies = current ?? [];
+                        item.sheetWatch = stamps;
+                        syncSheet(item);
+                    }
+                }
                 continue;
             }
             dismissCreationUndoFor(path);
@@ -3276,7 +3398,7 @@ const resetConversation = setupConversation({
             const [hunk] = reviewHunks(item.editorState, item.text, proposal);
             const source = item.text;
             const candidate = source.slice(0,hunk.start) + hunk.edit.replacement + source.slice(hunk.end);
-            const summary = await invoke("sheet_review",{source,candidate});
+            const summary = await invoke("sheet_review",{source,candidate,path});
             if (epoch !== viewEpoch || documents.get(path) !== item || !canReview(item) ||
                 item.base.revision !== proposal.base_revision || item.review || item.reviewBusy) {
                 throw new Error("The spreadsheet changed. Review the current revision.");

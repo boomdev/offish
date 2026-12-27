@@ -13,7 +13,7 @@ pub fn is_future_version(source: &str) -> bool {
             && line[end..]
                 .trim_start()
                 .strip_prefix(':')
-                .is_some_and(|s| s.trim().parse::<f64>().is_ok_and(|v| v != 1.0))
+                .is_some_and(|s| s.trim().parse::<f64>().is_ok_and(|v| v != 1.0 && v != 2.0))
     })
 }
 
@@ -118,6 +118,9 @@ impl Draft {
                 continue;
             }
             count = count + usize::from(edit.is_some()) - usize::from(old.is_some());
+            if let Some(CellEdit::Formula(formula)) = edit {
+                crate::formula::validate_formula_with(&addr.to_a1(), formula, before.features())?;
+            }
             let token = edit.as_ref().map(encode_edit).transpose()?;
             let formula = matches!(edit, Some(CellEdit::Formula(_)));
             if let Some(cell) = old {
@@ -188,7 +191,7 @@ impl Draft {
         if candidate == source {
             return Ok(self.clone());
         }
-        let next = Self::desktop(candidate)?;
+        let next = self.reopen(candidate)?;
         let after = next.sheet();
         let correct = edits
             .iter()
@@ -200,6 +203,10 @@ impl Draft {
         if !correct
             || before.merges != after.merges
             || before.styles != after.styles
+            || before.named_ranges != after.named_ranges
+            || before.row_heights != after.row_heights
+            || before.column_widths != after.column_widths
+            || before.version != after.version
             || after.cells.len() != count
             || before.cells.iter().any(|(a, c)| {
                 !edits.contains_key(a) && after.cells.get(a).is_none_or(|n| n.kind != c.kind)
