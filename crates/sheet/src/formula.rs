@@ -1,8 +1,19 @@
-use crate::address::Address;
+use crate::address::{Address, MergeRange};
 use crate::error::{Error, Result};
 
 /// Check that a formula stays inside the P4-01 subset.
 pub fn validate_formula(address: &str, formula: &str) -> Result<()> {
+    parse(address, formula, None)
+}
+
+/// Direct cell references and SUM rectangles, without materializing ranges.
+pub fn precedents(formula: &str) -> Result<Vec<MergeRange>> {
+    let mut ranges = Vec::new();
+    parse("formula", formula, Some(&mut ranges))?;
+    Ok(ranges)
+}
+
+fn parse(address: &str, formula: &str, ranges: Option<&mut Vec<MergeRange>>) -> Result<()> {
     if !formula.starts_with('=') {
         return Err(Error::address(address, "formula must start with '='"));
     }
@@ -13,6 +24,7 @@ pub fn validate_formula(address: &str, formula: &str) -> Result<()> {
     let mut parser = Parser {
         input: formula.as_bytes(),
         pos: 1,
+        ranges,
         address,
     };
     parser.skip_spaces();
@@ -27,13 +39,14 @@ pub fn validate_formula(address: &str, formula: &str) -> Result<()> {
     Ok(())
 }
 
-struct Parser<'a> {
+struct Parser<'a, 'b> {
+    ranges: Option<&'b mut Vec<MergeRange>>,
     input: &'a [u8],
     pos: usize,
     address: &'a str,
 }
 
-impl<'a> Parser<'a> {
+impl Parser<'_, '_> {
     fn parse_expr(&mut self) -> Result<()> {
         self.parse_term()?;
         loop {
@@ -151,6 +164,12 @@ impl<'a> Parser<'a> {
             if area > 1_048_576 {
                 return Err(Error::address(self.address, "SUM range is too large"));
             }
+            if let Some(ranges) = &mut self.ranges {
+                ranges.push(MergeRange {
+                    start: Address::new(first.column.min(last.column), first.row.min(last.row))?,
+                    end: Address::new(first.column.max(last.column), first.row.max(last.row))?,
+                });
+            }
             return Ok(());
         }
         // Cell reference: letters already consumed, now digits.
@@ -165,9 +184,15 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         let text = std::str::from_utf8(&self.input[start..self.pos]).unwrap_or("");
-        Address::parse(&text.to_ascii_uppercase()).map_err(|_| {
+        let addr = Address::parse(&text.to_ascii_uppercase()).map_err(|_| {
             Error::address(self.address, format!("invalid formula reference {text}"))
         })?;
+        if let Some(ranges) = &mut self.ranges {
+            ranges.push(MergeRange {
+                start: addr,
+                end: addr,
+            });
+        }
         Ok(())
     }
 

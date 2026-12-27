@@ -988,6 +988,24 @@ pub(super) fn sheet_reply(context: &ProviderContext<'_>, response: &str) -> Even
             .unwrap()
             .contains(crate::sheet::GUIDANCE)
     );
+    assert!(request.get("document_references").is_none());
+    assert!(request.to_string().len() < 10000);
+    let read = interpret(
+        r#"{"research":{"tool":"read_sheet","precedents":"D9"}}"#,
+        context.mode,
+        false,
+    )
+    .unwrap();
+    let result = research_note(
+        &input,
+        &read,
+        0,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(result.contains("D5") && result.contains("D7") && !result.contains("D9"));
     input
         .resolve(interpret(response, context.mode, false).unwrap())
         .unwrap()
@@ -1009,6 +1027,8 @@ fn prompt_for(
                 .map_err(|_| io::Error::other("The research grant has expired."))
         })
         .transpose()?;
+    let sheet = input.document_scope.as_deref() == Some("Offish Sheet v1");
+    let grant = grant.filter(|_| !sheet);
     let mut guidance = instructions(
         input.mode,
         grant.is_some(),
@@ -1016,8 +1036,13 @@ fn prompt_for(
         input.folder.is_some(),
     )
     .to_owned();
-    if input.document_scope.as_deref() == Some("Offish Sheet v1") {
+    if sheet {
+        guidance = match input.mode {
+            Mode::Ask=>r#"No CLI tools. Final reply is JSON {"summary":string,"requires_edit":boolean}. Set requires_edit true only for requests to change the sheet."#,
+            Mode::Edit=>r#"No CLI tools. Final reply is JSON {"summary":string,"replacement":string or null,"create":null}."#,
+        }.to_owned();
         guidance.push_str(crate::sheet::GUIDANCE);
+        guidance.push_str(r#" To read cells, reply only with {"research":{"tool":"read_sheet","range":"B5:D9"}} or another read_sheet query. Use only this JSON research format. After reading, return the final reply in the requested mode."#);
     }
     if grant.is_some() {
         guidance.push_str(crate::workspace::research::SEARCH_GUIDANCE);

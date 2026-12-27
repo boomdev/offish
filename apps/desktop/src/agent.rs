@@ -467,6 +467,12 @@ pub struct Prepared {
     pdf_source: Option<SourceReference>,
 }
 
+impl Prepared {
+    fn is_sheet(&self) -> bool {
+        self.selection.as_ref().is_some_and(|s| sheet_path(&s.path))
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct FolderReference {
     path: String,
@@ -1282,7 +1288,7 @@ impl Conversation {
             ));
         }
         let mut reader = ContextReader::new(private);
-        let (selection, pdf_source) = if let Some(pdf_request) = request.pdf_correction {
+        let (mut selection, pdf_source) = if let Some(pdf_request) = request.pdf_correction {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = pdf_request;
@@ -1380,10 +1386,6 @@ impl Conversation {
             &mut inline_revisions,
             &mut mentions,
         )?;
-        let prompt = match selection.as_ref().filter(|s| sheet_path(&s.path)) {
-            Some(sheet) => crate::sheet::prompt(&prompt, &sheet.text, &sheet.base)?,
-            None => prompt,
-        };
         let finding = request
             .research
             .as_ref()
@@ -1435,6 +1437,22 @@ impl Conversation {
                 Ok::<_, io::Error>(grant)
             })
             .transpose()?;
+        let spreadsheet = selection.as_ref().is_some_and(|s| sheet_path(&s.path));
+        if let Some(selected) = selection.as_mut().filter(|s| sheet_path(&s.path)) {
+            let source = crate::workspace::context::TextSource {
+                path: selected.path.clone(),
+                revision: selected.base.clone(),
+                bytes: selected.text.len() as u64,
+            };
+            let draft = offish_sheet::Draft::desktop(std::mem::take(&mut selected.text))
+                .map_err(io::Error::other)?;
+            // Keep the full source local. Only the bounded overview travels
+            // through approval, context previews and either provider protocol.
+            selected.text = crate::sheet::overview(&draft, &selected.base)?;
+            grant = Some(crate::workspace::research::Grant::for_sheet(
+                workspace, private, source, draft,
+            )?);
+        }
         let connector = connector::lookup(request.provider);
         let supports_documents = connector.declaration().mediated_research;
         #[cfg(test)]
@@ -1516,7 +1534,8 @@ impl Conversation {
             selection,
             files: reader.files,
             document_count,
-            explicit_documents: workspace_access
+            explicit_documents: !spreadsheet
+                && workspace_access
                 && !filesystem
                 && connector.allows_inline_documents(request.mode, creation_folder.is_some())
                 && active_base.is_none(),
@@ -1529,8 +1548,14 @@ impl Conversation {
             limited: reader.limited,
             research: grant.as_ref().map(|grant| {
                 let grant = grant.lock().expect("research grant");
-                let summary =
-                    connector::lookup(request.provider).research_summary(&grant, filesystem);
+                let summary = if spreadsheet {
+                    format!(
+                        "The provider can inspect cells in {} for this turn.",
+                        grant.label
+                    )
+                } else {
+                    connector::lookup(request.provider).research_summary(&grant, filesystem)
+                };
                 ResearchView {
                     summary,
                     find_target: grant.find_target,
@@ -1689,7 +1714,7 @@ impl Conversation {
                 declaration,
                 prepared.workspace_account.as_deref(),
             ),
-            self.grant.is_some(),
+            self.grant.is_some() && !prepared.is_sheet(),
         );
         if current_route != prepared.workspace_route {
             self.grant = None;
@@ -1769,7 +1794,7 @@ impl Conversation {
             self.grant = None;
             return Err(error);
         }
-        let native = if prepared.pdf_source.is_some() {
+        let native = if prepared.pdf_source.is_some() || prepared.is_sheet() {
             None
         } else {
             native::begin(
@@ -1819,6 +1844,7 @@ impl Conversation {
             .unwrap_or("")
             .to_owned();
         let dispatch = if prepared.pdf_source.is_some()
+            || connector.ephemeral_turn(&prepared)
             || connector::native(prepared.workspace_route)
             || native.as_ref().is_some_and(|turn| !turn.persistent)
         {
@@ -2813,6 +2839,9 @@ impl Captured {
         let (source, mut edit) = self.validate_edit(edit, workspace, private)?;
         if sheet_path(&self.path) {
             edit.replacement = crate::sheet::proposal(&source, &edit.replacement)?;
+            // The provider saw the projection. Build the exact hunk from the
+            // revalidated original bytes, never from that projection.
+            edit.expected = source.clone();
         }
         let (_, _, relative) = workspace.route(&self.path)?;
         let edit = if self.whole { trim_edit(edit) } else { edit };
@@ -3017,12 +3046,7 @@ fn capture(
         }
         _ => return Err(io::Error::other("The selected passage is invalid.")),
     };
-    if sheet_path(&path) && range.len() > DOCUMENT_BYTES {
-        return Err(io::Error::other(
-            "This first spreadsheet integration supports saved sheets up to 48 KiB.",
-        ));
-    }
-    if range.len() > DOCUMENT_BYTES && !filesystem {
+    if range.len() > DOCUMENT_BYTES && !filesystem && !sheet_path(&path) {
         return Err(io::Error::other(
             "This context exceeds 48 KiB. Select a smaller passage.",
         ));

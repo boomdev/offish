@@ -1253,7 +1253,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 appendExcerpt(items, `Earlier answer ${index + 1} in this chat`, turn.answer);
             }
             if (prepared.selection) {
-                const label = prepared.selection.whole ?
+                const label = isSheet(prepared.selection.path) ? "Worksheet overview" : prepared.selection.whole ?
                     (prepared.mode === "edit" ? "Document body" : "Whole document") : "Selection";
                 appendExcerpt(items, `${label} in ${labelForPath(prepared.selection.path)}`, prepared.selection.text);
             }

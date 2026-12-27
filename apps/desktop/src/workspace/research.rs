@@ -83,6 +83,7 @@ pub struct Grant {
     root_access: std::sync::Weak<()>,
     turn_access: std::sync::Weak<()>,
     pub(crate) documents: Vec<DocumentReference>,
+    pub(crate) sheet: Option<offish_sheet::Draft>,
     roots: Vec<ScopeRoot>,
     private: Vec<PathBuf>,
     private_ids: Vec<(u64, u64)>,
@@ -154,6 +155,7 @@ impl Grant {
             root_access: workspace.root_access(),
             turn_access: Default::default(),
             documents: Vec::new(),
+            sheet: None,
             roots,
             private,
             private_ids,
@@ -204,6 +206,21 @@ impl Grant {
             routes,
             ..grant
         })
+    }
+
+    pub(crate) fn for_sheet(
+        workspace: &ActiveWorkspace,
+        private: &[PathBuf],
+        source: super::context::TextSource,
+        draft: offish_sheet::Draft,
+    ) -> io::Result<Self> {
+        let (parent, _) = source.path.rsplit_once('/').ok_or_else(changed)?;
+        let mut grant = Self::prepare(workspace, private, "folder", Some(parent), false)?;
+        grant.bind_document(workspace, source)?;
+        grant.label = grant.documents[0].label.clone();
+        grant.routes.clear();
+        grant.sheet = Some(draft);
+        Ok(grant)
     }
 
     pub(crate) fn bind_document(
@@ -742,7 +759,12 @@ impl Grant {
         let (index, relative) = self.locate(path)?;
         let (file, _) = self.open_scope(index, &relative, false, stop, deadline)?;
         let metadata = platform::stat(&file)?;
-        if !supported_text(path) {
+        let selected_sheet = self.sheet.is_some()
+            && self
+                .documents
+                .first()
+                .is_some_and(|doc| doc.source.path == path);
+        if !selected_sheet && !supported_text(path) {
             return Err(io::Error::other("That file is not supported text."));
         }
         if !metadata.is_file() || metadata.nlink() != 1 {

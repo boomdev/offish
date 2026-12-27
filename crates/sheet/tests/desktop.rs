@@ -59,3 +59,30 @@ fn unsupported_stays_inert_and_can_be_repaired() {
     assert!(is_future_version("unknown: true\nversion: 2\n"));
     assert!(!is_future_version(BUDGET));
 }
+
+#[test]
+fn mixed_batch_uses_original_coordinates_and_preserves_surrounding_source() {
+    use offish_sheet::Address;
+    use std::collections::BTreeMap;
+    for newline in ["\n", "\r\n"] {
+        let source="version: 1\n# original\ndata:\n  items[2]{row,A,B}:\n    2,\"😀\",null  \n    3,99,5\nformulas:\n  B2: \"=1+1\"".replace('\n',newline);
+        let draft = Draft::desktop(source).unwrap();
+        let batch = BTreeMap::from_iter(
+            [
+                ("B2", "123"),
+                ("B3", "=B2*2"),
+                ("A3", ""),
+                ("D8", "=B3-1"),
+                ("C1", "'007"),
+            ]
+            .map(|(a, v)| (Address::parse(a).unwrap(), grid_input(v))),
+        );
+        let next = draft.edited_batch(&batch).unwrap();
+        assert_eq!(next.calculated().number("D8").unwrap(), 245.);
+        assert!(next.source().contains("2,\"😀\",123  "));
+        assert!(next.source().contains("3,null,null"));
+        assert!(next.source().contains("# original"));
+        assert!(!next.source().ends_with('\n'));
+        assert!(!next.source().replace(newline, "").contains('\n'));
+    }
+}

@@ -349,6 +349,7 @@ impl Adapter for Codex {
                     return Err(protocol_error());
                 }
                 if mode == Mode::Ask
+                    && input["document_scope"] != "Offish Sheet v1"
                     && input.get("document_references").is_none()
                     && let Some(grant) = &research_grant
                     && let Some(prompt) = input["request"].as_str()
@@ -1045,6 +1046,9 @@ pub(super) fn provider_input(context: &ProviderContext<'_>) -> Value {
         .as_ref()
         .and_then(|grant| grant.lock().ok())
     {
+        if grant.sheet.is_some() {
+            return input;
+        }
         input["workspace_routes"] = json!(grant.routes());
         if !grant.documents.is_empty() {
             input["document_references"] = json!(grant.documents);
@@ -1413,11 +1417,16 @@ fn open_thread_with_mode(
     } else {
         ""
     };
-    let instruction = if spreadsheet && mode == Mode::Edit {
-        "Give a short summary. Use only the requested cell operation. Never call tools."
-    } else {
-        instruction
+    let instruction = match (spreadsheet, mode) {
+        (true, Mode::Ask) => {
+            "Answer in summary. Set requires_edit true only for requests to change the sheet. Use only read_sheet."
+        }
+        (true, Mode::Edit) => {
+            "Give a short summary. Propose a typed batch or set replacement to null and explain. Use only read_sheet."
+        }
+        _ => instruction,
     };
+    let research = research && !spreadsheet;
     let history = if ephemeral && !pdf_correction {
         " Use conversation_history as earlier dialogue for follow-up context."
     } else {
@@ -1470,7 +1479,7 @@ fn open_thread_with_mode(
         "model":model, "cwd":server.cwd, "ephemeral": ephemeral, "sandbox":"read-only", "approvalPolicy":"never",
         "baseInstructions": instructions
     });
-    if research {
+    if research || spreadsheet {
         params["dynamicTools"] = tool_scope(server.research.as_ref(), production).declarations();
     }
     server.send(json!({"id":2,"method":"thread/start","params": params}))?;
@@ -1483,6 +1492,7 @@ fn tool_scope(
 ) -> relay::ToolScope {
     match research {
         None => relay::ToolScope::None,
+        Some(grant) if grant.lock().is_ok_and(|g| g.sheet.is_some()) => relay::ToolScope::Sheet,
         Some(grant)
             if production || grant.lock().is_ok_and(|grant| !grant.documents.is_empty()) =>
         {

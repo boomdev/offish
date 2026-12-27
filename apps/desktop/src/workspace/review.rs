@@ -561,7 +561,7 @@ impl Workspace {
         let (output, remaining) = proposal.select(source, selected)?;
         if is_sheet(&locked.name) {
             if proposal.hunks.len() != 1 {
-                return Err(invalid("Expected one spreadsheet operation."));
+                return Err(invalid("Expected one spreadsheet batch."));
             }
             crate::sheet::review(source, &output)?;
         }

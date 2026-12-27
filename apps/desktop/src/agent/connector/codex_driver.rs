@@ -24,6 +24,11 @@ impl SessionLifecycle for CodexSession {
 }
 
 impl Connector for CodexConnector {
+    // App Server retains the initial dynamic tools across thread resumes.
+    // Keep the read_sheet-only thread separate from ordinary workspace tools.
+    fn ephemeral_turn(&self, prepared: &crate::agent::Prepared) -> bool {
+        prepared.is_sheet()
+    }
     fn uses_session_fixture(&self) -> bool {
         crate::agent::native::fixture_switch()
     }
@@ -176,7 +181,10 @@ impl Connector for CodexConnector {
     fn lease_dispatch(&self, input: &LeaseInput<'_>) -> io::Result<Dispatch> {
         let prepared = input.prepared;
         let mut research_followup = Vec::new();
-        let codex_session = if prepared.pdf_source.is_some() || native(prepared.workspace_route) {
+        let codex_session = if self.ephemeral_turn(prepared)
+            || prepared.pdf_source.is_some()
+            || native(prepared.workspace_route)
+        {
             None
         } else if let Some(CodexBinding(account)) = prepared.session.state() {
             let generation = prepared

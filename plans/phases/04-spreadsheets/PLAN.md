@@ -29,7 +29,7 @@ Blank rows are omitted here for readability. The grid retains the original coord
 
 ## 3. Out of scope
 
-Defer multiple sheets, row and column insertion, formatting, charts, sorting, named ranges, CSV/XLSX exchange and broad Excel compatibility. The local demo needs no provider. Multi-cell proposals, AI file creation, larger sheet projections and interactive range research remain future work.
+Defer multiple sheets, row and column insertion, formatting, charts, sorting, named ranges, CSV/XLSX exchange and broad Excel compatibility. The local demo needs no provider. AI file creation and cross-file spreadsheet proposals remain future work.
 
 ## 4. Prerequisites and dependencies
 
@@ -50,9 +50,9 @@ Use the [desktop architecture](../../decisions/ADR-0003-desktop-and-first-editor
 
 **Recovery.** Malformed TOON, duplicate keys, invalid addresses or unknown fields keep the draft in Source with a location and explanation. Prevent invalid saves and stale grid edits. Open newer format versions read-only. Never discard an invalid draft on tab switch.
 
-**AI editing.** Follow [ADR-0039](../../decisions/ADR-0039-universal-providers.md). Use one saved sheet as the active Ask or Edit target, or select a sheet in the Edit target picker. Check the target displayed in chat. The dedicated route sends the approved source, revision and calculated formula results through the existing connector. For this draft the file and calculated projection are each limited to 48 KiB per request. Additional attachments and general workspace tools are outside this route.
+**AI editing.** Follow [ADR-0039](../../decisions/ADR-0039-universal-providers.md). Use one saved sheet as the active Ask or Edit target, or select a sheet in the Edit target picker. Check the target displayed in chat. The dedicated route sends an overview of that saved revision. The provider can request more cells from that sheet until it has enough information. The ordinary editor limit of 16 MiB applies. Additional attachments and general workspace tools are outside this route.
 
-Codex and the JSON exchange used by Cursor and OpenCode include [shared guidance and validation](../../../apps/desktop/src/sheet.rs) for TOON rows, addresses, formulas, holes and literal text. An Edit response encodes one typed command in the existing replacement string, for example `{"address":"B5","set":{"number":3}}`. Other operations set text, set a formula or clear the cell. Offish constructs the exact source patch, checks the revision, replays the operation and separates the direct edit from recalculation in review. Only acceptance writes a checkpoint and the new revision. Ask has no write operation.
+Codex and the JSON exchange used by Cursor and OpenCode share [typed batches and instructions](../../../apps/desktop/src/sheet.rs) and [paged worksheet reads](../../../apps/desktop/src/sheet/research.rs). Offish validates every operation against one snapshot, constructs the source patch and separates direct changes from recalculation in review. Only acceptance writes a checkpoint and the new revision. Ask has no write operation.
 
 ## 6. Implementation tasks
 
@@ -90,7 +90,7 @@ The local milestone ends with a working offline budget, a documented format, reg
 | P4-01 | SHEET-01, NFR-02/03/06 | Feasibility and [format decision](../../decisions/ADR-0034-spreadsheet-format.md) accepted on 24 December 2026. |
 | P4-02 | WS-01/02, NFR-03 | Implemented · Desktop file support, validation and Source editing |
 | P4-03 | ED-01, SHEET-01, NFR-01/05 | Implemented · Editable grid, recalculation and Linux offline demo |
-| P4-04 | AI-01/02, CHG-01/02, NFR-04 | Implemented · Ask, typed Edit and checkpoint review tested with scripted replies |
+| P4-04 | AI-01/02, CHG-01/02, NFR-04 | Implemented · Ask, paged reads, batch Edit and checkpoint review tested with scripted replies |
 
 ### P4-01 acceptance evidence
 
@@ -119,3 +119,13 @@ An additional temporary test harness in the native webview inspected D9's formul
 1. On Windows, build from the repository root using the [development instructions](../../../README.md#run-on-windows). Repeat the budget acceptance table on copies with LF and CRLF. Check keyboard focus, Source repair, save, reopen and an external write before save.
 2. On each supported provider and OS, open an unchanged saved copy, check the chat target and ask “How is D9 calculated?” Expect 1250 from the three products. In Edit request “Set B5 to 3”. Verify the direct input and both recalculated values, reject and compare the file byte for byte.
 3. Request the same change again, accept and restore the checkpoint. Request another change and modify the file externally first. Verify that a stale proposal cannot overwrite the new revision. Record the OS, provider and build with the results before release.
+
+### P4-04 extension · 27 December 2026
+
+The maintainer requested removal of the single-cell and 48 KiB AI limits. Extend the existing shared review path with atomic typed batches, including rectangular writes. Validate against one original revision, preserve untouched source, recalculate once per candidate and require one acceptance and checkpoint for the batch. Keep the existing desktop file limit. Provide a bounded overview and repeatable, revision-checked reads for ranges, formulas, dependencies and search without sending the entire sheet by default. Check large and sparse sheets, malformed or conflicting operations, pagination, stale reads and acceptance, rejection and restore.
+
+**Implementation and evidence.** The [desktop AI protocol](FORMAT.md#desktop-ai-protocol) supports typed cell lists and rectangular matrices. The engine resolves all owners against the original source, orders patches by byte offset and verifies the resulting model. The editor shows one batch with separate direct and recalculated lists. A single checkpoint restores the whole batch. Codex uses a separate temporary thread for the worksheet because App Server retains the dynamic tool set when resuming a thread. Cursor and OpenCode use the shared JSON research exchange. The host checks the same saved revision and prohibits other research operations on a sheet turn.
+
+On Omarchy, the offline Rust suite passed 356 tests with 32 ignored using two test threads and the host user service bus. The frontend passed 135 tests and the original P4-01 fixture suite passed 20. The frontend and desktop builds, Cargo check, formatting and diff checks passed. Clippy completed with the existing desktop warnings. Scripted connector tests used a budget with more than 60,000 bytes of source and an equally large calculated text result. The overview stayed below 5,000 bytes. A batch changing B5 to 3 and C6 to 60 produced D5 = 450, D6 = 240 and D9 = 1440. Rejection left disk unchanged and restoring after acceptance recovered every byte. Additional tests reassembled a large Unicode value at XFD1000000, checked ranges, search, direct formula inputs and stale reads, and rejected overlapping or malformed batches. The UI test checked both batch controls and ensured unchanged text between edits was not marked as removed.
+
+For the remaining Windows and live provider checks above, also exercise the two-input example and request a cell outside the first page of a saved sheet larger than 48 KiB. No signed-in calls or native Windows run were performed for this extension.

@@ -40,7 +40,7 @@ class ReviewWidget extends WidgetType {
         block.setAttribute("aria-label", `Proposed change to ${id}`);
         if (this.hunk.sheet) {
             const {direct, recalculated} = this.hunk.sheet;
-            for (const [label, rows] of [["Cell change",[direct]],["Recalculated",recalculated]]) {
+            for (const [label, rows] of [[`Cell changes (${direct.length})`,direct],["Recalculated",recalculated]]) {
                 const heading = document.createElement("strong");
                 heading.textContent = label;
                 const values = document.createElement("div");
@@ -51,7 +51,7 @@ class ReviewWidget extends WidgetType {
         }
         const diffHost = this.reference ? document.createElement("div") : block;
         if (this.reference) diffHost.className = "review-diff-panel";
-        for (const [name, text] of [["Removal", expected], ["Addition", replacement]]) {
+        for (const [name, text] of this.hunk.sheet ? [] : [["Removal", expected], ["Addition", replacement]]) {
             if (!text) continue;
             const row = document.createElement("div");
             row.className = `review-${name.toLowerCase()}`;
@@ -101,8 +101,8 @@ class ReviewWidget extends WidgetType {
         for (const action of ["Accept", "Reject"]) {
             const button = document.createElement("button");
             button.type = "button";
-            button.textContent = action;
-            button.setAttribute("aria-label", `${action} ${id} change`);
+            button.textContent = this.hunk.sheet && this.hunk.sheet.direct.length > 1 ? action + " all" : action;
+            button.setAttribute("aria-label", this.hunk.sheet ? button.textContent + " spreadsheet changes" : `${action} ${id} change`);
             button.disabled = this.busy;
             if (action === "Accept") button.dataset.reviewAccept = id;
             button.onclick = () => this.decide(action === "Accept", this.hunk);
@@ -127,7 +127,7 @@ export function inlineReview(hunks, busy, decide, jump, reference = null) {
         const widget = Decoration.widget({
             widget: new ReviewWidget(hunk, busy, decide, next, reference), block: true, side: 1,
         }).range(hunk.anchor);
-        return hunk.from === hunk.to ? [widget] :
+        return hunk.sheet || hunk.from === hunk.to ? [widget] :
             [Decoration.mark({class: "review-source-removal"}).range(hunk.from, hunk.to), widget];
     });
     return [

@@ -117,6 +117,7 @@ impl Research {
     pub(super) fn record(request: &super::ResearchRequest, note: &str) -> Self {
         use super::ResearchRequest::*;
         let (operation, requested) = match request {
+            ReadSheet(_) => ("Worksheet cells", [None; 3]),
             SearchText(_) => ("Search", [None; 3]),
             ReadExcerpt {
                 start_line,

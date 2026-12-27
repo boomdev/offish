@@ -11,6 +11,7 @@ pub(crate) const SECTION_GUIDANCE: &str = " When these tools are available, use 
 #[derive(Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ResearchRequest {
+    ReadSheet(crate::sheet::Query),
     SearchText(SearchQuery),
     ReadExcerpt {
         path: String,
@@ -50,7 +51,31 @@ impl Grant {
         deadline: Instant,
     ) -> io::Result<(bool, String)> {
         use ResearchRequest::*;
+        // A spreadsheet turn has no workspace or Markdown tools, even if a
+        // provider tries to reuse an earlier call or a routed path.
+        if self.sheet.is_some() != matches!(request, ReadSheet(_)) {
+            return Err(io::Error::other("This tool is outside the approved scope."));
+        }
         let (id, from, lookup) = match request {
+            ReadSheet(query) => {
+                self.begin(call, stop, deadline)?;
+                self.document_access(stop, deadline)?;
+                if self.documents.is_empty() {
+                    return Err(super::changed());
+                }
+                self.document_text(0, stop, deadline)?;
+                let result = crate::sheet::page(
+                    self.sheet.as_ref().ok_or_else(super::changed)?,
+                    query,
+                    RESULT,
+                    || self.document_access(stop, deadline),
+                );
+                self.document_access(stop, deadline)?;
+                return match result {
+                    Ok(page) => Ok((true, page.to_string())),
+                    Err(error) => Ok((false, json!({"error":error.to_string()}).to_string())),
+                };
+            }
             SearchText(query) => {
                 return self
                     .search_page(call, query, stop, deadline)

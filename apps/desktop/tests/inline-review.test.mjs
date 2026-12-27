@@ -107,3 +107,28 @@ test("inline review shows host-validated PDF page image alongside proposed edits
     assert.deepEqual(actions.children.map(node => node.attributes["aria-label"]),
         ["Accept budget change", "Reject budget change"]);
 });
+
+test("spreadsheet review shows the whole batch and results without marking unchanged intervening source", t => {
+    const {source, state, proposal} = capturedProposal();
+    const [hunk] = reviewHunks(state, source, proposal);
+    hunk.sheet = {direct: ["B5   2 → 3", "C6   50 → 60"], recalculated: ["D9   1250 → 1440"]};
+    const decide = t.mock.fn();
+    const old = globalThis.document;
+    globalThis.document = {createElement: tag => ({
+        tag, dataset: {}, children: [], setAttribute() {},
+        append(...nodes) { this.children.push(...nodes); },
+    })};
+    t.after(() => { globalThis.document = old; });
+    const review = EditorState.create({doc: state.doc, extensions: inlineReview([hunk], false, decide)});
+    const [ranges] = review.facet(EditorView.decorations);
+    assert.equal(ranges.size, 1);
+    const group = ranges.iter().value.spec.widget.toDOM();
+    const [title, changes, results, totals, actions] = group.children;
+    assert.equal(title.textContent, "Cell changes (2)");
+    assert.equal(changes.textContent, hunk.sheet.direct.join("\n"));
+    assert.equal(results.textContent, "Recalculated");
+    assert.equal(totals.textContent, hunk.sheet.recalculated[0]);
+    assert.deepEqual(actions.children.map(b => b.textContent), ["Accept all", "Reject all"]);
+    actions.children[0].onclick();
+    assert.deepEqual(decide.mock.calls[0].arguments, [true, hunk]);
+});

@@ -45,11 +45,16 @@ and editable [TOON Source](plans/phases/04-spreadsheets/FORMAT.md).
 Both views share undo and save. Start a formula with `=` or force literal
 text with an apostrophe. Local editing works offline.
 
-With the saved sheet active, try **Ask** with “How is D9 calculated?” or
-**Edit** with “Set B5 to 4”. Offish sends the selected sheet and calculated
-results to the connected provider. Review the cell and recalculated totals
-before accepting. This first version supports one cell per proposal and
-one saved sheet up to 48 KiB without extra attachments.
+With a saved copy of the original budget active, try **Ask** with “How is
+D9 calculated?” or **Edit** with “Set B5 to 3 and C6 to 60”. Review both
+inputs and the recalculated total of 1440. Accept or reject the changes
+together. One checkpoint restores the previous sheet.
+
+AI works with one saved sheet at a time, up to the editor's 16 MiB file
+limit. Offish sends an overview and lets the provider request pages of cells,
+search values, inspect formulas and follow their inputs. A provider can read
+the whole sheet over multiple requests. The existing provider response and
+context limits still apply. Use smaller batches for very large edits.
 
 ### Edit Markdown
 

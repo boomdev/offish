@@ -153,9 +153,27 @@ Apply [workspace research](../../decisions/ADR-0033-workspace-research.md) and [
 
 Propose typed edits against a captured revision. Show direct changes separately from recalculated consequences. Only Offish applies changes after explicit user acceptance and revalidation. Reject leaves source untouched. Stale proposals need fresh review. Checkpoint accepted changes for restoration. These rules also apply to file creation.
 
+### Desktop AI protocol
+
+The saved document remains local. The initial overview reports revision, occupied cell count, highest occupied row and column, formula and merge counts, and a first page. The `read_sheet` tool uses the current approved revision only. It accepts a single address or rectangle in `range`, a literal case-insensitive `query` over displayed values and formulas, `formulas_only`, and `precedents` for direct inputs of a formula. It skips blanks and walks populated addresses in column order. Repeat the same filters with the returned `next` fields until `next` is null. A long cell can span pages. Concatenate the UTF-8 fragments before decoding that cell's JSON. Each tool reply is bounded to 8 KiB. Calls have no cumulative byte quota. The normal editor file limit, turn deadlines and model context limits apply.
+
+An Edit reply encodes a JSON array in the connector's replacement string. This example changes a rectangle and sets a formula in the same transaction.
+
+```json
+[
+  {"range":"B5:C6","values":[
+    [{"number":3},{"number":150}],
+    [{"number":4},{"number":60}]
+  ]},
+  {"address":"D5","set":{"formula":"=B5*C5"}}
+]
+```
+
+A typed value can also be `{"text":"002"}` or `"clear"`. Each matrix row must match the specified width and the row count must match the height. A single operation object remains valid. Overlaps, duplicate targets, invalid addresses or covered cells reject the entire batch. No-ops drop out of the review. The existing 64 KiB provider replacement limit applies to the command, independently of the size of the saved worksheet. Review shows all changed cells and derived results. Acceptance replays the batch against the captured revision and creates one checkpoint.
+
 ## 9. Conformance and future work
 
-The [experiment](spikes/toon/README.md) covers existing-value replacement, strict decoding, merge validation and the initial evaluation subset. [Acceptance evidence](PLAN.md#p4-01-acceptance-evidence) records the independent tests. The [desktop draft](PLAN.md#11-progress-tracking) shares the engine and adds insertion, clearing, type conversion and reviewed single-cell operations. Use these cases for regression checks.
+The [experiment](spikes/toon/README.md) covers existing-value replacement, strict decoding, merge validation and the initial evaluation subset. [Acceptance evidence](PLAN.md#p4-01-acceptance-evidence) records the independent tests. The [desktop draft](PLAN.md#11-progress-tracking) shares the engine and adds insertion, clearing, type conversion and reviewed batches of cell and rectangular operations. Use these cases for regression checks.
 
 | Test | Expected outcome |
 | --- | --- |

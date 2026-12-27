@@ -3253,7 +3253,7 @@ const resetConversation = setupConversation({
             throw new Error("Open the saved revision before reviewing this proposal.");
         }
         if (item.kind === "sheet") {
-            if (proposal.hunks.length !== 1) throw new Error("Expected one spreadsheet change.");
+            if (proposal.hunks.length !== 1) throw new Error("Expected one spreadsheet batch.");
             const [hunk] = reviewHunks(item.editorState, item.text, proposal);
             const source = item.text;
             const candidate = source.slice(0,hunk.start) + hunk.edit.replacement + source.slice(hunk.end);

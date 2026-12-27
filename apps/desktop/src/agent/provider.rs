@@ -159,6 +159,7 @@ pub(super) const RESEARCH: &[&str] = &[
     "document_outline",
     "read_section",
     "lookup_reference",
+    "read_sheet",
 ];
 
 impl Capabilities {

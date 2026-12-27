@@ -15,6 +15,7 @@ pub use calc::{Calculation, Computed, calculate};
 pub use draft::{CellEdit, Draft};
 pub use edit::{grid_input, is_future_version};
 pub use error::Error;
+pub use formula::precedents;
 pub use parse::{Cell, CellKind, DataValue, Sheet, parse_document, parse_sheet};
 pub use token::Span;
 

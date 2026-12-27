@@ -144,6 +144,9 @@ pub(super) trait Connector {
     fn validate_settings(&self, _settings: &super::provider::Settings) -> io::Result<()> {
         Ok(())
     }
+    fn ephemeral_turn(&self, _prepared: &super::Prepared) -> bool {
+        false
+    }
     fn uses_session_fixture(&self) -> bool {
         false
     }

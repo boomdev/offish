@@ -2,6 +2,7 @@ use crate::draft::{edit_matches, encode_edit};
 use crate::error::{Error, Result};
 use crate::token::{is_json_number, parse_key};
 use crate::{Address, CellEdit, CellKind, DataValue, Draft};
+use std::collections::BTreeMap;
 
 pub fn is_future_version(source: &str) -> bool {
     source.lines().any(|line| {
@@ -80,103 +81,133 @@ fn insert(source: &mut String, offset: usize, lines: &str, nl: &str) {
 impl Draft {
     /// Build and verify a single immutable candidate. No disk or draft writes.
     pub fn edited(&self, address: &str, edit: Option<CellEdit>) -> Result<Self> {
-        let addr = Address::parse(address)?;
+        self.edited_batch(&BTreeMap::from([(Address::parse(address)?, edit)]))
+    }
+
+    /// Resolve every owner against the same snapshot. Assemble the changed
+    /// spans in byte order so one large batch needs just one recalculation.
+    pub fn edited_batch(&self, edits: &BTreeMap<Address, Option<CellEdit>>) -> Result<Self> {
         let before = self.sheet();
-        if let Some(range) = before
-            .merges
-            .iter()
-            .find(|r| r.contains(addr) && r.start != addr)
-        {
-            return Err(Error::address(
-                address,
-                format!("Edit {} or remove the merge first", range.start),
-            ));
-        }
-        let old = before.cells.get(&addr);
-        if old.is_none() && edit.is_none()
-            || old
-                .zip(edit.as_ref())
-                .is_some_and(|(c, e)| edit_matches(&c.kind, e))
-        {
-            return Ok(self.clone());
-        }
-        let mut candidate = self.source().to_owned();
-        let nl = if candidate.contains("\r\n") {
+        let source = self.source();
+        let nl = if source.contains("\r\n") {
             "\r\n"
         } else {
             "\n"
         };
-        let final_newline = candidate.ends_with('\n');
-        let mut token = edit.as_ref().map(encode_edit).transpose()?;
-        let formula = matches!(edit, Some(CellEdit::Formula(_)));
-        if let Some(cell) = old {
-            let span = cell.span;
-            let was_formula = matches!(cell.kind, CellKind::Formula(_));
-            let start = candidate[..span.start].rfind('\n').map_or(0, |i| i + 1);
-            if edit.is_some() && formula == was_formula {
-                candidate.replace_range(span.start..span.end, &token.take().unwrap());
-            } else if candidate[start..].starts_with("    ") {
-                candidate.replace_range(span.start..span.end, "null");
-            } else {
-                let end = candidate[span.end..]
-                    .find('\n')
-                    .map_or(candidate.len(), |i| span.end + i + 1);
-                candidate.replace_range(start..end, "");
-                let key = if was_formula { "formulas" } else { "data" };
-                if let Some((start, body, end)) = section(&candidate, key)
-                    && candidate[body..end]
-                        .lines()
-                        .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'))
+        let mut patches = Vec::new();
+        let mut fields = [Vec::new(), Vec::new()];
+        let mut count = before.cells.len();
+        for (&addr, edit) in edits {
+            Address::new(addr.column, addr.row)?;
+            if let Some(range) = before
+                .merges
+                .iter()
+                .find(|r| r.contains(addr) && r.start != addr)
+            {
+                return Err(Error::address(
+                    addr.to_a1(),
+                    format!("Edit {} or remove the merge first", range.start),
+                ));
+            }
+            let old = before.cells.get(&addr);
+            if old.is_none() && edit.is_none()
+                || old
+                    .zip(edit.as_ref())
+                    .is_some_and(|(c, e)| edit_matches(&c.kind, e))
+            {
+                continue;
+            }
+            count = count + usize::from(edit.is_some()) - usize::from(old.is_some());
+            let token = edit.as_ref().map(encode_edit).transpose()?;
+            let formula = matches!(edit, Some(CellEdit::Formula(_)));
+            if let Some(cell) = old {
+                let span = cell.span;
+                if formula == matches!(cell.kind, CellKind::Formula(_))
+                    && let Some(value) = token.as_ref()
                 {
-                    candidate.replace_range(start..body, "");
+                    patches.push((span.start, span.end, value.clone()));
+                    continue;
+                }
+                let start = source[..span.start].rfind('\n').map_or(0, |i| i + 1);
+                if source[start..].starts_with("    ") {
+                    patches.push((span.start, span.end, "null".into()));
+                } else {
+                    let end = source[span.end..]
+                        .find('\n')
+                        .map_or(source.len(), |i| span.end + i + 1);
+                    patches.push((start, end, String::new()));
+                }
+            }
+            if let Some(value) = token {
+                if !formula && let Some(Some(span)) = before.holes.get(&addr) {
+                    patches.push((span.start, span.end, value));
+                } else {
+                    fields[usize::from(formula)].push(format!("  {addr}: {value}"));
                 }
             }
         }
-        // Removing a formula may have shifted a table. Resolve its hole
-        // against the new bytes rather than reusing a stale span.
-        if !formula && token.is_some() && before.holes.contains_key(&addr) {
-            let current = crate::parse_document(&candidate)?;
-            if let Some(Some(span)) = current.holes.get(&addr) {
-                candidate.replace_range(span.start..span.end, &token.take().unwrap());
+        let mut candidate = String::with_capacity(source.len());
+        let mut cursor = 0;
+        patches.sort_unstable_by_key(|patch| patch.0);
+        for (start, end, value) in patches {
+            if start < cursor {
+                return Err(Error::new("batch", "Overlapping source fields."));
             }
+            candidate.push_str(&source[cursor..start]);
+            candidate.push_str(&value);
+            cursor = end;
         }
-        if !final_newline && candidate.ends_with(nl) {
-            candidate.truncate(candidate.len() - nl.len())
-        }
-        if let Some(value) = token {
-            let key = if formula { "formulas" } else { "data" };
-            let field = format!("  {address}: {value}");
-            if let Some((_, body, _)) = section(&candidate, key) {
-                insert(&mut candidate, body, &field, nl);
-            } else {
+        candidate.push_str(&source[cursor..]);
+        for (key, additions) in ["data", "formulas"].into_iter().zip(fields) {
+            if let Some((start, body, end)) = section(&candidate, key) {
+                if !additions.is_empty() {
+                    insert(&mut candidate, body, &additions.join(nl), nl);
+                } else if candidate[body..end]
+                    .lines()
+                    .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'))
+                {
+                    candidate.replace_range(start..body, "");
+                }
+            } else if !additions.is_empty() {
                 let offset = ["formulas", "layout"]
                     .iter()
                     .filter_map(|k| section(&candidate, k).map(|s| s.0))
                     .min()
                     .unwrap_or(candidate.len());
-                insert(&mut candidate, offset, &format!("{key}:{nl}{field}"), nl);
+                insert(
+                    &mut candidate,
+                    offset,
+                    &format!("{key}:{nl}{}", additions.join(nl)),
+                    nl,
+                );
             }
+        }
+        if !source.ends_with('\n') && candidate.ends_with(nl) {
+            candidate.truncate(candidate.len() - nl.len());
+        }
+        if candidate == source {
+            return Ok(self.clone());
         }
         let next = Self::desktop(candidate)?;
         let after = next.sheet();
-        let correct = match (after.cells.get(&addr), edit.as_ref()) {
-            (Some(c), Some(e)) => edit_matches(&c.kind, e),
-            (None, None) => true,
-            _ => false,
-        };
+        let correct = edits
+            .iter()
+            .all(|(addr, edit)| match (after.cells.get(addr), edit) {
+                (Some(c), Some(e)) => edit_matches(&c.kind, e),
+                (None, None) => true,
+                _ => false,
+            });
         if !correct
             || before.merges != after.merges
             || before.styles != after.styles
-            || before.cells.len() + usize::from(edit.is_some())
-                != after.cells.len() + usize::from(old.is_some())
-            || before
-                .cells
-                .iter()
-                .any(|(a, c)| *a != addr && after.cells.get(a).is_none_or(|n| n.kind != c.kind))
+            || after.cells.len() != count
+            || before.cells.iter().any(|(a, c)| {
+                !edits.contains_key(a) && after.cells.get(a).is_none_or(|n| n.kind != c.kind)
+            })
         {
-            return Err(Error::address(
-                address,
-                "The edit did not round-trip. No changes were made.",
+            return Err(Error::new(
+                "batch",
+                "The edits did not round-trip. No changes were made.",
             ));
         }
         Ok(next)

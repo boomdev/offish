@@ -95,6 +95,7 @@ pub(super) struct Relay {
 
 #[derive(Clone, Copy)]
 pub(super) enum ToolScope {
+    Sheet,
     None,
     Workspace,
     WorkspaceAndDocuments,
@@ -104,13 +105,19 @@ impl ToolScope {
     fn policy(self) -> Policy {
         match self {
             Self::None => Policy::Ordinary,
-            Self::Workspace | Self::WorkspaceAndDocuments => Policy::Research,
+            Self::Sheet | Self::Workspace | Self::WorkspaceAndDocuments => Policy::Research,
         }
     }
 
     pub(super) fn declarations(self) -> Value {
         match self {
             Self::None => json!([]),
+            Self::Sheet => json!([{"type":"function","name":"read_sheet",
+                "description":"Inspect saved worksheet cells. Filter by A1 range, text, formulas or direct inputs of a formula. Repeat the filters with next.from and next.offset to continue.",
+                "inputSchema":{"type":"object","properties":{
+                    "range":{"type":"string"},"query":{"type":"string"},"formulas_only":{"type":"boolean"},
+                    "precedents":{"type":"string"},"from":{"type":"string"},"offset":{"type":"integer","minimum":0}
+                },"additionalProperties":false}}]),
             Self::Workspace => super::dynamic_tools(false),
             Self::WorkspaceAndDocuments => super::dynamic_tools(true),
         }
@@ -778,6 +785,11 @@ mod tests {
             {"type":"function","name":"apply_patch"},{"type":"custom","name":"read_document"},
             {"type":"function","name":"read_file"},{"type":"web_search"}
         ]});
+        let sheet = LocalAuthorization::new(ToolScope::Sheet).unwrap();
+        let body = mediated_body(request.to_string().into_bytes(), MAX_BODY, &sheet).unwrap();
+        let filtered: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(filtered["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["tools"][0]["name"], "read_sheet");
         for (scope, count) in [
             (ToolScope::None, 0),
             (ToolScope::Workspace, 2),

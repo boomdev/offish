@@ -1,19 +1,39 @@
 use super::*;
 const SHEET: &str =
     include_str!("../../../../../plans/phases/04-spreadsheets/fixtures/budget.sheet");
-const COMMAND: &str = r#"{"address":"B5","set":{"number":3}}"#;
+const COMMAND: &str =
+    r#"[{"address":"B5","set":{"number":3}},{"address":"C6","set":{"number":60}}]"#;
 
 struct Budget(bool);
 impl Adapter for Budget {
     fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
         let selection = context.selection.unwrap();
-        assert_eq!(selection.text, SHEET);
-        assert!(context.prompt.contains(r#""D9":"1250""#));
-        assert!(context.prompt.contains(&selection.base));
-        assert!(context.research.is_none());
+        assert!(selection.text.len() < 5000);
+        assert!(selection.text.contains(&selection.base));
         let input = codex::provider_input(&context);
         assert_eq!(input["document_scope"], "Offish Sheet v1");
-        assert_eq!(input["document"], SHEET);
+        assert_eq!(input["document"], selection.text);
+        assert!(input.get("document_references").is_none());
+        assert!(input.get("workspace_routes").is_none());
+        if !self.0 {
+            let frame = serde_json::json!({"id":4,"method":"item/tool/call","params":{
+                "callId":"cells","threadId":"t","turnId":"u","tool":"read_sheet",
+                "arguments":{"range":"D9"}
+            }});
+            let result = codex::research_call(
+                context.research.as_ref().unwrap(),
+                Some("t"),
+                Some("u"),
+                &frame,
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+            let text = result["result"]["contentItems"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(text.contains("1250") && text.contains("=SUM(D5:D7)"));
+        }
         let mut events = vec![Event::Text("D9 sums D5:D7, currently 1250.".into())];
         let replacement = (context.mode == Mode::Edit).then_some(COMMAND.to_owned());
         events.push(if self.0 {
@@ -41,7 +61,7 @@ fn request(project: &Project, mode: Mode) -> Request {
     req.prompt = if mode == Mode::Ask {
         "Explain D9"
     } else {
-        "Set B5 to 3"
+        "Set B5 to 3 and C6 to 60"
     }
     .into();
     let path = "root-0/budget.sheet";
@@ -60,7 +80,12 @@ fn request(project: &Project, mode: Mode) -> Request {
 fn spreadsheet_ask_edit_review_and_restore() {
     let project = Project::new();
     let target = project.root().join("budget.sheet");
-    fs::write(&target, SHEET).unwrap();
+    // A long literal and repeated calculated values exceed both old caps.
+    let large = SHEET
+        .replace("  A9:", &format!("  A8: \"{}\"\n  A9:", "水".repeat(20000)))
+        .replacen("  D9:", "  Z99: \"=A8\"\n  D9:", 1);
+    assert!(large.len() > 48 * 1024);
+    fs::write(&target, &large).unwrap();
     let history = project.history();
     for (mode, cursor, reject) in [
         (Mode::Ask, false, false),
@@ -99,7 +124,7 @@ fn spreadsheet_ask_edit_review_and_restore() {
                 _ => panic!("expected a completed sheet turn"),
             }
         };
-        assert_eq!(fs::read_to_string(&target).unwrap(), SHEET);
+        assert_eq!(fs::read_to_string(&target).unwrap(), large);
         if mode == Mode::Ask {
             assert!(staged.is_none());
             continue;
@@ -119,7 +144,7 @@ fn spreadsheet_ask_edit_review_and_restore() {
                 &path,
             )
             .unwrap();
-            assert_eq!(fs::read_to_string(&target).unwrap(), SHEET);
+            assert_eq!(fs::read_to_string(&target).unwrap(), large);
             assert!(root.review_history(file).unwrap().checkpoints.is_empty());
             continue;
         }
@@ -134,10 +159,16 @@ fn spreadsheet_ask_edit_review_and_restore() {
         };
         assert_ne!(base, revision);
         let edited = fs::read_to_string(&target).unwrap();
-        assert_eq!(edited, SHEET.replace(",2,150", ",3,150"));
-        let summary = crate::sheet::review(SHEET, &edited).unwrap();
-        assert_eq!(summary.direct, "B5   2 → 3");
-        assert_eq!(summary.recalculated, ["D5   300 → 450", "D9   1250 → 1400"]);
+        assert_eq!(
+            edited,
+            large.replace(",2,150", ",3,150").replace(",4,50", ",4,60")
+        );
+        let summary = crate::sheet::review(&large, &edited).unwrap();
+        assert_eq!(summary.direct, ["B5   2 → 3", "C6   50 → 60"]);
+        assert_eq!(
+            summary.recalculated,
+            ["D5   300 → 450", "D6   200 → 240", "D9   1250 → 1440"]
+        );
         assert!(matches!(
             root.accept_proposal(&proposal, &["document".into()])
                 .unwrap(),
@@ -145,7 +176,7 @@ fn spreadsheet_ask_edit_review_and_restore() {
         ));
         root.restore_checkpoint(file, &revision, checkpoint_id)
             .unwrap();
-        assert_eq!(fs::read_to_string(&target).unwrap(), SHEET);
+        assert_eq!(fs::read_to_string(&target).unwrap(), large);
     }
 }
 
@@ -154,7 +185,7 @@ fn sheet_routing_restrictions_and_invalid_commands() {
     let project = Project::new();
     let target = project.root().join("budget.sheet");
     fs::write(&target, SHEET).unwrap();
-    for provider in [Provider::Codex, Provider::Cursor] {
+    for provider in [Provider::Codex, Provider::Cursor, Provider::Opencode] {
         for mode in [Mode::Ask, Mode::Edit] {
             let mut req = request(&project, mode);
             req.provider = provider;
@@ -168,6 +199,10 @@ fn sheet_routing_restrictions_and_invalid_commands() {
     }
     for bad in [
         SHEET,
+        "[]",
+        r#"[{"address":"B5","set":{"number":3}},{"address":"B1","set":{"number":9}}]"#,
+        r#"[{"address":"B5","set":"clear"},{"range":"B5:B5","values":[[{"number":9}]]}]"#,
+        r#"{"range":"B5:C6","values":[["clear"]]}"#,
         r#"{"address":"A1","set":{"number":3},"other":42}"#,
         r#"{"address":"B1","set":{"text":"occupied"}}"#,
         r#"{"address":"B5","set":{"formula":"123"}}"#,
@@ -196,7 +231,8 @@ fn sheet_routing_restrictions_and_invalid_commands() {
             SHEET,
             &SHEET
                 .replace(",2,150", ",3,150")
-                .replace("Annual", "Changed")
+                .replace("Annual", "  Annual")
+                .replace("version: 1", "version: 1  ")
         )
         .is_err()
     );
@@ -214,22 +250,27 @@ fn typed_sheet_operations_preserve_literal_text_and_source() {
         let candidate = crate::sheet::proposal(&source, command).unwrap();
         assert!(!candidate.replace("\r\n", "").contains('\n'));
         let reviewed = crate::sheet::review(&source, &candidate).unwrap();
-        assert!(reviewed.direct.starts_with("B5   2 → "));
+        assert!(reviewed.direct[0].starts_with("B5   2 → "));
         let draft = offish_sheet::Draft::desktop(candidate).unwrap();
         assert_eq!(
             draft.calculated().display("B5").unwrap_or_default(),
             display
         );
     }
-    let repeated = format!(
-        "version: 1\ndata:\n  A1: \"{}\"\nformulas:\n  A2: \"=A1\"\n  A3: \"=A1\"\n",
-        "a".repeat(26_000)
+    let candidate = crate::sheet::proposal(&source, r#"[{"range":"B5:C6","values":[[{"number":3},{"number":120}],[{"number":4},{"number":60}]]},{"address":"D7","set":{"formula":"=B7*C7+1"}}]"#).unwrap();
+    assert_eq!(
+        candidate,
+        source
+            .replace(",2,150", ",3,120")
+            .replace(",4,50", ",4,60")
+            .replace("=B7*C7", "=B7*C7+1")
     );
+    let review = crate::sheet::review(&source, &candidate).unwrap();
+    assert_eq!(review.direct.len(), 4);
     assert!(
-        crate::sheet::prompt("Explain A3", &repeated, "base")
-            .unwrap_err()
-            .to_string()
-            .contains("48 KiB")
+        review
+            .recalculated
+            .contains(&"D9   1250 → 1351".to_string())
     );
 }
 
@@ -263,4 +304,64 @@ fn sheet_workspace_lifecycle_and_conflicts() {
     ));
     let newer = root.read(file).unwrap();
     assert!(root.save(file, &newer.revision, SHEET).is_err());
+}
+
+#[test]
+fn sheet_pages_are_bounded_scoped_and_revision_checked() {
+    use serde_json::{Value, json};
+    use std::{
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+    let project = Project::new();
+    let target = project.root().join("budget.sheet");
+    let long = "text 水 😀 ".repeat(6000);
+    let source = SHEET.replace("  A9:", &format!("  XFD1000000: \"{long}\"\n  A9:"));
+    fs::write(&target, &source).unwrap();
+    let mut chat = Conversation::default();
+    let prepared = chat
+        .prepare(
+            &project.workspace,
+            &project.private,
+            request(&project, Mode::Ask),
+        )
+        .unwrap();
+    assert!(serde_json::to_string(&prepared).unwrap().len() < 10000);
+    let mut grant = chat.grant.as_ref().unwrap().lock().unwrap();
+    let _access = grant.activate_documents();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut id = 0;
+    let mut read = |query: Value| -> std::io::Result<Value> {
+        id += 1;
+        let (ok, text) = grant.respond(
+            &format!("page-{id}"),
+            &serde_json::from_value(query)?,
+            &AtomicBool::new(false),
+            deadline,
+        )?;
+        assert!(ok && text.len() <= 8192);
+        Ok(serde_json::from_str(&text)?)
+    };
+    assert!(read(json!({"tool":"search_text","query":"unrelated"})).is_err());
+    let query = json!({"tool":"read_sheet","query":"cHAir"});
+    assert_eq!(read(query).unwrap()["cells"][0]["address"], "A6");
+    let formulas = read(json!({"tool":"read_sheet","range":"B5:D7","formulas_only":true})).unwrap();
+    assert_eq!(formulas["cells"].as_array().unwrap().len(), 3);
+    let precedents = read(json!({"tool":"read_sheet","precedents":"D6"})).unwrap();
+    assert_eq!(precedents["cells"][0]["address"], "B6");
+    assert_eq!(precedents["cells"][1]["address"], "C6");
+    let mut request = json!({"tool":"read_sheet","range":"XFD1000000"});
+    let mut full = String::new();
+    loop {
+        let reply = read(request.clone()).unwrap();
+        full.push_str(reply["cells"][0]["fragment"].as_str().unwrap());
+        if reply["next"].is_null() {
+            break;
+        }
+        request["from"] = reply["next"]["from"].clone();
+        request["offset"] = reply["next"]["offset"].clone();
+    }
+    assert_eq!(serde_json::from_str::<Value>(&full).unwrap()["value"], long);
+    fs::write(&target, SHEET).unwrap();
+    assert!(read(json!({"tool":"read_sheet","range":"B5"})).is_err());
 }
