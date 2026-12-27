@@ -489,7 +489,7 @@ impl Session {
         text: &str,
         stop: &AtomicBool,
         id: u32,
-        usage_tx: Option<&mpsc::Sender<Event>>,
+        events: Option<&mpsc::Sender<Event>>,
     ) -> io::Result<String> {
         self.check(stop)?;
         if let Some(expected) = &self.expected {
@@ -502,6 +502,7 @@ impl Session {
             json!({"sessionId":self.id,"prompt":[{"type":"text","text":text}]}),
         )?;
         let mut answer = String::new();
+        let mut preview = super::preview::SummaryPreview::default();
         loop {
             let frame = self.receive(stop)?;
             if frame.get("id").is_some() {
@@ -533,9 +534,15 @@ impl Session {
                         return Err(invalid());
                     }
                     answer.push_str(chunk);
+                    if let Some(tx) = events
+                        && let Some(text) =
+                            preview.push(chunk, self.access.as_deref().unwrap_or(""))
+                    {
+                        let _ = tx.send(Event::Preview(text));
+                    }
                 }
                 Some("usage_update") => {
-                    if let Some(tx) = usage_tx {
+                    if let Some(tx) = events {
                         let _ = tx.send(Event::Usage(super::TokenUsage {
                             context: update["used"].as_u64(),
                             window: update["size"].as_u64(),
@@ -818,6 +825,22 @@ mod tests {
             &AtomicBool::new(false),
         )
         .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires Linux bubblewrap and Python"]
+    fn contained_peer_streams_only_the_summary() {
+        let (tx, rx) = mpsc::channel();
+        let reply = fake("stream")
+            .prompt_id("Example", &AtomicBool::new(false), 3, Some(&tx))
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Preview(s)) if s == "Hello"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Preview(s)) if s == " there"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            reply,
+            r#"{"summary":"Hello there","replacement":"private"}"#
+        );
     }
 
     #[test]

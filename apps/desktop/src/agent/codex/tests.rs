@@ -229,63 +229,6 @@ fn only_completed_matching_turn_can_return_a_replacement() {
 }
 
 #[test]
-fn summary_preview_decodes_split_escapes_and_suppresses_credentials() {
-    let raw = r#"{"requires_edit":false,"summary":"A\nB\\C\"D\u0045\uD83D\uDE00"}"#;
-    let expected = "A\nB\\C\"D\u{0045}\u{1F600}";
-    for boundary in 0..=raw.len() {
-        let mut preview = SummaryPreview::default();
-        let mut shown = String::new();
-        for part in [&raw[..boundary], &raw[boundary..]] {
-            if let Some(next) = preview.push(part, "") {
-                shown.push_str(&next);
-            }
-        }
-        assert_eq!(shown, expected, "split at {boundary}");
-    }
-    assert!(!expected.contains('{'));
-
-    let mut leaked = String::new();
-    let escaped = r#"{"summary":"prefix \u0073ekret-token"}"#;
-    for boundary in 0..=escaped.len() {
-        let mut hidden = SummaryPreview::default();
-        leaked.clear();
-        for part in [&escaped[..boundary], &escaped[boundary..]] {
-            if let Some(next) = hidden.push(part, "sekret-token") {
-                leaked.push_str(&next);
-            }
-        }
-        assert!(
-            !leaked.contains("sekret-token"),
-            "escaped split at {boundary}"
-        );
-    }
-    let secret = "k".repeat(180);
-    let shown = SummaryPreview::default()
-        .push(r#"{"summary":"Hi"}"#, &secret)
-        .unwrap();
-    assert_eq!(shown, "Hi");
-    assert!(
-        SummaryPreview::default()
-            .push("{\"summary\":\"bad\nb\"}", "")
-            .is_none()
-    );
-    assert!(
-        SummaryPreview::default()
-            .push(r#"{"summary":{"nested":true}}"#, "")
-            .is_none()
-    );
-    let mut huge = SummaryPreview::default();
-    assert!(huge.push(&" ".repeat(PREVIEW_SCAN_LIMIT + 1), "").is_none());
-    let exact = format!("{{\"summary\":\"{}\"}}", "a".repeat(SUMMARY_LIMIT));
-    assert_eq!(
-        SummaryPreview::default().push(&exact, "").unwrap(),
-        "a".repeat(SUMMARY_LIMIT)
-    );
-    let over = format!("{{\"summary\":\"{}é\"}}", "a".repeat(SUMMARY_LIMIT - 1));
-    assert!(SummaryPreview::default().push(&over, "").is_none());
-}
-
-#[test]
 fn preview_requires_a_final_answer_phase_and_a_matching_item() {
     let reply = r#"{"summary":"Safe answer.","requires_edit":false}"#;
     let frames = vec![

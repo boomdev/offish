@@ -140,6 +140,7 @@ test("history boxes prompts and scrolls after layout for a new turn and streamed
 
     list.scrollTop = 0;
     $("conversation-prompt").value = message.prompt;
+    $("conversation-provider").value = "offline";
     await $("conversation-form").onsubmit({preventDefault() {}});
     assert.equal(list.scrollTop, 0);
     assert.equal(lastChild(list.children).children[0].textContent, "New prompt");
@@ -197,6 +198,7 @@ test("history shows streaming and exceptions without a routine success line", as
     }
 
     $("conversation-prompt").value = running.prompt;
+    $("conversation-provider").value = "offline";
     await $("conversation-form").onsubmit({preventDefault() {}});
     const live = lastChild($("conversation-history").children);
     assert.equal(live.children[0].textContent, "Stream");
@@ -224,6 +226,7 @@ test("a live answer streams before the final text and cancellation drops later o
     await setupConversation({...setting, invoke})(true);
     const list = $("conversation-history");
     $("conversation-prompt").value = "Ask";
+    $("conversation-provider").value = "offline";
     await $("conversation-form").onsubmit({preventDefault() {}});
     frames.splice(0).forEach(frame => frame());
     list.clientHeight = 120;
@@ -268,6 +271,7 @@ test("cancellation before or after the first delta drops queued output", async t
     await setupConversation({...setting, invoke})(true);
     async function approve() {
         $("conversation-prompt").value = "Ask";
+        $("conversation-provider").value = "offline";
         await $("conversation-form").onsubmit({preventDefault() {}});
     }
     polls = [new Promise(resolve => { release = resolve; })];
@@ -324,6 +328,7 @@ test("completion, failure, and cancellation update the live row without jumping 
     const list = $("conversation-history");
     async function start() {
         $("conversation-prompt").value = "Ask";
+        $("conversation-provider").value = "offline";
         await $("conversation-form").onsubmit({preventDefault() {}});
         frames.splice(0);
         list.clientHeight = 80;
@@ -396,6 +401,7 @@ test("growth follows the reader only while they remain at the bottom", async t =
     list.clientHeight = 100;
     frames.splice(0).forEach(frame => frame());
     $("conversation-prompt").value = "Ask";
+    $("conversation-provider").value = "offline";
     await $("conversation-form").onsubmit({preventDefault() {}});
     frames.splice(0).forEach(frame => frame());
     assert.equal(list.scrollHeight, 200);
@@ -445,6 +451,7 @@ test("growth follows the reader only while they remain at the bottom", async t =
     assert.equal([...done.children].some(child => child.textContent === "Sources: root-0/notes.md:1"), true);
 
     $("conversation-prompt").value = "Ask";
+    $("conversation-provider").value = "offline";
     await $("conversation-form").onsubmit({preventDefault() {}});
     frames.splice(0).forEach(frame => frame());
     list.scrollTop = list.scrollHeight - list.clientHeight;
@@ -473,6 +480,8 @@ test("Enter sends one workspace turn without a context dialog", async t => {
         assert.deepEqual(args, {scope: 1, chatId: 1, id: "turn"});
     });
     await setupConversation({...setting, invoke})(true);
+    $("conversation-provider").value = "offline";
+    await $("conversation-provider").onchange();
     const prompt = $("conversation-prompt");
     const form = $("conversation-form");
     form.requestSubmit = t.mock.fn(submitter => {
@@ -515,6 +524,7 @@ test("a proposal arriving after cancellation cannot enter inline review", async 
     });
     await setupConversation({...setting, invoke})(true);
     $("conversation-prompt").value = message.prompt;
+    $("conversation-provider").value = "offline";
     await $("conversation-form").onsubmit({preventDefault() {}});
     t.mock.timers.tick(1000);
     assert.equal(invoke.mock.calls.at(-1).arguments[0], "poll_agent_turn");
@@ -526,7 +536,7 @@ test("a proposal arriving after cancellation cannot enter inline review", async 
     assert.equal($("conversation-status").textContent, "Turn cancelled.");
 });
 
-test("Codex identifies the external destination and sends the selected settings", async t => {
+test("an unset provider blocks sending and an explicit Codex selection sends the chosen settings", async t => {
     const $ = fixtureDOM(t);
     t.mock.timers.enable({apis: ["setTimeout"]});
     const invoke = t.mock.fn(async (command, args) => {
@@ -548,7 +558,12 @@ test("Codex identifies the external destination and sends the selected settings"
         }
     });
     await setupConversation({...setting, invoke})(true);
-    assert.equal($("conversation-model-current").textContent, "Codex");
+    assert.equal($("conversation-model-current").textContent, "Select provider");
+    assert.equal($("conversation-provider").value, "");
+    assert.equal($("conversation-send").disabled, true);
+    $("conversation-prompt").value = "Unsent";
+    await $("conversation-form").onsubmit({preventDefault() {}});
+    assert.equal(invoke.mock.calls.some(call => call.arguments[0] === "send_workspace_turn"), false);
     $("conversation-provider").value = "codex";
     await $("conversation-provider").onchange();
     assert.equal($("conversation-model-current").textContent, "Codex · Sample model");
@@ -559,7 +574,7 @@ test("Codex identifies the external destination and sends the selected settings"
     $("conversation-fast").checked = true;
     $("conversation-prompt").value = "Revise.";
     await $("conversation-form").onsubmit({preventDefault() {}});
-    assert.match($("conversation-destination").textContent, /to OpenAI via your ChatGPT plan/);
+    assert.equal($("conversation-destination").hidden, true);
     assert.equal($("context-dialog").open, false);
     assert.equal($("conversation-provider").disabled, true);
     assert.ok(!invoke.mock.calls.some(call => call.arguments[0] === "prepare_agent_turn"));
@@ -604,7 +619,7 @@ test("Cursor retry sends the previous user draft without a context approval", as
     assert.equal($("conversation-fast-label").hidden, true);
     $("conversation-prompt").value = "Explain.";
     await $("conversation-form").onsubmit({preventDefault() {}});
-    assert.match($("conversation-destination").textContent, /to Cursor via your Cursor account/);
+    assert.equal($("conversation-destination").hidden, true);
     assert.equal($("context-dialog").open, false);
     t.mock.timers.tick(400);
     await Promise.resolve();
@@ -697,6 +712,7 @@ test("an Edit result opens inline review automatically and a whole document need
         },
         reviewProposal(value) { entered.resolve(value); },
     })(true);
+    $("conversation-provider").value = "offline";
     $("conversation-mode").value = "edit";
     $("conversation-mode").onchange();
     $("conversation-target-open").onclick();
@@ -749,6 +765,7 @@ test("Offline Ask and file creation ignore the open document, draft, and highlig
         getEditTarget(path) { return targetState(path); },
     })(true);
 
+    $("conversation-provider").value = "offline";
     $("conversation-prompt").value = "What is the schedule?";
     await $("conversation-form").onsubmit({preventDefault() {}});
     const ask = invoke.mock.calls.find(call => call.arguments[0] === "send_workspace_turn").arguments[1];
@@ -841,6 +858,7 @@ test("Edit without a target submits workspace discovery and a default folder", a
         }
     });
     await setupConversation({...setting, invoke})(true);
+    $("conversation-provider").value = "offline";
     $("conversation-mode").value = "edit";
     $("conversation-mode").onchange();
     $("conversation-prompt").value = "Revise the dated note.";
@@ -934,9 +952,12 @@ test("switching and closing chats isolate drafts and late replies", async t => {
     const tab = index => $("conversation-tabs").children.item(index).children.item(0);
 
     prompt.value = "Alder fact";
+    $("conversation-provider").value = "offline";
     await $("conversation-form").onsubmit({preventDefault() {}});
     t.mock.timers.tick(400);
     await tab(1).onclick();
+    assert.equal($("conversation-provider").value, "");
+    assert.equal($("conversation-send").disabled, true);
     prompt.value = "Birch draft";
     prompt.attachFile({kind: "file", path: "root-0/brief.md", name: "brief.md"});
     await $("conversation-tabs").children.item(1).children.item(1).onclick();
@@ -953,6 +974,7 @@ test("switching and closing chats isolate drafts and late replies", async t => {
     assert.equal(transcript.children.length, 1);
     assert.equal(transcript.children.item(0).children.item(1).textContent, "Birch answer");
 
+    $("conversation-provider").value = "offline";
     await $("conversation-form").onsubmit({preventDefault() {}});
     assert.equal(request.at(-1).chatId, 2);
     assert.equal(request.at(-1).request.inline[0].path, "root-0/brief.md");
@@ -1562,3 +1584,29 @@ for (const driver of ["codex", "cursor", "opencode"]) {
         assert.ok(!$("conversation-send").disabled);
     });
 }
+
+test("clearing a saved provider resets model choices and persists the empty selection", async t => {
+    const $ = fixtureDOM(t);
+    const writes = [];
+    const reset = setupChatConversation({...setting, invoke(command, args) {
+        switch (command) {
+            case "list_chats": return {scope: 3, active: 1, chats: [{id: 1, title: "Test", open: true}]};
+            case "chat_settings": return {provider: "codex", mode: "edit", model: "sample"};
+            case "conversation_history": return [];
+            case "native_fixture_status": return null;
+            case "chatgpt_connected": return true;
+            case "provider_models": return {capabilities: {driver: "codex", model_selection: true},
+                models: [{model: "sample", name: "Sample", efforts: []}]};
+            case "save_chat_settings": writes.push(args.settings); return null;
+            default: assert.fail(command);
+        }
+    }});
+    await reset(true, "workspace");
+    const provider = $("conversation-provider");
+    assert.equal(provider.value, "codex");
+    provider.value = "";
+    await provider.onchange({type: "change"});
+    assert.equal($("conversation-send").disabled, true);
+    assert.equal($("conversation-model-options").hidden, true);
+    assert.deepEqual(writes.at(-1), {provider: "", mode: "edit", model: "", effort: "", fast: false});
+});

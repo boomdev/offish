@@ -113,6 +113,8 @@ pub struct ChatSummary {
 pub enum ChatAction {
     New,
     Open,
+    MoveBefore(u32),
+    MoveAfter(u32),
     Close,
     Delete,
 }
@@ -141,6 +143,14 @@ impl ChatSettings {
     }
 
     fn validate(&self) -> io::Result<()> {
+        if self.provider.is_empty()
+            && self.model.is_empty()
+            && self.effort.is_empty()
+            && !self.fast
+            && matches!(self.mode.as_str(), "ask" | "edit")
+        {
+            return Ok(());
+        }
         if !matches!(self.provider.as_str(), "codex" | "cursor" | "opencode") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -497,6 +507,18 @@ impl HistoryStore {
                         settings: ChatSettings::default(), messages: Vec::new(),
                     });
                     catalog.active = Some(id);
+                }
+                ChatAction::MoveBefore(anchor) | ChatAction::MoveAfter(anchor) => {
+                    let id = id.ok_or_else(missing_chat)?;
+                    let index = |id| catalog.chats.iter().position(|chat| chat.id == id && chat.open)
+                        .ok_or_else(missing_chat);
+                    let from = index(id)?;
+                    let to = index(anchor)?;
+                    if from != to {
+                        let tab = catalog.chats.remove(from);
+                        let slot = to - usize::from(from < to) + usize::from(matches!(action, ChatAction::MoveAfter(_)));
+                        catalog.chats.insert(slot, tab);
+                    }
                 }
                 ChatAction::Open => {
                     let id = id.ok_or_else(missing_chat)?;

@@ -256,6 +256,19 @@ Streams with uncertain answer identity use the validated final reply.
 
 ## P3-16 · Chat tabs, history and follow-up context
 
+**Tab overflow follow-up.** Reserve an 8 px gutter below each overflowing
+document or chat strip. Keep the tab row and its controls at their normal
+height. Support dragging, wheel scrolling and revealing the active tab
+without moving the content of the other pane.
+
+On 27 December 2026 the desktop build and all 137 frontend tests passed.
+A temporary fixture using both Offish tab bars in Chromium and WebKitGTK
+measured a 37 px tab row before and after overflow. Only the overflowing
+pane gained 8 px. Both engines verified title and close-button hit areas,
+wheel input, active tab visibility, scroll retention on redraw and gutter
+removal after resizing or closing tabs. Chromium also verified dragging
+both thumbs to the end. Native Windows WebView2 remains unverified.
+
 Give each chat its own transcript, composer state, attachments and follow-up
 context. Use the file-tab style for keyboard-operable chat tabs and place a
 `+` tab after the open chats. Anchor the history icon at the far right of
@@ -293,3 +306,36 @@ supersedes [ADR-0007](../../decisions/ADR-0007-pilot-conversation-retention.md)
 for local chat retention. The transport follows
 [ADR-0011](../../decisions/ADR-0011-linux-codex-network.md) and
 [ADR-0020](../../decisions/ADR-0020-bounded-codex-research-relay.md).
+
+## Live answers and pane controls (AI-01, ED-01, WS-01)
+
+- Share bounded, provisional answer previews across Codex, Cursor and OpenCode.
+  Keep provider framing in the connectors. Only validated results may replace
+  the preview, enter saved history as an answer or start edit review.
+- Keep an unset provider blank, block sending until selected, restore explicit
+  chat preferences and retain the transfer warning on provider switches.
+- Reorder editor and chat tabs within each pane by dragging. Keep active
+  identities and keyboard order, including overflow. Save both tab orders.
+- Use one aligned caret or file icon per explorer row. Open the selected
+  entry's parent directory in the system file manager via a workspace path.
+- Check connector fragments, proposal isolation, settings, order and path
+  validation, then run frontend and Rust checks and the desktop build.
+
+On 27 December 2026 the shared decoder began previewing up to 32 KiB of
+the top-level summary. The chat polls every 80 ms. A provider can still
+deliver its answer all at once. Unrecognized or unsafe fragments stay
+hidden until the connector validates the final reply. An incomplete
+preview never becomes the saved answer after cancellation.
+
+Linux validation passed for the desktop build, formatting, 139 frontend
+tests and 360 Rust tests with 32 ignored by default. Offline checks also
+passed for the pinned Codex stream, the Cursor native chat fixture, and
+two OpenCode ACP peer cases. Chromium exercised both drag targets in the
+bundled UI with a simulated workspace, including persistence requests,
+active selection, blank provider, aligned explorer icons and containing
+folder actions. Chromium and WebKitGTK checked the overflow gutter.
+No signed-in provider requests, Windows runs or interactive file manager
+launches were part of these checks.
+
+Cargo check passed. The system Clippy executable completed the
+no-default-features, all-targets check with warnings.

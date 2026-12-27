@@ -248,6 +248,7 @@ pub(super) fn command(home: &Path, material: &Material, launch: &Launch) -> Comm
         "--print",
         "--output-format",
         "stream-json",
+        "--stream-partial-output",
         "--sandbox",
         "disabled",
         "--trust",

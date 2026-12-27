@@ -4,6 +4,7 @@ import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { saveShortcut } from "./save-shortcut.mjs";
 import { citationRange, setupConversation } from "./conversation.mjs";
 import { fitPanes, paneWidth } from "./layout.mjs";
+import { setupTabDrag, setupTabScroll } from "./tab-scroll.mjs";
 import { inlineReview, reviewHunks } from "./inline-review.mjs";
 import { listEnter, listTab } from "./list-enter.mjs";
 import { markdownPreview } from "./markdown-preview.mjs";
@@ -21,7 +22,16 @@ import { fileIconName, icon, hydrateIcons } from "./icons.mjs";
 const { invoke } = window.__TAURI__.core;
 const $ = id => document.getElementById(id);
 hydrateIcons();
+document.querySelectorAll(".tab-scroll").forEach(setupTabScroll);
 const documents = new Map();
+setupTabDrag($("tabs"), (from, to) => {
+    const ordered = [...documents];
+    ordered.splice(to, 0, ...ordered.splice(from, 1));
+    documents.clear();
+    for (const [path, item] of ordered) documents.set(path, item);
+    renderTabs();
+    rememberOpenDocuments();
+});
 const branches = new Map();
 const expanded = new Set();
 let workspace = "";
@@ -1121,16 +1131,20 @@ function rememberOpenDocuments() {
 async function restoreOpenDocuments(paths, activePath) {
     if (!Array.isArray(paths) || !paths.length) return;
     const epoch = viewEpoch;
-    const ordered = paths.filter(path => path && path !== activePath);
-    const focusPath = activePath && paths.includes(activePath) ? activePath : ordered.at(-1);
-    if (focusPath && !ordered.includes(focusPath)) ordered.push(focusPath);
+    // Restore in saved order. Opening the active document last would move its tab.
+    const ordered = paths.filter(Boolean);
     restoringDocuments = true;
     try {
         for (const path of ordered) {
             if (epoch !== viewEpoch) return;
             try {
-                await open(path, isMarkdown(path) ? "markdown" : "reference", path === focusPath);
+                await open(path, isMarkdown(path) ? "markdown" : "reference", false);
             } catch { /* A removed file is left out of the restored set. */ }
+        }
+        if (epoch === viewEpoch && active) {
+            const restored = documents.get(activePath);
+            if (restored && restored !== active) display(restored);
+            else focusEditorView();
         }
     } finally {
         if (epoch === viewEpoch) {
@@ -1295,16 +1309,14 @@ function renderTree() {
             openRow.title = entry.kind === "unavailable" ? `Unavailable: ${entry.hint}` : entry.hint ?? shownPath(child);
             openRow.className = `tree-name ${isFolder ? "folder" : entry.kind}`;
             openRow.setAttribute("aria-label", gitRowLabel(entry.label ?? entry.name, entry));
-            const disclosure = document.createElement("span");
-            disclosure.className = "tree-disclosure";
-            if (isFolder) disclosure.append(icon(expanded.has(child) ? "caret-down" : "caret-right"));
-            const typeIcon = document.createElement("span");
-            typeIcon.className = "tree-type";
-            typeIcon.append(icon(fileIconName(child, entry.kind, isFolder && expanded.has(child))));
+            const symbol = document.createElement("span");
+            symbol.className = isFolder ? "tree-disclosure" : "tree-type";
+            symbol.append(icon(isFolder ? (expanded.has(child) ? "caret-down" : "caret-right") :
+                fileIconName(child, entry.kind)));
             const label = document.createElement("span");
             label.className = "tree-label";
             label.textContent = entry.label ?? entry.name;
-            openRow.append(disclosure, typeIcon, label);
+            openRow.append(symbol, label);
             if (entry.branch) {
                 const branch = document.createElement("span");
                 branch.className = "git-branch";
@@ -1350,7 +1362,14 @@ function renderTree() {
                     actions.push({label: "Remove from Workspace", run: () => removeWorkspaceRoot(child)});
                 }
                 if (actions.at(-1)?.git) actions.at(-1).run = () => showGitDetails(child, more);
+                if (entry.kind !== "unavailable") actions.push({
+                    label: "Open containing folder", run: () => invoke("open_containing_folder", {path: child}),
+                });
                 const more = button("", () => menus.open(more, actions));
+                row.oncontextmenu = event => {
+                    event.preventDefault();
+                    menus.open(more, actions);
+                };
                 more.append(icon("dots-three"));
                 more.className = "tree-more";
                 more.setAttribute("aria-label", `Actions for ${shownPath(child)}`);

@@ -172,14 +172,75 @@ mod tests {
         });
         let result = json!({"type":"result","result":"final","is_error":false});
         let stream = format!("{event}\n{event}\n{result}\n");
-        let out = super::super::read_stdout_with_activity(stream.as_bytes(), true, Some(tx))
-            .unwrap_or_else(|e| panic!("{e}"));
+        let out = super::super::read_stdout_with_activity(
+            stream.as_bytes(),
+            true,
+            true,
+            Some(tx),
+            &Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(out.reply.result.as_deref(), Some("final"));
         assert!(matches!(
             rx.try_recv().unwrap(),
             Event::Activity(s) if s == "Native workspace · Read finished · root-0/contract.md"
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn assistant_chunks_preview_only_summary_on_both_routes() {
+        let frame = |text: &str| {
+            json!({"type":"assistant", "message":{"role":"assistant",
+            "content":[{"type":"text", "text":text}]}})
+            .to_string()
+        };
+        let raw = r#"{"summary":"Hello world","replacement":"private"}"#;
+        let stream = [
+            frame(r#"{"summary":"Hel"#),
+            frame(r#"lo world","replacement":"private"}"#),
+            frame(raw),
+            json!({"type":"result","result":raw}).to_string(),
+        ]
+        .join("\n");
+        for native in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let out = super::super::read_stdout_with_activity(
+                stream.as_bytes(),
+                true,
+                native,
+                Some(tx),
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(matches!(rx.try_recv(), Ok(Event::Preview(s)) if s == "Hel"));
+            assert!(matches!(rx.try_recv(), Ok(Event::Preview(s)) if s == "lo world"));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(out.reply.result.as_deref(), Some(raw));
+        }
+        let (tx, rx) = mpsc::channel();
+        let stream = [frame(r#"{"summary":"ok abc"#), frame(r#"def"}"#)].join("\n");
+        super::super::read_stdout_with_activity(
+            stream.as_bytes(),
+            true,
+            false,
+            Some(tx),
+            &["token".into(), "abcdef".into()],
+        )
+        .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Preview(s)) if s == "ok "));
+        assert!(rx.try_recv().is_err());
+        let tool = json!({"type":"tool_call","subtype":"started"}).to_string();
+        assert!(
+            super::super::read_stdout_with_activity(
+                tool.as_bytes(),
+                true,
+                false,
+                Some(mpsc::channel().0),
+                &Default::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]

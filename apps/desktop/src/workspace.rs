@@ -231,6 +231,16 @@ impl Workspace {
         Ok((directory, name.into()))
     }
 
+    pub fn containing_folder(&self, path: &str) -> io::Result<PathBuf> {
+        if path.is_empty() {
+            let root = platform::real_path(&self.root)?;
+            return Ok(root.parent().unwrap_or(&root).to_owned());
+        }
+        let (parent, name) = self.parent(path)?;
+        ordinary_entry(&descriptor(&parent).join(name))?;
+        platform::real_path(&parent)
+    }
+
     pub fn list(&self, path: &str) -> io::Result<Vec<Entry>> {
         let directory = self.directory(Path::new(path))?;
         let git = self.git_info(path);
@@ -1350,6 +1360,29 @@ fn set_attribute(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn containing_folder_resolves_files_directories_and_roots_without_traversal() {
+        let path = std::env::temp_dir().join(format!("offish-containing-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let _cleanup = TestDirectory(&path);
+        let path = platform::canonicalize(&path).unwrap();
+        fs::create_dir(path.join("my folder")).unwrap();
+        fs::write(path.join("my folder/file.md"), "hello").unwrap();
+        let root = Workspace::open(&path).unwrap();
+        assert_eq!(root.containing_folder("").unwrap(), path.parent().unwrap());
+        assert_eq!(root.containing_folder("my folder").unwrap(), path);
+        assert_eq!(
+            root.containing_folder("my folder/file.md").unwrap(),
+            path.join("my folder")
+        );
+        assert!(root.containing_folder("missing").is_err());
+        assert!(root.containing_folder("../other").is_err());
+        assert!(root.containing_folder("my folder/../my folder").is_err());
+        if platform::test_symlink(&path.join("my folder"), &path.join("link")) {
+            assert!(root.containing_folder("link/file.md").is_err());
+        }
+    }
 
     #[test]
     fn generated_file_publish_never_overwrites_a_late_arrival() {

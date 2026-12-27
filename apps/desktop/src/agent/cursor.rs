@@ -360,9 +360,7 @@ impl Adapter for Cursor {
                     &approved,
                     &worker_stop,
                     trace.as_ref(),
-                    &mut |event| {
-                        let _ = send.send(event);
-                    },
+                    &send,
                 )?;
                 if contains_secret(&reply, &store) {
                     return Err(io::Error::other(
@@ -584,6 +582,7 @@ enum Run {
     Models,
     Workspace(workspace::Launch),
     Prompt {
+        events: mpsc::Sender<Event>,
         model: Option<String>,
         resume: Option<String>,
         prompt: String,
@@ -625,7 +624,7 @@ fn execute(
     approved: &Approval,
     stop: &AtomicBool,
     trace: Option<&Trace>,
-    progress: &mut dyn FnMut(Event),
+    progress: &mpsc::Sender<Event>,
 ) -> io::Result<Reply> {
     let binary = binary()?;
     verify_version(&binary, stop)?;
@@ -693,7 +692,7 @@ fn turn(
     stop: &AtomicBool,
     deadline: Instant,
     trace: Option<&Trace>,
-    progress: &mut dyn FnMut(Event),
+    progress: &mpsc::Sender<Event>,
 ) -> io::Result<Reply> {
     let find_target = input
         .research
@@ -721,7 +720,7 @@ fn turn(
         if step == 0
             && let Some(refs) = body["document_references"].as_array()
         {
-            progress(Event::Activity(format!(
+            let _ = progress.send(Event::Activity(format!(
                 "Offish tools · Sending {included} of {} large references in full. Others are available by request.",
                 refs.len()
             )));
@@ -733,6 +732,7 @@ fn turn(
             home,
             material,
             &Run::Prompt {
+                events: progress.clone(),
                 model,
                 resume: resume.clone(),
                 prompt,
@@ -765,7 +765,7 @@ fn turn(
             resume = Some(session);
         }
         if let Some(usage) = output.stdout.reply.usage {
-            progress(Event::Usage(usage));
+            let _ = progress.send(Event::Usage(usage));
         }
         let text =
             output.stdout.reply.result.ok_or_else(|| {
@@ -789,7 +789,7 @@ fn turn(
             if let Some(trace) = trace {
                 trace.research(step, resumed, &activity);
             }
-            progress(Event::Activity(activity.label()));
+            let _ = progress.send(Event::Activity(activity.label()));
             step += 1;
             // A resumed CLI session has already received earlier results.
             if resume.is_some() {
@@ -1387,12 +1387,17 @@ fn run(
     };
     let (send, recv) = mpsc::channel();
     let structured = run.prompt().is_some();
-    let progress = match run {
+    let events = match run {
         Run::Workspace(launch) => Some(launch.events.clone()),
+        Run::Prompt { events, .. } => Some(events.clone()),
         _ => None,
     };
+    let native = run.native();
+    let secrets = [material.token.clone(), material.refresh.clone()];
     let mut reader = Some(thread::spawn(move || {
-        let _ = send.send(read_stdout_with_activity(stdout, structured, progress));
+        let _ = send.send(read_stdout_with_activity(
+            stdout, structured, native, events, &secrets,
+        ));
     }));
     let finished = (|| {
         let mut drain_until = None;
@@ -1747,11 +1752,7 @@ fn arguments(work: &Path, run: &Run) -> Vec<OsString> {
         Run::Workspace(_) => {
             unreachable!("native Cursor has a separate launcher")
         }
-        Run::Prompt {
-            model,
-            resume,
-            prompt: _,
-        } => {
+        Run::Prompt { model, resume, .. } => {
             let mut args = vec![
                 OsString::from("--print"),
                 OsString::from("--output-format"),
@@ -2466,10 +2467,14 @@ struct ReplyStream {
 fn read_stdout_with_activity(
     stdout: impl Read,
     structured: bool,
-    progress: Option<mpsc::Sender<Event>>,
+    native: bool,
+    events: Option<mpsc::Sender<Event>>,
+    secrets: &[String; 2],
 ) -> io::Result<Stdout> {
-    let native = progress.is_some();
-    let mut activity = workspace_activity::Activity::new(progress);
+    // A mediated turn must still refuse every tool_call, even while streaming.
+    let mut activity =
+        workspace_activity::Activity::new(if native { events.clone() } else { None });
+    let mut preview = super::preview::SummaryPreview::default();
     let line_limit = activity.line_limit();
     let mut segment = None;
     let mut reader = BufReader::new(stdout.take((STDOUT_TOTAL_LIMIT + 1) as u64));
@@ -2506,9 +2511,26 @@ fn read_stdout_with_activity(
             if structured {
                 if activity.observe(payload)? {
                     segment = None;
+                    preview = super::preview::SummaryPreview::default();
                 } else {
                     let result_frames = output.reply.result_frames;
-                    output.reply.receive(payload)?;
+                    let frame = output.reply.receive(payload)?;
+                    if result_frames == 0
+                        && let (Some(tx), Some(frame)) = (&events, &frame)
+                        && frame["type"] == "assistant"
+                        && frame["message"]["role"] == "assistant"
+                        && let Some(parts) = frame["message"]["content"].as_array()
+                    {
+                        for part in parts {
+                            if part["type"] == "text"
+                                && let Some(chunk) = part["text"].as_str()
+                                && let Some(text) =
+                                    preview.push_filtered(chunk, &[&secrets[0], &secrets[1]])
+                            {
+                                let _ = tx.send(Event::Preview(text));
+                            }
+                        }
+                    }
                     if native {
                         if output.reply.result_frames != result_frames {
                             if result_frames == 0 {
@@ -2533,7 +2555,7 @@ fn read_stdout_with_activity(
 }
 
 impl ReplyStream {
-    fn receive(&mut self, line: &str) -> io::Result<()> {
+    fn receive(&mut self, line: &str) -> io::Result<Option<Value>> {
         self.frames += 1;
         let frame = serde_json::from_str::<Value>(line).ok();
         if line.contains("\"tool_call\"")
@@ -2546,7 +2568,7 @@ impl ReplyStream {
             ));
         }
         let Some(frame) = frame else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(session) = frame["session_id"].as_str().filter(|id| valid_session(id))
             && self.session.as_deref() != Some(session)
@@ -2573,7 +2595,7 @@ impl ReplyStream {
         }
         // Only a result is authoritative. Assistant events may be deltas
         // followed by a full flush, with no reliable boundary for fallback.
-        Ok(())
+        Ok(Some(frame))
     }
 }
 
@@ -2830,14 +2852,9 @@ mod tests {
         store: &auth::AccountStore,
         input: &TurnInput,
         stop: &AtomicBool,
-        progress: &mut dyn FnMut(&str),
     ) -> io::Result<Reply> {
         let approved = Approval::prepare(input.place.clone().unwrap(), store)?;
-        execute(store, input, &approved, stop, None, &mut |event| {
-            if let Event::Text(text) = event {
-                progress(&text)
-            }
-        })
+        execute(store, input, &approved, stop, None, &mpsc::channel().0)
     }
 
     #[test]
@@ -2989,7 +3006,7 @@ print(json.dumps({"type": "result", "session_id": session, "result": json.dumps(
         let store = auth::AccountStore::new(home.join("unused-account"));
         let stop = AtomicBool::new(false);
         let prompt = format!("PING CANARY={}", canary.display());
-        let first = execute_fixture(&store, &input(&prompt), &stop, &mut |_| {}).unwrap();
+        let first = execute_fixture(&store, &input(&prompt), &stop).unwrap();
         assert_eq!(first.summary, "isolated");
         let first_argv = fs::read_to_string(home.join("work/argv.txt")).unwrap();
         assert!(!first_argv.contains("CANARY="), "{first_argv}");
@@ -3005,7 +3022,7 @@ print(json.dumps({"type": "result", "session_id": session, "result": json.dumps(
             &approved,
             &stop,
             None,
-            &mut |_| {},
+            &mpsc::channel().0,
         )
         .err()
         .expect("a changed session must expire approval");
@@ -3015,7 +3032,7 @@ print(json.dumps({"type": "result", "session_id": session, "result": json.dumps(
             first_argv
         );
         save_session(&place, "fixture", "sess-1").unwrap();
-        let second = execute_fixture(&store, &input("PING again"), &stop, &mut |_| {}).unwrap();
+        let second = execute_fixture(&store, &input("PING again"), &stop).unwrap();
         assert_eq!(second.summary, "resumed");
         assert!(!auth_file(&home).exists());
         let argv = fs::read_to_string(home.join("work/argv.txt")).unwrap();
@@ -3031,7 +3048,7 @@ print(json.dumps({"type": "result", "session_id": session, "result": json.dumps(
             &fallback,
             &stop,
             None,
-            &mut |_| {},
+            &mpsc::channel().0,
         )
         .unwrap();
         assert_eq!(reply.summary, "isolated");
@@ -3110,7 +3127,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             attachments: Vec::new(),
         };
         let store = auth::AccountStore::new(root.join("accounts"));
-        let reply = execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let reply = execute_fixture(&store, &input, &AtomicBool::new(false)).unwrap();
         assert_eq!(reply.summary, "payload");
         unsafe {
             env::remove_var("OFFISH_CURSOR_BINARY");
@@ -3167,7 +3184,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             attachments: Vec::new(),
         };
         let store = auth::AccountStore::new(root.join("accounts"));
-        let error = match execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}) {
+        let error = match execute_fixture(&store, &input, &AtomicBool::new(false)) {
             Err(error) => error,
             Ok(_) => panic!("a missing Cursor binary must fail"),
         };
@@ -3212,7 +3229,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
         };
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let ran = thread::spawn(move || execute_fixture(&store, &input, &worker_stop, &mut |_| {}));
+        let ran = thread::spawn(move || execute_fixture(&store, &input, &worker_stop));
         thread::sleep(Duration::from_millis(200));
         stop.store(true, Ordering::Release);
         let cancelled = match ran.join().unwrap() {
@@ -3282,6 +3299,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             &home,
             &sample_material("fixture"),
             &Run::Prompt {
+                events: mpsc::channel().0,
                 model: None,
                 resume: None,
                 prompt: "Hello".into(),
@@ -3357,6 +3375,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
                 &home,
                 &sample_material("fixture"),
                 &Run::Prompt {
+                    events: mpsc::channel().0,
                     model: None,
                     resume: None,
                     prompt: prompt.into(),
@@ -3406,6 +3425,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
         let mut writer = spawn_prompt(
             Some(Box::new(input)),
             &Run::Prompt {
+                events: mpsc::channel().0,
                 model: None,
                 resume: None,
                 prompt: "y".repeat(256 * 1024),
@@ -3484,7 +3504,7 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
             attachments: Vec::new(),
         };
         let store = auth::AccountStore::new(root.join("accounts"));
-        let reply = execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let reply = execute_fixture(&store, &input, &AtomicBool::new(false)).unwrap();
         assert_eq!(reply.summary, "fresh");
         assert_eq!(
             load_session(&place, "cursor").unwrap().as_deref(),
@@ -3493,7 +3513,7 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
         unsafe {
             env::set_var("OFFISH_CURSOR_FIXTURE_SUBJECT", "beta");
         }
-        let reply = execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let reply = execute_fixture(&store, &input, &AtomicBool::new(false)).unwrap();
         assert_eq!(reply.summary, "fresh");
         unsafe {
             env::set_var("OFFISH_CURSOR_FIXTURE_SUBJECT", "cursor");
@@ -3504,8 +3524,7 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
             ..input
         };
         thread::scope(|threads| {
-            let worker = threads
-                .spawn(|| execute_fixture(&store, &input, &AtomicBool::new(false), &mut |_| {}));
+            let worker = threads.spawn(|| execute_fixture(&store, &input, &AtomicBool::new(false)));
             let prefix = format!("offish-cursor-{}-", std::process::id());
             let deadline = Instant::now() + Duration::from_secs(5);
             let home = loop {

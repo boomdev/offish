@@ -58,6 +58,7 @@ impl Connector for OpencodeConnector {
             runner_qualified: false,
             features: Features {
                 models: true,
+                streaming: cfg!(target_os = "linux"),
                 context_reporting: true,
                 cancellation: true,
                 ..Features::default()

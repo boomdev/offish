@@ -1343,6 +1343,7 @@ impl Clone for Event {
             Event::Pending => Event::Pending,
             Event::Complete => Event::Complete,
             Event::Text(text) => Event::Text(text.clone()),
+            Event::Preview(text) => Event::Preview(text.clone()),
             Event::Answer(text) => Event::Answer(text.clone()),
             Event::Candidate(edit) => Event::Candidate(SourceEdit {
                 from: edit.from,
@@ -1379,7 +1380,7 @@ fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() 
             &project.private,
             &history,
             &Listed(vec![
-                Event::Text("Partial summary".into()),
+                Event::Preview("Partial summary".into()),
                 Event::Pending,
                 Event::Answer(EDIT_MODE_GUIDANCE.into()),
                 Event::Complete,
@@ -1409,7 +1410,7 @@ fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() 
             &project.private,
             &history,
             &Listed(vec![
-                Event::Text("Visible summary".into()),
+                Event::Preview("Visible summary".into()),
                 Event::Pending,
                 Event::Answer("Visible summary".into()),
                 Event::Candidate(SourceEdit {
@@ -1443,14 +1444,14 @@ fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() 
         let events = if early {
             vec![
                 Event::Pending,
-                Event::Text("late output".into()),
+                Event::Preview("late output".into()),
                 Event::Complete,
             ]
         } else {
             vec![
-                Event::Text("seen".into()),
+                Event::Preview("seen".into()),
                 Event::Pending,
-                Event::Text("late output".into()),
+                Event::Preview("late output".into()),
                 Event::Candidate(SourceEdit {
                     from: 0,
                     to: 1,
@@ -1491,8 +1492,80 @@ fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() 
             .find(|message| message.id == prepared.id)
             .unwrap();
         assert!(matches!(saved_turn.outcome, Outcome::Cancelled));
-        assert!(!saved_turn.answer.contains("late output"));
+        assert!(saved_turn.answer.is_empty());
     }
+}
+
+#[test]
+fn reordering_only_moves_open_chats_and_preserves_settings_and_active_chat() {
+    use crate::workspace::context::history::{ChatAction, ChatSettings};
+    let project = Project::new();
+    let history = project.history();
+    let first = history.chat_id();
+    let second = history
+        .change(None, ChatAction::New)
+        .unwrap()
+        .active
+        .unwrap();
+    let third = history
+        .change(None, ChatAction::New)
+        .unwrap()
+        .active
+        .unwrap();
+    let settings = ChatSettings {
+        mode: "edit".into(),
+        ..Default::default()
+    };
+    history.save_settings(settings.clone()).unwrap();
+    assert!(
+        history
+            .save_settings(ChatSettings {
+                model: "unknown".into(),
+                ..settings.clone()
+            })
+            .is_err()
+    );
+    let list = history
+        .change(Some(third), ChatAction::MoveBefore(first))
+        .unwrap();
+    assert_eq!(list.active, Some(third));
+    assert_eq!(
+        project
+            .history()
+            .list()
+            .unwrap()
+            .chats
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>(),
+        [third, first, second]
+    );
+    let list = history
+        .change(Some(first), ChatAction::MoveAfter(second))
+        .unwrap();
+    assert_eq!(
+        list.chats.iter().map(|c| c.id).collect::<Vec<_>>(),
+        [third, second, first]
+    );
+    assert_eq!(history.settings().unwrap(), settings);
+    history.change(Some(second), ChatAction::Close).unwrap();
+    assert!(
+        history
+            .change(Some(first), ChatAction::MoveBefore(second))
+            .is_err()
+    );
+    assert!(
+        history
+            .change(Some(second), ChatAction::MoveAfter(third))
+            .is_err()
+    );
+    assert_eq!(
+        history
+            .change(Some(third), ChatAction::Close)
+            .unwrap()
+            .active,
+        Some(first)
+    );
 }
 
 #[test]

@@ -2370,6 +2370,26 @@ mod desktop {
     }
 
     #[tauri::command]
+    fn open_containing_folder(state: State<'_, Current>, path: String) -> Response<()> {
+        let folder = with_workspace(state, |workspace| {
+            let (_, root, relative) = workspace.route(&path)?;
+            root.containing_folder(relative)
+        })?;
+        #[cfg(target_os = "linux")]
+        let opener = "xdg-open";
+        #[cfg(windows)]
+        let opener = "explorer.exe";
+        let mut child = std::process::Command::new(opener)
+            .arg(folder)
+            .spawn()
+            .map_err(|error| format!("Cannot open the containing folder. {error}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
+    #[tauri::command]
     fn list_directory(state: State<'_, Current>, path: String) -> Response<Vec<Entry>> {
         with_workspace(state, |workspace| {
             if path.is_empty() {
@@ -3255,6 +3275,7 @@ mod desktop {
                 connect_cursor,
                 disconnect_cursor,
                 list_directory,
+                open_containing_folder,
                 search_workspace,
                 find_workspace_names,
                 create_entry,

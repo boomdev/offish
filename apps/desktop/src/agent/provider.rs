@@ -305,9 +305,11 @@ fn capability_defaults_and_catalog_limits() {
         for key in ["branching", "steering", "unknown"] {
             assert!(!caps[key].as_bool().unwrap_or(false));
         }
-        for key in ["streaming", "resume"] {
-            assert_eq!(caps[key], cloud && driver != Provider::Opencode);
-        }
+        assert_eq!(caps["resume"], cloud && driver != Provider::Opencode);
+        assert_eq!(
+            caps["streaming"],
+            cloud && (driver != Provider::Opencode || cfg!(target_os = "linux"))
+        );
         for key in ["cancellation", "model_selection"] {
             assert_eq!(caps[key], cloud);
         }

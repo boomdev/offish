@@ -236,7 +236,7 @@ fn dispatch(
         }
         match events.next() {
             Some(Event::Pending) => std::thread::sleep(Duration::from_millis(20)),
-            Some(Event::Bound(_) | Event::Text(_) | Event::Usage(_)) => {}
+            Some(Event::Bound(_) | Event::Preview(_) | Event::Text(_) | Event::Usage(_)) => {}
             Some(Event::Answer(value)) if answer.is_none() => answer = Some(value),
             Some(Event::Complete) => break answer.ok_or_else(stopped),
             Some(Event::Failed(e)) => break Err(io::Error::other(e)),

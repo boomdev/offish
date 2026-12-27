@@ -78,6 +78,12 @@ if len(sys.argv) > 1:
             request = receive("session/prompt")
             assert notice in str(content(request)["research_results"])
             answer(dict(summary=notice, requires_edit=False))
+    elif scenario == "stream":
+        notify("agent_thought_chunk")
+        for chunk in ['{"summary":"Hello', ' there","replacement":"private"}']:
+            update = dict(sessionUpdate="agent_message_chunk", content=dict(type="text", text=chunk))
+            print(json.dumps(dict(jsonrpc="2.0", method="session/update",
+                                  params=dict(sessionId="fresh", update=update))), flush=True)
     elif scenario == "account":
         body = json.loads(request["params"]["prompt"][0]["text"])
         assert body["request"] == "Read the approved context"

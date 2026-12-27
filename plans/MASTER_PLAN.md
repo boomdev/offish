@@ -133,6 +133,12 @@ Explore spreadsheet and presentation feasibility early, then begin those deliver
 
 On 26 December 2026 the maintainer prioritized feature work before the first release checks. The [first spreadsheet slice](phases/04-spreadsheets/PLAN.md#6-implementation-tasks) includes offline editing through P4-03 and reviewed AI changes in P4-04. Continue testing each feature as it lands. Once the planned features are integrated, require the [DC-34 Codex benchmark, DC-35 Cursor benchmark and DC-36 regression and recovery checks](phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md#verification-and-release-rules) to pass on the release candidate before shipping. The Phase 2 MVP remains the baseline workflow.
 
+#### Pre-release checklist
+
+- [ ] Keep external applications’ diagnostic output out of the Offish terminal while preserving Offish logs and reporting launch failures in the UI. On Linux, start Offish from a terminal and choose **Open containing folder** on a file and a directory. Confirm the correct parent opens and the terminal stays quiet. Also verify that an unavailable opener produces a useful error.
+
+  **Reported example (27 December 2026)** — `xdg-open` successfully opened Folio, but Folio printed a missing Tailscale plugin dependency, a QML `FolderColumns.qml:284` error about `reveal`, a portal registration warning and `FileRow.qml:124:13: QML QQuickImage*: No thumbnail` in Offish’s terminal.
+
 ## MVP boundary and success criteria
 
 MVP ends at Phase 2. Its reference workflow is opening a folder, editing a Markdown document visually, asking an authorised agent a question or requesting a revision to the document or a selection, reviewing the proposal inline, accepting selected independent edits, and restoring a checkpoint. Users can complete offline authoring without an account. An agent may read several authorised files, while a review transaction targets one file.

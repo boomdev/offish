@@ -78,7 +78,11 @@
     <div id="files-divider" data-focus-zone="files-divider" class="pane-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Files pane" aria-controls="files-pane"></div>
     <main id="editor-pane" data-focus-zone="editor" tabindex="-1" aria-label="Document editor">
       <div id="editor-tabs" hidden>
-        <div id="tabs" aria-label="Open documents"></div>
+        <div class="tab-scroll">
+          <div id="tabs" aria-label="Open documents"></div>
+        </div>
+        <input class="tab-gutter" type="range" min="0" value="0" hidden
+          aria-label="Scroll document tabs" aria-controls="tabs">
         <button id="pdf-correct-open" type="button" hidden>Correct PDF page…</button>
         <button id="document-mode" type="button" hidden>Preview</button>
       </div>
@@ -118,12 +122,16 @@
       </section>
       <section id="conversation" aria-label="Conversation">
         <div id="chat-bar" class="chat-bar" hidden>
-          <div class="chat-tab-strip">
-            <div id="conversation-tabs" role="tablist" aria-label="Open chats"></div>
-            <div class="tab chat-add-tab">
-              <button id="chat-new" type="button" aria-label="New chat" title="New chat"><span data-icon="plus"></span></button>
+          <div class="tab-scroll">
+            <div class="chat-tab-strip">
+              <div id="conversation-tabs" role="tablist" aria-label="Open chats"></div>
+              <div class="tab chat-add-tab">
+                <button id="chat-new" type="button" aria-label="New chat" title="New chat"><span data-icon="plus"></span></button>
+              </div>
             </div>
           </div>
+          <input class="tab-gutter" type="range" min="0" value="0" hidden
+            aria-label="Scroll chat tabs" aria-controls="conversation-tabs">
           <button id="chat-library-open" class="icon-button" type="button"
             popovertarget="chat-library" aria-haspopup="dialog" aria-label="Chat history" title="Chat history">
             <span data-icon="chats-circle"></span>
@@ -204,11 +212,12 @@
           <button id="document-review-open" type="button" title="Review the entire saved Markdown document">Review</button>
           <button id="conversation-model-open" type="button" popovertarget="conversation-settings"
             aria-haspopup="dialog" aria-label="Model settings" title="Model settings">
-            <span id="conversation-model-current">Codex</span>
+            <span id="conversation-model-current">Select provider</span>
           </button>
           <div id="conversation-settings" class="pane-popover" popover role="dialog" aria-label="Model settings">
             <label for="conversation-provider">Provider</label>
             <select id="conversation-provider" autofocus>
+              <option value="" aria-label="No provider selected"></option>
               <option value="codex">Codex</option>
               <option value="cursor">Cursor</option>
               <option value="opencode">OpenCode</option>

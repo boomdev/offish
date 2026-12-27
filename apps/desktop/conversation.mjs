@@ -1,5 +1,6 @@
 // Conversation UI. Offish owns workspace reads and proposal review.
 
+import { setupTabDrag } from "./tab-scroll.mjs";
 import { isSheet } from "./sheet.mjs";
 import { setupDocumentReview } from "./document-review.mjs";
 import { createComposer } from "./composer.mjs";
@@ -8,7 +9,7 @@ import { icon } from "./icons.mjs";
 
 const $ = id => document.getElementById(id);
 const HISTORY_LIMIT = 20;
-const POLL_DELAY = 400;
+const POLL_DELAY = 80;
 const PROVIDERS = {
     codex: {
         name: "Codex",
@@ -150,6 +151,11 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     const fixtureRetain = $("fixture-retain");
     let generation = 0;
     const tabs = $("conversation-tabs");
+    setupTabDrag(tabs, (from, to) => {
+        const open = catalog.chats.filter(entry => entry.open);
+        const action = from < to ? {move_after: open[to].id} : {move_before: open[to].id};
+        changeChat(action, open[from].id);
+    });
     const chatBar = $("chat-bar");
     const emptyChat = $("chat-empty");
     const library = $("chat-library");
@@ -212,7 +218,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     const attachmentHooks = {
         items: [], index: 0, navigated: false, onStatus: status,
         onReveal: pill => revealAttachment?.(pill),
-        label: () => PROVIDERS[provider.value]?.label ?? "Message to offline test provider",
+        label: () => PROVIDERS[provider.value]?.label ?? "Message",
     };
     const composer = createComposer(attachmentHooks, prompt.getBoundingClientRect ? prompt : null);
     Object.defineProperty(prompt, "value", {
@@ -324,7 +330,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         mode.disabled = locked || Boolean(chat.comments.length);
         modelButton.disabled = locked;
         const modelName = models.find(entry => entry.model === model.value)?.name;
-        const modelLabel = cloud ? modelName ?? (connected ? cloud.fallback : cloud.idle) : "Codex";
+        const modelLabel = cloud ? modelName ?? (connected ? cloud.fallback : cloud.idle) : "Select provider";
         prompt.placeholder = chat.comments[0]?.amend ? "Optional instructions for the amendment" : mode.value === "edit" ? "Describe an edit or a new file." : "Ask a question.";
         mode.textContent = mode.value === "edit" ? "Edit" : "Ask";
         mode.setAttribute("aria-pressed", String(mode.value === "edit"));
@@ -332,10 +338,9 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         $("conversation-model-current").textContent = cloud && modelLabel !== cloud.name ? `${cloud.name} · ${modelLabel}` : modelLabel;
         updateRouteLabel();
         const destination = $("conversation-destination");
-        destination.hidden = !cloud || fixtureStatus !== null;
-        destination.textContent = switchingFrom() ?
-            "Switching to " + cloud.name + ". Send a text-only question in Ask to preview what carries over." :
-            cloud ? `Messages and relevant workspace content go to ${cloud.destination}.` : "";
+        destination.hidden = !switchingFrom();
+        destination.textContent = destination.hidden ? "" :
+            "Switching to " + cloud.name + ". Send a text-only question in Ask to preview what carries over.";
         modelButton.title = `Model settings · ${modelLabel}`;
         modelButton.setAttribute("aria-description", modelLabel);
         const choice = selectedModel();
@@ -343,7 +348,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         effort.disabled = locked || accountBusy || !choice?.efforts.length;
         fast.disabled = locked || accountBusy || !choice?.fast;
         $("document-review-open").disabled = locked || !cloud || !canSendCloud() || fixtureStatus !== null;
-        send.disabled = locked || (cloud && !canSendCloud());
+        send.disabled = locked || !provider.value || (cloud && !canSendCloud());
         send.hidden = Boolean(chat.running);
         const retry = $("conversation-cursor-retry");
         retry.hidden = !chat.cursorRetry || Boolean(chat.running) || !cloud?.retrySession;
@@ -357,7 +362,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         $("conversation-disconnect").textContent = "Disconnect " + (cloud?.accountName ?? cloud?.name);
         $("conversation-disconnect").hidden = !connected || !cloud?.disconnectCommand;
         $("conversation-disconnect").disabled = locked || accountBusy;
-        prompt.setAttribute("aria-label", cloud?.label ?? "Message to Codex");
+        prompt.setAttribute("aria-label", cloud?.label ?? "Message");
         composer.setEditable(!locked);
         $("conversation-target-open").hidden = Boolean(chat.comments.length) ||
             (mode.value !== "edit" && fixtureStatus !== "editing");
@@ -925,7 +930,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             (catalogDriver !== provider.value || (connected && !models.length))) provider.onchange();
     });
     let providerRequest = 0;
-    provider.onchange = async () => {
+    provider.onchange = async event => {
         const current = generation;
         const token = ++providerRequest;
         const valid = () => token === providerRequest && current === generation;
@@ -935,7 +940,11 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             connected = false;
             accountBusy = false;
             catalogDriver = null;
+            catalogWorkspace = null;
+            resolvedRoute = null;
             models = [];
+            updateEffort();
+            if (event) persistSettings();
             render();
             return;
         }
@@ -971,7 +980,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
 
     function controlsFrom(settings = {}) {
         return {
-            provider: PROVIDERS[settings.provider] ? settings.provider : "codex",
+            provider: PROVIDERS[settings.provider] ? settings.provider : "",
             mode: settings.mode === "edit" ? "edit" : "ask",
             model: settings.model || "",
             effort: settings.effort || "",
@@ -983,7 +992,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     function currentSettings() {
         const selected = requestSettings();
         return {
-            provider: PROVIDERS[provider.value] ? provider.value : "codex",
+            provider: PROVIDERS[provider.value] ? provider.value : "",
             mode: mode.value === "edit" ? "edit" : "ask",
             model: selected.model ?? "",
             effort: selected.effort ?? "",
@@ -1130,7 +1139,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         event.preventDefault();
         if (chat.id === null || busy || pending || chat.running || composer.isChoosing()) return;
         const cloud = PROVIDERS[provider.value];
-        if (cloud && !canSendCloud()) return;
+        if (!provider.value || (cloud && !canSendCloud())) return;
         const modeValue = mode.value;
         const source = switchingFrom();
         const amendment = chat.comments[0]?.amend;
@@ -1569,8 +1578,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         chat = next;
         settings.hidePopover();
         const controls = chat.controls;
-        if (PROVIDERS[controls?.provider]) provider.value = controls.provider;
-        else if (provider.value === "offline") provider.value = "codex";
+        provider.value = controls?.provider ?? "";
         mode.value = controls?.mode === "edit" ? "edit" : "ask";
         model.value = controls?.model ?? "";
         updateEffort();
@@ -1596,7 +1604,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         renderChats();
         if (chat.id === null) return;
         if (chat.loaded) {
-            if (catalogDriver !== provider.value && PROVIDERS[provider.value]) await provider.onchange();
+            if ((catalogDriver ?? "") !== provider.value) await provider.onchange();
             return;
         }
         const stored = await invoke("conversation_history", {scope, chatId: chat.id});
@@ -1613,17 +1621,16 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             if (current !== generation || chats.get(chat.id) !== chat) return;
             if (!chat.preferencesDirty) {
                 const applied = controlsFrom({...saved, target: chat.controls?.target ?? null});
-                if (!PROVIDERS[saved.provider]) applied.provider = provider.value;
                 chat.controls = applied;
             }
             chat.preferencesLoaded = true;
             if (chat.preferencesDirty) persistSettings();
             else if (chats.get(chat.id) === chat) {
                 const applied = chat.controls;
-                if (PROVIDERS[applied.provider]) provider.value = applied.provider;
+                provider.value = applied.provider;
                 mode.value = applied.mode;
                 target = applied.target;
-                const needsModels = Boolean((catalogDriver && catalogDriver !== applied.provider) || applied.model || applied.effort || applied.fast || applied.provider !== "codex");
+                const needsModels = Boolean(applied.provider || catalogDriver);
                 if (needsModels) await provider.onchange();
                 else {
                     renderTarget();
@@ -1666,7 +1673,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 render();
                 if (changed) {
                     if (action === "new") prompt.focus();
-                    else focusActiveTab();
+                    else if (typeof action === "string") focusActiveTab();
                 }
             }
         }

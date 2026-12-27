@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod connector;
 pub mod document_review;
+mod preview;
 pub mod provider;
 pub mod transfer;
 
@@ -632,6 +633,8 @@ enum Event {
     Pending,
     Complete,
     Text(String),
+    // Transient UI only. Never persist fragments on cancellation or failure.
+    Preview(String),
     Answer(String),
     #[cfg(target_os = "linux")]
     PdfPageImage {
@@ -2000,6 +2003,7 @@ impl Conversation {
             }
         }
         let mut preview = String::new();
+        let mut transient = false;
         let mut usage_changed = false;
         let mut exhausted = false;
         let terminal = loop {
@@ -2068,7 +2072,14 @@ impl Conversation {
                         activity: Some(activity),
                     });
                 }
-                Event::Text(text) => {
+                Event::Preview(text) if transient || preview.is_empty() => {
+                    transient = true;
+                    preview.push_str(&text);
+                    if preview.len() >= 4096 {
+                        break None;
+                    }
+                }
+                Event::Text(text) if !transient => {
                     let room = 4096usize.saturating_sub(preview.len());
                     if room == 0 {
                         turn.held = Some(Event::Text(text));
@@ -2104,8 +2115,10 @@ impl Conversation {
             }
         };
         if !preview.is_empty() {
-            if turn.message.answer.len().saturating_add(preview.len()) <= 4096 {
-                turn.message.answer.push_str(&preview);
+            if transient || turn.message.answer.len().saturating_add(preview.len()) <= 4096 {
+                if !transient {
+                    turn.message.answer.push_str(&preview);
+                }
                 return Ok(Update::Delta {
                     activity: None,
                     text: preview,

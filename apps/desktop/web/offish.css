@@ -112,31 +112,59 @@ nav, aside { padding: 0 .7rem; overflow: auto; overflow-wrap: anywhere; }
 h2 { font-size: .9rem; }
 #editor-pane { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--surface); }
 #editor-tabs, .chat-bar {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   flex: none;
   align-items: stretch;
   background: var(--rail);
   border-bottom: 1px solid var(--line);
 }
 #editor-tabs[hidden], .chat-bar[hidden] { display: none; }
-#tabs, .chat-tab-strip {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: stretch;
+.tab-scroll {
+  container-type: inline-size;
   min-height: 37px;
   overflow-x: auto;
-  /* Setting only overflow-x computes overflow-y to auto. Windows then draws
-     scrollbar buttons beside the mode control and the history button, and a
-     wheel tick scrolls the active tab's top border out of view. */
   overflow-y: hidden;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
+  scrollbar-width: none;
 }
-#tabs::-webkit-scrollbar, .chat-tab-strip::-webkit-scrollbar { height: 4px; }
-#tabs::-webkit-scrollbar-thumb, .chat-tab-strip::-webkit-scrollbar-thumb {
+.tab-scroll::-webkit-scrollbar { display: none; }
+#tabs, .chat-tab-strip {
+  display: flex;
+  width: max-content;
+  min-height: 37px;
+}
+/* The thumb has its own row so overlay scrollbars cannot intercept tab clicks. */
+:is(#editor-tabs, .chat-bar):has(> .tab-gutter:not([hidden]))::after {
+  content: "";
+  grid-area: 2 / 1 / 3 / -1;
+  align-self: start;
+  height: 1px;
   background: var(--line);
-  border-radius: 4px;
+  pointer-events: none;
+}
+.tab-gutter {
+  grid-area: 2 / 1;
+  appearance: none;
+  margin: 0;
+  width: 100%;
+  min-width: 0;
+  height: 8px;
+  cursor: pointer;
+  background: var(--rail);
+}
+.tab-gutter:focus-visible { outline-offset: -1px; }
+.tab-gutter::-webkit-slider-thumb {
+  appearance: none;
+  box-sizing: border-box;
+  width: var(--thumb-width);
+  height: 8px;
+  border-block: 2px solid transparent;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--muted) 65%, var(--rail)) padding-box;
+}
+.tab-gutter:is(:hover, :active, :focus-visible)::-webkit-slider-thumb {
+  border-block-width: 1px;
+  background-color: var(--muted);
 }
 #tabs:empty { display: none; }
 #document-mode {
@@ -150,20 +178,24 @@ h2 { font-size: .9rem; }
 }
 #document-mode[hidden] { display: none; }
 .tab {
+  user-select: none;
+  touch-action: pan-y;
   display: flex;
   align-items: stretch;
   flex: 0 0 auto;
-  max-width: 230px;
+  max-width: min(230px, 100cqw);
   border: 1px solid transparent;
   border-right-color: var(--line);
-  margin-bottom: -1px;
+  border-bottom: 0;
   color: var(--muted);
 }
+.tab.dragging { opacity: .55; cursor: grabbing; }
+.tab.drop-before { box-shadow: inset 2px 0 var(--accent); }
+.tab.drop-after { box-shadow: inset -2px 0 var(--accent); }
 .tab.active {
   background: var(--surface);
   color: inherit;
   border-top-color: var(--accent);
-  border-bottom-color: var(--surface);
 }
 .tab-title {
   overflow: hidden;

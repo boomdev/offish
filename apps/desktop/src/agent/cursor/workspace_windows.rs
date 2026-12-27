@@ -266,6 +266,7 @@ pub(super) fn arguments(launch: &Launch) -> Vec<OsString> {
         OsString::from("--print"),
         OsString::from("--output-format"),
         OsString::from("stream-json"),
+        OsString::from("--stream-partial-output"),
         OsString::from("--sandbox"),
         OsString::from("disabled"),
         OsString::from("--trust"),

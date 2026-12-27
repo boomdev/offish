@@ -251,7 +251,7 @@ fn run(
             "effort":effort,"serviceTierForTurn":tier,"outputSchema":output_schema()
         }}))?;
         finish_turn(&mut server, &thread, RELAY_PLACEHOLDER, |text| {
-            let _ = events.send(Event::Text(text.to_owned()));
+            let _ = events.send(Event::Preview(text.to_owned()));
         })
     })();
     let Process::Contained(child) = &server.child else {
