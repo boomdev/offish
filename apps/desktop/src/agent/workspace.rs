@@ -61,7 +61,7 @@ impl Quote {
             line: self.line,
             end_line: self.line,
             evidence: Some(Evidence {
-                id: format!("native-{index}"),
+                id: (index + 1).to_string(),
                 revision: file.revision.clone(),
                 start,
                 end: start + line.len(),
@@ -87,7 +87,7 @@ pub(in crate::agent) struct Task {
 
 impl Task {
     pub(in crate::agent) fn new(context: &ProviderContext<'_>) -> Self {
-        let question = json!({
+        let mut question = json!({
             "request":context.prompt,
             "conversation_history":context.followup,
             "review_decisions":context.working,
@@ -98,6 +98,12 @@ impl Task {
                 "passage":(!s.whole && s.text.len() <= crate::agent::DOCUMENT_BYTES).then_some(s.text.as_str())
             })),
         });
+        question["citation_format"] = json!(
+            "In summary put [[cite:1]] immediately after each supported claim, using the one-based position in your citations array. Repeat a marker where needed. Do not list sources separately."
+        );
+        if context.request_title {
+            question["title_instructions"] = json!(super::TITLE_GUIDANCE);
+        }
         Self {
             question,
             files: context.files.to_vec(),

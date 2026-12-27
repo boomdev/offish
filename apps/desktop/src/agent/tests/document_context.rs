@@ -995,6 +995,7 @@ fn codex_first_ask(
             Update::Done {
                 message,
                 staged: None,
+                ..
             } => {
                 assert_eq!(message.answer, NOTICE);
                 assert_eq!(message.sources.len(), usize::from(source.is_some()));
@@ -1398,6 +1399,7 @@ fn cursor_ask(project: &Project, req: Request, expected: &str, source: Option<&s
             Update::Done {
                 message,
                 staged: None,
+                ..
             } if expected.is_empty() => {
                 assert_eq!(message.answer, NOTICE);
                 let expected_sources = if prompt == "many" {
@@ -1811,6 +1813,7 @@ fn opencode_document_access_and_review() {
             Update::Done {
                 message,
                 staged: None,
+                ..
             } => {
                 assert_eq!(message.answer, NOTICE);
                 assert_eq!(message.sources.len(), 16);

@@ -256,7 +256,17 @@ fn excerpt_continuation_reads_long_lines_and_preserves_utf8_and_crlf() {
         }), &AtomicBool::new(false), Instant::now()+Duration::from_secs(3)).unwrap();
         let reply = reply["result"]["contentItems"][0]["text"].as_str().unwrap();
         assert!(reply.len() <= 8192);
-        let body = reply.split_once(' ').unwrap().1;
+        let (header, body) = reply.split_once("] ").unwrap();
+        let evidence_id = header.split_once("[evidence=").unwrap().1;
+        let mut current = grant.lock().unwrap();
+        let source = current.sources.last().unwrap().evidence.as_ref().unwrap();
+        assert_eq!(source.id, evidence_id);
+        assert_eq!(source.start, joined.len());
+        assert_eq!(
+            current.resolve_citations(&format!("[[cite:{evidence_id}]]")),
+            format!("[Source {}]", current.sources.len())
+        );
+        drop(current);
         if let Some((chunk, next)) = body.rsplit_once("\n[next offset=") {
             assert!(!chunk.ends_with('\r'));
             joined.push_str(chunk);
@@ -306,4 +316,30 @@ fn excerpt_rejects_mixed_revisions_and_search_reports_omissions() {
     fs::write(&path, [0xff]).unwrap();
     let reply = search(&grant, "search", json!({"query":"none"})).unwrap();
     assert!(reply.contains("Incomplete search"));
+}
+
+#[test]
+fn rejected_quote_does_not_redirect_a_marker_to_the_next_valid_source() {
+    let project = Project::new();
+    let grant = grant(&project);
+    let mut grant = grant.lock().unwrap();
+    let (manifest, _watch) = grant
+        .project(
+            &project.temp.join("view"),
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    let quote = |line: &str| workspace::Quote {
+        path: "root-0/refs/assumptions.md".into(),
+        line: 1,
+        quote: line.into(),
+    };
+    let mut answer = "Wrong [[cite:1]]. Right [[cite:2]].".to_owned();
+    grant.sources =
+        workspace::verify_quotes(&manifest, vec![quote("Wrong"), quote(REF)], &mut answer);
+    assert_eq!(grant.sources.len(), 1);
+    let answer = grant.resolve_citations(&answer);
+    assert!(answer.starts_with("Wrong [unverified citation]. Right [Source 1]."));
+    assert!(answer.contains("could not verify"));
 }

@@ -466,7 +466,7 @@ impl Adapter for Offline {
                 }
                 assert!(input.contains("41 days"));
                 Ok(scripted_http(
-                    json!({"summary":"41 days","requires_edit":false,"citations":[
+                    json!({"summary":"41 days [[cite:1]]","chat_title":"Contract notice","requires_edit":false,"citations":[
                         {"path":"root-0/contract.md","line":53003,"quote":"Notice period is 41 days."}
                     ]}),
                 ))
@@ -538,8 +538,13 @@ fn native_workspace_chat_and_acceptance() {
                 Update::Delta { activity, .. } => {
                     command |= activity.is_some_and(|s| s.contains("started"))
                 }
-                Update::Done { message, staged } => {
-                    assert_eq!(message.answer, "41 days");
+                Update::Done {
+                    message,
+                    staged,
+                    title,
+                } => {
+                    assert_eq!(title.as_deref(), Some("Contract notice"));
+                    assert_eq!(message.answer, "41 days [Source 1]");
                     assert_eq!(message.sources[0].line, 53003);
                     break staged;
                 }

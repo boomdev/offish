@@ -19,8 +19,11 @@ for (let start = 0; start < text.length; start += 7900) {
     sources.push({path, line, end_line: line + text.slice(start, end).split("\n").length - 1,
         evidence: {revision, start, end, cited: end === text.length}});
 }
+const markdown = `See **the last clause [Source ${sources.length}]**.`;
+let copied;
 window.__TAURI__ = {event: {listen: async () => {}}, core: {invoke: async (command, args) => {
     switch (command) {
+        case "copy_text": copied = args.text; return null;
         case "workspace_state": return {id: 1, name: "Test", open_documents: [path], active_document: path};
         case "list_directory": return args.path ? [{kind: "markdown", name: "sample.md"}] :
             [{kind: "root", name: "root-0", label: "Root"}];
@@ -29,14 +32,21 @@ window.__TAURI__ = {event: {listen: async () => {}}, core: {invoke: async (comma
         case "list_chats": return {scope: 1, active: 1, chats: [{id: 1, open: true, title: "Test"}]};
         case "chat_settings": return {provider: "", model: "", effort: "", fast: false, mode: "ask"};
         case "conversation_history": return [{id: "answer", provider: "cursor", prompt: "Check notice",
-            answer: "See the last clause.", outcome: "complete", sources}];
+            answer: markdown, outcome: "complete", sources}];
         default: return null;
     }
 }}};
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function checkCitations() {
     const mode = document.getElementById("document-mode");
-    const buttons = [...document.querySelectorAll(".conversation-sources button")];
+    document.querySelector("#conversation-history .copy-answer").click();
+    await wait(50);
+    if (copied !== markdown) throw Error("Copy lost original Markdown");
+    const inline = document.querySelector("#conversation-history p .conversation-citation");
+    if (!inline || !inline.textContent.includes("sample.md:")) throw Error("Missing inline citation");
+    if (inline.offsetWidth >= inline.closest("p").clientWidth) throw Error("Citation fills the entire row");
+    document.querySelector(".conversation-sources").open = true;
+    const buttons = [...document.querySelectorAll(".conversation-sources button"), inline];
     if (buttons.length !== sources.length || mode.textContent !== "Preview") throw Error("Missing preview or buttons");
     for (const button of [buttons.at(-1), ...buttons]) {
         button.focus();
@@ -93,7 +103,7 @@ def run_view():
     Gtk.main()
     if view.get_title() != "PASS" or not events:
         raise RuntimeError(f"Citation test failed or renderer stopped, title {view.get_title()}, events {len(events)}")
-    print("Read, Source, keyboard return and Preview passed with accessibility events")
+    print("Markdown copy, inline citation, keyboard return and Preview passed with accessibility events")
 
 
 if __name__ == "__main__":

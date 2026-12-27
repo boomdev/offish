@@ -1007,7 +1007,9 @@ mod tests {
             match chat.poll(&prepared.id, &workspace, &[], &history).unwrap() {
                 Update::Waiting => std::thread::sleep(std::time::Duration::from_millis(5)),
                 Update::Delta { .. } => {}
-                Update::Done { message, staged } => {
+                Update::Done {
+                    message, staged, ..
+                } => {
                     assert_eq!(message.answer, "Dedicated answer.");
                     assert!(staged.is_none());
                     break;
@@ -1179,6 +1181,7 @@ mod tests {
                 Update::Done {
                     message,
                     staged: None,
+                    ..
                 } => return message.answer,
                 Update::Failed { error, .. } => panic!("{error}"),
                 _ => panic!("unexpected chat state"),

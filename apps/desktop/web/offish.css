@@ -379,6 +379,36 @@ h2 { font-size: .9rem; }
 #conversation-history, #conversation-mentions, #mention-entries { list-style: none; padding: 0; }
 #conversation-history { flex: 1; min-height: 0; margin: 0; overflow: auto; padding-inline-end: 1.25rem; font-size: .88rem; }
 #conversation-history li { margin-block: .65rem; }
+#conversation-history .conversation-citation {
+  display: inline-block;
+  width: auto;
+  max-width: 100%;
+  margin: 0 .12em;
+  padding: .04em .32em;
+  border: 0;
+  border-radius: .3em;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  font: inherit;
+  font-size: .88em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+#conversation-history .conversation-citation:hover { text-decoration: underline; }
+.conversation-sources { color: var(--muted); font-size: .85em; }
+.conversation-sources summary { cursor: pointer; }
+.conversation-sources > span { display: block; overflow-wrap: anywhere; }
+#conversation-history .conversation-sources button { display: block; margin-block: .25em; text-align: start; font-size: inherit; }
+#conversation-history .copy-answer {
+  display: inline-flex;
+  align-items: center;
+  width: auto;
+  padding-inline: .25rem;
+  margin-inline-end: .3rem;
+  vertical-align: middle;
+}
+.copy-answer span:not(:empty) { margin-inline-start: .3rem; font-size: .8rem; }
 #conversation-history p { white-space: pre-wrap; margin-block: .25rem; }
 #conversation-history .conversation-user-prompt { padding: .45rem; border: 1px solid var(--line); border-radius: .3rem; }
 #conversation-history small, #conversation-status { color: var(--muted); }

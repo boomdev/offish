@@ -413,7 +413,9 @@ impl Adapter for Codex {
                     }
                     #[cfg(target_os = "linux")]
                     {
-                        let schema_len = reply_schema_for(mode, false, false).to_string().len();
+                        let schema_len = with_title(reply_schema_for(mode, false, false), &input)
+                            .to_string()
+                            .len();
                         let request_overhead = PDF_CORRECTION_INSTRUCTIONS
                             .len()
                             .saturating_add(schema_len)
@@ -545,6 +547,9 @@ impl Adapter for Codex {
                     };
                     send.send(Event::Bound(handle.clone()))
                         .map_err(|_| cancelled())?;
+                }
+                if let Some(title) = response.chat_title.filter(|title| !title.contains(&token)) {
+                    let _ = send.send(Event::Title(title));
                 }
                 send.send(Event::Answer(reply_text(
                     mode,
@@ -884,6 +889,8 @@ fn supported_version(line: &[u8]) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
+    #[serde(default, deserialize_with = "super::optional_title")]
+    chat_title: Option<String>,
     citations: Option<Vec<crate::agent::workspace::Quote>>,
     summary: String,
     requires_edit: Option<bool>,
@@ -959,6 +966,18 @@ fn reply_schema(mode: Mode) -> Value {
     reply_schema_for(mode, false, false)
 }
 
+fn with_title(mut schema: Value, input: &Value) -> Value {
+    if input.get("title_instructions").is_some() {
+        schema["properties"]["chat_title"] =
+            json!({"type":"string","description":super::TITLE_GUIDANCE});
+        schema["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("chat_title"));
+    }
+    schema
+}
+
 fn reply_schema_for(mode: Mode, find_target: bool, creating: bool) -> Value {
     let mut schema = json!({"type":"object","properties":{"summary":{"type":"string"}},
         "required":["summary"],"additionalProperties":false});
@@ -1013,6 +1032,9 @@ pub(super) fn provider_input(context: &ProviderContext<'_>) -> Value {
         "references": context.files,
         "folder_references": context.folders,
     });
+    if context.request_title {
+        input["title_instructions"] = json!(super::TITLE_GUIDANCE);
+    }
     if let Some(pdf) = context.pdf_page.as_ref() {
         input["pdf_page"] = json!({
             "source_label": pdf.source_label,
@@ -1291,7 +1313,7 @@ fn turn_with_relay_image(
     if let Some(native) = native {
         super::native::check_access(native)?;
     }
-    let schema = reply_schema_for(mode, find_target, creating);
+    let schema = with_title(reply_schema_for(mode, find_target, creating), &input);
     send_turn(
         &mut server,
         &thread,

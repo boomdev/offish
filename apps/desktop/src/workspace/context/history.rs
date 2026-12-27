@@ -200,6 +200,8 @@ fn plain_setting(value: &str, limit: usize, label: &str) -> io::Result<()> {
 #[derive(Serialize, Deserialize)]
 struct Chat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     document_review: Option<crate::agent::document_review::Review>,
     id: u32,
     open: bool,
@@ -297,6 +299,7 @@ impl Catalog {
             next: 2,
             active: Some(1),
             chats: vec![Chat {
+                title: None,
                 document_review: None,
                 id: 1,
                 open: true,
@@ -318,22 +321,26 @@ impl Catalog {
                 .iter()
                 .map(|chat| {
                     let title = chat
-                        .messages
-                        .first()
-                        .map(|message| {
-                            let line = message
-                                .prompt
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            let mut chars = line.chars();
-                            let mut title: String = chars.by_ref().take(32).collect();
-                            if chars.next().is_some() {
-                                title.push('…');
-                            }
-                            title
+                        .title
+                        .clone()
+                        .or_else(|| {
+                            chat.messages
+                                .first()
+                                .map(|message| {
+                                    let line = message
+                                        .prompt
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    let mut chars = line.chars();
+                                    let mut title: String = chars.by_ref().take(32).collect();
+                                    if chars.next().is_some() {
+                                        title.push('…');
+                                    }
+                                    title
+                                })
+                                .filter(|title| !title.is_empty())
                         })
-                        .filter(|title| !title.is_empty())
                         .unwrap_or_else(|| format!("Chat {}", chat.id));
                     ChatSummary {
                         review_provider: chat.document_review.as_ref().map(|r| r.provider.clone()),
@@ -502,6 +509,7 @@ impl HistoryStore {
                     let id = catalog.next;
                     catalog.next = id.checked_add(1).ok_or_else(storage_error)?;
                     catalog.chats.push(Chat {
+                        title: None,
                         document_review:None,
                         id, open: true, revision: 0, workspace_context: None, research_history_start: 0,
                         settings: ChatSettings::default(), messages: Vec::new(),
@@ -940,7 +948,8 @@ impl HistoryStore {
             .collect())
     }
 
-    pub fn append(&self, message: Message, revision: Option<u64>) -> io::Result<()> {
+    /// Return whether this is the first prompt, under the same lock as the append.
+    pub fn append(&self, message: Message, revision: Option<u64>) -> io::Result<bool> {
         self.update(|catalog| {
             let chat = catalog.chat_mut(self.chat_id)?;
             if revision.is_some_and(|expected| expected != chat.revision) {
@@ -948,12 +957,13 @@ impl HistoryStore {
                     "This chat’s history changed. Prepare the message again.",
                 ));
             }
+            let first = chat.messages.is_empty();
             chat.messages.push(message);
             if chat.messages.len() > HISTORY_LIMIT {
                 chat.messages.remove(0);
                 chat.research_history_start = chat.research_history_start.saturating_sub(1);
             }
-            Ok(())
+            Ok(first)
         })
     }
 
@@ -993,6 +1003,7 @@ impl HistoryStore {
             }
             chat.document_review = None;
             chat.messages.clear();
+            chat.title = None;
             chat.advance_generation()?;
             seal_chat(sessions, self.chat_id);
             Ok(())
@@ -1634,7 +1645,7 @@ impl HistoryStore {
 
     /// Record a terminal turn. A failed resume retires that generation in the same write.
     pub(crate) fn finish_turn(&self, completed: &Message, resume_failed: bool) -> io::Result<bool> {
-        self.finish_with_amendments(completed, resume_failed, &[])
+        self.finish_with_amendments(completed, resume_failed, &[], None)
     }
 
     pub(crate) fn finish_with_amendments(
@@ -1642,6 +1653,7 @@ impl HistoryStore {
         completed: &Message,
         resume_failed: bool,
         amendments: &[(String, String)],
+        title: Option<&str>,
     ) -> io::Result<bool> {
         if !self.turn_is_local() {
             return Ok(false);
@@ -1655,6 +1667,9 @@ impl HistoryStore {
             else {
                 return Ok(false);
             };
+            if chat.title.is_none() && matches!(completed.outcome, Outcome::Complete) {
+                chat.title = title.map(str::to_owned);
+            }
             let shareable = saved.shareable && completed.shareable && !resume_failed;
             saved.clone_from(completed);
             saved.shareable = shareable;

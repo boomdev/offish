@@ -104,17 +104,49 @@ export function citationRange(disk, evidence) {
     return {anchor, head};
 }
 
-export function paintCitations(node, message, label, reveal) {
-    node.textContent = label;
-    message.sources.forEach((source, i) => {
-        if (!source.evidence || !reveal) return;
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = (source.evidence.cited ? "Source " : "Read ") + (i + 1);
-        button.title = source.path + " · line " + source.line + " · Escape returns here";
-        button.addEventListener("click", () => reveal(source, button));
-        node.append(button);
+function locationLabel({path, line, end_line}, labelForPath) {
+    const range = end_line > line ? `${line}–${end_line}` : line;
+    return `${labelForPath(path)}:${range}`;
+}
+
+function citationButton(source, labelForPath, reveal) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "conversation-citation";
+    const location = locationLabel(source, labelForPath);
+    button.textContent = location.split("/").at(-1);
+    button.title = location + " · Escape returns here";
+    button.setAttribute("aria-label", "Show saved passage in " + location);
+    button.addEventListener("click", () => reveal(source, button));
+    return button;
+}
+
+// Only the host's verified references can turn answer text into navigation.
+export function paintAnswer(reply, message, labelForPath, reveal) {
+    const sources = message.sources ?? [];
+    const linked = new Set();
+    fillFormatted(reply, message.answer ?? "", index => {
+        const source = sources[index];
+        if (!reveal || !source?.evidence?.cited) return;
+        linked.add(index);
+        return citationButton(source, labelForPath, reveal);
     });
+    reply.hidden = !message.answer;
+    const remaining = sources.filter((_, i) => !linked.has(i));
+    if (!remaining.length) return null;
+    const details = document.createElement("details");
+    details.className = "conversation-sources";
+    const heading = document.createElement("summary");
+    heading.textContent = remaining.some(s => s.evidence?.cited)
+        ? `Supporting passages (${remaining.length})` : `Consulted (${remaining.length})`;
+    details.append(heading);
+    for (const source of remaining) {
+        const link = source.evidence && reveal ? citationButton(source, labelForPath, reveal) :
+            document.createElement("span");
+        link.textContent = locationLabel(source, labelForPath);
+        details.append(link);
+    }
+    return details;
 }
 
 export function setupConversation({invoke, revealCitation, getActiveDocument, getEditTarget, getFolder, labelForPath, fullPathFor, reviewProposal, onEditApproved, listOpenFiles, revealAttachment, confirmSelection}) {
@@ -573,45 +605,43 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         if (top !== scrollRequest.top) scrollRequest.follow = false;
     }
 
-    function sourceLabel(message) {
-        const locations = message.sources.map(({path, line, end_line}) => {
-            const range = end_line > line ? `${line}–${end_line}` : line;
-            return `${labelForPath(path)}:${range}`;
-        });
-        return `Sources: ${locations.join(", ")}`;
-    }
-
-    function namedChild(entry, className) {
-        for (let index = 0; index < entry.children.length; index += 1) {
-            const child = entry.children.item(index);
-            if (child.className === className) return child;
-        }
-        return null;
+    function copyAnswer(markdown) {
+        const button = document.createElement("button");
+        button.className = "icon-button copy-answer";
+        button.type = "button";
+        button.title = "Copy Markdown to clipboard";
+        button.setAttribute("aria-label", button.title);
+        button.append(icon("copy", 15));
+        const feedback = document.createElement("span");
+        feedback.setAttribute("role", "status");
+        button.append(feedback);
+        let timer;
+        button.onclick = async () => {
+            try {
+                await invoke("copy_text", {text: markdown});
+                feedback.textContent = "Copied";
+            } catch {
+                feedback.textContent = "Copy failed";
+            }
+            clearTimeout(timer);
+            timer = setTimeout(() => { feedback.textContent = ""; }, 1800);
+        };
+        return button;
     }
 
     function paintHistoryRow(entry, message) {
         const reply = entry.children.item(1);
-        fillFormatted(reply, message.answer ?? "");
-        reply.hidden = !message.answer;
+        const remaining = paintAnswer(reply, message, labelForPath, revealCitation);
+        while (entry.children.length > 2) entry.children.item(2).remove();
+        if (message.answer && chat.running?.id !== message.id) entry.append(copyAnswer(message.answer));
+        if (remaining) entry.append(remaining);
         const status = historyStatus(message);
-        let statusNode = namedChild(entry, "conversation-turn-status");
         if (status) {
-            if (!statusNode) {
-                statusNode = document.createElement("small");
-                statusNode.className = "conversation-turn-status";
-                entry.append(statusNode);
-            }
-            statusNode.textContent = status;
-        } else if (statusNode) statusNode.remove();
-        let sourcesNode = namedChild(entry, "conversation-sources");
-        if (message.sources?.length) {
-            if (!sourcesNode) {
-                sourcesNode = document.createElement("small");
-                sourcesNode.className = "conversation-sources";
-                entry.append(sourcesNode);
-            }
-            paintCitations(sourcesNode, message, sourceLabel(message), revealCitation);
-        } else if (sourcesNode) sourcesNode.remove();
+            const summary = document.createElement("small");
+            summary.className = "conversation-turn-status";
+            summary.textContent = status;
+            entry.append(summary);
+        }
     }
 
     function historyRow(message) {
@@ -620,23 +650,8 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         const text = document.createElement("p");
         text.className = "conversation-user-prompt";
         fillFormatted(text, message.prompt);
-        const reply = document.createElement("p");
-        fillFormatted(reply, message.answer ?? "");
-        reply.hidden = !message.answer;
-        entry.append(text, reply);
-        if (message.sources?.length) {
-            const sources = document.createElement("small");
-            sources.className = "conversation-sources";
-            paintCitations(sources, message, sourceLabel(message), revealCitation);
-            entry.append(sources);
-        }
-        const status = historyStatus(message);
-        if (status) {
-            const summary = document.createElement("small");
-            summary.className = "conversation-turn-status";
-            summary.textContent = status;
-            entry.append(summary);
-        }
+        entry.append(text, document.createElement("p"));
+        paintHistoryRow(entry, message);
         return entry;
     }
 
@@ -1358,6 +1373,11 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 if (update.type !== "failed") owner.cursorRetry = null;
                 if (update.message) owner.history[owner.history.indexOf(message)] = update.message;
                 if (update.type === "done") {
+                    const tab = catalog.chats.find(entry => entry.id === owner.id);
+                    if (tab && update.title) {
+                        tab.title = update.title;
+                        renderChats();
+                    }
                     owner.staged = update.staged;
                     owner.status = owner.staged ? "Proposal ready." :
                         update.message.outcome === "complete" ? "Answer ready." :

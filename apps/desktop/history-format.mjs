@@ -54,6 +54,8 @@ function pushPart(parts, part) {
 }
 
 function citationPart(body) {
+    const source = /^Source ([1-9]\d*)$/.exec(body);
+    if (source) return {type: "source", index: Number(source[1]) - 1, text: `[${body}]`};
     const selection = /^(.*) l(\d+)$/.exec(body);
     if (selection && selection[1].includes("/")) return {type: "pill", text: `${selection[1]} · ${selection[2]}`};
     if ((body.endsWith("/") && body.slice(0, -1).includes("/")) || (body.includes("/") && !body.endsWith("/"))) {
@@ -62,7 +64,7 @@ function citationPart(body) {
     return {type: "text", text: `[${body}]`};
 }
 
-export function fillFormatted(element, text) {
+export function fillFormatted(element, text, sourceButton) {
     const doc = element.ownerDocument ?? document;
     const nodes = [];
     for (const part of formatParts(text)) {
@@ -70,10 +72,19 @@ export function fillFormatted(element, text) {
             nodes.push(doc.createElement("br"));
             continue;
         }
+        if (part.type === "source") {
+            const button = sourceButton?.(part.index);
+            if (button) {
+                nodes.push(button);
+                continue;
+            }
+        }
         const node = doc.createElement(part.type === "strong" ? "strong" : part.type === "em" ? "em" : part.type === "code" || part.type === "codeblock" ? "code" : "span");
         if (part.type === "pill") node.className = "conversation-pill";
         if (part.type === "codeblock") node.className = "conversation-codeblock";
-        node.textContent = part.text;
+        if (sourceButton && (part.type === "strong" || part.type === "em") && part.text.includes("[Source ")) {
+            fillFormatted(node, part.text, sourceButton);
+        } else node.textContent = part.text;
         nodes.push(node);
     }
     element.replaceChildren(...nodes);

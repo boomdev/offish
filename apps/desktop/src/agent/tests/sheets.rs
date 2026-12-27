@@ -117,7 +117,9 @@ fn spreadsheet_ask_edit_review_and_restore() {
         let staged = loop {
             match project.poll(&mut chat, &prepared.id) {
                 Update::Delta { .. } => continue,
-                Update::Done { staged, message } => {
+                Update::Done {
+                    staged, message, ..
+                } => {
                     assert!(message.answer.contains("1250"));
                     break staged;
                 }

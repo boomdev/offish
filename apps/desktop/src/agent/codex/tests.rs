@@ -12,6 +12,28 @@ impl Drop for Cleanup {
 }
 
 #[test]
+fn title_is_only_required_by_first_turn_schemas() {
+    for mode in [Mode::Ask, Mode::Edit] {
+        let input = json!({"title_instructions":super::super::TITLE_GUIDANCE});
+        let first = with_title(reply_schema_for(mode, false, false), &input);
+        assert_eq!(first["properties"]["chat_title"]["type"], "string");
+        assert!(
+            first["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("chat_title"))
+        );
+        let later = with_title(reply_schema_for(mode, false, false), &json!({}));
+        assert!(later["properties"].get("chat_title").is_none());
+    }
+    for value in [json!(false), json!(null), json!([])] {
+        let reply: Reply =
+            serde_json::from_value(json!({"summary":"Useful reply","chat_title":value})).unwrap();
+        assert!(reply.chat_title.is_none());
+    }
+}
+
+#[test]
 fn accepts_qualified_and_newer_cli_versions() {
     assert!(supported_version(b"codex-cli 0.172.0\n"));
     assert!(supported_version(b"codex-cli 0.174.0\r\n"));
@@ -1343,6 +1365,7 @@ fn native_turns_omit_the_bounded_transcript_and_resume_the_same_thread() {
     let settings = Settings::default();
     let files = Vec::new();
     let ephemeral = ProviderContext {
+        request_title: false,
         prompt: "Recall the approved term.",
         followup: &followup,
         selection: None,
@@ -1884,7 +1907,9 @@ fn signed_in_production_codex_session_resumes() {
                 Update::Waiting | Update::Delta { .. } if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Update::Done { message, staged } => break (message, staged),
+                Update::Done {
+                    message, staged, ..
+                } => break (message, staged),
                 Update::Failed { error, .. } => panic!("synthetic Codex turn failed: {error}"),
                 _ => panic!("synthetic Codex turn did not complete"),
             }

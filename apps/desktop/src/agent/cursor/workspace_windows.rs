@@ -101,6 +101,12 @@ pub(super) fn start(
             let answer = parse_result(output, &material.token)?;
             check(worker_stop, deadline)?;
             launch.verify_scope()?;
+            if let Some(title) = answer.chat_title.filter(|title| {
+                !title.contains(&material.token)
+                    && (material.refresh.is_empty() || !title.contains(&material.refresh))
+            }) {
+                let _ = events.send(Event::Title(title));
+            }
             if let Some(usage) = answer.usage {
                 let _ = events.send(Event::Usage(usage));
             }
@@ -154,6 +160,8 @@ fn prompt(mode: Mode, tree: &Path, question: &str) -> String {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
+    #[serde(default, deserialize_with = "super::super::optional_title")]
+    chat_title: Option<String>,
     summary: String,
     requires_edit: bool,
     citations: Vec<Quote>,

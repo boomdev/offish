@@ -663,7 +663,8 @@ impl Grant {
             return Err(io::Error::other("Invalid excerpt continuation offset."));
         }
         let line = start_line + text[from..at].bytes().filter(|b| *b == b'\n').count();
-        let room = RESULT.saturating_sub(path.len() + 96);
+        let evidence_id = format!("excerpt-{}", self.seen_calls.len());
+        let room = RESULT.saturating_sub(path.len() + evidence_id.len() + 112);
         let mut body = trim_utf8(&text[at..to], room);
         if body.ends_with('\r') && text.as_bytes().get(at + body.len()) == Some(&b'\n') {
             body = &body[..body.len() - 1];
@@ -673,14 +674,20 @@ impl Grant {
         }
         let next = at + body.len();
         let end_line = line + body.lines().count().saturating_sub(1);
-        let mut shown = format!("{path}:{line}-{end_line} {body}");
+        let mut shown = format!("{path}:{line}-{end_line} [evidence={evidence_id}] {body}");
+        let revision = revision(&metadata, text.as_bytes());
         if next < to {
-            self.excerpt_pages
-                .insert(page_key(next), revision(&metadata, text.as_bytes()));
+            self.excerpt_pages.insert(page_key(next), revision.clone());
             shown.push_str(&format!("\n[next offset={next}]"));
         }
         self.sources.push(SourceRef {
-            evidence: None,
+            evidence: Some(Evidence {
+                id: evidence_id,
+                revision,
+                start: at,
+                end: next,
+                cited: false,
+            }),
             path: path.to_owned(),
             line,
             end_line,
@@ -726,8 +733,15 @@ impl Grant {
         let end_line = start_line + occupied - 1;
         let id = format!("capture-{}", self.seen_calls.len());
         let reply = format!("{path}:{start_line}-{end_line}\n{body}\ncapture_id={id}");
+        let revision = revision(metadata, text.as_bytes());
         self.sources.push(SourceRef {
-            evidence: None,
+            evidence: (to > from).then(|| Evidence {
+                id: id.clone(),
+                revision: revision.clone(),
+                start: from,
+                end: to,
+                cited: false,
+            }),
             path: path.to_owned(),
             line: start_line,
             end_line,
@@ -735,7 +749,7 @@ impl Grant {
         let capture = Capture {
             id,
             path: path.to_owned(),
-            revision: revision(metadata, text.as_bytes()),
+            revision,
             text: body.to_owned(),
             from,
             to,

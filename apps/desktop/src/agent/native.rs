@@ -680,7 +680,9 @@ pub(super) fn run_driver(role: &str) -> io::Result<String> {
             super::Update::Waiting | super::Update::Delta { .. } => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            super::Update::Done { message, staged } => break (message, staged),
+            super::Update::Done {
+                message, staged, ..
+            } => break (message, staged),
             super::Update::Failed { error, .. } => return Err(io::Error::other(error)),
             super::Update::Revoked => {
                 return Err(io::Error::other("The native session turn was revoked."));

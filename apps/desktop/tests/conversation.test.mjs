@@ -184,14 +184,14 @@ test("history shows streaming and exceptions without a routine success line", as
     };
     await setupConversation({...setting, invoke})(true);
     const rows = $("conversation-history").children;
-    assert.equal(rows[0].children.length, 2);
+    assert.equal(rows[0].children[2].title, "Copy Markdown to clipboard");
     assert.equal([...rows[0].children].some(child => child.tagName === "small" || child.textContent?.includes("reference")), false);
     assert.equal(rows[0].children[1].textContent, "Ready");
     assert.equal(lastChild(rows[1].children).textContent, "Interrupted");
     assert.equal(lastChild(rows[2].children).textContent, "Cancelled");
     assert.equal(lastChild(rows[3].children).textContent, "Failed");
     assert.equal(lastChild(rows[4].children).textContent, "Proposal unavailable");
-    assert.equal(rows[5].children.length, 2);
+    assert.equal(rows[5].children[2].title, "Copy Markdown to clipboard");
     for (const row of rows) {
         assert.equal([...row.children].some(child => String(child.textContent).includes("reference")), false);
         assert.equal([...row.children].some(child => child.textContent === "undefined"), false);
@@ -346,7 +346,7 @@ test("completion, failure, and cancellation update the live row without jumping 
     const done = lastChild(list.children);
     assert.equal(done.children.item(1).textContent, "You’re in Ask mode. Switch to Edit mode and send the request again to propose this change.");
     assert.equal([...done.children].some(child => child.textContent === "Waiting" || child.textContent === "Streaming"), false);
-    assert.equal([...done.children].some(child => child.textContent === "Sources: root-0/notes.md:2–4"), true);
+    assert.equal([...done.children].some(child => child.textContent.endsWith("root-0/notes.md:2–4")), true);
     assert.equal(list.scrollTop, 0);
 
     await start();
@@ -448,7 +448,7 @@ test("growth follows the reader only while they remain at the bottom", async t =
     assert.equal(done.children.item(1).textContent, "y".repeat(20));
     assert.equal(list.scrollTop, list.scrollHeight - list.clientHeight);
     assert.equal([...done.children].some(child => child.textContent === "Waiting" || child.textContent === "Streaming"), false);
-    assert.equal([...done.children].some(child => child.textContent === "Sources: root-0/notes.md:1"), true);
+    assert.equal([...done.children].some(child => child.textContent.endsWith("root-0/notes.md:1")), true);
 
     $("conversation-prompt").value = "Ask";
     $("conversation-provider").value = "offline";
@@ -843,7 +843,8 @@ test("history labels consulted sources with workspace paths and actual line rang
         },
     })(true);
     const row = $("conversation-history").children[0];
-    assert.equal(lastChild(row.children).textContent, "Sources: Pilot/notes.md:2–4, Pilot/date.md:1");
+    assert.deepEqual([...lastChild(row.children).children].map(n => n.textContent),
+        ["Consulted (2)", "Pilot/notes.md:2–4", "Pilot/date.md:1"]);
 });
 
 test("Edit without a target submits workspace discovery and a default folder", async t => {
@@ -967,11 +968,13 @@ test("switching and closing chats isolate drafts and late replies", async t => {
     await $("chat-library-list").children.item(1).children.item(0).onclick();
     assert.equal(prompt.value, "Birch draft");
 
-    deferred.resolve({type: "done", message: {id: "alder-turn", prompt: "Alder fact",
+    deferred.resolve({type: "done", title: "Alder planning", message: {id: "alder-turn", prompt: "Alder fact",
         answer: "Alder completed in the background", outcome: "complete"}, staged: null});
     await deferred.promise;
     await Promise.resolve();
     assert.equal(transcript.children.length, 1);
+    assert.equal(tab(0).textContent, "Alder planning");
+    assert.equal(tab(1).textContent, "Birch");
     assert.equal(transcript.children.item(0).children.item(1).textContent, "Birch answer");
 
     $("conversation-provider").value = "offline";
@@ -1609,4 +1612,35 @@ test("clearing a saved provider resets model choices and persists the empty sele
     assert.equal($("conversation-send").disabled, true);
     assert.equal($("conversation-model-options").hidden, true);
     assert.deepEqual(writes.at(-1), {provider: "", mode: "edit", model: "", effort: "", fast: false});
+});
+
+test("copy sends the original Markdown from each answer, excluding labels and controls", async t => {
+    const $ = fixtureDOM(t);
+    t.mock.timers.enable({apis: ["setTimeout"]});
+    const markdown = "**Notice** [Source 1]\n\n```js\nconst x = 1;\n```\n";
+    const source = {path: "root-0/terms.md", line: 42, evidence: {cited:true}};
+    const copied = [];
+    const opened = [];
+    await setupConversation({...setting, revealCitation: (s, button) => opened.push([s, button]),
+        invoke: async (command, args) => {
+            if (command === "conversation_history") return [
+                {id:"1", prompt:"Q", answer:markdown, sources:[source], outcome:"complete"},
+                {id:"2", prompt:"Another Q", answer:"*Second*", outcome:"complete"},
+            ];
+            assert.equal(command, "copy_text");
+            copied.push(args.text);
+        },
+    })(true);
+    const [first, second] = $("conversation-history").children;
+    const citation = first.children[1].querySelector("button");
+    assert.equal(citation.textContent, "terms.md:42");
+    citation.click();
+    assert.deepEqual(opened, [[source, citation]]);
+    assert.equal(first.querySelector("details"), null);
+    await first.children[2].click();
+    assert.equal(first.children[2].textContent, "Copied");
+    await second.children[2].click();
+    assert.deepEqual(copied, [markdown, "*Second*"]);
+    t.mock.timers.tick(1800);
+    assert.equal(first.children[2].textContent, "");
 });

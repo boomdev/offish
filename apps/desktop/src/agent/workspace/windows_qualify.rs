@@ -671,7 +671,9 @@ fn poll_done(
             Update::Waiting | Update::Delta { .. } if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10))
             }
-            Update::Done { message, staged } => {
+            Update::Done {
+                message, staged, ..
+            } => {
                 assert_eq!(message.sources.len(), 1);
                 assert_eq!(message.sources[0].line, fixture.late_line);
                 assert_eq!(

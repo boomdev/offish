@@ -339,3 +339,35 @@ launches were part of these checks.
 
 Cargo check passed. The system Clippy executable completed the
 no-default-features, all-targets check with warnings.
+
+## Answer actions, citations and titles (AI-01, AI-02)
+
+- Copy each answer's Markdown through the desktop clipboard command. Keep
+  rendered controls and status text out of the copy.
+- Link inline citation markers to verified saved passages. Show the file
+  and line range, keep Escape navigation and retain unmatched references
+  separately without assigning them to unrelated claims.
+- Ask for a short title in the first turn's structured reply. Store it
+  with the chat across restarts and history trimming. Preserve the prompt
+  fallback if the provider omits it. Clearing a chat resets its title.
+- Verify provider schemas, source matching, clipboard contents, background
+  completion and history retention alongside the normal desktop checks.
+
+The first successful response to the first prompt can supply a title
+without another provider request. Verified references appear next to
+the claims that cite them. Older answers and passages without an inline
+marker keep their file locations in a collapsed list.
+
+Linux validation passed for the desktop build, formatting, Cargo check,
+140 frontend tests and 363 Rust tests with 32 ignored by default. After
+intermittent failures in the table, history and Git tests, the full suites
+passed with one frontend worker and two Rust test threads. The system
+Clippy check finished with warnings. Both offline Codex and Cursor native
+workspace fixtures passed.
+
+Chromium and WebKitGTK checked the bundled UI with simulated desktop
+commands, including the exact Markdown sent for copying. A narrow pane
+check caught full-width citation buttons. After the CSS fix both browsers
+showed compact inline links. WebKitGTK also verified passage selection,
+Escape focus return and Preview. These checks did not use the system
+clipboard, signed-in providers or Windows.

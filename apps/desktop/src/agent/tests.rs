@@ -361,6 +361,7 @@ fn approved_snapshot_is_immutable_and_stages_an_exact_review_edit() {
                 proposal,
                 ..
             }),
+        ..
     } = project.poll(&mut conversation, &prepared.id)
     else {
         panic!("expected a validated proposal");
@@ -589,6 +590,7 @@ fn whole_document_ask_completes_without_proposal_or_write() {
     let Update::Done {
         message,
         staged: None,
+        ..
     } = project.poll(&mut conversation, &prepared.id)
     else {
         panic!("Ask returned a proposal");
@@ -841,7 +843,9 @@ fn explicit_context_is_the_only_material_the_provider_receives() {
         Update::Delta { .. }
     ));
     match project.poll(&mut conversation, &prepared.id) {
-        Update::Done { message, staged } => {
+        Update::Done {
+            message, staged, ..
+        } => {
             assert!(staged.is_none());
             assert_eq!(message.answer, "I received 1 text references.");
             assert!(!message.answer.contains(PASSAGE));
@@ -1242,7 +1246,10 @@ fn discovered_edit_follows_the_lead_and_writes_only_after_acceptance() {
         project.poll(&mut conversation, &prepared.id),
         Update::Delta { .. }
     ));
-    let Update::Done { message, staged } = project.poll(&mut conversation, &prepared.id) else {
+    let Update::Done {
+        message, staged, ..
+    } = project.poll(&mut conversation, &prepared.id)
+    else {
         panic!("expected a staged edit");
     };
     assert!(conversation.grant.is_none());
@@ -1339,6 +1346,7 @@ impl Adapter for Listed {
 impl Clone for Event {
     fn clone(&self) -> Self {
         match self {
+            Event::Title(title) => Event::Title(title.clone()),
             Event::Usage(usage) => Event::Usage(*usage),
             Event::Pending => Event::Pending,
             Event::Complete => Event::Complete,
@@ -1359,6 +1367,87 @@ impl Clone for Event {
             Event::Create(_) | Event::Group(_) | Event::Failed(_) => Event::Pending,
         }
     }
+}
+
+#[test]
+fn first_reply_titles_are_local_to_the_chat_and_survive_history_trimming() {
+    struct Titled(bool);
+    impl Adapter for Titled {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            assert_eq!(context.request_title, self.0);
+            let input = codex::provider_input(&context);
+            assert_eq!(input.get("title_instructions").is_some(), self.0);
+            let question = workspace::Task::new(&context).question;
+            assert_eq!(question.get("title_instructions").is_some(), self.0);
+            #[cfg(target_os = "linux")]
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (text, _) = cursor::TurnInput::from_context(&context).exchange(
+                    &std::sync::atomic::AtomicBool::new(false),
+                    std::time::Instant::now() + std::time::Duration::from_secs(5), &tx,
+                    |prompt| {
+                        assert_eq!(prompt.contains("chat_title"), self.0);
+                        Ok(r#"{"summary":"Done.","requires_edit":false,"chat_title":"Schedule"}"#.into())
+                    }).unwrap();
+                assert_eq!(text, "Done.");
+                assert!(matches!(rx.try_recv(),Ok(Event::Title(title)) if title=="Schedule"));
+            }
+            Listed(vec![
+                Event::Title(
+                    if self.0 {
+                        "  Autumn  schedule  "
+                    } else {
+                        "Later topic"
+                    }
+                    .into(),
+                ),
+                Event::Answer("Done.".into()),
+                Event::Complete,
+            ])
+            .start(context)
+        }
+    }
+    let project = Project::new();
+    let history = project.history();
+    let mut conversation = Conversation::default();
+    for first in [true, false] {
+        let mut request = project.request(&[]);
+        request.mode = Mode::Ask;
+        request.selection = None;
+        let prepared = conversation
+            .prepare(&project.workspace, &project.private, request)
+            .unwrap();
+        conversation
+            .approve_with(
+                &prepared.id,
+                &project.workspace,
+                &project.private,
+                &history,
+                &Titled(first),
+            )
+            .unwrap();
+        let Update::Done { title, message, .. } = project.poll(&mut conversation, &prepared.id)
+        else {
+            panic!("expected completion")
+        };
+        assert_eq!(title.as_deref(), first.then_some("Autumn schedule"));
+        assert_eq!(message.answer, "Done.");
+    }
+    for i in 0..21 {
+        history
+            .append(owned_message(&format!("later-{i}")), None)
+            .unwrap();
+    }
+    assert_eq!(
+        project.history().list().unwrap().chats[0].title,
+        "Autumn schedule"
+    );
+    history.clear().unwrap();
+    assert_eq!(project.history().list().unwrap().chats[0].title, "Chat 1");
+    assert!(history.append(owned_message("fresh"), None).unwrap());
+    assert!(chat_title("  ").is_none());
+    assert!(chat_title(&"a".repeat(49)).is_none());
+    assert!(chat_title("hidden\u{202e}text").is_none());
 }
 
 #[test]
@@ -1392,7 +1481,9 @@ fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() 
         _ => panic!("expected the preview before completion"),
     }
     match project.poll(&mut conversation, &prepared.id) {
-        Update::Done { message, staged } => {
+        Update::Done {
+            message, staged, ..
+        } => {
             assert!(staged.is_none());
             assert_eq!(message.answer, EDIT_MODE_GUIDANCE);
             assert!(!message.answer.contains("Partial summary"));
@@ -1430,6 +1521,7 @@ fn streamed_preview_is_replaced_by_one_final_answer_and_cancel_drops_the_rest() 
         Update::Done {
             message,
             staged: Some(Staged::Edit { proposal, .. }),
+            ..
         } => {
             assert_eq!(message.answer, "Visible summary");
             assert_eq!(proposal.hunks[0].edit.replacement, "STAGED-ONLY");
@@ -1649,6 +1741,7 @@ fn separate_chats_replay_only_their_approved_transcript() {
                 Update::Done {
                     message,
                     staged: None,
+                    ..
                 } => {
                     assert!(message.answer.contains(expected));
                     assert!(!message.answer.contains(other));
@@ -4012,7 +4105,9 @@ print(json.dumps({'type': 'result', 'session_id': 'workspace-session', 'result':
                 Update::Waiting | Update::Delta { .. } => {
                     std::thread::sleep(Duration::from_millis(20))
                 }
-                Update::Done { message, staged } => return (message, staged),
+                Update::Done {
+                    message, staged, ..
+                } => return (message, staged),
                 Update::Failed { error, .. } => panic!("{error}"),
                 Update::Revoked => panic!("revoked"),
             }
@@ -6783,7 +6878,9 @@ fn signed_in_cursor_session_routes() {
                     {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
-                    Update::Done { message, staged } => return (message.answer, staged),
+                    Update::Done {
+                        message, staged, ..
+                    } => return (message.answer, staged),
                     Update::Failed { error, .. } => panic!("Cursor turn failed: {error}"),
                     _ => panic!("Cursor turn did not complete"),
                 }
@@ -7506,7 +7603,8 @@ fn pdf_correction_rejects_out_of_range_structural_tampered_and_keeps_noop_unstag
             message: Message {
                 outcome: Outcome::Complete,
                 ..
-            }
+            },
+            ..
         }
     ));
 
@@ -7532,7 +7630,8 @@ fn pdf_correction_rejects_out_of_range_structural_tampered_and_keeps_noop_unstag
             message: Message {
                 outcome: Outcome::Complete,
                 ..
-            }
+            },
+            ..
         }
     ));
 
@@ -7683,6 +7782,7 @@ fn p3_t05_signed_in_mixed_pdf_correction_reject_accept_restore() {
                 Update::Done {
                     staged: Some(Staged::Edit { proposal, .. }),
                     message,
+                    ..
                 } => break (message, proposal),
                 Update::Failed { error, .. } => {
                     panic!("P3-T05 {decision} proposal failed with {model}: {error}")
@@ -7690,6 +7790,7 @@ fn p3_t05_signed_in_mixed_pdf_correction_reject_accept_restore() {
                 Update::Done {
                     staged: None,
                     message,
+                    ..
                 } => {
                     panic!("P3-T05 turn produced no proposal: {}", message.answer);
                 }
@@ -8024,6 +8125,7 @@ fn installed_opencode_reads_only_the_approved_passage() {
             Update::Done {
                 message,
                 staged: None,
+                ..
             } => {
                 assert!(
                     matches!(message.outcome, Outcome::Complete),

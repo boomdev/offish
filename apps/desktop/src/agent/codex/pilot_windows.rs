@@ -248,7 +248,7 @@ fn run(
         server.send(json!({"id":3,"method":"turn/start","params":{
             "threadId":thread,"input":[{"type":"text","text":question,"text_elements":[]}],
             "sandboxPolicy":{"type":"externalSandbox","networkAccess":"restricted"},
-            "effort":effort,"serviceTierForTurn":tier,"outputSchema":output_schema()
+            "effort":effort,"serviceTierForTurn":tier,"outputSchema":with_title(output_schema(), &task.question)
         }}))?;
         finish_turn(&mut server, &thread, RELAY_PLACEHOLDER, |text| {
             let _ = events.send(Event::Preview(text.to_owned()));
@@ -261,6 +261,13 @@ fn run(
     let mut reply = reply?;
     server.wait()?;
     drop(server);
+    if let Some(title) = reply
+        .chat_title
+        .take()
+        .filter(|title| !title.contains(RELAY_PLACEHOLDER))
+    {
+        let _ = events.send(Event::Title(title));
+    }
     let citations = reply.citations.take().ok_or_else(protocol_error)?;
     Ok((reply, snapshot, citations))
 }

@@ -101,6 +101,12 @@ pub(super) fn start(
             let answer = parse_result(output, &material.token)?;
             check(worker_stop, deadline)?;
             launch.verify_scope()?;
+            if let Some(title) = answer.chat_title.filter(|title| {
+                !title.contains(&material.token)
+                    && (material.refresh.is_empty() || !title.contains(&material.refresh))
+            }) {
+                let _ = events.send(Event::Title(title));
+            }
             if let Some(usage) = answer.usage {
                 let _ = events.send(Event::Usage(usage));
             }
@@ -153,6 +159,8 @@ fn prompt(mode: Mode, question: &str) -> String {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
+    #[serde(default, deserialize_with = "super::super::optional_title")]
+    chat_title: Option<String>,
     summary: String,
     requires_edit: bool,
     citations: Vec<Quote>,
@@ -610,8 +618,11 @@ mod chat_tests {
             fs.writeFileSync('root-0/Comments.md', 'Proposed comment.\n');
             tool('2', 'editToolCall', 'root-0/Comments.md');
           }
+          assert(context.citation_format.includes('[[cite:1]]'));
+          assert.equal(!!context.title_instructions,context.request === 'What notice period applies?');
           const answer = JSON.stringify({
-            summary:poem ? 'Added three lines.' : 'The notice period is 41 days.', requires_edit:false,
+            chat_title:context.title_instructions ? 'Contract notice' : 'Ignore me',
+            summary:poem ? 'Added three lines.' : 'The notice period is 41 days. [[cite:1]]', requires_edit:false,
             citations:[{path:file,line:lines.length,quote:lines.at(-1)}]
           });
           emit({type:'assistant',message:{role:'assistant',content:[{type:'text',text:answer}]}});
@@ -725,7 +736,19 @@ mod chat_tests {
                     Update::Delta { activity, .. } => {
                         observed |= activity.is_some_and(|text| text.contains("Read finished"));
                     }
-                    Update::Done { message, staged } => {
+                    Update::Done {
+                        message,
+                        staged,
+                        title,
+                    } => {
+                        assert_eq!(
+                            title.as_deref(),
+                            (mode == "ask").then_some("Contract notice")
+                        );
+                        assert_eq!(history.list().unwrap().chats[0].title, "Contract notice");
+                        if mode == "ask" {
+                            assert!(message.answer.ends_with("[Source 1]"));
+                        }
                         assert!(observed);
                         assert_eq!(
                             message.sources[0].line,

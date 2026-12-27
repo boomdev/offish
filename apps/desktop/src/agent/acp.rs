@@ -703,7 +703,7 @@ impl Adapter for OpenCode {
                         .map(|answer| (answer, Event::Complete));
                 }
                 let mut id = 2;
-                input.exchange(&cancelled, s.deadline, |prompt| {
+                input.exchange(&cancelled, s.deadline, &send, |prompt| {
                     id += 1;
                     s.prompt_id(prompt, &cancelled, id, Some(&send))
                 })

@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {citationRange, paintCitations} from "../conversation.mjs";
+import {citationRange, paintAnswer} from "../conversation.mjs";
 
 test("citation boundaries use UTF-8 bytes and editor units", () => {
     const disk = {revision:"a", text:"😀\r\néabc"};
@@ -24,20 +24,27 @@ test("citations align with the editor after a BOM, CRLF and a long UTF-8 passage
     assert.throws(() => citationRange(disk, {...span, start: 0, end: 3}));
 });
 
-test("two citations in one file have independent native button targets", t => {
+test("inline source buttons retain their verified targets and leave code, unknown markers and URLs alone", t => {
     const old = globalThis.document;
     t.after(() => globalThis.document = old);
-    globalThis.document = {createElement(tag) {
-        assert.equal(tag,"button");
-        return {addEventListener(type,fn){this[type]=fn;}, focus(){this.focused=true;}};
-    }};
-    const buttons = [];
-    const sources = [1,2].map(start => ({path:"a.md",line:1,evidence:{start,cited:true}}));
-    paintCitations({append:b=>buttons.push(b)}, {sources}, "Sources", (source,button) => {
-        assert.equal(source,sources[1]);
-        button.focus();
-    });
-    buttons[1].click();
-    assert.equal(buttons[1].focused,true);
-    assert.equal(buttons[0].textContent,"Source 1");
+    function element(tag) {
+        return {tag, children: [], setAttribute() {}, addEventListener(type, fn) { this[type] = fn; },
+            append(...items) {this.children.push(...items);}, replaceChildren(...items) {this.children = items;}};
+    }
+    globalThis.document = {createElement: element};
+    const sources = [1, 2, 3].map(line => ({path: "root-0/a.md", line, end_line: line + 1,
+        evidence: {start: line, cited: line !== 3}}));
+    const reply = element("p");
+    const opened = [];
+    const answer = "When [Source 2], why [Source 1] and [Source 2]. [Source 3] [Source 4] `[Source 1]` [Source 1](url)";
+    const remaining = paintAnswer(reply, {sources, answer}, path => path, source => opened.push(source));
+    const buttons = reply.children.filter(child => child.tag === "button");
+    assert.deepEqual(buttons.map(b => b.textContent), ["a.md:2–3","a.md:1–2","a.md:2–3"]);
+    assert.match(buttons[0].title, /root-0\/a.md:2–3/);
+    buttons.forEach(b => b.click());
+    assert.deepEqual(opened, [sources[1], sources[0], sources[1]]);
+    assert.equal(remaining.children.length, 2);
+    assert.equal(remaining.children[1].textContent, "root-0/a.md:3–4");
+    assert.equal(reply.children.find(n => n.tag === "code").textContent, "[Source 1]");
+    assert.equal(paintAnswer(reply, {sources:sources.slice(0, 1), answer:"Claim [Source 1]"}, p => p, () => {}), null);
 });

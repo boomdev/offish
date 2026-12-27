@@ -354,7 +354,7 @@ impl Adapter for Cursor {
             let result = (|| {
                 let approved = approval
                     .ok_or_else(|| io::Error::other("Review the Cursor session before sending."))?;
-                let reply = execute(
+                let mut reply = execute(
                     &store,
                     &input,
                     &approved,
@@ -369,6 +369,9 @@ impl Adapter for Cursor {
                 }
                 if let Some(session) = reply.session.clone() {
                     send.send(Event::Bound(session)).map_err(|_| cancelled())?;
+                }
+                if let Some(title) = reply.chat_title.take() {
+                    let _ = send.send(Event::Title(title));
                 }
                 let (text, event) = input.resolve(reply)?;
                 send.send(Event::Answer(text)).map_err(|_| cancelled())?;
@@ -414,6 +417,7 @@ impl Drop for Events {
 }
 
 pub(super) struct TurnInput {
+    request_title: bool,
     prompt: String,
     followup: Vec<crate::workspace::context::history::FollowUp>,
     document: Option<String>,
@@ -433,6 +437,7 @@ pub(super) struct TurnInput {
 impl TurnInput {
     pub(super) fn from_context(context: &ProviderContext<'_>) -> Self {
         Self {
+            request_title: context.request_title,
             prompt: context.prompt.to_owned(),
             followup: context.followup.to_vec(),
             document: context.selection.map(|selection| selection.text.clone()),
@@ -510,6 +515,7 @@ impl TurnInput {
         mut self,
         stop: &AtomicBool,
         deadline: Instant,
+        events: &mpsc::Sender<Event>,
         mut send: impl FnMut(&str) -> io::Result<String>,
     ) -> io::Result<(String, Event)> {
         let find_target = self
@@ -535,7 +541,7 @@ impl TurnInput {
             check(stop, deadline)?;
             let prompt = prompt_for(&self, step == 0, find_target, &notes)?.to_string();
             let text = send(&prompt)?;
-            let reply = interpret(&text, self.mode, find_target && self.folder.is_none())
+            let mut reply = interpret(&text, self.mode, find_target && self.folder.is_none())
                 .map_err(|_| io::Error::other("OpenCode returned an invalid answer."))?;
             if let Some(note) = research_note(&self, &reply, step, stop, deadline)? {
                 // ACP keeps this session only until the current turn finishes.
@@ -543,6 +549,9 @@ impl TurnInput {
                 notes.clear();
                 notes.push(note);
                 continue;
+            }
+            if let Some(title) = reply.chat_title.take() {
+                let _ = events.send(Event::Title(title));
             }
             return self
                 .resolve(reply)
@@ -567,6 +576,7 @@ struct Chosen {
 }
 
 struct Reply {
+    chat_title: Option<String>,
     summary: String,
     requires_edit: Option<bool>,
     replacement: Option<String>,
@@ -842,6 +852,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
             && trimmed.len() <= 32 * 1024
         {
             return Ok(Reply {
+                chat_title: None,
                 summary: trimmed.to_owned(),
                 requires_edit: Some(false),
                 replacement: None,
@@ -866,6 +877,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
             io::Error::other("Cursor requested a capability outside this conversation.")
         })?;
         return Ok(Reply {
+            chat_title: None,
             summary: String::new(),
             requires_edit: None,
             replacement: None,
@@ -880,7 +892,13 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
         object.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "summary" | "requires_edit" | "replacement" | "create" | "capture_id" | "changes"
+                "chat_title"
+                    | "summary"
+                    | "requires_edit"
+                    | "replacement"
+                    | "create"
+                    | "capture_id"
+                    | "changes"
             )
         })
     }) {
@@ -966,6 +984,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
         ));
     }
     Ok(Reply {
+        chat_title: value["chat_title"].as_str().map(str::to_owned),
         summary,
         requires_edit,
         replacement,
@@ -1043,6 +1062,10 @@ fn prompt_for(
         }.to_owned();
         guidance.push_str(crate::sheet::GUIDANCE);
         guidance.push_str(r#" To read cells, reply only with {"research":{"tool":"read_sheet","range":"B5:D9"}} or another read_sheet query. Use only this JSON research format. After reading, return the final reply in the requested mode."#);
+    }
+    if input.request_title {
+        guidance.push(' ');
+        guidance.push_str(super::TITLE_GUIDANCE);
     }
     if grant.is_some() {
         guidance.push_str(crate::workspace::research::SEARCH_GUIDANCE);
@@ -1203,6 +1226,9 @@ fn contains_secret(reply: &Reply, store: &auth::AccountStore) -> bool {
     };
     let token = material.token;
     reply.summary.contains(&token)
+        || reply.chat_title.as_ref().is_some_and(|s| {
+            s.contains(&token) || (!material.refresh.is_empty() && s.contains(&material.refresh))
+        })
         || reply
             .replacement
             .as_ref()
@@ -2985,6 +3011,7 @@ print(json.dumps({"type": "result", "session_id": session, "result": json.dumps(
         )
         .unwrap();
         let input = |prompt: &str| TurnInput {
+            request_title: false,
             prompt: prompt.to_owned(),
             followup: vec![crate::workspace::context::history::FollowUp {
                 prompt: "Earlier".into(),
@@ -3111,6 +3138,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             .map(|index| json!({"path": format!("root-0/ref-{index}.md"), "text": body}))
             .collect();
         let input = TurnInput {
+            request_title: false,
             prompt: "Review the references.".into(),
             followup: Vec::new(),
             document: Some(body.clone()),
@@ -3168,6 +3196,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
             generation: 0,
         };
         let input = TurnInput {
+            request_title: false,
             prompt: "Hello".into(),
             followup: Vec::new(),
             document: None,
@@ -3212,6 +3241,7 @@ print('{"type":"result","session_id":"sess-payload","result":' + __import__("jso
         };
         let home = binding_home(&place, "fixture").unwrap();
         let input = TurnInput {
+            request_title: false,
             prompt: "Wait".into(),
             followup: Vec::new(),
             document: None,
@@ -3488,6 +3518,7 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
         }
         save_session(&place, "cursor", "sess-legacy").unwrap();
         let input = TurnInput {
+            request_title: false,
             prompt: "Hello".into(),
             followup: Vec::new(),
             document: None,
@@ -3520,6 +3551,7 @@ print(json.dumps({"type":"result","session_id":"sess-id","result": body}))
         }
         let marker = format!("turn-only-ready-{}", std::process::id());
         let input = TurnInput {
+            request_title: false,
             prompt: marker.clone(),
             ..input
         };

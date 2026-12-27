@@ -540,6 +540,7 @@ struct StagedPdfReview {
 }
 
 struct ProviderContext<'a> {
+    request_title: bool,
     prompt: &'a str,
     followup: &'a [FollowUp],
     selection: Option<&'a Captured>,
@@ -627,7 +628,27 @@ fn take_published_worker() -> Option<Worker> {
     PUBLISHED_WORKER.with(|slot| slot.borrow_mut().take())
 }
 
+const TITLE_GUIDANCE: &str = "In the final reply include chat_title, a short, descriptive plain-text title for this conversation in the user's language. Use the first request's topic, at most 48 characters. Omit sensitive details, filenames and Markdown. Keep the title out of summary.";
+
+// Ignore malformed optional metadata without losing an otherwise usable answer.
+fn optional_title<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .as_str()
+        .map(str::to_owned))
+}
+
+fn chat_title(value: &str) -> Option<String> {
+    let title = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty()
+        && title.chars().count() <= 48
+        && !title.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }))
+    .then_some(title)
+}
+
 enum Event {
+    Title(String),
     Usage(TokenUsage),
     Activity(String),
     Pending,
@@ -772,6 +793,8 @@ impl Adapter for Fixture {
 }
 
 struct Running {
+    request_title: bool,
+    title: Option<String>,
     discussion: Option<document_review::discussion::Context>,
     // Only the live turn keeps its document references usable.
     _document_access: Option<Arc<()>>,
@@ -823,6 +846,8 @@ pub enum Update {
         usage: Option<TokenUsage>,
     },
     Done {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
         message: Message,
         staged: Option<Staged>,
     },
@@ -1900,14 +1925,17 @@ impl Conversation {
             self.grant = None;
             return Err(error);
         }
-        if let Err(error) = history.append(message.clone(), prepared.history_revision) {
-            drop(session_lease);
-            if let Some(turn) = &native {
-                let _ = native::release(turn, None);
+        let request_title = match history.append(message.clone(), prepared.history_revision) {
+            Ok(first) => first,
+            Err(error) => {
+                drop(session_lease);
+                if let Some(turn) = &native {
+                    let _ = native::release(turn, None);
+                }
+                self.grant = None;
+                return Err(error);
             }
-            self.grant = None;
-            return Err(error);
-        }
+        };
         let decisions = history.working_decisions()?;
         let working = if prepared.pdf_source.is_some()
             || (decisions.is_empty() && prepared.selection.is_none())
@@ -1944,6 +1972,7 @@ impl Conversation {
         let (stream, provider_session) = dispatch.start(
             adapter,
             ProviderContext {
+                request_title,
                 prompt: &prepared.prompt,
                 followup: &prepared.followup,
                 selection: prepared.selection.as_ref(),
@@ -1963,6 +1992,8 @@ impl Conversation {
         );
         let worker = take_published_worker();
         self.phase = Phase::Streaming(Box::new(Running {
+            request_title,
+            title: None,
             _document_access: document_access,
             discussion: prepared.discussion,
             selection: prepared.selection,
@@ -2019,6 +2050,11 @@ impl Conversation {
                 }
             };
             match event {
+                Event::Title(value) => {
+                    if turn.request_title && turn.title.is_none() {
+                        turn.title = chat_title(&value);
+                    }
+                }
                 Event::Pending => break None,
                 Event::Usage(usage) => {
                     if turn.message.usage != Some(usage) && usage != TokenUsage::default() {
@@ -2382,10 +2418,12 @@ impl Conversation {
                     .map(|(id, target)| (id.clone(), target.base.clone())),
             );
         }
-        if !history.finish_with_amendments(&turn.message, retire, &amendments)? {
+        let title = turn.title.filter(|_| completed);
+        if !history.finish_with_amendments(&turn.message, retire, &amendments, title.as_deref())? {
             return Ok(Update::Revoked);
         }
         Ok(Update::Done {
+            title,
             message: turn.message,
             staged,
         })
