@@ -105,7 +105,7 @@ Use typed engine setters. Validate the entire expression against the supported g
 | `=1/0` | `#DIV/0!` propagates to arithmetic dependents |
 | Direct or indirect cycle | A circular-reference error, displayed as `#CIRC!` by the tested engine |
 
-Determine errors from the engine's result type. A literal `"#DIV/0!"` stays text. Retain formulas with evaluation errors, allow saving and recalculate after repair. In the desktop editor, an expression string starting with `=` that cannot be safely evaluated must remain inert and visible with a cell diagnostic. Dependent calculations must not use a stale result or substitute zero. A missing `=`, invalid key or non-string formula is a structural error. The experiment rejects unsupported expressions at validation time. Desktop handling of inert expressions remains to be tested.
+Determine errors from the engine's result type. A literal `"#DIV/0!"` stays text. Retain formulas with evaluation errors, allow saving and recalculate after repair. In the desktop editor, an expression string starting with `=` that cannot be safely evaluated must remain inert and visible with a cell diagnostic. Dependent calculations must not use a stale result or substitute zero. A missing `=`, invalid key or non-string formula is a structural error. The experiment rejects unsupported expressions at validation time. The [desktop engine tests](../../../crates/sheet/tests/desktop.rs) check inert expressions, propagation to dependent cells and recovery after repair.
 
 ## 5. Layout
 
@@ -155,7 +155,7 @@ Propose typed edits against a captured revision. Show direct changes separately 
 
 ## 9. Conformance and future work
 
-The [experiment](spikes/toon/README.md) covers existing-value replacement, strict decoding, merge validation and the initial evaluation subset. [Acceptance evidence](PLAN.md#p4-01-acceptance-evidence) records the independent tests. Use the following cases when implementing desktop support.
+The [experiment](spikes/toon/README.md) covers existing-value replacement, strict decoding, merge validation and the initial evaluation subset. [Acceptance evidence](PLAN.md#p4-01-acceptance-evidence) records the independent tests. The [desktop draft](PLAN.md#11-progress-tracking) shares the engine and adds insertion, clearing, type conversion and reviewed single-cell operations. Use these cases for regression checks.
 
 | Test | Expected outcome |
 | --- | --- |

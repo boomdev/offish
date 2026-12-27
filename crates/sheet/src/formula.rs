@@ -6,6 +6,10 @@ pub fn validate_formula(address: &str, formula: &str) -> Result<()> {
     if !formula.starts_with('=') {
         return Err(Error::address(address, "formula must start with '='"));
     }
+    // Bound recursive descent and the expression tree handed to the engine.
+    if formula.len() > 4096 || formula.bytes().filter(|b| b"(-+*/".contains(b)).count() > 64 {
+        return Err(Error::address(address, "formula is too complex"));
+    }
     let mut parser = Parser {
         input: formula.as_bytes(),
         pos: 1,
@@ -135,15 +139,18 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             self.skip_spaces();
-            let range_start = self.pos;
-            self.parse_cell_ref_from_here()?;
+            let first = self.parse_cell_ref_from_here()?;
             self.skip_spaces();
             self.expect(b':')?;
             self.skip_spaces();
-            self.parse_cell_ref_from_here()?;
+            let last = self.parse_cell_ref_from_here()?;
             self.skip_spaces();
             self.expect(b')')?;
-            let _ = range_start;
+            let area = u64::from(first.column.abs_diff(last.column) + 1)
+                * u64::from(first.row.abs_diff(last.row) + 1);
+            if area > 1_048_576 {
+                return Err(Error::address(self.address, "SUM range is too large"));
+            }
             return Ok(());
         }
         // Cell reference: letters already consumed, now digits.
@@ -164,7 +171,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_cell_ref_from_here(&mut self) -> Result<()> {
+    fn parse_cell_ref_from_here(&mut self) -> Result<Address> {
         let start = self.pos;
         if !matches!(self.peek(), Some(b) if b.is_ascii_alphabetic()) {
             return Err(Error::address(
@@ -185,10 +192,8 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         let text = std::str::from_utf8(&self.input[start..self.pos]).unwrap_or("");
-        Address::parse(&text.to_ascii_uppercase()).map_err(|_| {
-            Error::address(self.address, format!("invalid formula reference {text}"))
-        })?;
-        Ok(())
+        Address::parse(&text.to_ascii_uppercase())
+            .map_err(|_| Error::address(self.address, format!("invalid formula reference {text}")))
     }
 
     fn expect(&mut self, byte: u8) -> Result<()> {

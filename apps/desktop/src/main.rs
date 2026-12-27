@@ -2583,6 +2583,25 @@ mod desktop {
     }
 
     #[tauri::command]
+    async fn sheet_review(source: String, candidate: String) -> Response<offish::sheet::Review> {
+        tauri::async_runtime::spawn_blocking(move || offish::sheet::review(&source, &candidate))
+            .await
+            .map_err(|_| "Spreadsheet review failed.")?
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    async fn sheet_view(
+        source: String,
+        edit: Option<offish::sheet::GridEdit>,
+    ) -> Response<offish::sheet::View> {
+        tauri::async_runtime::spawn_blocking(move || offish::sheet::inspect(source, edit))
+            .await
+            .map_err(|_| "Spreadsheet calculation failed.")?
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
     fn save_document(
         state: State<'_, Current>,
         path: String,
@@ -3250,6 +3269,8 @@ mod desktop {
                 read_document,
                 git_file_details,
                 git_commit_saved_file,
+                sheet_view,
+                sheet_review,
                 save_document,
                 save_source_edits,
                 accept_review_hunk,

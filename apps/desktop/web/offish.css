@@ -357,6 +357,7 @@ h2 { font-size: .9rem; }
 #conversation-mentions li, #conversation-target { display: flex; justify-content: space-between; align-items: baseline; gap: .4rem; margin-block: .25rem; }
 #conversation-target { font-size: .85rem; font-weight: 650; }
 #conversation-target-name { overflow-wrap: anywhere; }
+#conversation-target-clear { flex-shrink: 0; max-width: 45%; }
 #conversation-target[hidden], #conversation-target-open[hidden] { display: none; }
 #conversation-review, #creation-undo { margin-block: 0 .5rem; }
 #creation-undo:not([hidden]) { display: flex; width: fit-content; max-width: 100%; }
@@ -711,3 +712,26 @@ dialog::backdrop { background: #0006; }
 #opencode-login { width: min(25rem, calc(100vw - 3rem)); }
 #opencode-login h2 { margin-top: 0; }
 #opencode-login-code { display: block; font: bold 1.5rem monospace; letter-spacing: .12em; user-select: text; }
+
+/* Live spreadsheet uses the same draft as the Source editor. */
+.sheet-panel { display:flex; flex-direction:column; height:100%; min-width:0; font-size:.91rem; }
+.sheet-bar { display:flex; align-items:center; gap:.65rem; padding:.45rem .6rem; border-bottom:1px solid var(--line); }
+.sheet-name,.sheet-input { background:var(--surface); color:inherit; border:1px solid var(--line); border-radius:4px; font:inherit; height:2rem; padding:.26rem .5rem; }
+.sheet-name { width:7rem; font-variant-numeric:tabular-nums; text-align:center; }
+.sheet-fx { font:italic 1.1rem Georgia,serif; color:var(--muted); }
+.sheet-input { flex:1; resize:none; min-width:0; white-space:pre; }
+.sheet-scroll { flex:1; min-height:0; overflow:auto; position:relative; outline:none; user-select:none; }
+.sheet-canvas { position:relative; }
+.sheet-row > div { position:absolute; border:solid var(--line); border-width:0 1px 1px 0; padding:0 .55rem; line-height:27px; white-space:pre; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
+.sheet-row > :not(.gridcell) { z-index:2; color:var(--muted); font-size:.82rem; text-align:center; background:var(--rail); padding:0; }
+.sheet-row .presentation { z-index:3; }
+.sheet-row .current { background:var(--hover); color:var(--accent); font-weight:650; }
+.sheet-row .gridcell { cursor:cell; }
+.sheet-row .gridcell:is([data-kind=number],[data-kind=formula]) { text-align:right; }
+.sheet-row .gridcell[data-kind=formula] { color:var(--accent); font-weight:550; }
+.sheet-row .gridcell.cell-error { color:light-dark(#a03224,#ffab98); }
+.sheet-row .gridcell[aria-selected=true] { outline:2px solid var(--accent); outline-offset:-2px; background:color-mix(in srgb,var(--accent) 7%,var(--surface)); }
+.sheet-scroll:focus .gridcell[aria-selected=true] { background:color-mix(in srgb,var(--accent) 13%,var(--surface)); }
+.sheet-foot { color:var(--muted); background:var(--rail); border-top:1px solid var(--line); font-size:.82rem; padding:.35rem .8rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sheet-results { white-space:pre-wrap; overflow-wrap:anywhere; max-height:9rem; overflow:auto; margin:.25rem 0 .65rem; font-variant-numeric:tabular-nums; }
+#editor:has(> .sheet-panel) > .cm-editor { display: none !important; }

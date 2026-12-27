@@ -1,0 +1,13 @@
+[package]
+name = "offish-sheet"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Offish Sheet v1: source-preserving TOON spreadsheet edits"
+
+
+[dependencies]
+ironcalc_base = "=0.9.1"
+serde_json = { version = "1", features = ["preserve_order"] }
+toon-format = { version = "=0.7.0", default-features = false }

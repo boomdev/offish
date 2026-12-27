@@ -23,6 +23,7 @@ const EXPECTED = [
   "file-png",
   "file-svg",
   "file-csv",
+  "file-sheet",
   "file-image",
   "file",
   "file-x",
@@ -37,6 +38,7 @@ test("fileIconName maps kinds and reference extensions", () => {
     ["root-0", "root", false, "folder"],
     ["root-0", "root", true, "folder-open"],
     ["notes/brief.md", "markdown", false, "file-md"],
+    ["notes/budget.sheet", "sheet", false, "file-sheet"],
     ["notes/brief.docx", "docx", false, "file-doc"],
     ["notes/missing.md", "unavailable", false, "file-x"],
     ["refs/spec.PDF", "reference", false, "file-pdf"],
@@ -62,6 +64,6 @@ test("fileIconName maps kinds and reference extensions", () => {
   }
 });
 
-test("ICONS contains the pinned Phosphor set", () => {
+test("ICONS contains the pinned Phosphor set and Offish sheet icon", () => {
   assert.deepEqual(Object.keys(ICONS), [...EXPECTED].sort());
 });

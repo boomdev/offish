@@ -439,6 +439,9 @@ impl TurnInput {
             followup: context.followup.to_vec(),
             document: context.selection.map(|selection| selection.text.clone()),
             document_scope: context.selection.map(|selection| {
+                if super::sheet_path(&selection.path) {
+                    return "Offish Sheet v1".to_owned();
+                }
                 match (selection.whole, context.mode) {
                     (false, _) => "selection",
                     (true, Mode::Ask) => "whole document",
@@ -974,6 +977,23 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
     })
 }
 
+#[cfg(test)]
+pub(super) fn sheet_reply(context: &ProviderContext<'_>, response: &str) -> Event {
+    let input = TurnInput::from_context(context);
+    let request = prompt_for(&input, false, false, &[]).unwrap();
+    assert_eq!(request["document_scope"], "Offish Sheet v1");
+    assert!(
+        request["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(crate::sheet::GUIDANCE)
+    );
+    input
+        .resolve(interpret(response, context.mode, false).unwrap())
+        .unwrap()
+        .1
+}
+
 fn prompt_for(
     input: &TurnInput,
     history: bool,
@@ -996,6 +1016,9 @@ fn prompt_for(
         input.folder.is_some(),
     )
     .to_owned();
+    if input.document_scope.as_deref() == Some("Offish Sheet v1") {
+        guidance.push_str(crate::sheet::GUIDANCE);
+    }
     if grant.is_some() {
         guidance.push_str(crate::workspace::research::SEARCH_GUIDANCE);
     }

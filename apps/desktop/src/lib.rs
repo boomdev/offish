@@ -16,6 +16,7 @@ pub mod markdown;
 pub mod pdf;
 #[cfg(any(target_os = "linux", windows))]
 pub mod platform;
+pub mod sheet;
 #[cfg(any(target_os = "linux", windows))]
 pub mod workspace;
 #[cfg(any(target_os = "linux", windows))]

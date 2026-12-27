@@ -2,7 +2,7 @@
 
 Isolated feasibility experiment for [Phase 4](../../PLAN.md). It asks whether Offish can load the candidate TOON `.sheet` file, calculate with IronCalc, and patch one typed cell without rewriting unrelated source bytes.
 
-This package does not choose a production format or engine.
+After [ADR-0034](../../../../decisions/ADR-0034-spreadsheet-format.md), the implementation moved to the [shared Rust crate](../../../../../crates/sheet). This package retains the original strict experiment API and tests against that crate. The desktop entry point preserves unsupported expressions for repair. See [desktop evidence](../../PLAN.md#11-progress-tracking) for the later work.
 
 ## Approach
 

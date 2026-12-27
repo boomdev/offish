@@ -8,8 +8,6 @@ use crate::error::{Error, Result};
 use crate::formula::validate_formula;
 use crate::token::{Primitive, Span, parse_key, parse_row_cells, parse_value};
 
-pub const BUDGET_SHEET: &str = include_str!("../../../fixtures/budget.sheet");
-
 const INDENT: usize = 2;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +33,8 @@ pub struct Cell {
 pub struct Sheet {
     pub source_len: usize,
     pub cells: BTreeMap<Address, Cell>,
+    // Only a unique table hole can safely be reused when inserting a value.
+    pub(crate) holes: BTreeMap<Address, Option<Span>>,
     pub merges: Vec<MergeRange>,
     pub styles: Value,
 }
@@ -49,6 +49,18 @@ impl Sheet {
 }
 
 pub fn parse_sheet(source: &str) -> Result<Sheet> {
+    let sheet = parse_document(source)?;
+    for cell in sheet.cells.values() {
+        if let CellKind::Formula(formula) = &cell.kind {
+            validate_formula(&cell.address.to_a1(), formula)?;
+        }
+    }
+    Ok(sheet)
+}
+
+// Desktop documents may contain expressions outside the evaluator subset.
+// Preserve them verbatim, but never pass them to IronCalc.
+pub fn parse_document(source: &str) -> Result<Sheet> {
     let decoded = decode_strict(source)?;
     let scanned = scan_source(source)?;
     validate_schema(&decoded, &scanned, source.len())
@@ -74,6 +86,7 @@ fn toon_error(error: ToonError) -> Error {
 struct Scan {
     version: Option<(Primitive, usize)>,
     cells: Vec<ScannedCell>,
+    holes: BTreeMap<Address, Option<Span>>,
     merges: Vec<MergeRange>,
     seen_data: bool,
     seen_formulas: bool,
@@ -100,6 +113,7 @@ fn scan_source(source: &str) -> Result<Scan> {
         version: None,
         cells: Vec::new(),
         merges: Vec::new(),
+        holes: BTreeMap::new(),
         seen_data: false,
         seen_formulas: false,
         seen_layout: false,
@@ -341,10 +355,14 @@ fn scan_table(
         }
         for (offset, column) in columns.iter().enumerate() {
             let (value, span) = &cells[offset + 1];
+            let address = Address::new(*column, row_number)?;
             if matches!(value, Primitive::Null) {
+                scan.holes
+                    .entry(address)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(*span));
                 continue;
             }
-            let address = Address::new(*column, row_number)?;
             let kind = data_kind(address, value.clone())?;
             scan.cells.push(ScannedCell {
                 address,
@@ -490,7 +508,12 @@ fn scan_formulas(lines: &[Line<'_>], mut i: usize, scan: &mut Scan) -> Result<us
                 "formula values must be strings",
             ));
         };
-        validate_formula(&address.to_a1(), &formula)?;
+        if !formula.starts_with('=') {
+            return Err(Error::address(
+                address.to_a1(),
+                "formula must start with '='",
+            ));
+        }
         scan.cells.push(ScannedCell {
             address,
             kind: CellKind::Formula(formula),
@@ -731,6 +754,7 @@ fn validate_schema(decoded: &Value, scanned: &Scan, source_len: usize) -> Result
         .collect();
 
     Ok(Sheet {
+        holes: scanned.holes.clone(),
         source_len,
         cells,
         merges,
@@ -815,7 +839,7 @@ fn cross_check_decoded(decoded: &Value, occupied: &BTreeMap<Address, ScannedCell
             let formula = value
                 .as_str()
                 .ok_or_else(|| Error::address(address.to_a1(), "formula values must be strings"))?;
-            validate_formula(&address.to_a1(), formula)?;
+
             if expected
                 .insert(address, CellKind::Formula(formula.to_string()))
                 .is_some()

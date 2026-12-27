@@ -76,7 +76,7 @@ meta = json.loads(subprocess.check_output([cargo, "metadata", "--format-version"
 notices = Path(__file__).with_name("notices")
 packages = {p["id"]: p for p in meta["packages"]}
 nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-root = meta["workspace_members"][0]
+root = next(i for i in meta["workspace_members"] if packages[i]["name"] == "offish")
 seen = set()
 
 def visit(id):
@@ -91,6 +91,8 @@ visit(root)
 mpl_text = next(Path(p["manifest_path"]).parent / "LICENSE"
                 for p in packages.values() if p["name"] == "cssparser")
 fallback = {
+    "bitcode_derive": (notices / "bitcode.txt",
+        "https://github.com/SoftbearStudios/bitcode/blob/f41da053c08178189aaee8c62f4c6e738add6eda/LICENSE-MIT"),
     "alloc-stdlib": (notices / "alloc-stdlib.txt",
         "https://github.com/dropbox/rust-alloc-no-stdlib/blob/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE"),
     "dlopen2": (notices / "dlopen.txt",
@@ -111,7 +113,7 @@ missing = []
 
 def add(ecosystem, name, version, license, directory, specified=None):
     candidates = {f for f in directory.iterdir() if f.is_file() and f.name.upper().startswith(
-        ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")
+        ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT", "THIRD-PARTY-NOTICES")
     )}
     if specified:
         candidates.add(directory / specified)
@@ -128,7 +130,7 @@ def add(ecosystem, name, version, license, directory, specified=None):
         shutil.copyfile(source, destination / source.name)
     rows.append(f"{ecosystem}\t{name}\t{version}\t{license}\t{origin}")
 
-for p in sorted((packages[id] for id in seen if id != root), key=lambda p: (p["name"], p["version"])):
+for p in sorted((packages[id] for id in seen if id not in meta["workspace_members"]), key=lambda p: (p["name"], p["version"])):
     directory = Path(p["manifest_path"]).parent
     add("cargo", p["name"], p["version"], p["license"], directory, p.get("license_file"))
     if p["license"] == "MPL-2.0":

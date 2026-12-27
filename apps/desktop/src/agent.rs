@@ -309,11 +309,17 @@ pub struct Request {
     resolved_route: Option<connector::WorkspaceRoute>,
 }
 
+fn sheet_path(path: &str) -> bool {
+    crate::workspace::is_sheet(std::path::Path::new(path))
+}
+
 impl Request {
     fn configure_workspace(&mut self) {
         self.ordinary_workspace = true;
         let declaration = connector::declaration(self.provider);
-        if self.pdf_correction.is_some() {
+        if self.pdf_correction.is_some()
+            || self.selection.as_ref().is_some_and(|s| sheet_path(&s.path))
+        {
             self.research = None;
         } else if declaration.mediated_research || declaration.native_workspace {
             self.research = Some(ResearchChoice {
@@ -1230,6 +1236,22 @@ impl Conversation {
         {
             return Err(io::Error::other("Enter a message of up to 2 KiB."));
         }
+        // An explicitly selected sheet uses the dedicated, revision-bound path
+        // on every platform. Do not let native tools rewrite spreadsheet bytes.
+        if let Some(selected) = request.selection.as_ref().filter(|s| sheet_path(&s.path))
+            && (selected.from.is_some()
+                || selected.to.is_some()
+                || request.research.is_some()
+                || request.folder.is_some()
+                || request.pdf_correction.is_some()
+                || !request.inline.is_empty()
+                || !request.mentions.is_empty()
+                || workspace_route != connector::WorkspaceRoute::Dedicated)
+        {
+            return Err(io::Error::other(
+                "Use a single saved spreadsheet without additional attachments.",
+            ));
+        }
         let active_base = request
             .inline
             .iter()
@@ -1358,6 +1380,10 @@ impl Conversation {
             &mut inline_revisions,
             &mut mentions,
         )?;
+        let prompt = match selection.as_ref().filter(|s| sheet_path(&s.path)) {
+            Some(sheet) => crate::sheet::prompt(&prompt, &sheet.text, &sheet.base)?,
+            None => prompt,
+        };
         let finding = request
             .research
             .as_ref()
@@ -2187,9 +2213,14 @@ impl Conversation {
                             "The provider proposed an edit without an approved document.".into(),
                         );
                     }
-                    turn.selection
-                        .as_ref()
-                        .and_then(|selection| selection.stage(id, edit, workspace, private).ok())
+                    let selected = turn.selection.as_ref().expect("checked above");
+                    match selected.stage(id, edit, workspace, private) {
+                        Ok(staged) => Some(staged),
+                        Err(error) if sheet_path(&selected.path) => {
+                            return self.fail(history, error.to_string());
+                        }
+                        Err(_) => None,
+                    }
                 }
             }
             Some(Event::Create(_)) if turn.mode == Mode::Edit && approved_file => {
@@ -2779,7 +2810,10 @@ impl Captured {
         workspace: &ActiveWorkspace,
         private: &[PathBuf],
     ) -> io::Result<Staged> {
-        let (source, edit) = self.validate_edit(edit, workspace, private)?;
+        let (source, mut edit) = self.validate_edit(edit, workspace, private)?;
+        if sheet_path(&self.path) {
+            edit.replacement = crate::sheet::proposal(&source, &edit.replacement)?;
+        }
         let (_, _, relative) = workspace.route(&self.path)?;
         let edit = if self.whole { trim_edit(edit) } else { edit };
         let batch = SourceEdits {
@@ -2983,6 +3017,11 @@ fn capture(
         }
         _ => return Err(io::Error::other("The selected passage is invalid.")),
     };
+    if sheet_path(&path) && range.len() > DOCUMENT_BYTES {
+        return Err(io::Error::other(
+            "This first spreadsheet integration supports saved sheets up to 48 KiB.",
+        ));
+    }
     if range.len() > DOCUMENT_BYTES && !filesystem {
         return Err(io::Error::other(
             "This context exceeds 48 KiB. Select a smaller passage.",
@@ -3044,7 +3083,11 @@ fn checked_source(
     relative: &str,
     base: Option<&str>,
 ) -> io::Result<(String, String)> {
-    let document = reader.selection_document(root, relative)?;
+    let document = if sheet_path(relative) {
+        reader.reference_document(root, relative)?
+    } else {
+        reader.selection_document(root, relative)?
+    };
     if let Some(expected) = base {
         if document.revision != expected {
             return Err(io::Error::other(

@@ -38,6 +38,17 @@ class ReviewWidget extends WidgetType {
         block.className = this.reference ? "inline-review has-source-reference" : "inline-review";
         block.setAttribute("role", "group");
         block.setAttribute("aria-label", `Proposed change to ${id}`);
+        if (this.hunk.sheet) {
+            const {direct, recalculated} = this.hunk.sheet;
+            for (const [label, rows] of [["Cell change",[direct]],["Recalculated",recalculated]]) {
+                const heading = document.createElement("strong");
+                heading.textContent = label;
+                const values = document.createElement("div");
+                values.className = "sheet-results";
+                values.textContent = rows.join("\n") || "No other results changed";
+                block.append(heading,values);
+            }
+        }
         const diffHost = this.reference ? document.createElement("div") : block;
         if (this.reference) diffHost.className = "review-diff-panel";
         for (const [name, text] of [["Removal", expected], ["Addition", replacement]]) {

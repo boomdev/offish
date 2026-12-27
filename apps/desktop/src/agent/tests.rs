@@ -1,5 +1,6 @@
 mod document_context;
 mod search_pages;
+mod sheets;
 
 use super::*;
 use crate::workspace::review::Acceptance;

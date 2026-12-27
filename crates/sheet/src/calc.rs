@@ -76,8 +76,15 @@ pub fn calculate(sheet: &Sheet) -> Result<Calculation> {
                     .map_err(|reason| Error::address(cell.address.to_a1(), reason))?;
             }
             CellKind::Formula(formula) => {
+                // An inert error expression propagates to dependents, unlike a blank.
+                let safe =
+                    if crate::formula::validate_formula(&cell.address.to_a1(), formula).is_ok() {
+                        formula.as_str()
+                    } else {
+                        "=#NAME?"
+                    };
                 model
-                    .update_cell_with_formula(0, row, column, formula.clone())
+                    .update_cell_with_formula(0, row, column, safe.to_owned())
                     .map_err(|reason| Error::address(cell.address.to_a1(), reason))?;
             }
         }

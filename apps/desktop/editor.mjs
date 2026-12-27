@@ -10,6 +10,7 @@ import { markdownPreview } from "./markdown-preview.mjs";
 import {createExportTemplatePicker} from "./export-templates.mjs";
 import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
+import { isSheet, futureSheet, sheetGrid } from "./sheet.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
 
 import { sourceExcerpt } from "./composer.mjs";
@@ -27,6 +28,12 @@ let workspace = "";
 let folder = "";
 let active = null;
 let editor = null;
+let grid = null;
+function destroyEditor() {
+    grid?.destroy();
+    grid = null;
+    editor?.destroy();
+}
 let citationReturn = null;
 let choosing = false;
 let mutating = false;
@@ -84,7 +91,7 @@ function button(label, action) {
 
 function renderDetails() {
     renderDocumentPath();
-    const problem = active?.problem ?? "";
+    const problem = active?.problem ?? active?.sheetProblem ?? "";
     const notice = $("details-problem");
     if (notice.textContent !== problem) notice.textContent = problem;
     notice.hidden = !problem;
@@ -203,7 +210,7 @@ function closeTab(item) {
         return;
     }
     if (item === active) {
-        editor?.destroy();
+        destroyEditor();
         editor = active = null;
         releaseEditorImage();
         $("editor").textContent = "Select a file.";
@@ -283,8 +290,12 @@ function setBase(item, base) {
     const text = base.text ?? "";
     const unsupported = /\r(?!\n)/.test(text) ||
         (/\r\n/.test(text) && /(?<!\r)\n/.test(text));
-    item.readOnly = item.kind !== "markdown" || base.text === null || unsupported;
-    item.problem = isPng(item.path) ? null : item.kind === "markdown" && unsupported ?
+    const future = item.kind === "sheet" && futureSheet(text);
+    item.sheetProblem = null;
+    item.sheetMode = future || unsupported ? "source" : item.sheetMode;
+    item.readOnly = !["markdown","sheet"].includes(item.kind) || base.text === null || unsupported || future;
+    item.problem = future ? "Unsupported spreadsheet version. Source is read-only." :
+        isPng(item.path) ? null : ["markdown","sheet"].includes(item.kind) && unsupported ?
         "Mixed or standalone CR line endings. This file is read only." : base.reason;
 }
 
@@ -314,6 +325,7 @@ function labelFor(item) {
 
 const canPreview = item => item?.kind === "markdown" && !item.readOnly;
 const documentModes = {
+    sheet: [["live", "Live View"], ["source", "Source"]],
     markdown: [["preview", "Preview"], ["source", "Source"]],
     svg: [["preview", "Preview"], ["source", "Source"]],
 };
@@ -328,6 +340,7 @@ function wysiwygPreview(item) {
 }
 
 function activeDocumentMode() {
+    if (active?.kind === "sheet" && !active.readOnly) return {kind:"sheet", value:active.review ? "source" : active.sheetMode ?? "live"};
     if (canPreview(active)) return {kind: "markdown", value: markdownView(active)};
     if (active && isSvg(active.path)) return {kind: "svg", value: active.svgMode ?? "preview"};
     return null;
@@ -347,7 +360,7 @@ function renderDocumentMode() {
 
 function sourceLineNumbers(item) {
     const source = (canPreview(item) && markdownView(item) === "source") || (isSvg(item.path) && item.svgMode === "source");
-    return source ? lineNumbers() : [];
+    return source || item.kind === "sheet" ? lineNumbers() : [];
 }
 
 function continueList(view) {
@@ -394,7 +407,7 @@ const usePreview = item => canPreview(item) && markdownView(item) !== "source";
 function finishCell(item, draft) {
     if (item.cellDraft !== draft) return;
     item.cellDraft = null;
-    draft.onFinish?.();
+    draft?.onFinish?.();
     renderTabs();
     renderDetails();
 }
@@ -405,7 +418,10 @@ async function applyCell(item, draft = item.cellDraft) {
     if (!editedCell(item)) return finishCell(item, draft);
     const replacement = draft.value;
     draft.pending = (async () => {
-        const {from, to, text} = await invoke("edit_table_cell", {
+        const sheet = draft.sheet ? await invoke("sheet_view", {
+            source:draft.source, edit:{address:draft.address, input:replacement},
+        }) : null;
+        const {from, to, text} = sheet ? {from:0, to:item.editorState.doc.length, text:sheet.source} : await invoke("edit_table_cell", {
             source: draft.source, address: draft.address, replacement,
         });
         if (item.cellDraft !== draft || documents.get(item.path) !== item) return;
@@ -420,7 +436,9 @@ async function applyCell(item, draft = item.cellDraft) {
             userEvent: "input.table",
         };
         finishCell(item, draft);
+        if (sheet && sheet.source === draft.source) return;
         if (active === item) {
+            if (sheet) item.nextSheetView = sheet;
             editor.dispatch(transaction);
             if (focused) editor.focus();
         } else {
@@ -586,13 +604,16 @@ function reviewFor(item, state) {
         loading: true,
         error: "",
     }) : null;
-    return inlineReview(reviewHunks(state, item.text, item.review), item.reviewBusy,
+    const hunks = reviewHunks(state, item.text, item.review);
+    if (item.kind === "sheet") hunks[0].sheet = item.sheetReview;
+    return inlineReview(hunks, item.reviewBusy,
         (accept, hunk) => decideReview(item, accept, hunk).catch(report),
         index => focusReviewHunk(item, index), reference);
 }
 
 function updateReviewEditor(item) {
     if (active === item && editor) {
+        if (item.kind === "sheet" && !item.reviewBusy) syncSheet(item);
         editor.dispatch({effects: [
             editorPreview.reconfigure(item.review ? [] : previewFor(item)),
             editorReview.reconfigure(reviewFor(item, editor.state)),
@@ -605,7 +626,8 @@ function updateReviewEditor(item) {
     }
 }
 
-const canReview = item => canPreview(item) && !hasChanges(item) && !item.cellDraft &&
+const reviewable = item => canPreview(item) || (item?.kind === "sheet" && !item.readOnly);
+const canReview = item => reviewable(item) && !item.sheetProblem && !hasChanges(item) && !item.cellDraft &&
     !item.saving && !item.conflict && item.recovered == null;
 
 function renderReview() {
@@ -652,11 +674,11 @@ function renderReview() {
     }[item?.reviewHistory?.recovery];
     if ($("review-message").textContent !== (message ?? "")) $("review-message").textContent = message ?? "";
     $("review-message").hidden = !message;
-    $("review").hidden = !canPreview(item) || !(reviewing || message);
+    $("review").hidden = !reviewable(item) || !(reviewing || message);
 }
 
 async function loadReviewHistory(item) {
-    if (!canPreview(item)) return;
+    if (!reviewable(item)) return;
     const {path, base} = item;
     const request = item.reviewHistoryRequest = {};
     const history = await invoke("review_history", {path});
@@ -896,6 +918,14 @@ async function cycleDocumentMode() {
     const options = documentModes[current.kind];
     const index = Math.max(0, options.findIndex(([value]) => value === current.value));
     const next = options[(index + 1) % options.length][0];
+    if (current.kind === "sheet") {
+        const item = active;
+        await applyCell(item);
+        if (active !== item) return;
+        item.sheetMode = next;
+        syncSheet(item,true);
+        return;
+    }
     if (current.kind === "svg") {
         active.svgMode = next;
         display(active, false);
@@ -907,7 +937,8 @@ async function cycleDocumentMode() {
 $("document-mode").onclick = () => cycleDocumentMode().catch(report);
 
 function focusEditorView() {
-    if (editor) editor.focus();
+    if (grid) grid.focus();
+    else if (editor) editor.focus();
     else $("editor-pane").focus();
 }
 
@@ -948,11 +979,65 @@ function displayImage(item) {
     }).catch(error => failed(String(error)));
 }
 
+// Source is the single undoable draft. A grid is a disposable view of that revision.
+function syncSheet(item, focus = false) {
+    if (item.kind !== "sheet" || item !== active || !editor) return;
+    const source = item.text;
+    const ticket = item.sheetTicket = {};
+    const view = editor;
+    const current = () => item.sheetTicket === ticket && editor === view && item.text === source;
+    const live = !item.readOnly && item.sheetMode !== "source" && !item.review;
+    function showSource() {
+        grid?.destroy();
+        grid = null;
+        view.requestMeasure();
+        if (focus) view.focus();
+    }
+    if (!live) showSource();
+    renderDocumentMode();
+    if (item.readOnly || item.review) return;
+    function paint(data) {
+        if (!current()) return;
+        if (item.sheetProblem) {
+            item.sheetProblem = null;
+            resetConversation.refreshDocument();
+        }
+        renderDetails();
+        if (!live) return;
+        grid ??= sheetGrid($("editor"),item,{
+            commit:()=>applyCell(item), cancel:()=>finishCell(item,item.cellDraft),
+            changed:()=>{renderTabs(); renderDetails();}, save, report,
+            history:redoing=>(redoing ? redo : undo)(view),
+        });
+        grid.update(data);
+        if (focus || document.activeElement === document.body && view.hasFocus) grid.focus();
+    }
+    if (item.nextSheetView?.source === source) {
+        const data = item.nextSheetView;
+        item.nextSheetView = null;
+        paint(data);
+        return;
+    }
+    clearTimeout(item.sheetTimer);
+    grid?.pending(true);
+    const validate = () => invoke("sheet_view",{source,edit:null}).then(paint).catch(error=>{
+        if (!current()) return;
+        item.sheetProblem = String(error);
+        resetConversation.refreshDocument();
+        item.sheetMode = "source";
+        showSource();
+        renderDocumentMode();
+        renderDetails();
+    });
+    if (live) validate();
+    else item.sheetTimer = setTimeout(validate,250);
+}
+
 function display(item, focusEditor = true) {
     citationReturn = null;
     if (active?.cellDraft) applyCell(active).catch(report);
     $("add-to-chat").hidden = true;
-    editor?.destroy();
+    destroyEditor();
     $("editor").replaceChildren();
     releaseEditorImage();
     active = item;
@@ -1000,6 +1085,7 @@ function display(item, focusEditor = true) {
                         if (!update.docChanged) return;
                         const wasDirty = dirty(item);
                         item.text = bom + update.state.sliceDoc();
+                        syncSheet(item);
                         if (dirty(item)) dismissCreationUndoFor(item.path);
                         if (wasDirty !== dirty(item)) renderTabs();
                         renderDetails();
@@ -1013,6 +1099,7 @@ function display(item, focusEditor = true) {
             editorLines.reconfigure(sourceLineNumbers(item)),
         ]});
         item.editorState = editor.state;
+        syncSheet(item,focusEditor);
     }
     renderTabs();
     renderDetails();
@@ -1054,6 +1141,7 @@ async function restoreOpenDocuments(paths, activePath) {
 }
 
 async function open(path, kind, focusEditor = true) {
+    if (isSheet(path)) kind = "sheet";
     if (isDocx(path)) {
         showImport({source: path, parent: path.slice(0, Math.max(0, path.lastIndexOf("/")))});
         return;
@@ -1065,7 +1153,7 @@ async function open(path, kind, focusEditor = true) {
         if ((choosing && !restoringDocuments) || mutating || epoch !== viewEpoch) return;
         item = {path, kind};
         setBase(item, base);
-        if (kind === "markdown") {
+        if (kind === "markdown" || kind === "sheet") {
             try { item.recovered = await invoke("recovery_draft", {path}); }
             catch (error) { report(error); }
         }
@@ -1238,6 +1326,7 @@ function renderTree() {
                     label, run: () => showEntryDialog({kind, path: child, parent: path}),
                 })), entry.kind);
                 if (isFolder || isRoot) {
+                    actions.unshift({label:"New spreadsheet…", disabled:!enabled, run:()=>showEntryDialog({kind:"sheet",parent:child})});
                     for (const action of [...folderImportActions(enabled)].reverse()) {
                         actions.unshift({
                             label: action.label,
@@ -1401,14 +1490,14 @@ async function refresh() {
 
 const entryTitles = {
     rename: "Rename", move: "Move", duplicate: "Duplicate", trash: "Move to Trash", delete: "Delete permanently",
-    folder: "New folder", file: "New file", workspace: "Rename workspace",
+    folder: "New folder", file: "New file", sheet: "New spreadsheet", workspace: "Rename workspace",
 };
 
 function showEntryDialog(action) {
     if (choosing || mutating || !workspace) return;
     entryAction = {parent: folder, ...action};
     const {kind, path} = action;
-    const creating = kind === "folder" || kind === "file";
+    const creating = kind === "folder" || kind === "file" || kind === "sheet";
     if (creating && !entryAction.parent) return;
     const move = kind === "move";
     const trash = kind === "trash";
@@ -1425,7 +1514,7 @@ function showEntryDialog(action) {
     $("entry-label").textContent = move ? "Destination folder" : "Name";
     $("entry-name").required = !(move || deleting);
     $("entry-name").value = kind === "workspace" ? workspace :
-        kind === "rename" ? filename(path) : kind === "file" ? "untitled.md" : "";
+        kind === "rename" ? filename(path) : kind === "file" ? "untitled.md" : kind === "sheet" ? "untitled.sheet" : "";
     $("entry-error").hidden = true;
     $("entry-dialog").showModal();
     if (deleting) $("entry-cancel").focus();
@@ -1434,7 +1523,7 @@ function showEntryDialog(action) {
 
 async function changeEntry(action, name) {
     const {kind, path, parent} = action;
-    if (kind === "folder" || kind === "file") {
+    if (kind === "folder" || kind === "file" || kind === "sheet") {
         const warning = await invoke("create_entry", {parent, name, folder: kind === "folder"});
         folder = parent;
         expanded.add(parent);
@@ -1473,8 +1562,8 @@ async function changeEntry(action, name) {
         throw new Error("Close affected tabs opened through another root before moving or renaming this entry.");
     }
     const entries = remapOpenDocuments(documents, path, destination);
-    if (kind === "rename" && documents.has(path) && isMarkdown(path) !== isMarkdown(destination)) {
-        throw new Error("Close the file before changing between Markdown and a reference file.");
+    if (kind === "rename" && documents.has(path) && (isMarkdown(path) !== isMarkdown(destination) || isSheet(path) !== isSheet(destination))) {
+        throw new Error("Close the file before changing its document type.");
     }
     const warning = kind === "move" ? await invoke("move_entry", {path, folder: destinationFolder}) :
         await invoke("rename_entry", {path, name});
@@ -1799,7 +1888,7 @@ async function removeWorkspaceRoot(path) {
             const remaining = documents.values().next().value;
             if (remaining) display(remaining, false);
             else {
-                editor?.destroy();
+                destroyEditor();
                 editor = active = null;
                 releaseEditorImage();
                 $("editor").textContent = "Select a file.";
@@ -2245,11 +2334,17 @@ $("entry-form").onsubmit = async event => {
             $("entry-dialog").close();
             return;
         }
-        const warning = await changeEntry(entryAction, $("entry-name").value);
+        let name = $("entry-name").value;
+        if (kind === "sheet" && !isSheet(name)) name += ".sheet";
+        const warning = await changeEntry(entryAction, name);
         $("entry-dialog").close();
         status(warning ?? "");
         await reloadTree().catch(report);
         setTreeFocus(path ? treeFocusPath ?? parent : parent, true);
+        if (kind === "sheet") {
+            mutating = false;
+            await open(pathInFolder(parent,name),"sheet").catch(report);
+        }
     } catch (problem) {
         error.textContent = String(problem);
         error.hidden = false;
@@ -2288,7 +2383,7 @@ function setWorkspace(name, id = "") {
     active = null;
     $("search-query").value = "";
     $("search-results").replaceChildren();
-    editor?.destroy();
+    destroyEditor();
     editor = null;
     releaseEditorImage();
     positionAddToChat();
@@ -2635,6 +2730,7 @@ document.addEventListener("keydown", event => {
 
 $("file-menu").onclick = () => menus.open($("file-menu"), [
     {label: "New file…", run: () => showEntryDialog({kind: "file"}), disabled: !folder},
+    {label: "New spreadsheet…", run: () => showEntryDialog({kind: "sheet"}), disabled: !folder},
     {label: "New folder…", run: () => showEntryDialog({kind: "folder"}), disabled: !folder},
     null,
     {label: "Open file…", run: chooseFile},
@@ -2660,8 +2756,8 @@ $("edit-menu").onclick = () => {
     const editable = Boolean(editor && !editor.state.readOnly);
     const selection = Boolean(editor && !editor.state.selection.main.empty);
     menus.open($("edit-menu"), [
-        {label: "Undo", run: () => { undo(editor); editor.focus(); }, disabled: !editable || !undoDepth(editor.state)},
-        {label: "Redo", run: () => { redo(editor); editor.focus(); }, disabled: !editable || !redoDepth(editor.state)},
+        {label: "Undo", run: () => { undo(editor); focusEditorView(); }, disabled: !editable || !undoDepth(editor.state)},
+        {label: "Redo", run: () => { redo(editor); focusEditorView(); }, disabled: !editable || !redoDepth(editor.state)},
         null,
         {label: "Cut", run: () => clipboardAction("cut"), disabled: !editable || !selection},
         {label: "Copy", run: () => clipboardAction("copy"), disabled: !selection},
@@ -3109,11 +3205,11 @@ const resetConversation = setupConversation({
         return "";
     },
     getActiveDocument() {
-        if (!active || !isMarkdown(active.path)) return null;
+        if (!active || !(isMarkdown(active.path) || isSheet(active.path))) return null;
         const {path, base} = active;
         const unavailable = mutating || affectedTabs(path).some(open => {
             const item = documents.get(open);
-            return item.text === null || item.saving || item.problem || item.conflict || item.recovered != null ||
+            return item.text === null || item.readOnly || item.sheetProblem || item.saving || item.problem || item.conflict || item.recovered != null ||
                 item.review || item.reviewBusy || hasChanges(item) || item.base.revision !== base.revision;
         });
         return {path, base: unavailable ? null : base.revision};
@@ -3155,6 +3251,18 @@ const resetConversation = setupConversation({
         if (epoch !== viewEpoch || choosing || mutating || item?.path !== path ||
             item?.base.revision !== proposal.base_revision || !canReview(item) || item.review || item.reviewBusy) {
             throw new Error("Open the saved revision before reviewing this proposal.");
+        }
+        if (item.kind === "sheet") {
+            if (proposal.hunks.length !== 1) throw new Error("Expected one spreadsheet change.");
+            const [hunk] = reviewHunks(item.editorState, item.text, proposal);
+            const source = item.text;
+            const candidate = source.slice(0,hunk.start) + hunk.edit.replacement + source.slice(hunk.end);
+            const summary = await invoke("sheet_review",{source,candidate});
+            if (epoch !== viewEpoch || documents.get(path) !== item || !canReview(item) ||
+                item.base.revision !== proposal.base_revision || item.review || item.reviewBusy) {
+                throw new Error("The spreadsheet changed. Review the current revision.");
+            }
+            item.sheetReview = summary;
         }
         display(item, false);
         clearPdfReviewSource(item);

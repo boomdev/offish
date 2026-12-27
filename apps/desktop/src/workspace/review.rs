@@ -461,7 +461,7 @@ impl Journal {
 impl Workspace {
     #[cfg(test)]
     fn pilot_proposal(&self, path: &str, base: &str) -> io::Result<Proposal> {
-        let locked = self.locked_markdown(path)?;
+        let locked = self.locked_document(path)?;
         let captured = ReviewSnapshot::read(&locked)?;
         if captured.revision != base {
             return Err(invalid(
@@ -550,7 +550,7 @@ impl Workspace {
         selected: &[String],
         hook: impl FnMut(SaveStep) -> io::Result<()>,
     ) -> io::Result<Acceptance> {
-        let locked = self.locked_markdown(&proposal.path)?;
+        let locked = self.locked_document(&proposal.path)?;
         let captured = ReviewSnapshot::read(&locked)?;
         if captured.revision != proposal.base_revision {
             return Ok(Acceptance::Conflict {
@@ -559,6 +559,12 @@ impl Workspace {
         }
         let source = std::str::from_utf8(&captured.bytes).map_err(io::Error::other)?;
         let (output, remaining) = proposal.select(source, selected)?;
+        if is_sheet(&locked.name) {
+            if proposal.hunks.len() != 1 {
+                return Err(invalid("Expected one spreadsheet operation."));
+            }
+            crate::sheet::review(source, &output)?;
+        }
         let private = self.review_private()?;
         let store = self
             .review_store(&locked, &private, true)?
@@ -593,7 +599,7 @@ impl Workspace {
     }
 
     pub fn review_history(&self, path: &str) -> io::Result<ReviewHistory> {
-        let locked = self.locked_markdown(path)?;
+        let locked = self.locked_document(path)?;
         let private = self.review_private()?;
         let Some(store) = self.review_store(&locked, &private, false)? else {
             return Ok(ReviewHistory {
@@ -651,7 +657,7 @@ impl Workspace {
         else {
             return Ok(None);
         };
-        let locked = self.locked_markdown(&proposal.path)?;
+        let locked = self.locked_document(&proposal.path)?;
         let private = self.review_private()?;
         let Some(store) = self.review_store(&locked, &private, false)? else {
             return Ok(None);
@@ -696,7 +702,7 @@ impl Workspace {
         operation_id: &str,
         hunks: &[String],
     ) -> io::Result<Option<String>> {
-        let locked = self.locked_markdown(path)?;
+        let locked = self.locked_document(path)?;
         let private = match self.review_private() {
             Ok(private) => private,
             Err(_) => return Ok(None),
@@ -745,7 +751,7 @@ impl Workspace {
         operation_id: &str,
         hunks: Option<&[String]>,
     ) -> io::Result<Option<MatchedCheckpoint>> {
-        let locked = self.locked_markdown(path)?;
+        let locked = self.locked_document(path)?;
         let private = match self.review_private() {
             Ok(private) => private,
             Err(_) => return Ok(None),
@@ -812,7 +818,7 @@ impl Workspace {
         id: u64,
         hook: impl FnMut(SaveStep) -> io::Result<()>,
     ) -> io::Result<(Save, Option<String>)> {
-        let locked = self.locked_markdown(path)?;
+        let locked = self.locked_document(path)?;
         let captured = ReviewSnapshot::read(&locked)?;
         if captured.revision != base {
             return Ok((
@@ -853,7 +859,7 @@ impl Workspace {
     }
 
     pub fn review_preimage(&self, path: &str, id: u64) -> io::Result<String> {
-        let locked = self.locked_markdown(path)?;
+        let locked = self.locked_document(path)?;
         let private = self.review_private()?;
         let store = self
             .review_store(&locked, &private, false)?
@@ -882,7 +888,7 @@ impl Workspace {
         id: u64,
         expected: Option<&str>,
     ) -> io::Result<()> {
-        let locked = self.locked_markdown(path)?;
+        let locked = self.locked_document(path)?;
         let private = self.review_private()?;
         let store = self
             .review_store(&locked, &private, false)?
@@ -934,7 +940,7 @@ impl Workspace {
     }
 
     pub fn delete_checkpoint(&self, path: &str, id: u64) -> io::Result<()> {
-        let locked = self.locked_markdown(path)?;
+        let locked = self.locked_document(path)?;
         let private = self.review_private()?;
         let Some(store) = self.review_store(&locked, &private, false)? else {
             return Ok(());
@@ -1000,6 +1006,12 @@ fn replace_with_checkpoint(
     action: ReviewAction,
     mut hook: impl FnMut(SaveStep) -> io::Result<()>,
 ) -> io::Result<Save> {
+    if is_sheet(&locked.name) {
+        crate::sheet::validate_save(
+            std::str::from_utf8(&captured.bytes).map_err(io::Error::other)?,
+            after,
+        )?;
+    }
     let mut action = Some(action);
     let result = locked.replace(
         &captured.revision,

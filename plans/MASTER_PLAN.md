@@ -129,6 +129,10 @@ For cross-document propagation, use explicit references with stable identity, ty
 
 Explore spreadsheet and presentation feasibility early, then begin those delivery phases independently once their shared boundaries are stable. Establish keyboard and assistive technology baselines, CI, and development packaging in Phase 1. Shape the proposal transaction model in Phase 0 even though end-user multi-file acceptance arrives later.
 
+### First release sequence
+
+On 26 December 2026 the maintainer prioritized feature work before the first release checks. The [first spreadsheet slice](phases/04-spreadsheets/PLAN.md#6-implementation-tasks) includes offline editing through P4-03 and reviewed AI changes in P4-04. Continue testing each feature as it lands. Once the planned features are integrated, require the [DC-34 Codex benchmark, DC-35 Cursor benchmark and DC-36 regression and recovery checks](phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md#verification-and-release-rules) to pass on the release candidate before shipping. The Phase 2 MVP remains the baseline workflow.
+
 ## MVP boundary and success criteria
 
 MVP ends at Phase 2. Its reference workflow is opening a folder, editing a Markdown document visually, asking an authorised agent a question or requesting a revision to the document or a selection, reviewing the proposal inline, accepting selected independent edits, and restoring a checkpoint. Users can complete offline authoring without an account. An agent may read several authorised files, while a review transaction targets one file.

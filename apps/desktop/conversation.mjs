@@ -1,5 +1,6 @@
 // Conversation UI. Offish owns workspace reads and proposal review.
 
+import { isSheet } from "./sheet.mjs";
 import { setupDocumentReview } from "./document-review.mjs";
 import { createComposer } from "./composer.mjs";
 import { fillFormatted } from "./history-format.mjs";
@@ -295,7 +296,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         context() {
             const source = getActiveDocument?.();
             const cloud = PROVIDERS[provider.value];
-            if (!source?.base || !cloud || fixtureStatus !== null || !connected || !chat.id || pending || chat.running) return null;
+            if (!source?.base || isSheet(source.path) || !cloud || fixtureStatus !== null || !connected || !chat.id || pending || chat.running) return null;
             return {scope, chatId: chat.id, path: source.path, revision: source.base,
                 provider: provider.value, model: PROVIDERS[provider.value]?.requiresModel ? selectedModel()?.model : undefined,
                 destination: cloud.destination};
@@ -413,8 +414,15 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         return doc && !chat.removedDocuments.has(doc.path) ? doc : null;
     }
 
+    function editSheet() {
+        if (mode.value !== "edit" || target || fixtureStatus !== null || !PROVIDERS[provider.value] ||
+            chat.comments.length || composer.mentions().length || composer.selections().length) return null;
+        const doc = getActiveDocument?.();
+        return doc && isSheet(doc.path) && !chat.removedDocuments.has(doc.path) ? doc : null;
+    }
+
     function renderTarget() {
-        const doc = askDocument();
+        const doc = askDocument() ?? editSheet();
         const editing = mode.value === "edit";
         const path = doc?.path ?? (editing || fixtureStatus === "editing" ? target : null);
         $("conversation-target").hidden = !path;
@@ -714,7 +722,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             if (!picker.open || request !== listing) return;
             directory = path;
             const rows = children.filter(entry => !entry.name.startsWith(".") &&
-                ["root", "folder", "reference", "markdown"].includes(entry.kind));
+                (["root", "folder", "reference", "markdown"].includes(entry.kind) || (pickerPurpose === "target" && entry.kind === "sheet")));
             $("mention-path").textContent = path ? labelForPath(path) : "Workspace roots";
             $("mention-up").hidden = !path;
             $("mention-folder").hidden = pickerPurpose === "target" || !path;
@@ -722,7 +730,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             entries.replaceChildren(...rows.map(entry => {
                 const child = path ? `${path}/${entry.name}` : entry.name;
                 const isFolder = entry.kind === "root" || entry.kind === "folder";
-                const editable = pickerPurpose === "target" && !isFolder && entry.kind === "markdown";
+                const editable = pickerPurpose === "target" && !isFolder && ["markdown","sheet"].includes(entry.kind);
                 const item = document.createElement("li");
                 const button = document.createElement("button");
                 button.type = "button";
@@ -764,7 +772,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     }
     $("conversation-target-open").onclick = () => openPicker("target");
     $("conversation-target-clear").onclick = () => {
-        const doc = askDocument();
+        const doc = askDocument() ?? editSheet();
         if (doc) chat.removedDocuments.add(doc.path);
         clearTarget();
         render();
@@ -1155,7 +1163,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 return;
             }
         }
-        let selection = null;
+        let selection = doc && isSheet(doc.path) ? {path: doc.path, base: doc.base} : null;
         if (modeValue === "ask" && fixtureStatus === "editing" && target) {
             selection = getEditTarget(target);
             if (!selection) {
@@ -1169,7 +1177,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                 return;
             }
             const [attached] = attachments;
-            const editPath = target || attached?.path;
+            const editPath = target || attached?.path || editSheet()?.path;
             if (editPath) selection = getEditTarget(editPath);
             if (selection === undefined) {
                 status("Save the edit target and finish its cell edit or open proposal before requesting a change.");
@@ -1194,7 +1202,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             }
             if (chat.comments.length) request.review = chat.comments.map(({review_id, finding_id, comment, base}) =>
                 ({review_id, finding_id, comment, base}));
-            if (doc) request.inline.push({kind: "active_document", path: doc.path, base: doc.base});
+            if (doc && !isSheet(doc.path)) request.inline.push({kind: "active_document", path: doc.path, base: doc.base});
             const args = {scope, chatId: chat.id, request};
             if (fixtureStatus === null) {
                 let message;

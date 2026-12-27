@@ -335,12 +335,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "offish-toon-spike"
+name = "offish-sheet"
 version = "0.0.0"
 dependencies = [
  "ironcalc_base",
  "serde_json",
  "toon-format",
+]
+
+[[package]]
+name = "offish-toon-spike"
+version = "0.0.0"
+dependencies = [
+ "offish-sheet",
 ]
 
 [[package]]

@@ -31,6 +31,16 @@ impl Draft {
         })
     }
 
+    pub fn desktop(source: String) -> Result<Self> {
+        let sheet = crate::parse_document(&source)?;
+        let calculated = calculate(&sheet)?;
+        Ok(Self {
+            source,
+            sheet,
+            calculated,
+        })
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let source = std::str::from_utf8(bytes)
             .map_err(|_| Error::new("document", "sheet must be valid UTF-8"))?;
@@ -196,7 +206,7 @@ fn validate_edit_result(
     Ok(())
 }
 
-fn edit_matches(kind: &CellKind, edit: &CellEdit) -> bool {
+pub(crate) fn edit_matches(kind: &CellKind, edit: &CellEdit) -> bool {
     match (kind, edit) {
         (CellKind::Formula(current), CellEdit::Formula(next)) => current == next,
         (CellKind::Data(DataValue::Text(current)), CellEdit::Data(DataValue::Text(next))) => {
@@ -209,7 +219,7 @@ fn edit_matches(kind: &CellKind, edit: &CellEdit) -> bool {
     }
 }
 
-fn encode_edit(edit: &CellEdit) -> Result<String> {
+pub(crate) fn encode_edit(edit: &CellEdit) -> Result<String> {
     match edit {
         CellEdit::Formula(formula) => {
             let encoded = encode_primitive(&Primitive::String(formula.clone()))?;

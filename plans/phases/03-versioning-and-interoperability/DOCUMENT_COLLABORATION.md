@@ -1,6 +1,6 @@
 # Phase 3 · Document collaboration
 
-Status · DC-01 through DC-33F accepted. DC-33K and DC-33L accepted on Linux. [DC-33U](UNIVERSAL_PROVIDERS.md) closed on 26 December 2026 after Codex and Cursor passed Ask and Edit on Linux and Windows. [ADR-0039](../../decisions/ADR-0039-universal-providers.md) governs future integrations. [DC-33M Windows native workspace access](NATIVE_HARNESSES.md#dc-33m-deferred-windows-native-workspace-access) is deferred. DC-34 is the next release benchmark. Current Codex session used for DC-13 onward. Model and effort switching unavailable.
+Status · DC-01 through DC-33F accepted. DC-33K and DC-33L accepted on Linux. [DC-33U](UNIVERSAL_PROVIDERS.md) closed on 26 December 2026 after Codex and Cursor passed Ask and Edit on Linux and Windows. [ADR-0039](../../decisions/ADR-0039-universal-providers.md) governs future integrations. [DC-33M Windows native workspace access](NATIVE_HARNESSES.md#dc-33m-deferred-windows-native-workspace-access) is deferred. Feature work includes the [spreadsheet slice](../04-spreadsheets/PLAN.md#6-implementation-tasks). DC-34 through DC-36 are [first release gates](#verification-and-release-rules). Current Codex session used for DC-13 onward. Model and effort switching unavailable.
 
 Owner · Codex for analysis, implementation, tests, independent review, fixes and acceptance. No Cursor development runs or handoffs. Cursor remains an in-app provider under test.
 
@@ -153,6 +153,8 @@ Depends on A–E. AI-01, AI-02, IO-01, CHG-01, NFR-02–NFR-06. Keep each route 
 | DC-36 | M / M / H | Run integrated regression and recovery checks, review containment and document rollout switches, downgrade behavior and platform gaps. Require evidence before enabling each qualified path. |
 
 ## Verification and release rules
+
+Run DC-34, DC-35 and DC-36 in order on the first release candidate after feature work. All three must pass before release. Continue focused tests during development and repeat affected checks after fixes. The contract benchmarks assess document collaboration. Spreadsheet behavior has its own [acceptance criteria](../04-spreadsheets/PLAN.md#8-acceptance-criteria).
 
 Generate synthetic 50 KiB, 250 KiB and 1 MiB Markdown contracts with known clause spans and a DOCX import case. Include definitions, repeated terms, conflicting exceptions, an indirect termination right, a late annex, Unicode, a long paragraph and a private excluded canary. Keep real contracts out of tests. Use scripted adapters for deterministic assertions. Live checks require an authorized account and synthetic workspace. Mark unavailable checks pending. Never send private user material for verification.
 

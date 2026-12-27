@@ -8,6 +8,4 @@ description = "P4-01 feasibility experiment: source-preserving TOON spreadsheet 
 [workspace]
 
 [dependencies]
-ironcalc_base = "=0.9.1"
-serde_json = { version = "1", features = ["preserve_order"] }
-toon-format = { version = "=0.7.0", default-features = false }
+offish-sheet = { path = "../../../../../crates/sheet" }

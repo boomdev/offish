@@ -250,6 +250,8 @@ impl Workspace {
                 "docx"
             } else if file_type.is_file() && is_markdown(Path::new(&name)) {
                 "markdown"
+            } else if file_type.is_file() && is_sheet(Path::new(&name)) {
+                "sheet"
             } else if file_type.is_file() {
                 "reference"
             } else {
@@ -303,10 +305,13 @@ impl Workspace {
         if folder {
             fs::create_dir(&target)?;
         } else {
-            let file = OpenOptions::new()
+            let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&target)?;
+            if is_sheet(name) {
+                file.write_all(b"version: 1\n")?;
+            }
             if let Err(error) = file.sync_all() {
                 return Ok(Some(format!(
                     "The file was created, but could not be synced: {error}"
@@ -742,7 +747,9 @@ impl Workspace {
         hook: impl FnMut(SaveStep) -> io::Result<()>,
     ) -> io::Result<Save> {
         if text.len() as u64 > LIMIT || text.as_bytes().contains(&0) {
-            return Err(invalid("Only Markdown files up to 16 MiB are editable."));
+            return Err(invalid(
+                "Only Markdown and spreadsheet files up to 16 MiB are editable.",
+            ));
         }
         self.save_candidate(path, base, |_| Ok(Cow::Borrowed(text)), hook)
     }
@@ -754,7 +761,7 @@ impl Workspace {
         candidate: impl FnOnce(&str) -> io::Result<Cow<'a, str>>,
         mut hook: impl FnMut(SaveStep) -> io::Result<()>,
     ) -> io::Result<Save> {
-        let locked = self.locked_markdown(path)?;
+        let locked = self.locked_document(path)?;
         let target = locked.target();
         let (metadata, bytes) = snapshot(&target)?;
         if revision(&metadata, &bytes) != base {
@@ -765,9 +772,12 @@ impl Workspace {
         let source = std::str::from_utf8(&bytes)
             .ok()
             .filter(|_| !bytes.contains(&0))
-            .ok_or_else(|| invalid("This file cannot be edited as UTF-8 Markdown."))?;
+            .ok_or_else(|| invalid("This file cannot be edited as UTF-8 text."))?;
         let candidate = candidate(source)?;
         let text = candidate.as_ref();
+        if is_sheet(Path::new(path)) {
+            crate::sheet::validate_save(source, text)?;
+        }
         if text.as_bytes() == bytes {
             return Ok(Save::Saved {
                 revision: base.into(),
@@ -816,9 +826,11 @@ impl Workspace {
         Ok(result)
     }
 
-    fn locked_markdown(&self, path: &str) -> io::Result<LockedTarget> {
-        if !is_markdown(Path::new(path)) {
-            return Err(invalid("Only Markdown files up to 16 MiB are editable."));
+    fn locked_document(&self, path: &str) -> io::Result<LockedTarget> {
+        if !is_markdown(Path::new(path)) && !is_sheet(Path::new(path)) {
+            return Err(invalid(
+                "Only Markdown and spreadsheet files up to 16 MiB are editable.",
+            ));
         }
         let (directory, name) = self.parent(path)?;
         // Open an independent descriptor for the lock, including for root files.
@@ -1099,6 +1111,11 @@ fn entry_name(name: &str) -> io::Result<&Path> {
         return Err(invalid("Enter a single file or folder name."));
     }
     Ok(path)
+}
+
+pub(crate) fn is_sheet(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sheet"))
 }
 
 fn is_markdown(path: &Path) -> bool {

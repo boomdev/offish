@@ -35,6 +35,24 @@ configuration. **File → Close Workspace** returns to the saved workspace
 chooser. **File → Open Folder** starts a single-folder workspace, and
 **File → Open File** opens a document directly.
 
+### Try a spreadsheet
+
+Choose **File → New spreadsheet…** in a workspace folder or open a copy of
+[budget.sheet](plans/phases/04-spreadsheets/fixtures/budget.sheet). Select D9
+to see `=SUM(D5:D7)` in the formula bar. Change B5 to 3 and press Enter.
+The total changes from 1250 to 1400. Use Alt+M to switch between the grid
+and editable [TOON Source](plans/phases/04-spreadsheets/FORMAT.md).
+Both views share undo and save. Start a formula with `=` or force literal
+text with an apostrophe. Local editing works offline.
+
+With the saved sheet active, try **Ask** with “How is D9 calculated?” or
+**Edit** with “Set B5 to 4”. Offish sends the selected sheet and calculated
+results to the connected provider. Review the cell and recalculated totals
+before accepting. This first version supports one cell per proposal and
+one saved sheet up to 48 KiB without extra attachments.
+
+### Edit Markdown
+
 Editable Markdown opens in **Live preview**. The active line keeps its
 Markdown syntax visible. Use the mode selector beside the tabs to choose
 **Simple** or **Source**. Simple keeps supported syntax hidden while editing.
