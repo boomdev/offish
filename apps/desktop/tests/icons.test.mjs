@@ -9,6 +9,7 @@ const EXPECTED = [
   "copy",
   "plus",
   "chats-circle",
+  "chain",
   "dots-three",
   "x",
   "caret-right",
@@ -64,6 +65,6 @@ test("fileIconName maps kinds and reference extensions", () => {
   }
 });
 
-test("ICONS contains the pinned Phosphor set and Offish sheet icon", () => {
+test("ICONS contains the pinned Phosphor set and Offish icons", () => {
   assert.deepEqual(Object.keys(ICONS), [...EXPECTED].sort());
 });

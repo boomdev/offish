@@ -1,4 +1,4 @@
-import { deleteLine, history, historyKeymap, isolateHistory, moveLineDown, moveLineUp, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
+import { deleteCharBackward, deleteLine, history, historyKeymap, isolateHistory, moveLineDown, moveLineUp, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { Compartment, EditorState, Transaction } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { isSaveShortcut, saveShortcut } from "./save-shortcut.mjs";
@@ -8,8 +8,8 @@ import { setupTabDrag, setupTabScroll } from "./tab-scroll.mjs";
 import { inlineReview, reviewHunks } from "./inline-review.mjs";
 import { listEnter, listTab } from "./list-enter.mjs";
 import { markdownPreview, previewLanguage } from "./markdown-preview.mjs";
-import { commentChange, markdownReview, resolveReviewRange } from "./markdown-review.mjs";
-import { jumpToMarkdown } from "./markdown-toc.mjs";
+import { markdownReview } from "./markdown-review.mjs";
+import { markdownControls } from "./markdown-controls.mjs";
 import {createExportTemplatePicker} from "./export-templates.mjs";
 import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
@@ -42,7 +42,19 @@ let folder = "";
 let active = null;
 let editor = null;
 let grid = null;
+const closedDocumentScroll = new Map();
 function destroyEditor() {
+    if (active && editor) {
+        const scroll = editor.scrollDOM;
+        active.editorScroll = {doc: editor.state.doc, effect: editor.scrollSnapshot(),
+            left: scroll.scrollLeft, top: scroll.scrollTop};
+        const sheetScroll = $("editor").querySelector(".sheet-scroll");
+        if (sheetScroll) active.sheetScroll = {left: sheetScroll.scrollLeft, top: sheetScroll.scrollTop};
+        if (!documents.has(active.path)) {
+            const {left, top} = active.editorScroll;
+            closedDocumentScroll.set(active.path, {left, top, sheet: active.sheetScroll});
+        }
+    }
     grid?.destroy();
     grid = null;
     editor?.destroy();
@@ -629,7 +641,23 @@ function previewFor(item) {
     const simple = wysiwygPreview(item);
     return usePreview(item) ? markdownPreview(reference => invoke("read_preview_image", {
         path: item.path, reference,
-    }), {simple, actions: simple ? tableActions(item) : undefined}) : [];
+    }), {
+        simple,
+        actions: simple ? tableActions(item) : undefined,
+        structure(view, node, edits) {
+            if (active !== item || editor !== view || item.review || item.reviewBusy || view.state.readOnly) return;
+            if (item.cellDraft) return status("Apply or cancel the open cell edit first.");
+            const state = view.state;
+            let changes = state.changes(edits);
+            if (item.trackMarkdownChanges) {
+                const text = changes.apply(state.doc).sliceString(
+                    changes.mapPos(node.from, -1), changes.mapPos(node.to, 1), state.lineBreak);
+                changes = {from: node.from, to: node.to, insert: text};
+            }
+            view.dispatch({changes, userEvent: "input.table", annotations: isolateHistory.of("full")});
+            view.focus();
+        },
+    }) : [];
 }
 
 function markdownReviewFor(item) {
@@ -643,88 +671,14 @@ function markdownReviewFor(item) {
 $("markdown-review-open").onclick = () => {
     const item = active, view = editor;
     if (!view || !canPreview(item) || item.review || item.reviewBusy) return;
-    const dialog = $("markdown-review-dialog");
-    const form = $("markdown-comment-form");
-    const body = $("markdown-comment-body");
-    const list = $("markdown-review-items");
     const track = $("markdown-track-changes");
-    const current = () => active === item && editor === view && !item.review && !item.reviewBusy;
-    const apply = changes => view.dispatch({changes, userEvent: "input.review",
-        annotations: isolateHistory.of("full")});
-    const action = (label, run) => {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = label;
-        button.onclick = () => { if (current()) run(); };
-        return button;
-    };
-    const draw = () => {
-        const ranges = view.state.field(item.markdownReview.field);
-        const {from, to} = view.state.selection.main;
-        const crossesMarker = ranges.some(range =>
-            (from < range.contentFrom && to > range.from) ||
-            (from < range.to && to > range.contentTo));
-        form.hidden = from === to || crossesMarker;
-        $("markdown-comment-selection-note").hidden = !form.hidden;
-        list.replaceChildren();
-        $("markdown-review-empty").hidden = Boolean(ranges.length);
-        for (const range of ranges) {
-            const row = document.createElement("li");
-            const label = document.createElement("strong");
-            const kind = {comment: "Comment", insertion: "Insertion", deletion: "Deletion"}[range.kind];
-            label.textContent = typeof range.metadata.author === "string" && range.metadata.author
-                ? kind + " by " + range.metadata.author : kind;
-            const excerpt = document.createElement("p");
-            excerpt.textContent = view.state.doc.sliceString(range.contentFrom, range.contentTo).slice(0, 240);
-            row.append(label, excerpt);
-            if (range.kind === "comment") {
-                const comment = document.createElement("p");
-                comment.className = "markdown-comment-text";
-                comment.textContent = range.metadata.text;
-                row.append(comment);
-            }
-            const remove = accept => {
-                const changes = resolveReviewRange(range, accept, ranges);
-                if (!changes) {
-                    $("markdown-review-status").textContent = "Resolve the overlapping comment or change first.";
-                    return;
-                }
-                $("markdown-review-status").textContent = "";
-                apply(changes);
-                draw();
-            };
-            const actions = document.createElement("div");
-            actions.className = "entry-buttons";
-            actions.append(action("Go to text", () => {
-                dialog.close();
-                jumpToMarkdown(view, range.contentFrom, range.contentTo);
-            }));
-            if (range.kind === "comment") actions.append(action("Delete comment", () => remove(true)));
-            else actions.append(action("Accept", () => remove(true)), action("Reject", () => remove(false)));
-            row.append(actions);
-            list.append(row);
-        }
-    };
     track.checked = Boolean(item.trackMarkdownChanges);
     track.onchange = () => {
-        if (!current()) return;
+        if (active !== item || editor !== view || item.review || item.reviewBusy) return;
         item.trackMarkdownChanges = track.checked;
         renderDocumentMode();
     };
-    body.value = "";
-    $("markdown-review-status").textContent = "";
-    form.onsubmit = event => {
-        event.preventDefault();
-        if (!current() || form.hidden || !body.value.trim()) return;
-        const {from, to} = view.state.selection.main;
-        const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-        apply(commentChange(from, to, body.value.trim(), id, new Date().toISOString()));
-        dialog.close();
-        view.focus();
-    };
-    draw();
-    dialog.showModal();
-    if (!form.hidden) body.focus();
+    $("markdown-review-dialog").showModal();
 };
 $("markdown-review-close").onclick = () => $("markdown-review-dialog").close();
 
@@ -1259,6 +1213,11 @@ function syncSheet(item, focus = false) {
         if (focused === $("editor-pane") || (focus && focused === focusOrigin)) {
             grid.focus();
         }
+        const scroll = host.querySelector(".sheet-scroll");
+        if (item.sheetScroll && scroll && item.restoreSheetScroll) {
+            item.restoreSheetScroll = false;
+            scroll.scrollTo(item.sheetScroll.left, item.sheetScroll.top);
+        }
     }
     if (item.nextSheetView?.source === source) {
         const data = item.nextSheetView;
@@ -1284,13 +1243,19 @@ function syncSheet(item, focus = false) {
 function display(item, focusEditor = true) {
     citationReturn = null;
     if (active?.cellDraft) applyCell(active).catch(report);
-    $("add-to-chat").hidden = true;
+    markdownUI.reset();
     destroyEditor();
     $("editor").replaceChildren();
     $("editor").classList.toggle("sheet-preview-pending",
         item.kind === "sheet" && !item.readOnly && item.sheetMode !== "source");
     releaseEditorImage();
     active = item;
+    const closedScroll = closedDocumentScroll.get(item.path);
+    if (closedScroll) {
+        item.editorScroll ??= closedScroll;
+        item.sheetScroll ??= closedScroll.sheet;
+        closedDocumentScroll.delete(item.path);
+    }
     if (isPng(item.path) || (isSvg(item.path) && item.svgMode !== "source")) {
         editor = null;
         displayImage(item);
@@ -1317,10 +1282,13 @@ function display(item, focusEditor = true) {
                     editorPreview.of(item.review ? [] : previewFor(item)),
                     editorLines.of(sourceLineNumbers(item)),
                     history(), normalizeCrlf, keymap.of(historyKeymap),
-                    ...(item.kind === "markdown" ? [markdownSlashCommands(() => !item.readOnly && !item.review && !item.reviewBusy)] : []),
+                    ...(item.kind === "markdown" ? [markdownSlashCommands(() => !item.readOnly && !item.review && !item.reviewBusy, markdownUI.slash)] : []),
                     ...(item.markdownReview?.extensions ?? []),
                     saveShortcut(all => { saveRequested(all).catch(report); }),
                     keymap.of([
+                        {key: "Alt-F10", run: markdownUI.focus},
+                        {key: "Escape", run: markdownUI.escape},
+                        {key: "Backspace", run: view => Boolean(item.trackMarkdownChanges && !view.composing && deleteCharBackward(view))},
                         {key: "Enter", run: continueList},
                         {key: "Tab", run: insertDocumentSpaces},
                         {key: "Shift-Tab", run: removeDocumentSpaces},
@@ -1337,7 +1305,11 @@ function display(item, focusEditor = true) {
                     }),
                     EditorView.updateListener.of(update => {
                         item.editorState = update.state;
-                        if (update.selectionSet || update.docChanged) positionAddToChat();
+                        if (update.selectionSet || update.docChanged) markdownUI.selectionChanged();
+                        if (update.selectionSet || update.docChanged || update.focusChanged || update.geometryChanged ||
+                            update.transactions.some(transaction => transaction.reconfigured)) {
+                            requestAnimationFrame(() => { if (editor === update.view) markdownUI.position(); });
+                        }
                         if (!update.docChanged) return;
                         const wasDirty = dirty(item);
                         item.text = bom + update.state.sliceDoc();
@@ -1349,20 +1321,26 @@ function display(item, focusEditor = true) {
                 ],
             }),
         });
+        const saved = item.editorScroll;
         editor.dispatch({effects: [
+            ...(saved?.doc === editor.state.doc ? [saved.effect] : []),
             editorLabel.reconfigure(labelFor(item)),
             editorReview.reconfigure(reviewFor(item, editor.state)),
             editorLines.reconfigure(sourceLineNumbers(item)),
         ]});
         item.editorState = editor.state;
+        item.restoreSheetScroll = true;
         syncSheet(item,focusEditor);
     }
     renderTabs();
     renderDetails();
     updateTreeSelection();
-    positionAddToChat();
+    markdownUI.position();
     rememberOpenDocuments();
     if (focusEditor) focusEditorView();
+    if (editor && item.editorScroll && item.editorScroll.doc !== editor.state.doc) {
+        editor.scrollDOM.scrollTo(item.editorScroll.left, item.editorScroll.top);
+    }
 }
 
 let restoringDocuments = false;
@@ -2677,6 +2655,7 @@ function setWorkspace(name, id = "") {
     branches.clear();
     for (const item of documents.values()) clearPdfReviewSource(item);
     documents.clear();
+    closedDocumentScroll.clear();
     closePdfCorrectionDialog();
     active = null;
     $("search-query").value = "";
@@ -2684,7 +2663,7 @@ function setWorkspace(name, id = "") {
     destroyEditor();
     editor = null;
     releaseEditorImage();
-    positionAddToChat();
+    markdownUI.position();
     $("editor").textContent = "Select a file.";
     renderTabs();
     renderDetails();
@@ -3084,24 +3063,14 @@ for (const menu of [$("file-menu"), $("edit-menu")]) {
         }
     });
 }
-function positionAddToChat() {
-    const button = $("add-to-chat");
-    button.hidden = true;
-    if (!editor || editor.state.selection.main.empty || !active || !isMarkdown(active.path)) return;
-    const {from, to} = editor.state.selection.main;
-    const start = editor.coordsAtPos(from);
-    const end = editor.coordsAtPos(to, -1);
-    const host = $("editor-pane").getBoundingClientRect();
-    const viewport = editor.scrollDOM.getBoundingClientRect();
-    if ((!start && !end) || start?.top >= viewport.bottom || end?.bottom <= viewport.top) return;
-    button.hidden = false;
-    const left = Math.min(start?.left ?? viewport.left, host.right - button.offsetWidth);
-    const top = Math.max(start?.top ?? viewport.top, viewport.top) - button.offsetHeight - 4;
-    button.style.left = `${Math.max(host.left, left)}px`;
-    button.style.top = `${Math.max(0, top)}px`;
-}
+const markdownUI = markdownControls({
+    toolbar: $("markdown-selection"), review: $("markdown-inline-review"), popup: $("markdown-edit-popup"),
+    current: () => ({view: editor, item: active}), parser: previewLanguage.parser, status,
+});
 $("add-to-chat").onclick = () => addSelectionToChat();
-$("editor").addEventListener("scroll", positionAddToChat, true);
+$("editor").addEventListener("scroll", markdownUI.position, true);
+$("editor").addEventListener("click", event => { if (editor) markdownUI.click(editor, event); });
+window.addEventListener("resize", markdownUI.position);
 $("keep").onclick = () => {
     if (active?.conflict && window.confirm("Replace the disk version with your draft?")) save(active.conflict).catch(report);
 };
@@ -3365,33 +3334,76 @@ $("undo-created-file").onclick = async () => {
 };
 
 function addSelectionToChat() {
-    const item = active;
-    if (!item || !editor || editor.state.selection.main.empty || !isMarkdown(item.path)) return false;
-    if (hasChanges(item) || item.saving || item.review || item.reviewBusy) {
-        status("Save the file before adding the selection to chat.");
+    const item = active, view = editor;
+    if (!item || !view || view.state.selection.main.empty || !isMarkdown(item.path)) return false;
+    const selection = view.state.selection.main;
+    const {from, to} = selection;
+    const feedback = (message, action) => {
+        status(message);
+        markdownUI.chatFeedback(selection, message, action);
         return true;
+    };
+    if (item.review || item.reviewBusy) return feedback("Finish the document review before attaching a selection.");
+    if (item.saving) return feedback("Wait for the save to finish, then add the selection again.");
+    const chatId = resetConversation.activeChatId();
+    if (chatId === null) return feedback("Open a chat before attaching the selection.");
+    if (hasChanges(item)) {
+        const doc = view.state.doc;
+        return feedback("Save the document to attach this selection.", async () => {
+            const current = () => {
+                const range = view.state.selection.main;
+                return active === item && editor === view && view.state.doc === doc && range.from === from && range.to === to;
+            };
+            if (!current()) return;
+            try {
+                await save(item.base, item);
+            } catch (error) {
+                if (current()) feedback(String(error));
+                return;
+            }
+            if (!current()) return;
+            if (hasChanges(item)) {
+                if (item.conflict) feedback("Resolve the disk conflict before attaching the selection.");
+                else feedback("Save the document, then add the selection again.");
+                return;
+            }
+            if (resetConversation.activeChatId() !== chatId) {
+                feedback("Return to the original chat to attach the saved selection.");
+                return;
+            }
+            addSelectionToChat();
+        });
     }
-    const {from, to} = editor.state.selection.main;
-    let excerpt = "";
+    let excerpt;
     try {
         excerpt = sourceExcerpt(item.text, from, to);
     } catch (error) {
-        status(error.message);
-        return true;
+        return feedback(error.message);
     }
     if (new TextEncoder().encode(excerpt).length > 48 * 1024) {
-        status("This selection exceeds 48 KiB. Select a smaller passage.");
-        return true;
+        return feedback("This selection exceeds 48 KiB. Select a smaller passage.");
     }
-    $("conversation-prompt").dismissQuery?.();
-    const error = $("conversation-prompt").attachSelection?.({
+    const prompt = $("conversation-prompt");
+    prompt.dismissQuery?.();
+    // Release the native Preview selection before the composer adds its widget.
+    view.dispatch({selection: {anchor: selection.head}});
+    const error = prompt.attachSelection({
         name: filename(item.path), path: item.path, base: item.base.revision,
-        editorFrom: from, editorTo: to, excerpt, editorExcerpt: editor.state.sliceDoc(from, to),
+        editorFrom: from, editorTo: to, excerpt, editorExcerpt: view.state.sliceDoc(from, to),
         label: shownPath(item.path),
     });
-    if (error) status(error);
-    else status("Added the selection to chat.");
+    if (error) return feedback(error === "The composer is locked."
+        ? "The chat composer is busy or unavailable. Open an available chat and try again."
+        : error);
+    status("Added the selection to chat.");
     return true;
+}
+
+function showSavedPassage(item, selection) {
+    // Restore the source DOM before selecting exact bytes across replaced Markdown widgets.
+    if (usePreview(item)) configureMarkdownMode(item, "source");
+    editor.dispatch({selection, effects: EditorView.scrollIntoView(selection.anchor, {y: "center"})});
+    editor.focus();
 }
 
 async function revealAttachedSelection(pill) {
@@ -3427,11 +3439,7 @@ async function revealAttachedSelection(pill) {
         stale("The attached selection no longer matches the saved file. Remove it or attach the current revision.");
         return;
     }
-    view.dispatch({
-        selection: {anchor: pill.editorFrom, head: pill.editorTo},
-        effects: EditorView.scrollIntoView(pill.editorFrom, {y: "center"}),
-    });
-    view.focus();
+    showSavedPassage(item, {anchor: pill.editorFrom, head: pill.editorTo});
 }
 
 async function revealAttachment(pill) {
@@ -3479,12 +3487,8 @@ const resetConversation = setupConversation({
             if (!editor || editor.state.doc.toString() !== disk.text.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n")) {
                 throw new Error("Open the saved source to view this citation.");
             }
-            // WebKitGTK can abort when a native selection spans Markdown preview
-            // replacements. Restore the source DOM before selecting the exact bytes.
-            if (usePreview(item)) configureMarkdownMode(item, "source");
-            editor.dispatch({selection, effects: EditorView.scrollIntoView(selection.anchor, {y: "center"})});
+            showSavedPassage(item, selection);
             citationReturn = button;
-            editor.focus();
             status("Showing cited passage. Press Escape to return to the citation.");
         } catch (error) {
             report(error);

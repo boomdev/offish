@@ -1831,6 +1831,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
     }
 
     reset.refreshDocument = renderTarget;
+    reset.activeChatId = () => chat.id;
     reset.getPdfCorrectionState = () => {
         const selectedId = model.value || PROVIDERS.codex.preferredModel;
         const choice = models.find(entry => entry.model === selectedId) ?? null;

@@ -214,8 +214,7 @@ h2 { font-size: .9rem; }
   vertical-align: .15em;
 }
 .tab .tab-close { padding-inline: .55rem; flex-shrink: 0; }
-.tab-close .icon,
-.composer-pill-remove .icon { width: 14px; height: 14px; }
+.tab-close .icon { width: 14px; height: 14px; }
 .menu-bar button, .tab button, .tree-row button, .floating-menu button {
   border: 0;
   border-radius: 4px;
@@ -366,7 +365,6 @@ h2 { font-size: .9rem; }
 #composer-picker { position: fixed; z-index: 5; max-height: min(12rem, var(--space-above-caret, 12rem)); overflow: auto; overscroll-behavior: contain; margin: 0; padding: .25rem; border: 1px solid var(--line); border-radius: .4rem; background: light-dark(#eaf0f4, #141e29); box-shadow: 0 .35rem 1rem #0004; }
 #composer-picker button { display: block; width: 100%; border-color: transparent; background: transparent; text-align: start; overflow-wrap: anywhere; }
 #composer-picker button:is(:hover, [aria-selected="true"]) { background: light-dark(#d5e5ec, #293e50); }
-#add-to-chat { position: fixed; z-index: 4; }
 #add-to-chat kbd { margin-inline-start: .4em; color: var(--muted); font: inherit; font-size: .8em; }
 #conversation-toolbar { display: flex; align-items: stretch; gap: .2rem; font-size: .85rem; }
 #conversation-toolbar > button { padding: .15rem .35rem; }
@@ -868,9 +866,48 @@ dialog::backdrop { background: #0006; }
 .cm-markdown-insertion { color: light-dark(#1d683c, #9fe1af); text-decoration: underline; }
 .cm-markdown-deletion { color: light-dark(#9e2230, #f3a1a8); text-decoration: line-through; }
 #markdown-review-dialog { width: min(36rem, calc(100% - 2rem)); max-height: 80vh; }
-#markdown-comment-form { margin-block: .65rem; }
-#markdown-comment-body { display: block; width: 100%; margin-block: .3rem; font: inherit; }
-#markdown-review-items { padding: 0; list-style: none; }
-#markdown-review-items li { border-top: 1px solid var(--line); padding-block: .65rem; overflow-wrap: anywhere; }
-#markdown-review-items p { margin-block: .35rem; }
 .markdown-comment-text { white-space: pre-wrap; }
+
+.markdown-float {
+    position: fixed;
+    z-index: 4;
+    max-width: min(28rem, calc(100vw - 1rem));
+    max-height: min(22rem, 75vh);
+    overflow: auto;
+    padding: .3rem;
+    border: 1px solid var(--line);
+    border-radius: .45rem;
+    background: var(--rail);
+    box-shadow: 0 .3rem .9rem #0004;
+}
+#markdown-selection { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+.markdown-formatting { display: inline-flex; gap: .12rem; }
+#markdown-selection[hidden], .markdown-formatting[hidden], .markdown-float[hidden] { display: none; }
+.markdown-formatting button { min-width: 1.8rem; padding-inline: .2rem; }
+#markdown-edit-popup, #markdown-inline-review { padding: .55rem; z-index: 5; }
+#markdown-edit-popup form { display: flex; gap: .4rem; flex-wrap: wrap; }
+#markdown-edit-popup form:has(input, textarea) { flex-direction: column; min-width: 14rem; }
+#markdown-edit-popup label { display: grid; gap: .15rem; }
+#markdown-edit-popup textarea { width: 100%; font: inherit; resize: vertical; }
+#markdown-inline-review section { margin-block-end: .45rem; }
+#markdown-inline-review time { display: block; color: var(--muted); font-size: .8em; }
+#markdown-inline-review p { margin-block: .3rem; overflow-wrap: anywhere; }
+.cm-table-wrapper { position: relative; width: fit-content; }
+.cm-table-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .2rem;
+    position: absolute;
+    z-index: 3;
+    inset-inline-start: 0;
+    bottom: 100%;
+    width: max-content;
+    padding: .2rem;
+    background: var(--rail);
+    border: 1px solid var(--line);
+    border-radius: .35rem;
+    visibility: hidden;
+}
+.cm-table-wrapper:hover > .cm-table-controls,
+.cm-table-wrapper:focus-within > .cm-table-controls { visibility: visible; }
+#markdown-edit-popup p { margin: 0 0 .45rem; }

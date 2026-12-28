@@ -28,6 +28,7 @@ window.__TAURI__ = {event: {listen: async () => {}}, core: {invoke: async (comma
         case "list_directory": return args.path ? [{kind: "markdown", name: "sample.md"}] :
             [{kind: "root", name: "root-0", label: "Root"}];
         case "read_document": return {revision, text};
+        case "save_source_edits": return {status: "saved", revision: "updated"};
         case "review_history": return {checkpoints: []};
         case "list_chats": return {scope: 1, active: 1, chats: [{id: 1, open: true, title: "Test"}]};
         case "chat_settings": return {provider: "", model: "", effort: "", fast: false, mode: "ask"};
@@ -60,6 +61,69 @@ async function checkCitations() {
     mode.click();
     await wait(400);
     if (mode.textContent !== "Preview") throw Error("Could not return to preview");
+}
+
+async function checkAttachments(getEditor) {
+    const mode = document.getElementById("document-mode");
+    const composer = document.getElementById("conversation-prompt");
+    const typeFollowUp = async () => {
+        const followUp = "Follow-up question — café 😀";
+        document.execCommand("insertText", false, followUp);
+        await wait(100);
+        const pill = composer.querySelector(".composer-pill");
+        if (!composer.value.includes(followUp) || !pill?.parentNode.textContent.endsWith(followUp)) {
+            throw Error("The composer must insert follow-up text after the attachment");
+        }
+    };
+    for (const [index, {evidence: {start, end}}] of sources.entries()) {
+        const view = getEditor();
+        view.focus();
+        view.dispatch({selection: {anchor: start, head: end}, scrollIntoView: true});
+        await wait(350);
+        const attach = document.getElementById("add-to-chat");
+        if (attach.closest("[hidden]")) throw Error("Missing Add to chat");
+        if (index % 2 === 0) {
+            attach.click();
+        } else {
+            view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", {
+                key: "l", ctrlKey: true, bubbles: true, cancelable: true,
+            }));
+        }
+        await wait(350);
+        if (!composer.querySelector(".composer-pill") || !composer.contains(document.activeElement) ||
+            !view.state.selection.main.empty) {
+            throw Error("Attachment must clear the document selection and focus the composer");
+        }
+        await typeFollowUp();
+        const pill = composer.querySelector(".composer-pill");
+        pill.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}));
+        await wait(350);
+        const range = getEditor().state.selection.main;
+        if (mode.textContent !== "Source" || range.from !== start || range.to !== end) {
+            throw Error("Attachment failed to reopen its exact source range");
+        }
+        getEditor().dispatch({selection: {anchor: start}});
+        pill.querySelector(".composer-pill-remove").click();
+        composer.value = "";
+        mode.click();
+        await wait(350);
+    }
+    const view = getEditor();
+    view.focus();
+    view.dispatch({changes: {from: view.state.doc.length, insert: "\nNew note."}});
+    const {start, end} = sources[0].evidence;
+    view.dispatch({selection: {anchor: start, head: end}, scrollIntoView: true});
+    await wait(350);
+    document.getElementById("add-to-chat").click();
+    await wait(350);
+    const save = document.querySelector("#markdown-edit-popup button");
+    if (save?.textContent !== "Save and add to chat") throw Error("Missing save and attach action");
+    save.click();
+    await wait(350);
+    if (!composer.querySelector(".composer-pill") || !composer.contains(document.activeElement)) {
+        throw Error("Save and attach must focus the composer");
+    }
+    await typeFollowUp();
     document.title = "PASS";
 }
 """
@@ -92,6 +156,7 @@ def run_view():
     script = FIXTURE + "\n;(async () => {\n" + (WEB / "editor.js").read_text() + """
         await wait(500);
         await checkCitations();
+        await checkAttachments(() => editor);
     })().catch(error => document.title = "FAIL " + error);
     """
     html = (WEB / "index.html").read_text().replace(
@@ -99,11 +164,11 @@ def run_view():
         "<script>" + script.replace("</script>", r"<\/script>") + "</script>",
     )
     view.load_html(html, (WEB / "index.html").as_uri())
-    GLib.timeout_add_seconds(20, Gtk.main_quit)
+    GLib.timeout_add_seconds(30, Gtk.main_quit)
     Gtk.main()
     if view.get_title() != "PASS" or not events:
         raise RuntimeError(f"Citation test failed or renderer stopped, title {view.get_title()}, events {len(events)}")
-    print("Markdown copy, inline citation, keyboard return and Preview passed with accessibility events")
+    print("Markdown copy, citations, attachment focus and composer input passed with accessibility events")
 
 
 if __name__ == "__main__":

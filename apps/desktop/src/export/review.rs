@@ -12,6 +12,7 @@ const SUFFIX: &str = " -->";
 #[serde(rename_all = "kebab-case")]
 enum Kind {
     Toc,
+    ReviewMeta,
     CommentStart,
     CommentEnd,
     InsertionStart,
@@ -49,6 +50,7 @@ fn parse(marker: &str) -> Option<Marker> {
     let (name, payload) = body.split_once(' ').unwrap_or((body, ""));
     let kind = match name {
         "toc" => Kind::Toc,
+        "review-meta" => Kind::ReviewMeta,
         "comment-start" => Kind::CommentStart,
         "comment-end" => Kind::CommentEnd,
         "insertion-start" => Kind::InsertionStart,
@@ -75,7 +77,10 @@ fn parse(marker: &str) -> Option<Marker> {
                 && data.date.is_none()
                 && data.text.is_none()
         }
-        Kind::InsertionStart | Kind::DeletionStart => data.id.is_none() && data.text.is_none(),
+        Kind::InsertionStart | Kind::DeletionStart => data.text.is_none(),
+        Kind::ReviewMeta => {
+            data.id.as_ref().is_some_and(|id| !id.is_empty()) && data.text.is_none()
+        }
         _ => true,
     };
     valid.then_some(Marker {
@@ -101,8 +106,18 @@ fn markers(markdown: &str) -> Vec<(Range<usize>, Marker)> {
             };
             let end = start + end + 3;
             if let Some(marker) = parse(&markdown[start..end]) {
-                if marker.kind != Kind::Toc || standalone(markdown, start..end) {
-                    markers.push((start..end, marker));
+                if !matches!(marker.kind, Kind::Toc | Kind::ReviewMeta)
+                    || standalone(markdown, start..end)
+                {
+                    let mut from = start;
+                    if marker.kind == Kind::ReviewMeta {
+                        if markdown[..start].ends_with("\r\n\r\n") {
+                            from -= 4;
+                        } else if markdown[..start].ends_with("\n\n") {
+                            from -= 2;
+                        }
+                    }
+                    markers.push((from..end, marker));
                 }
             }
             start = end;
@@ -173,14 +188,37 @@ pub(super) fn stage(markdown: &str) -> (String, Review) {
         revisions: false,
         unmatched: false,
     };
+    let metadata: BTreeMap<_, _> = parsed
+        .iter()
+        .filter(|(_, marker)| marker.kind == Kind::ReviewMeta)
+        .filter_map(|(_, marker)| {
+            Some((
+                marker.data.id.clone()?,
+                (marker.data.author.clone(), marker.data.date.clone()),
+            ))
+        })
+        .collect();
     let mut cooked = String::new();
     let mut previous = 0;
     let mut comments = BTreeMap::<String, (Vec<usize>, Vec<usize>)>::new();
     let mut revisions: Vec<usize> = Vec::new();
     let mut paired_revisions = Vec::<(usize, usize)>::new();
-    for (range, marker) in parsed {
-        let index = review.markers.len();
+    for (range, mut marker) in parsed {
         cooked.push_str(&markdown[previous..range.start]);
+        previous = range.end;
+        if marker.kind == Kind::ReviewMeta {
+            continue;
+        }
+        if let Some((author, date)) = marker.data.id.as_ref().and_then(|id| metadata.get(id)) {
+            if matches!(
+                marker.kind,
+                Kind::CommentStart | Kind::InsertionStart | Kind::DeletionStart
+            ) {
+                marker.data.author = marker.data.author.or_else(|| author.clone());
+                marker.data.date = marker.data.date.or_else(|| date.clone());
+            }
+        }
+        let index = review.markers.len();
         if marker.kind == Kind::Toc {
             cooked.push_str("\n\n");
         }
@@ -188,8 +226,8 @@ pub(super) fn stage(markdown: &str) -> (String, Review) {
         if marker.kind == Kind::Toc {
             cooked.push_str("\n\n");
         }
-        previous = range.end;
         match marker.kind {
+            Kind::ReviewMeta => unreachable!("metadata has no export placeholder"),
             Kind::Toc => review.toc = true,
             Kind::CommentStart | Kind::CommentEnd => {
                 let pair = comments.entry(marker.data.id.clone().unwrap()).or_default();
@@ -272,6 +310,27 @@ mod tests {
             without_markers(markdown),
             "`<!-- offish:toc -->`\n\n\n\nFirst\n\nLast paragraph.\n"
         );
+    }
+
+    #[test]
+    fn resolves_footer_metadata_without_exporting_it_as_document_text() {
+        let markdown = concat!(
+            "Use <!-- offish:insertion-start {\"id\":\"i\"} -->new<!-- offish:insertion-end --> ",
+            "<!-- offish:comment-start {\"id\":\"c\",\"text\":\"Check this\"} -->word",
+            "<!-- offish:comment-end {\"id\":\"c\"} -->.",
+            "\r\n\r\n<!-- offish:review-meta {\"id\":\"i\",\"author\":\"Editor\"} -->",
+            "\r\n\r\n<!-- offish:review-meta {\"id\":\"c\",\"date\":\"2026-12-28T15:00:00Z\"} -->",
+        );
+        let (staged, review) = stage(markdown);
+        assert!(review.comments && review.revisions && !review.unmatched);
+        assert_eq!(review.markers.len(), 4);
+        assert_eq!(review.markers[0].data.author.as_deref(), Some("Editor"));
+        assert_eq!(
+            review.markers[2].data.date.as_deref(),
+            Some("2026-12-28T15:00:00Z")
+        );
+        assert!(!staged.contains("review-meta"));
+        assert_eq!(without_markers(markdown), "Use new word.");
     }
 
     #[test]

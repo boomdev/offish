@@ -3,7 +3,6 @@
 import { defaultKeymap, history, historyKeymap, insertNewline, invertedEffects } from "@codemirror/commands";
 import { Compartment, EditorSelection, EditorState, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, keymap, placeholder } from "@codemirror/view";
-import { icon } from "./icons.mjs";
 
 const MARK = "\uFFFC";
 const MAX_SELECTIONS = 8;
@@ -322,7 +321,8 @@ class PillWidget extends WidgetType {
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "composer-pill-remove";
-        remove.append(icon("x"));
+        // An SVG here can make WebKitGTK overcount the AT-SPI caret offset.
+        remove.textContent = "×";
         remove.setAttribute("aria-label", `Remove ${pill.name}`);
         remove.onmousedown = event => event.preventDefault();
         remove.onclick = event => { event.preventDefault(); event.stopPropagation(); this.remove(); };
@@ -365,7 +365,7 @@ function insertPill(api, attachment) {
     api.dispatch(api.state.update({
         changes: {from, to, insert: MARK},
         effects: setPills.of([...existing, pill]),
-        selection: EditorSelection.cursor(from + 1),
+        selection: EditorSelection.cursor(pill.to),
         scrollIntoView: true,
     }));
     return "";

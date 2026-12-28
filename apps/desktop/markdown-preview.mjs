@@ -3,6 +3,7 @@ import {StateField} from "@codemirror/state";
 import {Decoration, EditorView, ViewPlugin, WidgetType} from "@codemirror/view";
 import {Strikethrough, Table, parser} from "@lezer/markdown";
 import {markdownToc} from "./markdown-toc.mjs";
+import {tableStructureChanges} from "./markdown-table.mjs";
 import {reviewMarkerText} from "./markdown-review.mjs";
 
 const isClosingFence = line => line === "---" || line === "...";
@@ -166,17 +167,18 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
 }
 
 class PreviewTable extends WidgetType {
-    constructor(rows, from, to, actions) {
+    constructor(rows, from, to, actions, structure) {
         super();
         this.rows = rows;
         this.from = from;
         this.to = to;
         this.actions = actions;
+        this.structure = structure;
     }
 
     eq(other) {
-        return this.actions === other.actions &&
-            (!this.actions || this.from === other.from && this.to === other.to) &&
+        return this.actions === other.actions && this.structure === other.structure &&
+            (!(this.actions || this.structure) || this.from === other.from && this.to === other.to) &&
             JSON.stringify(this.rows) === JSON.stringify(other.rows);
     }
 
@@ -209,10 +211,60 @@ class PreviewTable extends WidgetType {
             view.dispatch({selection: {anchor}});
             view.focus();
         });
-        return table;
+        if (!this.structure) return table;
+        const wrapper = document.createElement("div");
+        wrapper.className = "cm-table-wrapper";
+        const controls = document.createElement("div");
+        controls.className = "cm-table-controls";
+        controls.setAttribute("role", "group");
+        controls.ariaLabel = "Table structure";
+        let targetRow = this.rows.length - 1;
+        let targetColumn = this.rows[0].length - 1;
+        const buttons = new Map();
+        for (const [operation, label] of [
+            ["addRow", "Add row"], ["removeRow", "Delete row"],
+            ["addColumn", "Add column"], ["removeColumn", "Delete column"],
+        ]) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = label;
+            button.onclick = () => {
+                const state = view.state;
+                const table = syntaxTree(state).resolveInner(this.from, 1);
+                let node = table;
+                while (node && node.name !== "Table") node = node.parent;
+                if (!wrapper.isConnected || node?.from !== this.from || node.to !== this.to) return;
+                const changes = tableStructureChanges(state, node, operation, targetRow, targetColumn);
+                if (changes.length) this.structure(view, node, changes);
+            };
+            buttons.set(operation, button);
+            controls.append(button);
+        }
+        function identify() {
+            for (const [name, button] of buttons) {
+                const row = name.endsWith("Row");
+                const index = row ? targetRow : targetColumn;
+                button.disabled = name.startsWith("remove") &&
+                    (row ? table.rows.length < 2 : table.rows[0].cells.length < 2);
+                const suffix = name.startsWith("add") ? (row ? " after row " : " after column ") : " ";
+                button.title = button.ariaLabel = button.textContent + suffix + (index + 1);
+            }
+        }
+        const target = event => {
+            const cell = event.target.closest("td, th");
+            if (!cell) return;
+            targetRow = cell.parentElement.rowIndex;
+            targetColumn = Math.min(cell.cellIndex, table.rows[0].cells.length - 1);
+            identify();
+        };
+        table.addEventListener("pointerover", target);
+        table.addEventListener("focusin", target);
+        identify();
+        wrapper.append(controls, table);
+        return wrapper;
     }
 
-    ignoreEvent() { return Boolean(this.actions); }
+    ignoreEvent() { return Boolean(this.actions || this.structure); }
 }
 
 const cellKey = ({table_from, table_to, row, column}) => `${table_from}:${table_to}:${row}:${column}`;
@@ -309,7 +361,7 @@ function displayCell(state, cell) {
     return lines.join("\n");
 }
 
-function parsedTables(state, actions) {
+function parsedTables(state, actions, structure) {
     const tables = [];
     syntaxTree(state).iterate({enter(node) {
         if (node.name !== "Table") return !["Paragraph", "FrontMatter", "HTMLBlock", "CommentBlock"].includes(node.name);
@@ -340,14 +392,14 @@ function parsedTables(state, actions) {
             if (from < row.to) addCell(row.to);
             rows.push(cells);
         }
-        tables.push(Decoration.replace({block: true, widget: new PreviewTable(rows, node.from, node.to, actions)}).range(node.from, node.to));
+        tables.push(Decoration.replace({block: true, widget: new PreviewTable(rows, node.from, node.to, actions, structure)}).range(node.from, node.to));
         return false;
     }});
     return tables;
 }
 
-function tablePreview(simple, actions) {
-    function tableState(state, tables = parsedTables(state, actions)) {
+function tablePreview(simple, actions, structure) {
+    function tableState(state, tables = parsedTables(state, actions, structure)) {
         const visible = simple ? tables : tables.filter(({from, to}) => !selected(state, from, to));
         return {tables, decorations: Decoration.set(visible, true)};
     }
@@ -364,7 +416,7 @@ function tablePreview(simple, actions) {
     });
 }
 
-export function markdownPreview(loadImage, {simple = false, actions} = {}) {
+export function markdownPreview(loadImage, {simple = false, actions, structure} = {}) {
     const inline = ViewPlugin.fromClass(class {
         constructor(view) { this.decorations = inlineDecorations(view.state, view.visibleRanges, loadImage, simple); }
         update(update) {
@@ -374,5 +426,5 @@ export function markdownPreview(loadImage, {simple = false, actions} = {}) {
             }
         }
     }, {decorations: plugin => plugin.decorations});
-    return [previewLanguage, inline, tablePreview(simple, actions), markdownToc(previewLanguage.parser)];
+    return [previewLanguage, inline, tablePreview(simple, actions, structure), markdownToc(previewLanguage.parser)];
 }

@@ -5,6 +5,8 @@ import {syntaxTree} from "@codemirror/language";
 import {Compartment, EditorState} from "@codemirror/state";
 import {EditorView} from "@codemirror/view";
 import {inlineDecorations, markdownPreview, previewLanguage} from "../markdown-preview.mjs";
+import {headingChanges, linkAt, linkChanges, tableInsertion} from "../markdown-format.mjs";
+import {tableStructureChanges} from "../markdown-table.mjs";
 import {sourceEditBatch} from "../source-edits.mjs";
 
 const brief = readFileSync(new URL("../../../plans/research/phase-0/fixtures/pilot/brief.md", import.meta.url), "utf8")
@@ -278,4 +280,35 @@ test("save splice uses file byte offsets and keeps BOM, CRLF and adjacent Unicod
     assert.equal(original.subarray(from, to).toString(), expected);
     assert.equal(Buffer.concat([original.subarray(0, from), Buffer.from(replacement), original.subarray(to)]).toString(), updated);
     assert.deepEqual(sourceEditBatch(source, source), {profile: 1, edits: []});
+});
+
+test("link edits preserve an inline title and leave shared reference definitions intact", () => {
+    const source = '[inline](<one> "Title") and [shared][ref].\n\n[ref]: /two "Shared title"';
+    const state = EditorState.create({doc: source});
+    const tree = previewLanguage.parser.parse(source);
+    const inline = {from: 1, to: 7};
+    const updated = state.update({changes: linkChanges(inline, linkAt(tree, state, inline), "inline", "new (draft)")}).state;
+    assert.equal(updated.sliceDoc(), source.replace("<one>", "new%20%28draft%29"));
+    const from = source.indexOf("shared");
+    const shared = {from, to: from + 6};
+    const local = state.update({changes: linkChanges(shared, linkAt(tree, state, shared), "shared", "/private")}).state;
+    assert.equal(local.sliceDoc(), source.replace('[shared][ref]', '[shared](/private "Shared title")'));
+});
+
+test("changing a setext heading keeps the following paragraph intact", () => {
+    const state = EditorState.create({doc: "Heading\n-------\n\nParagraph.", selection: {anchor: 0, head: 7}});
+    const tree = previewLanguage.parser.parse(state.sliceDoc());
+    const changes = headingChanges(state, tree, 3);
+    assert.equal(state.update({changes}).state.sliceDoc(), "### Heading\n\nParagraph.");
+});
+
+test("table structure changes preserve escaped pipes, other alignment and CRLF", () => {
+    const source = "| A | B | C |\r\n| :--- | ---: | :---: |\r\n| a\\|b | text | last |\r\n\r\nTail";
+    const state = EditorState.create({doc: source, extensions: EditorState.lineSeparator.of("\r\n")});
+    const table = previewLanguage.parser.parse(state.doc.toString()).topNode.getChild("Table");
+    const changes = tableStructureChanges(state, table, "removeColumn", 1, 2);
+    const updated = state.update({changes}).state;
+    assert.equal(updated.sliceDoc(), "| A | B |\r\n| :--- | ---: |\r\n| a\\|b | text |\r\n\r\nTail");
+    const insertion = tableInsertion(state, {from: state.doc.length, to: state.doc.length}, 2, 1);
+    assert.match(insertion.insert, /^\r\n\r\n\| Column 1 \|\r\n\| --- \|\r\n\|  \|$/);
 });

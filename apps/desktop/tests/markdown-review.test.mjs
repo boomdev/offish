@@ -23,7 +23,7 @@ test("the contents list follows Markdown headings and excludes code, quotes and 
 test("comments preserve exact Unicode anchors and encode delimiters safely", () => {
     const start = EditorState.create({doc: "A😀 chosen | tail"});
     const note = "check | this --> < &\nnext line";
-    const doc = start.update({changes: commentChange(4, 10, note, "unique", date)}).state.doc;
+    const doc = start.update({changes: commentChange(4, 10, note, "unique", date, start, parser)}).state.doc;
     const [range] = reviewRanges(doc, parser);
     assert.equal(doc.sliceString(range.contentFrom, range.contentTo), "chosen");
     assert.equal(range.metadata.text, note);
@@ -79,4 +79,44 @@ test("tracking a CRLF-spanning edit keeps line separators and remains rejectable
     const rejected = edit.update({changes: ranges.flatMap(range => resolveReviewRange(range, false)), userEvent: "input.review"});
     assert.equal(rejected.state.sliceDoc(), state.sliceDoc());
     assert.match(edit.sliceDoc(), /new\r\ntext/);
+});
+
+test("consecutive Backspaces share one deletion and one footer record", () => {
+    const {state, review} = trackedState("First 😀 line");
+    const backspace = (before, from, to) => before.update({
+        changes: {from, to}, selection: {anchor: from}, userEvent: "delete.backward",
+    }).state;
+    const at = state.update({selection: {anchor: 9}}).state;
+    const first = backspace(at, 8, 9);
+    const second = backspace(first, 6, 8);
+    const [range] = second.field(review.field);
+    assert.equal(second.field(review.field).length, 1);
+    assert.equal(second.sliceDoc(range.contentFrom, range.contentTo), "😀 ");
+    assert.equal(second.selection.main.head, range.from);
+    assert.equal(second.sliceDoc().match(/offish:review-meta/g).length, 1);
+    assert.equal(range.metadata.author, "Offish");
+    assert.doesNotMatch(second.sliceDoc(range.from, range.contentFrom), /author|date/);
+    const rejected = second.update({changes: resolveReviewRange(range, false), userEvent: "input.review"});
+    assert.equal(rejected.newDoc.toString(), state.doc.toString());
+    const moved = second.update({selection: {anchor: 3}}).state;
+    assert.equal(backspace(moved, 2, 3).field(review.field).length, 2);
+});
+
+test("erasing a whole unresolved insertion cleans up its footer record", () => {
+    const {state, review} = trackedState("Start ");
+    const end = state.doc.length;
+    const inserted = state.update({changes: {from: end, insert: "x"}, userEvent: "input.type"}).state;
+    const [range] = inserted.field(review.field);
+    const erased = inserted.update({
+        changes: {from: range.contentFrom, to: range.contentTo}, userEvent: "delete.backward",
+    }).state;
+    assert.equal(erased.sliceDoc(), state.sliceDoc());
+});
+
+test("annotations before an unclosed fence retain metadata outside the literal region", () => {
+    const start = EditorState.create({doc: "Text here\n\n```\nliteral"});
+    const doc = start.update({changes: commentChange(0, 4, "Note", "id", date, start, parser)}).newDoc;
+    const [range] = reviewRanges(doc, parser);
+    assert.equal(range.metadata.date, date);
+    assert.doesNotMatch(doc.toString(), /offish:review-meta/);
 });

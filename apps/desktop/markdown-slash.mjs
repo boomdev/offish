@@ -87,7 +87,10 @@ function apply(view, command, match) {
     view.focus();
 }
 
-export function markdownSlashCommands(isEnabled = () => true) {
+export function markdownSlashCommands(isEnabled = () => true, openForm = () => false) {
+    const run = (view, command, match) => {
+        if (!openForm(view, command, match)) apply(view, command, match);
+    };
     const slashPlugin = ViewPlugin.fromClass(class {
         constructor(view) {
             this.view = view;
@@ -138,7 +141,7 @@ export function markdownSlashCommands(isEnabled = () => true) {
                 button.setAttribute("aria-selected", String(index === this.selected));
                 button.textContent = command.label;
                 button.addEventListener("mousedown", event => event.preventDefault());
-                button.addEventListener("click", () => apply(this.view, command, this.match));
+                button.addEventListener("click", () => run(this.view, command, this.match));
                 this.menu.append(button);
             });
             this.scheduleMeasure();
@@ -187,7 +190,7 @@ export function markdownSlashCommands(isEnabled = () => true) {
 
         choose() {
             if (!this.match || this.menu.hidden || this.view.composing) return false;
-            apply(this.view, this.commands[this.selected], this.match);
+            run(this.view, this.commands[this.selected], this.match);
             return true;
         }
 

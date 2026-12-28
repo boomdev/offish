@@ -89,9 +89,14 @@
         <button id="document-mode" type="button" hidden>Preview</button>
       </div>
       <div id="editor">Select a file.</div>
-      <button id="add-to-chat" type="button" aria-keyshortcuts="Control+L" hidden>
-        Add to chat <kbd aria-hidden="true">Ctrl+L</kbd>
-      </button>
+      <div id="markdown-selection" class="markdown-float" role="group" aria-label="Selection actions" aria-keyshortcuts="Alt+F10" hidden>
+        <span class="markdown-formatting"></span>
+        <button id="add-to-chat" type="button" aria-keyshortcuts="Control+L">
+          Add to chat <kbd aria-hidden="true">Ctrl+L</kbd>
+        </button>
+      </div>
+      <div id="markdown-edit-popup" class="markdown-float" role="dialog" hidden></div>
+      <div id="markdown-inline-review" class="markdown-float" role="dialog" aria-label="Text review" aria-keyshortcuts="Alt+F10" hidden></div>
       <div id="document-path-bar" hidden>
         <button id="checkpoint-open" type="button" popovertarget="review-history"
           aria-haspopup="dialog" aria-label="Manage checkpoints" title="Manage checkpoints" disabled>
@@ -573,15 +578,6 @@
   <dialog id="markdown-review-dialog" aria-labelledby="markdown-review-heading">
     <h2 id="markdown-review-heading">Review text</h2>
     <label><input id="markdown-track-changes" type="checkbox"> Track changes while editing</label>
-    <p id="markdown-comment-selection-note">Select text in the editor to add a comment.</p>
-    <form id="markdown-comment-form">
-      <label for="markdown-comment-body">Comment on selected text</label>
-      <textarea id="markdown-comment-body" rows="3" maxlength="16000" required></textarea>
-      <button type="submit">Add comment</button>
-    </form>
-    <p id="markdown-review-empty">No comments or pending changes.</p>
-    <p id="markdown-review-status" role="status"></p>
-    <ul id="markdown-review-items" aria-label="Comments and pending changes"></ul>
     <button id="markdown-review-close" type="button">Close</button>
   </dialog>
   <dialog id="sheet-names-dialog" class="sheet-names-dialog" aria-labelledby="sheet-names-heading">
