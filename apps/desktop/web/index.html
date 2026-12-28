@@ -571,7 +571,12 @@
   </dialog>
   <dialog id="sheet-names-dialog" class="sheet-names-dialog" aria-labelledby="sheet-names-heading">
     <form id="sheet-names-form">
-      <h2 id="sheet-names-heading">Named ranges</h2>
+      <div class="sheet-names-heading">
+        <h2 id="sheet-names-heading">Named ranges</h2>
+        <button id="sheet-names-cancel" type="button" class="icon-button" title="Close" aria-label="Close Named Ranges">
+          <span data-icon="x"></span>
+        </button>
+      </div>
       <p id="sheet-names-empty">No named ranges yet.</p>
       <ul id="sheet-names-list" aria-label="Named ranges"></ul>
       <label for="sheet-names-name">Name</label>
@@ -586,7 +591,6 @@
         <button id="sheet-names-goto" type="button">Go to</button>
         <button id="sheet-names-rename" type="button">Rename</button>
         <button id="sheet-names-retarget" type="button">Change range</button>
-        <button id="sheet-names-cancel" type="button">Close</button>
         <button id="sheet-names-create" type="submit">Create</button>
       </div>
     </form>

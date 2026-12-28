@@ -378,3 +378,7 @@ The locked Linux desktop rebuild, formatting check and diff check passed.
 #### Cut selection feedback
 
 The Names dialog has a Close button. Cutting a grid selection draws a dotted outline until the cut is pasted, replaced or invalidated. The frontend build and 165 Node tests passed.
+
+The Named Ranges dialog now places an icon button in the top-right heading row. Ctrl+X shows the dotted border immediately, including while the clipboard write is pending. Escape clears Cut and preserves the selection. If the clipboard already received the cells, a later paste copies them. An edit during a pending clipboard write invalidates the Cut.
+
+The frontend build, 169 Node tests, and diff check passed. A Chromium probe with a simulated clipboard verified the icon position and close behavior, the dotted border for a single cell and a rectangle, Escape before and after the write, and the paste and move routes. The native clipboard was outside this verification run.

@@ -561,6 +561,18 @@ function namesDialog(document) {
     dialog.id = "sheet-names-dialog";
     const form = document.createElement("form");
     form.id = "sheet-names-form";
+    const heading = document.createElement("div");
+    heading.className = "sheet-names-heading";
+    const title = document.createElement("h2");
+    title.id = "sheet-names-heading";
+    title.textContent = "Named ranges";
+    const close = document.createElement("button");
+    close.id = "sheet-names-cancel";
+    close.type = "button";
+    close.className = "icon-button";
+    close.setAttribute("aria-label", "Close Named Ranges");
+    heading.append(title, close);
+    form.append(heading);
     const add = (tag, id) => {
         const node = document.createElement(tag);
         node.id = id;
@@ -578,7 +590,6 @@ function namesDialog(document) {
     add("button", "sheet-names-goto");
     add("button", "sheet-names-rename");
     add("button", "sheet-names-retarget");
-    add("button", "sheet-names-cancel");
     add("button", "sheet-names-create");
     dialog.append(form);
     document.body.append(dialog);
@@ -780,6 +791,127 @@ test("cut and paste sends one guarded move and puts only the selected cells on t
         },
         clipboardWrite: async payload => { clipboard = payload; },
         clipboardRead: async () => clipboard,
+    });
+});
+
+test("cut shows the source outline immediately without changing the selection", async () => {
+    let release, started;
+    const ready = new Promise(resolve => { started = resolve; });
+    const released = new Promise(resolve => { release = resolve; });
+    await withGrid(async ({parent, grid, item}) => {
+        const panel = parent.children[0];
+        const scroll = find(panel, node => node.className === "sheet-scroll");
+        const cutting = panel.onkeydown({key: "x", ctrlKey: true, target: scroll, preventDefault() {}});
+        assert.equal(grid.selection(), "A1");
+        assert.deepEqual(item.sheetSelection, [1, 1]);
+        assert.ok(find(parent, node => node.className === "sheet-cut-outline"));
+        const selectionOutline = find(parent, node => String(node.className).includes("sheet-selection-outline"));
+        assert.ok(selectionOutline);
+        assert.match(selectionOutline.className, /sheet-selection-under-cut/);
+        assert.ok(find(parent, node => node.className === "sheet-fill"));
+        await ready;
+        release();
+        await cutting;
+        assert.ok(find(parent, node => node.className === "sheet-cut-outline"));
+        await panel.onkeydown({key: "ArrowRight", target: scroll, preventDefault() {}});
+        assert.equal(grid.selection(), "B1");
+        assert.ok(find(parent, node => node.className === "sheet-cut-outline"));
+        const moved = find(parent, node => node.className === "sheet-selection-outline");
+        assert.ok(moved);
+        assert.doesNotMatch(moved.className, /sheet-selection-under-cut/);
+    }, {
+        operate: async (operation, copyOnly) => copyOnly ? {text: "1", offish: '{"version":1,"cells":[{"value":1}]}'} : {},
+        clipboardWrite: async () => { started(); await released; },
+    });
+});
+
+test("Escape after a successful cut clears the outline and pastes as a copy", async () => {
+    let clipboard;
+    const calls = [];
+    await withGrid(async ({parent, grid, item}) => {
+        const panel = parent.children[0];
+        const scroll = find(panel, node => node.className === "sheet-scroll");
+        const foot = find(panel, node => node.className === "sheet-foot");
+        await panel.onkeydown({key: "x", ctrlKey: true, target: scroll, preventDefault() {}});
+        assert.ok(find(parent, node => node.className === "sheet-cut-outline"));
+        assert.match(foot.textContent, /^Cut /);
+        await panel.onkeydown({key: "Escape", target: scroll, preventDefault() {}});
+        assert.equal(grid.selection(), "A1");
+        assert.equal(item.sheetCut, null);
+        assert.equal(find(parent, node => node.className === "sheet-cut-outline"), null);
+        assert.doesNotMatch(foot.textContent, /^Cut /);
+        const selectionOutline = find(parent, node => node.className === "sheet-selection-outline");
+        assert.ok(selectionOutline);
+        await panel.onkeydown({key: "v", ctrlKey: true, target: scroll, preventDefault() {}});
+        assert.equal(calls.at(-1).type, "paste");
+        assert.ok(JSON.parse(clipboard.offish).sheetCut);
+    }, {
+        operate: async (operation, copyOnly) => {
+            calls.push(operation);
+            if (copyOnly) return {text: "1", offish: '{"version":1,"cells":[{"value":1}]}'};
+            return {};
+        },
+        clipboardWrite: async payload => { clipboard = payload; },
+        clipboardRead: async () => clipboard,
+    });
+});
+
+test("Escape during a deferred cut write ignores the late reply and pastes as a copy", async () => {
+    let clipboard, release, started;
+    const ready = new Promise(resolve => { started = resolve; });
+    const released = new Promise(resolve => { release = resolve; });
+    const calls = [];
+    await withGrid(async ({parent, grid, item}) => {
+        const panel = parent.children[0];
+        const scroll = find(panel, node => node.className === "sheet-scroll");
+        const foot = find(panel, node => node.className === "sheet-foot");
+        const cutting = panel.onkeydown({key: "x", ctrlKey: true, target: scroll, preventDefault() {}});
+        assert.ok(find(parent, node => node.className === "sheet-cut-outline"));
+        await ready;
+        await panel.onkeydown({key: "Escape", target: scroll, preventDefault() {}});
+        assert.equal(grid.selection(), "A1");
+        assert.equal(find(parent, node => node.className === "sheet-cut-outline"), null);
+        release();
+        await cutting;
+        assert.equal(item.sheetCut, null);
+        assert.equal(find(parent, node => node.className === "sheet-cut-outline"), null);
+        assert.doesNotMatch(foot.textContent, /^Cut /);
+        assert.ok(JSON.parse(clipboard.offish).sheetCut);
+        await panel.onkeydown({key: "ArrowRight", target: scroll, preventDefault() {}});
+        await panel.onkeydown({key: "v", ctrlKey: true, target: scroll, preventDefault() {}});
+        assert.deepEqual(calls.map(item => item.type), ["copy", "paste"]);
+        assert.equal(calls.at(-1).origin, "B1");
+    }, {
+        operate: async (operation, copyOnly) => {
+            calls.push(operation);
+            if (copyOnly) return {text: "1", offish: '{"version":1,"cells":[{"value":1}]}'};
+            return {};
+        },
+        clipboardWrite: async payload => {
+            clipboard = payload;
+            started();
+            await released;
+        },
+        clipboardRead: async () => clipboard,
+    });
+});
+
+test("a sheet edit during a cut clipboard write discards the pending cut", async () => {
+    let startWrite, finishWrite;
+    const writing = new Promise(resolve => { startWrite = resolve; });
+    const written = new Promise(resolve => { finishWrite = resolve; });
+    await withGrid(async ({parent, item}) => {
+        const panel = parent.children[0];
+        const scroll = find(panel, node => node.className === "sheet-scroll");
+        const cutting = panel.onkeydown({key: "x", ctrlKey: true, target: scroll, preventDefault() {}});
+        await writing;
+        item.text += "data:\n  A1: 2\n";
+        finishWrite();
+        await cutting;
+        assert.equal(item.sheetCut, null);
+        assert.equal(find(parent, node => node.className === "sheet-cut-outline"), null);
+    }, {
+        clipboardWrite: async () => { startWrite(); await written; },
     });
 });
 

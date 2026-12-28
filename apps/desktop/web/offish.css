@@ -639,6 +639,10 @@ dialog::backdrop { background: #0006; }
 #pdf-correction-prompt { width: 100%; font: inherit; resize: vertical; }
 #entry-dialog input, #import-dialog input { display: block; margin: .3rem 0 .8rem; font: inherit; }
 .sheet-names-dialog { width: min(32rem, calc(100% - 2rem)); }
+.sheet-names-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin: 0 0 .6rem; }
+.sheet-names-heading h2 { margin: 0; }
+.sheet-names-heading .icon-button { margin-inline-start: auto; }
+.sheet-names-heading .icon-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sheet-names-dialog input { display: block; width: 100%; margin: .3rem 0 .8rem; font: inherit; }
 .sheet-names-dialog ul { list-style: none; margin: 0 0 .8rem; padding: 0; max-height: 10rem; overflow: auto; }
 .sheet-names-dialog li button { width: 100%; text-align: left; }
@@ -810,6 +814,7 @@ dialog::backdrop { background: #0006; }
 .sheet-names-button { height:2rem; }
 .sheet-selection-outline,.sheet-reference-outline { position:absolute; z-index:1; border:2px solid var(--accent); pointer-events:none; }
 .sheet-reference-outline { border-color:#3b82f6; }
+.sheet-selection-under-cut { border-color: transparent; }
 .sheet-cut-outline { position:absolute; z-index:3; border:2px dotted var(--accent); pointer-events:none; }
 .sheet-row .gridcell.dependent { box-shadow:inset 0 0 0 2px #d97706; }
 .sheet-row .gridcell.review-direct { box-shadow:inset 0 0 0 999px color-mix(in srgb,#dc2626 20%,transparent),inset 0 0 0 2px #dc2626; }

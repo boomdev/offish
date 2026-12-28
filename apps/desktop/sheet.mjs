@@ -396,12 +396,18 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
                 : range;
             drawOutline(visibleRange, "sheet-reference-outline");
         }
+        let cutRange = null;
         if (item.sheetCut && targetUnchanged(item.sheetCut)) {
             const [start, end] = item.sheetCut.range.split(":");
             const a = coordinates(start), b = coordinates(end ?? start);
-            if (a && b) drawOutline(normalizeRange(a, b), "sheet-cut-outline");
+            if (a && b) {
+                cutRange = normalizeRange(a, b);
+                drawOutline(cutRange, "sheet-cut-outline");
+            }
         }
-        const corner = drawOutline(box, "sheet-selection-outline");
+        const cutCoincident = cutRange && cutRange.left === box.left && cutRange.top === box.top
+            && cutRange.right === box.right && cutRange.bottom === box.bottom;
+        const corner = drawOutline(box, cutCoincident ? "sheet-selection-outline sheet-selection-under-cut" : "sheet-selection-outline");
         if (!headerSel && corner) {
             const handle = element("div", fragment, "sheet-fill");
             handle.style.left = (corner.right - 5) + "px";
@@ -436,12 +442,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         input.value = item.cellDraft?.value ?? value();
         grid.setAttribute("aria-activedescendant", "sheet-" + address());
         grid.ariaLabel = `Spreadsheet selection ${selection()}, active cell ${address()}`;
-        const cell = cells.get(address());
-        foot.textContent = merge && (merge[0] !== col || merge[1] !== row)
-            ? "Merged cell · Edit " + columnName(merge[0]) + merge[1]
-            : cell?.error ? formulaErrorStatus(cell)
-            : cell?.kind === "formula" ? "Formula · " + cell.input + "  →  " + cell.value
-            : "F2 to edit  ·  Enter or Tab to commit  ·  Esc to cancel";
+        foot.textContent = selectionStatus();
         requestScan();
         updateFormulaReferences();
         size();
@@ -452,6 +453,15 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         }
         draw();
         if (focus) grid.focus({preventScroll: true});
+    }
+    function selectionStatus() {
+        const merge = mergeBox(merges, col, row);
+        const cell = cells.get(address());
+        return merge && (merge[0] !== col || merge[1] !== row)
+            ? "Merged cell · Edit " + columnName(merge[0]) + merge[1]
+            : cell?.error ? formulaErrorStatus(cell)
+            : cell?.kind === "formula" ? "Formula · " + cell.input + "  →  " + cell.value
+            : "F2 to edit  ·  Enter or Tab to commit  ·  Esc to cancel";
     }
     function resolveName(name) {
         const named = names.find(item => item.name.toLowerCase() === name.toLowerCase());
@@ -598,25 +608,43 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         }
     }
     let clipboardWork = Promise.resolve();
+    function clearCutFeedback() {
+        item.sheetCut = null;
+        if (String(foot.textContent).startsWith("Cut ")) foot.textContent = selectionStatus();
+        draw();
+    }
     function copy(cutting = false) {
         const target = captureTarget();
         const current = () => panel.isConnected && targetUnchanged(target);
+        const cut = cutting ? target : item.sheetCut;
+        if (cutting) {
+            item.sheetCut = cut;
+            draw();
+        }
         const task = clipboardWork.then(async () => {
-            if (!current()) return;
-            const payload = await operate({type: "copy", range: target.range}, true);
-            if (!payload || !current()) return;
-            if (cutting) {
-                const marker = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-                const offish = JSON.stringify({...clipboardMetadata(payload), sheetCut: marker});
-                await clipboardWrite({...payload, offish});
-                if (current()) item.sheetCut = {...target, marker};
-            } else {
-                await clipboardWrite(payload);
-                item.sheetCut = null;
-            }
-            if (current()) {
+            try {
+                if (!current() || (cutting && item.sheetCut !== cut)) return;
+                const payload = await operate({type: "copy", range: target.range}, true);
+                if (!payload || !current()) return;
+                if (cutting) {
+                    if (item.sheetCut !== cut) return;
+                    const marker = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+                    const offish = JSON.stringify({...clipboardMetadata(payload), sheetCut: marker});
+                    await clipboardWrite({...payload, offish});
+                    if (item.sheetCut !== cut || !current()) return;
+                    cut.marker = marker;
+                } else {
+                    await clipboardWrite(payload);
+                    if (item.sheetCut === cut) item.sheetCut = null;
+                    if (!current() || item.sheetCut) return;
+                }
                 foot.textContent = (cutting ? "Cut " : "Copied ") + target.range;
                 draw();
+            } catch (error) {
+                if (cutting && (item.sheetCut !== cut || !current())) return;
+                throw error;
+            } finally {
+                if (cutting && item.sheetCut === cut && !cut.marker) clearCutFeedback();
             }
         });
         clipboardWork = task.catch(() => {});
@@ -630,13 +658,10 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         if (!panel.isConnected || !targetUnchanged(target)) return;
         const marker = clipboardMetadata(payload)?.sheetCut;
         const cut = item.sheetCut;
-        if (mode === "all" && cut && marker === cut.marker) {
+        if (mode === "all" && cut?.marker && marker === cut.marker) {
             if (!targetUnchanged(cut)) throw new Error("The cut cells changed. Cut the selection again.");
             const guard = () => panel.isConnected && targetUnchanged(cut) && item.sheetCut === cut;
-            if (await run({type: "move", range: cut.range, origin: target.origin}, guard)) {
-                item.sheetCut = null;
-                draw();
-            }
+            if (await run({type: "move", range: cut.range, origin: target.origin}, guard) && item.sheetCut === cut) clearCutFeedback();
             return;
         }
         await run({type: "paste", origin: target.origin, mode, payload});
@@ -1102,6 +1127,11 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             } else if (lower === "c") { e.preventDefault(); return copy().catch(error => { report(error); foot.textContent = String(error); }); }
             else if (lower === "x") { e.preventDefault(); return copy(true).catch(error => { report(error); foot.textContent = String(error); }); }
             else if (lower === "v") { e.preventDefault(); return paste(e.shiftKey ? "values" : "all").catch(error => { report(error); foot.textContent = String(error); }); }
+            return;
+        }
+        if (key === "Escape" && e.target === grid && item.sheetCut) {
+            e.preventDefault();
+            clearCutFeedback();
             return;
         }
         if (calculating || (e.target !== grid && e.target !== input)) return;
