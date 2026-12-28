@@ -58,14 +58,24 @@ context limits still apply. Use smaller batches for very large edits.
 
 ### Edit Markdown
 
-Editable Markdown opens in **Live preview**. The active line keeps its
-Markdown syntax visible. Use the mode selector beside the tabs to choose
-**Simple** or **Source**. Simple keeps supported syntax hidden while editing.
+Editable Markdown opens in **Preview**. Use the mode selector beside the tabs
+to switch between **Preview** and **Source**. The preview setting controls
+whether Markdown syntax is visible on the active line.
 Click a plain-text cell in a supported table and type a new value. Use
 Shift+Enter for a line break inside the cell. Press Enter or click another
 cell to apply the edit, or press Escape to cancel. Save with Ctrl+S.
 Use Source for cells that contain Markdown formatting. Images resolve
 inside the document's workspace root.
+
+In Preview or Source, type `/` at the start of a line or after a space to open
+formatting and insert commands. Type to filter, use ↑ or ↓ to select, and
+press Tab to apply. The **Table of contents** command adds a list of heading
+links in Preview.
+
+Select text and open **Review text** to add a comment. Turn on **Track
+changes while editing** to mark insertions and deletions. The same dialog
+lets you jump to comments and accept or reject pending edits. Saving keeps
+these annotations in the Markdown file.
 
 Use **Edit → Find in Workspace** or Ctrl+Shift+F to search saved UTF-8 text
 across all open roots. Select a result to jump to the matching line.
@@ -279,6 +289,11 @@ Save the Markdown document, then choose **File → Export DOCX…** or
 **File → Export PDF…**. Save As can write inside or outside the workspace.
 Offish asks before replacing an existing file and shows the style
 substitution report after export.
+
+DOCX import and export preserve supported anchored comments, pending text
+changes and heading-based tables of contents. In Word, update the exported
+TOC field to calculate page numbers. The conversion report identifies
+unsupported review and layout details.
 
 Both formats use Pandoc 3.11 in the existing Bubblewrap and systemd user
 sandbox. PDF export also uses WeasyPrint 70.0 and Liberation fonts. The

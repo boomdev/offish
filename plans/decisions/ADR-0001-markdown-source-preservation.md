@@ -58,6 +58,14 @@ Keep Markdown bytes authoritative and edit through tracked source spans.
 - Decide separately when persistent cross-document IDs or print metadata
   justify tags or a sidecar.
 
+### P3-09 Markdown review extensions
+
+The standalone `<!-- offish:toc -->` directive generates a table of contents from the document headings. The editor uses heading positions, so duplicate headings remain separate destinations. Word uses its own pagination when updating the exported TOC field.
+
+Inline `offish:comment-start` and `offish:comment-end` comments share an ID and surround the annotated text. The opening marker carries a JSON object with `id`, `text`, and optional `author` and `date` strings. The closing marker carries the ID alone. Paired `offish:insertion-start` and `offish:deletion-start` markers carry optional author and date strings in JSON and end with the corresponding `-end` marker. Marker payloads escape HTML-comment delimiters and pipe characters with JSON Unicode escapes.
+
+Keep the anchored and pending text in the Markdown buffer. Preview hides the marker syntax and indicates the review ranges. Accepting an insertion or rejecting a deletion keeps its text and removes the metadata. Rejecting an insertion or accepting a deletion removes its text. Source mode exposes the Markdown. The Track Changes toggle applies to the open editing session. Pending changes and comments are saved with the document.
+
 ## Consequences
 
 - External tools and Git see minimal, readable diffs.

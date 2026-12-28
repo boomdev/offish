@@ -38,6 +38,14 @@ through the authorised workspace boundary. The desktop preview accepts
 PNG, JPEG, GIF, WebP and SVG images up to 4 MiB. The preview does not
 fetch remote images or render scriptable content from raw HTML.
 
+P3-09 reserves a standalone `<!-- offish:toc -->` directive and paired
+`offish:comment-start`, `offish:insertion-start` and
+`offish:deletion-start` annotations. The
+[review extension](../../decisions/ADR-0001-markdown-source-preservation.md#p3-09-markdown-review-extensions)
+defines the paired end markers and JSON metadata. The annotations stay in
+the Markdown file. Preview renders them as heading navigation or text review
+ranges, while Source shows their syntax.
+
 ## Source coordinates and edits
 
 - The UTF-8 file is authoritative. Canonical ranges are absolute, zero-based,

@@ -7,12 +7,15 @@ import { fitPanes, paneWidth } from "./layout.mjs";
 import { setupTabDrag, setupTabScroll } from "./tab-scroll.mjs";
 import { inlineReview, reviewHunks } from "./inline-review.mjs";
 import { listEnter, listTab } from "./list-enter.mjs";
-import { markdownPreview } from "./markdown-preview.mjs";
+import { markdownPreview, previewLanguage } from "./markdown-preview.mjs";
+import { commentChange, markdownReview, resolveReviewRange } from "./markdown-review.mjs";
+import { jumpToMarkdown } from "./markdown-toc.mjs";
 import {createExportTemplatePicker} from "./export-templates.mjs";
 import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
 import { isSheet, futureSheet, sheetGrid, sheetVersion, acceptSheetOperationReply } from "./sheet.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
+import { markdownSlashCommands } from "./markdown-slash.mjs";
 
 import { sourceExcerpt } from "./composer.mjs";
 import {defaultBundleName, displayPath, editTargetSelection, fileImportAction, folderImportActions, gitRowLabel, importBundleName, isDocx, isMarkdown, isPng, isSvg, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
@@ -359,6 +362,9 @@ function activeDocumentMode() {
 function renderDocumentMode() {
     const button = $("document-mode");
     const current = activeDocumentMode();
+    $("markdown-review-open").hidden = !canPreview(active);
+    $("markdown-review-open").disabled = Boolean(active?.review || active?.reviewBusy);
+    $("markdown-review-open").textContent = active?.trackMarkdownChanges ? "Review text · Tracking on" : "Review text";
     button.hidden = !current;
     if (!current) return;
     const options = documentModes[current.kind];
@@ -625,6 +631,102 @@ function previewFor(item) {
         path: item.path, reference,
     }), {simple, actions: simple ? tableActions(item) : undefined}) : [];
 }
+
+function markdownReviewFor(item) {
+    return markdownReview(previewLanguage.parser, {
+        tracking: () => item.trackMarkdownChanges && !item.review && !item.reviewBusy,
+        preview: () => usePreview(item) && !item.review,
+        blocked: status,
+    });
+}
+
+$("markdown-review-open").onclick = () => {
+    const item = active, view = editor;
+    if (!view || !canPreview(item) || item.review || item.reviewBusy) return;
+    const dialog = $("markdown-review-dialog");
+    const form = $("markdown-comment-form");
+    const body = $("markdown-comment-body");
+    const list = $("markdown-review-items");
+    const track = $("markdown-track-changes");
+    const current = () => active === item && editor === view && !item.review && !item.reviewBusy;
+    const apply = changes => view.dispatch({changes, userEvent: "input.review",
+        annotations: isolateHistory.of("full")});
+    const action = (label, run) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.onclick = () => { if (current()) run(); };
+        return button;
+    };
+    const draw = () => {
+        const ranges = view.state.field(item.markdownReview.field);
+        const {from, to} = view.state.selection.main;
+        const crossesMarker = ranges.some(range =>
+            (from < range.contentFrom && to > range.from) ||
+            (from < range.to && to > range.contentTo));
+        form.hidden = from === to || crossesMarker;
+        $("markdown-comment-selection-note").hidden = !form.hidden;
+        list.replaceChildren();
+        $("markdown-review-empty").hidden = Boolean(ranges.length);
+        for (const range of ranges) {
+            const row = document.createElement("li");
+            const label = document.createElement("strong");
+            const kind = {comment: "Comment", insertion: "Insertion", deletion: "Deletion"}[range.kind];
+            label.textContent = typeof range.metadata.author === "string" && range.metadata.author
+                ? kind + " by " + range.metadata.author : kind;
+            const excerpt = document.createElement("p");
+            excerpt.textContent = view.state.doc.sliceString(range.contentFrom, range.contentTo).slice(0, 240);
+            row.append(label, excerpt);
+            if (range.kind === "comment") {
+                const comment = document.createElement("p");
+                comment.className = "markdown-comment-text";
+                comment.textContent = range.metadata.text;
+                row.append(comment);
+            }
+            const remove = accept => {
+                const changes = resolveReviewRange(range, accept, ranges);
+                if (!changes) {
+                    $("markdown-review-status").textContent = "Resolve the overlapping comment or change first.";
+                    return;
+                }
+                $("markdown-review-status").textContent = "";
+                apply(changes);
+                draw();
+            };
+            const actions = document.createElement("div");
+            actions.className = "entry-buttons";
+            actions.append(action("Go to text", () => {
+                dialog.close();
+                jumpToMarkdown(view, range.contentFrom, range.contentTo);
+            }));
+            if (range.kind === "comment") actions.append(action("Delete comment", () => remove(true)));
+            else actions.append(action("Accept", () => remove(true)), action("Reject", () => remove(false)));
+            row.append(actions);
+            list.append(row);
+        }
+    };
+    track.checked = Boolean(item.trackMarkdownChanges);
+    track.onchange = () => {
+        if (!current()) return;
+        item.trackMarkdownChanges = track.checked;
+        renderDocumentMode();
+    };
+    body.value = "";
+    $("markdown-review-status").textContent = "";
+    form.onsubmit = event => {
+        event.preventDefault();
+        if (!current() || form.hidden || !body.value.trim()) return;
+        const {from, to} = view.state.selection.main;
+        const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+        apply(commentChange(from, to, body.value.trim(), id, new Date().toISOString()));
+        dialog.close();
+        view.focus();
+    };
+    draw();
+    dialog.showModal();
+    if (!form.hidden) body.focus();
+};
+$("markdown-review-close").onclick = () => $("markdown-review-dialog").close();
 
 function bytesToBlobUrl(bytes, mime = "image/png") {
     return URL.createObjectURL(new Blob([new Uint8Array(bytes)], {type: mime}));
@@ -1202,6 +1304,7 @@ function display(item, focusEditor = true) {
         const text = item.text.slice(bom.length);
         const separator = /\r\n/.test(text) && !/\r(?!\n)|(?<!\r)\n/.test(text) ? "\r\n" : "\n";
         const cached = item.editorState;
+        if (item.kind === "markdown") item.markdownReview ??= markdownReviewFor(item);
         editor = new EditorView({
             parent: $("editor"),
             state: cached ?? EditorState.create({
@@ -1214,6 +1317,8 @@ function display(item, focusEditor = true) {
                     editorPreview.of(item.review ? [] : previewFor(item)),
                     editorLines.of(sourceLineNumbers(item)),
                     history(), normalizeCrlf, keymap.of(historyKeymap),
+                    ...(item.kind === "markdown" ? [markdownSlashCommands(() => !item.readOnly && !item.review && !item.reviewBusy)] : []),
+                    ...(item.markdownReview?.extensions ?? []),
                     saveShortcut(all => { saveRequested(all).catch(report); }),
                     keymap.of([
                         {key: "Enter", run: continueList},

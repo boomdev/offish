@@ -42,6 +42,10 @@ return {
     Image = image_export,
     Link = link_export,
     RawInline = function(element) return pandoc.Str(element.text) end,
-    RawBlock = function(element) return pandoc.Para({pandoc.Str(element.text)}) end
+    RawBlock = function(element)
+      if element.format ~= 'openxml' then
+        return pandoc.Para({pandoc.Str(element.text)})
+      end
+    end
   }
 }

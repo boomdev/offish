@@ -1,11 +1,13 @@
 import {Language, defineLanguageFacet, languageDataProp, syntaxTree} from "@codemirror/language";
 import {StateField} from "@codemirror/state";
 import {Decoration, EditorView, ViewPlugin, WidgetType} from "@codemirror/view";
-import {Table, parser} from "@lezer/markdown";
+import {Strikethrough, Table, parser} from "@lezer/markdown";
+import {markdownToc} from "./markdown-toc.mjs";
+import {reviewMarkerText} from "./markdown-review.mjs";
 
 const isClosingFence = line => line === "---" || line === "...";
 const languageData = defineLanguageFacet();
-const markdown = parser.configure([Table, {props: [languageDataProp.add(type => type.isTop ? languageData : undefined)]}]);
+const markdown = parser.configure([Table, Strikethrough, {props: [languageDataProp.add(type => type.isTop ? languageData : undefined)]}]);
 const frontMatterParser = markdown.configure({
     defineNodes: [{name: "FrontMatter", block: true}],
     parseBlock: [{
@@ -122,6 +124,7 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                     return false;
                 case "StrongEmphasis": ranges.push(mark("cm-preview-strong").range(node.from, node.to)); break;
                 case "Emphasis": ranges.push(mark("cm-preview-emphasis").range(node.from, node.to)); break;
+                case "Strikethrough": ranges.push(mark("cm-preview-strikethrough").range(node.from, node.to)); break;
                 case "InlineCode": ranges.push(mark("cm-preview-code").range(node.from, node.to)); break;
                 case "Link": ranges.push(mark("cm-preview-link").range(node.from, node.to)); break;
                 case "QuoteMark":
@@ -131,7 +134,7 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                 case "HeaderMark":
                     if (!editing) hide(ranges, state, node, undefined, true);
                     return false;
-                case "EmphasisMark": case "CodeMark":
+                case "EmphasisMark": case "StrikethroughMark": case "CodeMark":
                     if (!editing) hide(ranges, state, node);
                     return false;
                 case "LinkMark": case "URL": case "LinkTitle": {
@@ -310,6 +313,8 @@ function parsedTables(state, actions) {
     const tables = [];
     syntaxTree(state).iterate({enter(node) {
         if (node.name !== "Table") return !["Paragraph", "FrontMatter", "HTMLBlock", "CommentBlock"].includes(node.name);
+        // Keep annotated cells in the editor so their inline review ranges stay visible.
+        if (reviewMarkerText.test(state.sliceDoc(node.from, node.to))) return false;
         const rows = [];
         for (let row = node.node.firstChild; row; row = row.nextSibling) {
             if (row.name !== "TableHeader" && row.name !== "TableRow") continue;
@@ -369,5 +374,5 @@ export function markdownPreview(loadImage, {simple = false, actions} = {}) {
             }
         }
     }, {decorations: plugin => plugin.decorations});
-    return [previewLanguage, inline, tablePreview(simple, actions)];
+    return [previewLanguage, inline, tablePreview(simple, actions), markdownToc(previewLanguage.parser)];
 }

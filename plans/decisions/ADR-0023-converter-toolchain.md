@@ -29,7 +29,7 @@ LibreOffice adds a larger runtime and needs a separate Markdown conversion path.
 
 ### DOCX import (P3-05)
 
-Run Pandoc from the job's isolated output directory:
+The initial import ran Pandoc from the job's isolated output directory:
 
 ```sh
 pandoc -f docx /input/source.docx -t gfm-raw_html --track-changes=reject --extract-media=assets -o document.md
@@ -37,7 +37,11 @@ pandoc -f docx /input/source.docx -t gfm-raw_html --track-changes=reject --extra
 
 Before conversion, inspect the bounded DOCX package with a namespace-aware XML reader. Follow its internal relationships to the WordprocessingML parts, including the main document and related stories such as notes and headers. Detect comment parts or anchors and tracked revision elements, including insertions, deletions, moves, and property changes. Record the detected categories in the loss report, without copying comment bodies or author metadata. Apply the archive and XML limits below during this inspection. Ignore external relationships for inspection, preserve ordinary hyperlinks as links, and block external media, includes, and embedded object execution. Report omissions attributable to these restrictions. See [WordprocessingML revision examples](https://learn.microsoft.com/en-us/office/open-xml/word/how-to-accept-all-revisions-in-a-word-processing-document).
 
-For supported text revisions, the derivative reflects the text before pending edits. Pandoc's explicit reject mode excludes pending insertions and restores pending deletions. Report unsupported revision forms as fidelity losses and stop with an actionable error if the pre-edit text cannot be established for the affected content. The original retains all revision and comment data. Validate the output against [Offish Markdown profile v1](ADR-0001-markdown-source-preservation.md), verify extracted image links resolve to regular files within the import bundle, and report any dropped content or layout. Include the source hash, converter version, and asset paths.
+The [P3-09 review amendment](#p3-09--markdown-review-and-table-of-contents) replaces reject mode for supported text revisions. The original retains all revision and comment data. Validate the output against [Offish Markdown profile v1](ADR-0001-markdown-source-preservation.md), verify extracted image links resolve to regular files within the import bundle, and report any dropped content or layout. Include the source hash, converter version, and asset paths.
+
+### P3-09 · Markdown review and table of contents
+
+Use the isolated DOCX reader with `--track-changes=all` for supported review data. Encode comments and inline insertions and deletions as reserved Markdown comments, leaving their anchored text in the source. Keep a generated table of contents at a standalone `<!-- offish:toc -->` marker. On DOCX output, restore Word comment ranges and revision markup, and represent the TOC as a field that Word paginates when updated. Preserve the package checks, bounds and original document. Report unsupported Word layout, revision and comment forms. Keep comment bodies and author details in the Markdown derivative and out of conversion reports.
 
 ### PDF extraction and OCR (P3-06, P3-T04)
 

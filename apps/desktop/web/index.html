@@ -85,6 +85,7 @@
         <input class="tab-gutter" type="range" min="0" value="0" hidden
           aria-label="Scroll document tabs" aria-controls="tabs">
         <button id="pdf-correct-open" type="button" hidden>Correct PDF page…</button>
+        <button id="markdown-review-open" type="button" aria-haspopup="dialog" hidden>Review text</button>
         <button id="document-mode" type="button" hidden>Preview</button>
       </div>
       <div id="editor">Select a file.</div>
@@ -568,6 +569,20 @@
     </form>
     <p id="search-status" role="status"></p>
     <ul id="search-results" aria-label="Search matches"></ul>
+  </dialog>
+  <dialog id="markdown-review-dialog" aria-labelledby="markdown-review-heading">
+    <h2 id="markdown-review-heading">Review text</h2>
+    <label><input id="markdown-track-changes" type="checkbox"> Track changes while editing</label>
+    <p id="markdown-comment-selection-note">Select text in the editor to add a comment.</p>
+    <form id="markdown-comment-form">
+      <label for="markdown-comment-body">Comment on selected text</label>
+      <textarea id="markdown-comment-body" rows="3" maxlength="16000" required></textarea>
+      <button type="submit">Add comment</button>
+    </form>
+    <p id="markdown-review-empty">No comments or pending changes.</p>
+    <p id="markdown-review-status" role="status"></p>
+    <ul id="markdown-review-items" aria-label="Comments and pending changes"></ul>
+    <button id="markdown-review-close" type="button">Close</button>
   </dialog>
   <dialog id="sheet-names-dialog" class="sheet-names-dialog" aria-labelledby="sheet-names-heading">
     <form id="sheet-names-form">

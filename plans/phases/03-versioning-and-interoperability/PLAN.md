@@ -427,3 +427,15 @@ Use the selected workspace Markdown path and the existing workspace path boundar
 On 30 November 2026, the native acceptance check used a locked debug desktop build and a disposable repository in the nested Omarchy session. Keyboard navigation opened the view through Shift+F10 and through the file's action button. The patch showed the saved file against HEAD and excluded a separately staged version and unsaved draft. The commit subject appeared, Refresh reloaded the patch, and both Escape and Close returned focus to the trigger. File bytes, index bytes, HEAD, and the unsaved draft were preserved. Rust Git fixtures also covered literal paths, nested workspace roots, path confinement, configured Git filters, and the ten-commit cap.
 
 The editor build, 46 Node tests, 72 Rust tests with four existing ignores, formatting check, locked native build, and diff check passed. System Clippy completed with existing warnings. After three supervised backend stalls, Codex implemented the backend under the workflow fallback. A supervised desktop attempt stalled, and the maintainer then launched Cursor directly to implement the desktop view. Codex reviewed and accepted the resulting changes. The manual run has no wrapper usage record.
+
+### P3-09 · Markdown commands and Word review round trips
+
+DOC-01, ED-01, IO-01 and IO-02. Add the same slash menu to Preview and Source. Extend the Markdown profile with a clickable table of contents and inline review annotations. Preserve the earlier import policy in the historical P3-05 record. New imports retain supported comments and pending text edits and continue to report unsupported Word review constructs.
+
+Verify keyboard filtering and insertion in both modes, editable source and clickable TOC entries, selection comments across save and reopen, and accept/reject for tracked insertions, deletions and replacements. Inspect native OOXML fields, comment ranges and revision elements in an exported package and reimport it through the ordinary conversion path. Retain the converter isolation and file publication rules from ADR-0023.
+
+The clean frontend build and 180 Node tests passed. Chromium verified slash filtering and keyboard selection in Source and Preview, TOC navigation, review highlights and acceptance. A separate Chromium run of the app shell with simulated workspace calls verified comment creation, the review dialog, the tracking toggle and the visibility of annotations in Source.
+
+The isolated Pandoc 3.11 round trip verified a native TOC field, a comment spanning two paragraphs, inserted and deleted runs, and reimport of all three kinds of data. Word calculates page numbers when the exported field is updated. Microsoft Word itself and the Windows runtime were outside this verification run.
+
+The locked Linux desktop build and the full no-default-features Rust suite passed with 407 tests and 33 ignored. The isolated DOCX/PDF export fixture also passed. Rust formatting and diff checks passed.

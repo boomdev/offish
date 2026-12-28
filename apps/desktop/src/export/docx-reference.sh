@@ -6,6 +6,6 @@ if [ "$pandoc_version" != 'pandoc 3.11' ]; then
   exit 1
 fi
 pandoc -f gfm-yaml_metadata_block-tex_math_dollars-tex_math_gfm \
-  /input/document.md --lua-filter=/input/assets/filter.lua \
+  /input/document.md --lua-filter=/input/assets/review.lua --lua-filter=/input/assets/filter.lua \
   --reference-doc=/input/assets/reference.docx -o /output/document.docx
 exec tar -C /output -cf - pandoc-version.txt document.docx

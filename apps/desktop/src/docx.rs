@@ -2,7 +2,10 @@
 
 pub use crate::converter::ImportControl;
 use crate::converter::{self, MARKDOWN_LIMIT, SOURCE_LIMIT, sha256};
+use crate::export::review;
 use crate::workspace::Workspace;
+#[path = "docx/toc.rs"]
+mod toc;
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use quick_xml::{events::Event as XmlEvent, name::ResolveResult, reader::NsReader};
 use std::{
@@ -22,19 +25,24 @@ const IMAGE_LIMIT: usize = 4 * 1024 * 1024;
 const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const STRICT_WORD_NS: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
 const RELATION_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const PANDOC_COMMAND: &str = "pandoc -f docx /input/source.docx -t gfm-raw_html --track-changes=reject --extract-media=assets -o document.md";
+const PANDOC_COMMAND: &str = "pandoc -f docx /input/source.docx -t gfm-raw_html --track-changes=all --wrap=none --lua-filter=import-review.lua --extract-media=assets -o document.md";
 #[cfg(target_os = "linux")]
 const PANDOC_SCRIPT: &str = "\
 set -eu
 pandoc --version > /output/converter-version.txt
 cd /output
-pandoc -f docx /input/source.docx -t gfm-raw_html --track-changes=reject --extract-media=assets -o document.md
+pandoc -f docx /input/source.docx -t gfm-raw_html --track-changes=all --wrap=none --lua-filter=/input/assets/import-review.lua --extract-media=assets -o document.md
 exec tar -C /output -cf - .
 ";
+
+const IMPORT_REVIEW_FILTER: &[u8] = include_bytes!("docx/import-review.lua");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LossKind {
     Comments,
+    UnsupportedComment,
+    Toc,
+    UnsupportedToc,
     Insertions,
     Deletions,
     PropertyChanges,
@@ -50,15 +58,27 @@ impl LossKind {
         let (category, detail) = match self {
             Self::Comments => (
                 "comments",
-                "Comments were omitted from the Markdown. They remain in the original DOCX and its preserved copy.",
+                "Supported anchored comments were converted to Markdown review markers with plain-text bodies. Word-only replies, resolution state and rich formatting stay in the original DOCX.",
+            ),
+            Self::UnsupportedComment => (
+                "comments",
+                "Some Word comment anchors were unavailable for conversion. Their complete data remains in the original DOCX and its preserved copy.",
+            ),
+            Self::Toc => (
+                "table of contents",
+                "The table of contents was converted to a Markdown marker. Its heading list is generated from the document. Word pagination and cached page numbers were omitted.",
+            ),
+            Self::UnsupportedToc => (
+                "table of contents",
+                "A Word table of contents had ambiguous boundaries. Its readable text was left to the converter and its live field remains in the original DOCX.",
             ),
             Self::Insertions => (
                 "revisions",
-                "Pending insertions were excluded so the Markdown shows the text from before those edits.",
+                "Pending insertions were converted to Markdown review markers.",
             ),
             Self::Deletions => (
                 "revisions",
-                "Pending deletions were kept so the Markdown shows the text from before those edits.",
+                "Pending deletions were converted to Markdown review markers.",
             ),
             Self::PropertyChanges => (
                 "revisions",
@@ -107,6 +127,7 @@ pub struct Imported {
 #[derive(Debug)]
 struct Inspection {
     losses: BTreeSet<LossKind>,
+    toc: Option<toc::Replacement>,
 }
 
 struct Limits {
@@ -224,9 +245,14 @@ fn import_between_with(
     let destination = destination_workspace.prepare_import_destination(parent, name)?;
     let original = source_workspace.read_bounded(source, SOURCE_LIMIT)?;
     let hash = sha256(&original);
-    let inspection = inspect_docx(&original, &Limits::default())?;
+    let mut inspection = inspect_docx(&original, &Limits::default())?;
     control.check()?;
-    let conversion = convert(&original, control)?;
+    let staged = inspection
+        .toc
+        .as_ref()
+        .map(|replacement| toc::package(&original, replacement))
+        .transpose()?;
+    let conversion = convert(staged.as_deref().unwrap_or(&original), control)?;
     control.check()?;
     let again = source_workspace.read_bounded(source, SOURCE_LIMIT)?;
     if again != original {
@@ -246,6 +272,30 @@ fn import_between_with(
     let markdown_text = std::str::from_utf8(markdown).map_err(|_| {
         invalid("Pandoc returned Markdown that is not UTF-8. Nothing was published.")
     })?;
+    let toc_markdown;
+    let markdown_text = if let Some(replacement) = &inspection.toc {
+        if markdown_text
+            .lines()
+            .filter(|line| line.trim() == replacement.marker)
+            .count()
+            != replacement.count
+        {
+            return Err(invalid(
+                "Pandoc could not preserve the position of a Word table of contents. Nothing was published.",
+            ));
+        }
+        toc_markdown = markdown_text.replace(&replacement.marker, review::TOC);
+        &toc_markdown
+    } else {
+        markdown_text
+    };
+    let (comments, missing_comments) = review::import_comments(markdown_text);
+    if inspection.losses.contains(&LossKind::Comments) && (!comments || missing_comments) {
+        inspection.losses.insert(LossKind::UnsupportedComment);
+        if !comments {
+            inspection.losses.remove(&LossKind::Comments);
+        }
+    }
     let assets = validate_markdown(markdown_text, &conversion.files)?;
     let losses: Vec<Loss> = inspection
         .losses
@@ -396,12 +446,18 @@ fn inspect_docx(bytes: &[u8], limits: &Limits) -> io::Result<Inspection> {
     }
     let mut inspection = Inspection {
         losses: BTreeSet::new(),
+        toc: None,
     };
+    let package_relationships = parts.get("_rels/.rels").map(Vec::as_slice).unwrap_or(&[]);
+    let main = read_relations(package_relationships, limits)?
+        .into_iter()
+        .find(|relation| relation.kind == "document" && !relation.external)
+        .and_then(|relation| resolve_target("", &relation.target));
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
     enqueue_relations(
         "",
-        parts.get("_rels/.rels").map(Vec::as_slice).unwrap_or(&[]),
+        package_relationships,
         limits,
         &mut inspection,
         &mut queue,
@@ -412,6 +468,26 @@ fn inspect_docx(bytes: &[u8], limits: &Limits) -> io::Result<Inspection> {
         }
         if let Some(body) = parts.get(&part) {
             scan_story(body, limits, &mut inspection)?;
+            if main.as_deref() == Some(part.as_str()) {
+                let (replacement, unsupported) = toc::replace(&part, body)?;
+                if replacement.as_ref().is_some_and(|value| {
+                    inflated
+                        .saturating_sub(body.len() as u64)
+                        .saturating_add(value.xml.len() as u64)
+                        > limits.inflated
+                }) {
+                    return Err(invalid(
+                        "The staged DOCX exceeds the expanded-data limit. Nothing was published.",
+                    ));
+                }
+                inspection.toc = replacement;
+                if unsupported {
+                    inspection.losses.insert(LossKind::UnsupportedToc);
+                }
+                if inspection.toc.is_some() {
+                    inspection.losses.insert(LossKind::Toc);
+                }
+            }
         }
         if let Some(body) = parts.get(&rels_for(&part)) {
             enqueue_relations(
@@ -1001,7 +1077,7 @@ fn note_word_element(
         ));
     }
     let inline_revision = matches!(name, "ins" | "del");
-    if (inline_revision && (parent != Some("p") || inside_revision))
+    if (inline_revision && (!matches!(parent, Some("p" | "hyperlink")) || inside_revision))
         || (inside_revision && STRUCTURAL.contains(&name))
         || (name.ends_with("Change") && name != "rPrChange")
         || matches!(
@@ -1173,7 +1249,8 @@ fn validate_markdown(markdown: &str, files: &BTreeMap<String, Vec<u8>>) -> io::R
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     let mut assets = BTreeSet::new();
-    for event in Parser::new_ext(markdown, options) {
+    let markdown = review::without_markers(markdown);
+    for event in Parser::new_ext(&markdown, options) {
         match event {
             Event::Html(_) | Event::InlineHtml(_) | Event::Start(Tag::HtmlBlock) => {
                 return Err(invalid(
@@ -1328,6 +1405,8 @@ fn convert(bytes: &[u8], control: &ImportControl) -> io::Result<Conversion> {
         )));
     }
     let input = job.input.clone();
+    let filter = job.scratch.join("import-review.lua");
+    std::fs::write(&filter, IMPORT_REVIEW_FILTER)?;
     let converted = job.run(
         &pandoc,
         &[
@@ -1336,7 +1415,10 @@ fn convert(bytes: &[u8], control: &ImportControl) -> io::Result<Conversion> {
             input.as_os_str(),
             "-t".as_ref(),
             "gfm-raw_html".as_ref(),
-            "--track-changes=reject".as_ref(),
+            "--track-changes=all".as_ref(),
+            "--wrap=none".as_ref(),
+            "--lua-filter".as_ref(),
+            filter.as_os_str(),
             "--extract-media=assets".as_ref(),
             "-o".as_ref(),
             "document.md".as_ref(),
@@ -1368,6 +1450,12 @@ fn convert_isolated(
     let bwrap = tool_on_path("bwrap", "bubblewrap")?;
     let bash = tool_on_path("bash", "bash")?;
     let tar_bin = tool_on_path("tar", "tar")?;
+    let mut binaries = vec![
+        (pandoc, "/usr/bin/pandoc".into()),
+        (bash, "/usr/bin/bash".into()),
+        (tar_bin, "/usr/bin/tar".into()),
+    ];
+    binaries.extend(converter::pandoc_lua_runtime());
     let job = converter::IsolatedJob {
         label: "DOCX import",
         unit_prefix: "offish-docx",
@@ -1375,11 +1463,7 @@ fn convert_isolated(
         guest_input: "/input/source.docx",
         budget,
         script: script.to_string(),
-        binaries: vec![
-            (pandoc, "/usr/bin/pandoc".into()),
-            (bash, "/usr/bin/bash".into()),
-            (tar_bin, "/usr/bin/tar".into()),
-        ],
+        binaries,
         symlinks: vec![("bash", "/usr/bin/sh")],
         optional_dirs: vec![
             (
@@ -1391,7 +1475,15 @@ fn convert_isolated(
         ],
         extra_env: Vec::new(),
     };
-    let (status, stdout, stderr) = converter::run_isolated(bytes, control, &bwrap, &job)?;
+    let assets = BTreeMap::from([("import-review.lua".into(), IMPORT_REVIEW_FILTER.to_vec())]);
+    let (status, stdout, stderr) = converter::run_isolated_with_assets(
+        bytes,
+        Some(&assets),
+        control,
+        &bwrap,
+        &job,
+        converter::RESULT_LIMIT,
+    )?;
     control.check()?;
     if !status.success() {
         return Err(invalid(&format!(
@@ -1620,7 +1712,7 @@ pub(crate) mod tests {
         );
         assert!(!report.contains("PENDING INSERT"));
         assert!(!report.contains("kept deletion"));
-        assert!(report.contains("Comments were omitted"));
+        assert!(report.contains("Supported anchored comments"));
         assert!(report.contains("Pending insertions"));
         assert!(report.contains("Pending deletions"));
     }
@@ -2074,13 +2166,25 @@ pub(crate) mod tests {
                     markdown.contains("**The pilot date is 14 December.**"),
                     "{markdown}"
                 );
-                assert!(!markdown.contains("PENDING INSERT"), "{markdown}");
-                assert!(!markdown.contains("SECRET"), "{markdown}");
+                assert!(markdown.contains("PENDING INSERT"), "{markdown}");
+                assert!(
+                    markdown.contains("<!-- offish:insertion-start "),
+                    "{markdown}"
+                );
+                assert!(
+                    markdown.contains("<!-- offish:deletion-start "),
+                    "{markdown}"
+                );
+                assert!(
+                    markdown.contains("<!-- offish:comment-start "),
+                    "{markdown}"
+                );
+                assert!(markdown.contains("SECRET COMMENT BODY"), "{markdown}");
                 let report =
                     fs::read_to_string(root.0.join("pilot/source/import-report.md")).unwrap();
                 assert!(report.contains(&hash));
                 assert!(report.contains("pandoc 3.11"));
-                assert!(report.contains("Comments were omitted"));
+                assert!(report.contains("Supported anchored comments"));
                 assert!(report.contains("Pending insertions"));
                 assert!(report.contains("Pending deletions"));
                 assert!(!report.contains("Word-only styling such as"));

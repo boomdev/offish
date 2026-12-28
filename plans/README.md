@@ -2,7 +2,7 @@
 
 The [master plan](MASTER_PLAN.md) defines the product, requirements, architectural direction, and release sequence. Phase plans describe delivery and verification. Use the [phase plan template](templates/PHASE_PLAN_TEMPLATE.md) and [ADR template](templates/ADR_TEMPLATE.md).
 
-**Feature work** · The [first spreadsheet draft](phases/04-spreadsheets/PLAN.md#11-progress-tracking) covers P4-01 through P4-04. The [spreadsheet follow-up](phases/04-spreadsheets/PLAN.md#12-spreadsheet-editing-and-interoperability) covers P4-05 through P4-08. Native Windows and signed-in spreadsheet checks remain open. Run the [DC-34 through DC-36 release checks](phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md#verification-and-release-rules) after feature work and before the first release.
+**Feature work** · The [first spreadsheet draft](phases/04-spreadsheets/PLAN.md#11-progress-tracking) covers P4-01 through P4-04. The [spreadsheet follow-up](phases/04-spreadsheets/PLAN.md#12-spreadsheet-editing-and-interoperability) covers P4-05 through P4-08. Native Windows and signed-in spreadsheet checks remain open. [P3-09](phases/03-versioning-and-interoperability/PLAN.md#p3-09--markdown-commands-and-word-review-round-trips) covers Markdown commands and Word review round trips. Run the [DC-34 through DC-36 release checks](phases/03-versioning-and-interoperability/DOCUMENT_COLLABORATION.md#verification-and-release-rules) after feature work and before the first release.
 
 | Location | Purpose |
 | --- | --- |

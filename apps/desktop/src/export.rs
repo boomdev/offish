@@ -12,6 +12,9 @@ use std::{
     path::{Component, Path},
 };
 
+#[path = "export/review.rs"]
+pub(crate) mod review;
+
 const IMAGE_LIMIT: u64 = 4 * 1024 * 1024;
 const IMAGE_COUNT: usize = 256;
 #[cfg(target_os = "linux")]
@@ -64,6 +67,8 @@ pub struct Snapshot {
     // read every field.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     markdown: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    review: review::Review,
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     assets: BTreeMap<String, Vec<u8>>,
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -123,6 +128,7 @@ pub fn snapshot_in_root(
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     options.insert(Options::ENABLE_GFM);
     let mut in_table = false;
+    let (markdown, review) = review::stage(&markdown);
     for event in Parser::new_ext(&markdown, options) {
         match event {
             Event::Start(Tag::Heading { .. }) => {
@@ -214,8 +220,14 @@ pub fn snapshot_in_root(
         "filter.lua".into(),
         include_bytes!("export/filter.lua").to_vec(),
     );
+    assets.insert("review.json".into(), serde_json::to_vec(&review)?);
+    assets.insert(
+        "review.lua".into(),
+        include_bytes!("export/review.lua").to_vec(),
+    );
     Ok(Snapshot {
         markdown,
+        review,
         assets,
         substitutions,
     })
@@ -376,10 +388,7 @@ pub fn render(
         ),
         (tool_on_path("tar", "tar", LABEL)?, "/usr/bin/tar".into()),
     ];
-    let lua_re = Path::new("/usr/share/lua/5.4/re.lua");
-    if lua_re.is_file() {
-        binaries.push((lua_re.to_path_buf(), lua_re.to_string_lossy().into_owned()));
-    }
+    binaries.extend(converter::pandoc_lua_runtime());
     let mut directories = vec![(
         "/usr/share/haskell-pandoc".into(),
         "/usr/share/haskell-pandoc".into(),
@@ -408,6 +417,29 @@ pub fn render(
         environment.push(("FONTCONFIG_FILE", "/input/assets/fonts.conf"));
         environment.push(("PYTHONDONTWRITEBYTECODE", "1"));
         snapshot.substitutions.insert("The PDF uses the fixed Liberation fonts. Characters absent from those fonts may appear as missing glyphs.");
+    }
+    if snapshot.review.toc {
+        snapshot.substitutions.insert(match format {
+            Format::Docx => "The table of contents is a live Word field. Update the field in Word to calculate page numbers.",
+            Format::Pdf => "The table of contents links to document headings.",
+        });
+    }
+    if snapshot.review.comments {
+        snapshot.substitutions.insert(match format {
+            Format::Docx => "Anchored comments become native Word comments.",
+            Format::Pdf => "Review comments are omitted from PDF.",
+        });
+    }
+    if snapshot.review.revisions {
+        snapshot.substitutions.insert(match format {
+            Format::Docx => "Pending text insertions and deletions become native Word revisions.",
+            Format::Pdf => "PDF shows the text as it would appear after accepting pending edits.",
+        });
+    }
+    if snapshot.review.unmatched {
+        snapshot.substitutions.insert(
+            "Unmatched or overlapping review markers were omitted and their text was kept.",
+        );
     }
     let prepared = prepare_template(format, template, &mut snapshot.assets)?;
     let job = converter::IsolatedJob {
@@ -627,7 +659,13 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["filter.lua", "image-0.png", "images.json"]
+            [
+                "filter.lua",
+                "image-0.png",
+                "images.json",
+                "review.json",
+                "review.lua"
+            ]
         );
         assert!(!captured.markdown.contains("Secret metadata"));
         assert!(
@@ -733,6 +771,103 @@ mod tests {
         changed.push(b'x');
         assert_eq!(staged, original);
         assert_ne!(staged, changed.as_slice());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Pandoc 3.11 and the systemd user manager"]
+    fn docx_round_trips_live_toc_anchored_comments_and_pending_edits() {
+        use std::{fs, io::Read};
+
+        let fixture = Fixture::new();
+        let source = r#"# Summary
+
+Start before the table of contents.
+
+<!-- offish:toc -->
+
+## Terms
+
+<!-- offish:comment-start {"id":"anchor","author":"Reviewer","text":"Check <encoded> headings.","date":"2026-12-28T15:00:00Z"} -->The first line
+
+and the next paragraph<!-- offish:comment-end {"id":"anchor"} -->.
+
+Use the <!-- offish:insertion-start {"author":"Reviewer"} -->new and **bold** wording<!-- offish:insertion-end --><!-- offish:deletion-start {"author":"Reviewer"} -->old wording<!-- offish:deletion-end -->.
+"#
+        .replace("<encoded>", r"\u003cencoded\u003e");
+        let document = fixture.location.join("root/notes/document.md");
+        fs::write(&document, &source).unwrap();
+        let control = converter::ImportControl::labelled("Document export");
+        let rendered = render(
+            fixture.snapshot(),
+            Format::Docx,
+            &AppliedTemplate::builtin(Format::Docx),
+            &control,
+        )
+        .unwrap();
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(&rendered.bytes)).unwrap();
+        let mut read = |name| {
+            let mut xml = String::new();
+            archive
+                .by_name(name)
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            xml
+        };
+        let xml = read("word/document.xml");
+        let toc = xml
+            .find(r#"<w:instrText xml:space="preserve"> TOC \o "1-6""#)
+            .unwrap();
+        let intro = xml.find("Start before the table").unwrap();
+        let terms = xml.find(">Terms<").unwrap();
+        assert!(intro < toc && toc < terms, "{xml}");
+        for required in [
+            "w:commentRangeStart",
+            "w:commentRangeEnd",
+            "w:commentReference",
+            "<w:ins ",
+            "<w:del ",
+            "w:delText",
+            "Update this field in Word",
+        ] {
+            assert!(xml.contains(required), "{required}: {xml}");
+        }
+        assert!(!xml.contains("offish:"));
+        assert!(read("word/comments.xml").contains("Check &lt;encoded&gt; headings."));
+        assert!(read("word/_rels/document.xml.rels").contains("relationships/comments"));
+
+        let (_, workspace, _) = fixture.workspace.route("root-0/notes/document.md").unwrap();
+        let output = fixture.location.join("root/word.docx");
+        fs::write(&output, &rendered.bytes).unwrap();
+        let imported = crate::docx::import_docx(
+            workspace,
+            "word.docx",
+            "",
+            "round-trip",
+            &crate::docx::ImportControl::new(),
+        )
+        .unwrap();
+        let round_trip =
+            fs::read_to_string(fixture.location.join("root").join(imported.markdown_path)).unwrap();
+        assert!(round_trip.contains(review::TOC), "{round_trip}");
+        assert!(
+            round_trip.contains(r"Check \u003cencoded\u003e headings."),
+            "{round_trip}"
+        );
+        for required in [
+            "<!-- offish:comment-start ",
+            "<!-- offish:comment-end ",
+            "<!-- offish:insertion-start ",
+            "<!-- offish:deletion-start ",
+            "old wording",
+            "bold",
+        ] {
+            assert!(round_trip.contains(required), "{required}: {round_trip}");
+        }
+        assert!(!round_trip.contains("Update this field"));
+        assert_eq!(fs::read(&output).unwrap(), rendered.bytes);
+        assert_eq!(fs::read_to_string(document).unwrap(), source);
     }
 
     #[cfg(target_os = "linux")]

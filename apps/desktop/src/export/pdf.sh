@@ -16,7 +16,7 @@ if [ "$pdf_version" != 'WeasyPrint version 70.0' ]; then
 fi
 pandoc -f gfm-yaml_metadata_block-tex_math_dollars-tex_math_gfm \
   -t html5 --standalone --template=/input/assets/template.html \
-  --syntax-highlighting=none /input/document.md --lua-filter=/input/assets/filter.lua \
+  --syntax-highlighting=none /input/document.md --lua-filter=/input/assets/review.lua --lua-filter=/input/assets/filter.lua \
   -o /tmp/scratch/document.html
 python3 -s -m weasyprint --allowed-protocols file --fail-on-http-errors \
   -s /input/assets/export.css /tmp/scratch/document.html /output/document.pdf

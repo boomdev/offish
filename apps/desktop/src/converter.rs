@@ -133,6 +133,13 @@ pub(crate) fn missing_prerequisite(label: &str, tool: &str, package: &str) -> St
     )
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn pandoc_lua_runtime() -> Option<(PathBuf, String)> {
+    let path = "/usr/share/lua/5.4/re.lua";
+    let file = PathBuf::from(path);
+    file.is_file().then(|| (file, path.into()))
+}
+
 pub(crate) fn tool_on_path(name: &str, package: &str, label: &str) -> io::Result<PathBuf> {
     #[cfg(windows)]
     let found = windows::find_tool(name);
