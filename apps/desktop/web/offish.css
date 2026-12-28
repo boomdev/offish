@@ -638,6 +638,12 @@ dialog::backdrop { background: #0006; }
 #pdf-correction-preview[hidden] { display: none; }
 #pdf-correction-prompt { width: 100%; font: inherit; resize: vertical; }
 #entry-dialog input, #import-dialog input { display: block; margin: .3rem 0 .8rem; font: inherit; }
+.sheet-names-dialog { width: min(32rem, calc(100% - 2rem)); }
+.sheet-names-dialog input { display: block; width: 100%; margin: .3rem 0 .8rem; font: inherit; }
+.sheet-names-dialog ul { list-style: none; margin: 0 0 .8rem; padding: 0; max-height: 10rem; overflow: auto; }
+.sheet-names-dialog li button { width: 100%; text-align: left; }
+.sheet-names-dialog [role=alert] { color: light-dark(#9e2230, #f3a1a8); }
+.sheet-names-actions { display: flex; flex-wrap: wrap; gap: .4rem; justify-content: flex-end; }
 #import-dialog { width: min(36rem, calc(100% - 2rem)); }
 #import-losses { margin: .2rem 0 .6rem; padding-left: 1.2rem; }
 #export-dialog, #export-templates { width: min(36rem, calc(100% - 2rem)); overflow-wrap: anywhere; }
@@ -786,6 +792,7 @@ dialog::backdrop { background: #0006; }
 .sheet-canvas { position:relative; }
 .sheet-row > div { position:absolute; border:solid var(--line); border-width:0 1px 1px 0; padding:0 .55rem; line-height:27px; white-space:pre; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
 .sheet-row > :not(.gridcell) { z-index:2; color:var(--muted); font-size:.82rem; text-align:center; background:var(--rail); padding:0; }
+.sheet-row > [role=columnheader], .sheet-row > [role=rowheader] { cursor:pointer; }
 .sheet-row .presentation { z-index:3; }
 .sheet-row .current { background:var(--hover); color:var(--accent); font-weight:650; }
 .sheet-row .gridcell { cursor:cell; }

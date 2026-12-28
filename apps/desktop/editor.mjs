@@ -1,4 +1,4 @@
-import { history, historyKeymap, isolateHistory, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
+import { deleteLine, history, historyKeymap, isolateHistory, moveLineDown, moveLineUp, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { Compartment, EditorState, Transaction } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { saveShortcut } from "./save-shortcut.mjs";
@@ -11,7 +11,7 @@ import { markdownPreview } from "./markdown-preview.mjs";
 import {createExportTemplatePicker} from "./export-templates.mjs";
 import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
-import { isSheet, futureSheet, sheetGrid, sheetVersion } from "./sheet.mjs";
+import { isSheet, futureSheet, sheetGrid, sheetVersion, acceptSheetOperationReply } from "./sheet.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
 
 import { sourceExcerpt } from "./composer.mjs";
@@ -373,6 +373,19 @@ function sourceLineNumbers(item) {
     return source || item.kind === "sheet" ? lineNumbers() : [];
 }
 
+function sourceEditorActive(view) {
+    if (!view?.hasFocus || view.state.readOnly || !active) return false;
+    if (active.review || active.reviewBusy || active.readOnly) return false;
+    if (active.kind === "sheet") return active.sheetMode === "source";
+    if (canPreview(active)) return markdownView(active) === "source";
+    if (isSvg(active.path)) return active.svgMode === "source";
+    return true;
+}
+
+function sourceLineCommand(command) {
+    return view => sourceEditorActive(view) && command(view);
+}
+
 function continueList(view) {
     if (view.composing || view.state.readOnly || !view.state.selection.main.empty) return false;
     if (!canPreview(active) || markdownView(active) === "source") return false;
@@ -468,21 +481,25 @@ async function applyCell(item, draft = item.cellDraft) {
     finally { draft.pending = null; }
 }
 
-async function applySheetOperation(item, operation, copyOnly = false) {
+async function applySheetOperation(item, operation, copyOnly = false, guard) {
     if (!copyOnly && (item.review || item.reviewBusy)) throw new Error("Finish the spreadsheet review first.");
     const source = item.text;
     const view = await invoke("sheet_view", {source, edit: null, operation, path: item.path});
-    if (documents.get(item.path) !== item || item.text !== source || (!copyOnly && (item.review || item.reviewBusy))) {
-        throw new Error("The spreadsheet changed during validation. Try again.");
-    }
+    const decision = acceptSheetOperationReply({
+        guard, item, current: documents.get(item.path), source, copyOnly,
+    });
+    if (decision === "canceled") return;
+    if (decision !== "ok") throw new Error(decision === "review" ? "Finish the spreadsheet review first." : "The spreadsheet changed during validation. Try again.");
     if (copyOnly) return view.clipboard;
     if (view.upgrade) {
         const accepted = confirm(`This change needs Offish Sheet v2.\n\n${source.split("\n")[0]} → version: 2\n${view.upgrade.trigger ?? operation.type ?? "edit"} ${operation.address ?? operation.range ?? operation.origin ?? ""}\n\nAccept the upgrade and apply the change?`);
         if (!accepted) return;
-        return applySheetSource(item, view.upgrade.source, view);
+        applySheetSource(item, view.upgrade.source, view);
+        return view;
     }
     if (!view.source || view.source === source) return view;
-    return applySheetSource(item, view.source, view);
+    applySheetSource(item, view.source, view);
+    return view;
 }
 
 function applySheetSource(item, source, view) {
@@ -1118,7 +1135,7 @@ function syncSheet(item, focus = false) {
             commit:()=>applyCell(item), cancel:()=>finishCell(item,item.cellDraft),
             changed:()=>{renderTabs(); renderDetails();}, save, report,
             history:redoing=>(redoing ? redo : undo)(view),
-            operate:(operation, copyOnly=false)=>applySheetOperation(item, operation, copyOnly),
+            operate:(operation, copyOnly=false, guard)=>applySheetOperation(item, operation, copyOnly, guard),
             clipboardWrite: payload => invoke("sheet_clipboard_write", payload),
             clipboardRead: () => invoke("sheet_clipboard_read"),
             formulaScan: formula => invoke("sheet_formula", {formula}),
@@ -1186,6 +1203,9 @@ function display(item, focusEditor = true) {
                         {key: "Tab", run: insertDocumentSpaces},
                         {key: "Shift-Tab", run: removeDocumentSpaces},
                         {key: "Ctrl-l", run: addSelectionToChat},
+                        {key: "Ctrl-k", run: sourceLineCommand(deleteLine), preventDefault: true},
+                        {key: "Ctrl-Alt-ArrowUp", run: sourceLineCommand(moveLineUp)},
+                        {key: "Ctrl-Alt-ArrowDown", run: sourceLineCommand(moveLineDown)},
                     ]),
                     EditorState.changeFilter.of(() => {
                         if (item.review || item.reviewBusy) return false;

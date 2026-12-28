@@ -280,3 +280,57 @@ A right-click menu opens at the pointer and stays within the window. It offers M
 On Linux with WebKitGTK, the normal desktop build placed the row menu at the pointer, inserted and saved row 5, then merged and unmerged B5:C5 through the grid menu. The original title merge remained intact. The frontend and locked desktop builds, 155 Node tests and all 24 spreadsheet engine tests passed. The host Rust suite also passed 330 desktop library, 11 Markdown and 25 workspace tests, with 32 ignored. Formatting and the diff check passed.
 
 While the formula bar has focus, each referenced range draws a single outline around its perimeter. The formula parser reports range endpoints separately only when the formula also refers to them individually. An isolated Wayland run of the rebuilt desktop app showed one blue outline around D5:D7 with the usual grid lines inside. Both builds, 156 Node tests, all 25 spreadsheet engine tests, and the host Rust suite passed. Formatting and the diff check passed.
+
+### Preview and Source repairs · P4-02, P4-06 and P4-07
+
+Cursor implemented `.codex/work/spreadsheet-preview-source-repairs-handoff.md`. Preview now opens a Names dialog with a labeled name field, the selected range, Create, Go to, Rename and Change range. Row and column headers use the pointer cursor, and persisted `column_widths` keys from the desktop view drive both lookup and cumulative offsets. The shared Source editor binds Ctrl+K, Ctrl+Alt+Up and Ctrl+Alt+Down only while an editable Source document has focus. A `#REF!` file link reports the supplied path and the workspace-root convention on the formula status line.
+
+The reported formula `=F15+'ToDo/test.sheet'!B5` already resolved through the desktop workspace reader, so path resolution was left unchanged. A regression loads `ToDo/test.sheet` from a temporary workspace root, including a nested referencing sheet, first formula entry, a v1 source upgrade, a v1 target, a saved target change from 7 to 9, a missing target and Linux filename casing.
+
+On Omarchy Linux with WebKitGTK 2.54.3:
+
+- `npm --prefix apps/desktop ci --ignore-scripts --no-audit --no-fund` added 15 packages.
+- `npm --prefix apps/desktop run build` succeeded.
+- `node --test apps/desktop/tests/*.test.mjs` passed 159 tests.
+- `cargo fmt --all --check` passed.
+- `cargo test --locked -p offish-sheet` passed 4 desktop tests and 21 interaction tests.
+- `cargo test --locked --no-default-features` passed 331 library tests with 31 ignored, plus 11 markdown and 25 workspace tests with 1 ignored.
+- `cargo build --locked` succeeded.
+- `git diff --check` passed.
+
+A real desktop window opened a temporary workspace. Names created `BudgetInputs` for B5:C7, Go to selected that range, Rename changed it to `BudgetVals`, and Change range moved it to B5:C8. The widths fixture rendered B at 200 px, placed D at the corrected offset, and kept the B5:C5 merge across the resized column. Header and grip cursors computed to pointer versus col-resize and row-resize. Ctrl+K and Ctrl+Alt+Down edited spreadsheet and Markdown Source, undo restored the deleted line, and Markdown Preview left the document unchanged. First formula entry on the root sheet, the nested sheet and a v1 sheet produced the linked sum; after the saved target changed from 7 to 9, the reopened root Preview showed 19. A missing target showed `#REF!` with the workspace-root hint.
+
+Physical pointer hover, drag-resize of columns, Escape and declined v1 upgrade in the Names dialog, unsaved target drafts, Windows, and signed-in providers were not exercised in this pass. Native Ctrl+K was not intercepted by the desktop during the Source smoke.
+
+#### Independent review · correction required
+
+The frontend and locked desktop builds, 159 Node tests, 25 spreadsheet engine tests, 331 desktop library tests, 11 Markdown tests, 25 workspace tests, formatting and the diff check passed. The host Rust suite reported 32 ignored tests. A native Wayland drag changed B from 200 to 237 px, and the reopened Preview retained that width and calculated `=F15+'ToDo/test.sheet'!B5` as 17.
+
+Two focused probes failed. Escape closed the Names dialog while a request was pending, but the reply still changed the draft. A saved width for an empty AA column did not extend the grid past Z. The correction handoff is `.codex/work/spreadsheet-preview-source-repairs-correction-1.md`.
+
+#### Correction 1 · 28 December 2026
+
+Cursor applied `.codex/work/spreadsheet-preview-source-repairs-correction-1.md`. A Names request now stays bound to its dialog and sheet until the editor applies the candidate. Escape, Cancel, or destroying the grid stops the reply before a v1 upgrade prompt or source transaction. Preview includes saved column-width overrides in the virtualized scroll extent, even when that column has no cells. The duplicate Names dialog fallback was removed.
+
+On Omarchy Linux with WebKitGTK 2.54.3:
+
+- `npm --prefix apps/desktop ci --ignore-scripts --no-audit --no-fund` added 15 packages.
+- `npm --prefix apps/desktop run build` succeeded.
+- `node --test apps/desktop/tests/*.test.mjs` passed 163 tests.
+- `cargo fmt --all --check` passed.
+- `cargo test --locked -p offish-sheet` passed 4 desktop tests and 21 interaction tests.
+- `cargo test --locked --no-default-features` passed 331 library tests with 31 ignored, plus 11 markdown and 25 workspace tests with 1 ignored.
+- `cargo build --locked` succeeded.
+- `git diff --check` passed.
+
+A real desktop window opened a v2 sheet with `layout.columnWidths.AA: 200` and no cells beyond D. The canvas width was 3232 px. Horizontal scrolling reached AA without the address box, and the header, grip and blank cell were 200 px wide. The delayed Names cancel path was covered by the new Node regressions. This correction pass did not repeat the earlier native rename, Source-shortcut, or link-refresh checks. Windows and signed-in providers remain unverified.
+
+#### Independent review of correction 1 · accepted
+
+An independent delayed-reply probe ran the actual editor application callback against v1 upgrade and v2 edit replies. Escape, Cancel, and destroying the grid left the draft intact and produced no upgrade prompt. Replies applied when the dialog stayed open. In a separate Wayland session, horizontal scrolling reached the empty AA column with its saved 200 px width.
+
+Both Linux builds, 163 Node tests, 25 spreadsheet engine tests, formatting and the diff check passed. The host Rust suite passed 331 desktop library, 11 Markdown and 25 workspace tests, with 32 ignored. Acceptance covers the two corrections. The original workspace-specific `#REF!` remains unreproduced with a valid target in the controlled fixture.
+
+### Spreadsheet AI editing instructions · P4-04 follow-up
+
+The shared Edit instructions explicitly allow filling a blank worksheet with requested fictional data, including a sample profit-and-loss statement. They direct the provider to propose typed cell operations and use formulas for calculated totals. Offish builds the source patch and previews it for approval. All six spreadsheet agent tests passed with scripted providers. A live provider response to the reported prompt remains unverified.

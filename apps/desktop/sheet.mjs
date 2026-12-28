@@ -81,6 +81,57 @@ export function formulaTokens(formula) {
 export function mergeBox(merges, x, y) {
     return merges.find(([l, t, r, b]) => x >= l && x <= r && y >= t && y <= b) ?? null;
 }
+export function columnIndex(key) {
+    if (typeof key === "number") return Number.isInteger(key) && key >= 1 && key <= MAX_COLUMN ? key : 0;
+    const text = String(key ?? "").trim();
+    if (/^[1-9]\d{0,4}$/.test(text)) {
+        const column = Number(text);
+        return column <= MAX_COLUMN ? column : 0;
+    }
+    if (/^[A-Za-z]{1,3}$/.test(text)) {
+        const column = [...text.toUpperCase()].reduce((n, ch) => 26 * n + ch.charCodeAt(0) - 64, 0);
+        return column <= MAX_COLUMN ? column : 0;
+    }
+    return 0;
+}
+export function sparseColumns(widths) {
+    const next = {};
+    for (const [key, size] of Object.entries(widths ?? {})) {
+        const column = columnIndex(key);
+        const value = Number(size);
+        if (column && Number.isFinite(value)) next[column] = value;
+    }
+    return next;
+}
+export function parseNameRange(text) {
+    const parts = String(text ?? "").trim().toUpperCase().split(":");
+    if (parts.length < 1 || parts.length > 2) return null;
+    const start = coordinates(parts[0]);
+    const end = coordinates(parts[1] ?? parts[0]);
+    return start && end ? rangeLabel(start, end) : null;
+}
+export function sheetReplyStillBound(guard) {
+    return typeof guard !== "function" || Boolean(guard());
+}
+export function acceptSheetOperationReply({guard, item, current, source, copyOnly = false} = {}) {
+    if (!sheetReplyStillBound(guard)) return "canceled";
+    if (current !== item || item.text !== source) return "changed";
+    if (!copyOnly && (item.review || item.reviewBusy)) return "review";
+    return "ok";
+}
+export function formulaErrorStatus(cell) {
+    const files = [...String(cell?.input ?? "").matchAll(/'((?:[^']|'')+)'!/g)].map(match => match[1].replaceAll("''", "'"));
+    if (cell?.value === "#REF!" && files.length) {
+        return `Formula error · #REF! · ${files.join(", ")} · Paths are relative to the workspace root`;
+    }
+    return "Formula error · " + (cell?.value ?? "") + " · Press F2 to edit";
+}
+
+function ensureNamesDialog() {
+    const existing = document.getElementById?.("sheet-names-dialog");
+    if (!existing) throw new Error("The named-range dialog is missing.");
+    return existing;
+}
 
 function element(tag, parent, cls, text = "") {
     const el = document.createElement(tag);
@@ -151,12 +202,12 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         return rangeLabel([box.left, box.top], [box.right, box.bottom]);
     };
     const bounds = () => axisBounds() ?? expandMerges(anchor, [col, row]);
-    const colWidth = x => Number(columnWidths[columnName(x)] ?? columnWidths[x] ?? defaultWidth);
+    const colWidth = x => Number(columnWidths[x] ?? defaultWidth);
     const rowHeight = y => Number(rowHeights[y] ?? defaultHeight);
     const colOffset = x => {
         let left = defaultWidth * (x - 1);
         for (const [key, size] of Object.entries(columnWidths)) {
-            const column = typeof key === "number" ? key : [...String(key)].reduce((n, ch) => 26 * n + ch.charCodeAt(0) - 64, 0);
+            const column = columnIndex(key);
             if (column > 0 && column < x) left += Number(size) - defaultWidth;
         }
         return left;
@@ -355,7 +406,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         const cell = cells.get(address());
         foot.textContent = merge && (merge[0] !== col || merge[1] !== row)
             ? "Merged cell · Edit " + columnName(merge[0]) + merge[1]
-            : cell?.error ? "Formula error · " + cell.value + " · Press F2 to edit"
+            : cell?.error ? formulaErrorStatus(cell)
             : cell?.kind === "formula" ? "Formula · " + cell.input + "  →  " + cell.value
             : "F2 to edit  ·  Enter or Tab to commit  ·  Esc to cancel";
         requestScan();
@@ -543,25 +594,170 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         else foot.textContent = "Enter an address from A1 to XFD1048576.";
     };
     namesButton.onclick = () => showNames();
-    function showNames() {
-        const action = prompt("Named ranges: Create, Go to, Rename, or Change. Current: " + (names.map(n => n.name + "=" + n.range).join(", ") || "none"));
-        if (!action) return;
-        const kind = action.trim().toLowerCase();
-        if (kind.startsWith("create")) {
-            const label = prompt("Name", "Range1");
-            if (label) run({type: "nameCreate", name: label, range: selection()});
-        } else if (kind.startsWith("rename")) {
-            const from = prompt("Current name");
-            const to = prompt("New name");
-            if (from && to) run({type: "nameRename", from, to});
-        } else if (kind.startsWith("change")) {
-            const label = prompt("Name");
-            if (label) run({type: "nameRetarget", name: label, range: selection()});
-        } else if (kind.startsWith("go")) {
-            const label = prompt("Name");
-            const named = names.find(item => item.name.toLowerCase() === label?.toLowerCase());
-            if (named) name.value = named.range, name.onkeydown({key: "Enter"});
+    let namesDialog = null, namesOwner = null, selectedName = null, namesTicket = 0;
+    function namesField(id) {
+        return namesDialog.querySelector("#" + id);
+    }
+    function bindNamesDialog() {
+        if (namesDialog) return namesDialog;
+        namesDialog = ensureNamesDialog();
+        namesField("sheet-names-use-selection").onclick = () => {
+            namesField("sheet-names-range").value = selection();
+            namesField("sheet-names-selection").textContent = selection();
+        };
+        namesField("sheet-names-cancel").onclick = () => closeNamesDialog();
+        namesDialog.oncancel = event => {
+            event.preventDefault();
+            closeNamesDialog();
+        };
+        namesField("sheet-names-goto").onclick = () => {
+            const named = chosenName();
+            if (!named) {
+                setNamesError("Choose a named range to go to.");
+                return;
+            }
+            closeNamesDialog();
+            name.value = named.range;
+            name.onkeydown({key: "Enter"});
+        };
+        namesField("sheet-names-rename").onclick = async () => {
+            const named = chosenName();
+            const next = namesField("sheet-names-name").value.trim();
+            if (!named) {
+                setNamesError("Choose a named range to rename.");
+                return;
+            }
+            const ticket = namesTicket;
+            if (await applyNameOperation({type: "nameRename", from: named.name, to: next})) {
+                if (ticket !== namesTicket) return;
+                selectedName = next;
+                namesField("sheet-names-status").textContent = "Renamed to " + next;
+                namesField("sheet-names-name").value = next;
+            }
+        };
+        namesField("sheet-names-retarget").onclick = async () => {
+            const named = chosenName();
+            const range = parseNameRange(namesField("sheet-names-range").value);
+            if (!named) {
+                setNamesError("Choose a named range to change.");
+                return;
+            }
+            if (!range) {
+                setNamesError("Enter an A1 address or rectangle.");
+                return;
+            }
+            const ticket = namesTicket;
+            if (await applyNameOperation({type: "nameRetarget", name: named.name, range})) {
+                if (ticket !== namesTicket) return;
+                namesField("sheet-names-range").value = range;
+                namesField("sheet-names-status").textContent = named.name + " now refers to " + range;
+            }
+        };
+        namesDialog.querySelector("#sheet-names-form").onsubmit = async event => {
+            event.preventDefault();
+            const label = namesField("sheet-names-name").value;
+            const range = parseNameRange(namesField("sheet-names-range").value || selection());
+            if (!range) {
+                setNamesError("Enter an A1 address or rectangle.");
+                return;
+            }
+            const ticket = namesTicket;
+            if (await applyNameOperation({type: "nameCreate", name: label.trim(), range})) {
+                if (ticket !== namesTicket) return;
+                selectedName = label.trim();
+                namesField("sheet-names-status").textContent = "Created " + label.trim() + " = " + range;
+                renderNamesDialog();
+            }
+        };
+        return namesDialog;
+    }
+    function setNamesError(message) {
+        const error = namesField("sheet-names-error");
+        error.hidden = !message;
+        error.textContent = message ?? "";
+    }
+    function renderNamesDialog() {
+        const list = namesField("sheet-names-list");
+        const empty = namesField("sheet-names-empty");
+        list.replaceChildren();
+        empty.hidden = names.length > 0;
+        for (const item of names) {
+            const row = document.createElement("li");
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = item.name + " = " + item.range;
+            button.onclick = () => {
+                selectedName = item.name;
+                namesField("sheet-names-name").value = item.name;
+                namesField("sheet-names-range").value = item.range;
+                setNamesError("");
+            };
+            row.append(button);
+            list.append(row);
         }
+        namesField("sheet-names-selection").textContent = selection();
+        const locked = readOnly || item.review || item.reviewBusy;
+        namesField("sheet-names-create").disabled = locked;
+        namesField("sheet-names-rename").disabled = locked;
+        namesField("sheet-names-retarget").disabled = locked;
+        namesField("sheet-names-use-selection").disabled = locked;
+    }
+    function closeNamesDialog() {
+        namesTicket++;
+        namesOwner = null;
+        selectedName = null;
+        if (namesDialog?.open) namesDialog.close();
+    }
+    function namesStillOwned(ticket, path) {
+        return ticket === namesTicket && namesOwner === path && item.path === path && panel.isConnected;
+    }
+    async function applyNameOperation(operation) {
+        if (readOnly || item.review || item.reviewBusy) {
+            setNamesError("This spreadsheet cannot be edited.");
+            return false;
+        }
+        if (busy || calculating) {
+            setNamesError("Wait for the current spreadsheet update to finish.");
+            return false;
+        }
+        const ticket = namesTicket;
+        const path = item.path;
+        const source = item.text;
+        busy = true;
+        try {
+            const committed = await commit();
+            if (!namesStillOwned(ticket, path) || item.text !== (committed?.source ?? source)) return false;
+            const view = await operate(operation, false, () => namesStillOwned(ticket, path) && Boolean(namesDialog?.open));
+            if (!namesStillOwned(ticket, path)) return false;
+            if (!view) return false;
+            if (view.names) names = view.names;
+            renderNamesDialog();
+            return true;
+        } catch (error) {
+            if (namesStillOwned(ticket, path)) setNamesError(String(error));
+            return false;
+        } finally {
+            busy = false;
+        }
+    }
+    function chosenName() {
+        const typed = namesField("sheet-names-name").value.trim();
+        return names.find(entry => entry.name.toLowerCase() === (selectedName ?? typed).toLowerCase())
+            ?? names.find(entry => entry.name.toLowerCase() === typed.toLowerCase())
+            ?? null;
+    }
+    function showNames() {
+        bindNamesDialog();
+        namesOwner = item.path;
+        selectedName = null;
+        namesTicket++;
+        namesField("sheet-names-name").value = "";
+        namesField("sheet-names-range").value = selection();
+        namesField("sheet-names-status").textContent = "";
+        setNamesError("");
+        renderNamesDialog();
+        namesDialog.showModal();
+        namesField("sheet-names-name").focus();
     }
     grid.onscroll = () => { menu.hidden = true; draw(); };
     const dismissMenu = e => { if (!menu.contains(e.target)) menu.hidden = true; };
@@ -878,7 +1074,8 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             merges = view.merges ?? [];
             names = view.names ?? [];
             rowHeights = view.row_heights ?? {};
-            columnWidths = view.column_widths ?? {};
+            columnWidths = sparseColumns(view.column_widths);
+            if (namesDialog?.open) renderNamesDialog();
             for (const cell of view.cells) {
                 const point = coordinates(cell.address);
                 if (!point) continue;
@@ -889,13 +1086,16 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
                 columns = Math.max(columns, lastColumn);
                 rows = Math.max(rows, lastRow);
             }
+            for (const column of Object.keys(columnWidths)) {
+                columns = Math.max(columns, Number(column));
+            }
             const keepHeader = headerSel;
             select(col, row, false, anchor[0] !== col || anchor[1] !== row || Boolean(keepHeader));
             headerSel = keepHeader;
             if (keepHeader) draw();
         },
         focus() { grid.focus({preventScroll: true}); },
-        destroy() { document.removeEventListener?.("pointerdown", dismissMenu, true); observer.disconnect(); panel.remove(); },
+        destroy() { closeNamesDialog(); document.removeEventListener?.("pointerdown", dismissMenu, true); observer.disconnect(); panel.remove(); },
         selection,
         address,
     };

@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {coordinates, columnName, futureSheet, isSheet, rangeLabel, normalizeRange, parseTsv, fillSeries, formulaTokens, mergeBox, sheetVersion, headerTarget, sheetGrid} from "../sheet.mjs";
+import {coordinates, columnName, futureSheet, isSheet, rangeLabel, normalizeRange, parseTsv, fillSeries, formulaTokens, mergeBox, sheetVersion, headerTarget, sheetGrid, columnIndex, sparseColumns, parseNameRange, formulaErrorStatus, acceptSheetOperationReply} from "../sheet.mjs";
 
 test("grid navigation uses sparse A1 coordinates including the last row and column",()=>{
     for (const i of [1,26,27,52,702,703,16384]) {
@@ -98,9 +98,17 @@ function sheetDom() {
             },
             setPointerCapture() {},
             releasePointerCapture() {},
-            querySelector() { return null; },
+            querySelector(selector) {
+                const id = /^#(.+)$/.exec(selector);
+                if (id) return find(this, node => node.id === id[1]);
+                const data = /^\[data-([a-z]+)="([^"]+)"\]$/.exec(selector);
+                if (data) return find(this, node => String(node.dataset?.[data[1]] ?? "") === data[2]);
+                return null;
+            },
+            showModal() { this.open = true; },
+            close() { this.open = false; },
             contains() { return true; },
-            remove() { this.removed = true; },
+            remove() { this.removed = true; this.isConnected = false; },
             isConnected: true,
             scrollLeft: 0, scrollTop: 0, clientWidth: 800, clientHeight: 600,
             value: "", selectionStart: 0, selectionEnd: 0,
@@ -112,8 +120,10 @@ function sheetDom() {
     }
     const document = {
         activeElement: null,
+        body: element("body"),
         createElement: tag => element(tag),
         createDocumentFragment: () => element("fragment"),
+        getElementById(id) { return find(this.body, node => node.id === id); },
     };
     return {document, nodes, element};
 }
@@ -136,7 +146,7 @@ async function withGrid(run, options = {}) {
         save: async () => {},
         history() {},
         report() {},
-        operate: async operation => { operations.push(operation); return operation.type === "copy" ? {text: "42"} : null; },
+        operate: options.operate ?? (async operation => { operations.push(operation); return operation.type === "copy" ? {text: "42"} : null; }),
         clipboardWrite: options.clipboardWrite ?? (async () => {}),
         clipboardRead: options.clipboardRead ?? (async () => ({text: "9"})),
         formulaScan: options.formulaScan ?? (async formula => ({refs: formula.includes("A1:C10") ? [{kind: "range", left: 1, top: 1, right: 3, bottom: 10}] : formula.includes("Qty") ? [{kind: "name", name: "Qty"}] : []})),
@@ -148,8 +158,10 @@ async function withGrid(run, options = {}) {
             {address: "B2", input: "3", value: "3", kind: "number"},
             {address: "D9", input: "=SUM(A1:C10)", value: "3", kind: "formula", refs: [{kind: "range", left: 1, top: 1, right: 3, bottom: 10}]},
         ],
-        names: [{name: "Qty", range: "B5"}],
+        names: options.names ?? [{name: "Qty", range: "B5"}],
         merges: options.merges ?? [],
+        column_widths: options.column_widths,
+        row_heights: options.row_heights,
     });
     try {
         await run({grid, parent, operations, item, document});
@@ -459,4 +471,273 @@ test("sheetGrid moves beyond the budget title merge", async () => {
         panel.onkeydown({key: "Enter", target: names, preventDefault() { assert.fail("button activation must stay native"); }});
         assert.equal(grid.address(), "A2");
     }, {merges: [[1, 1, 4, 1]], cells: [{address: "A1", input: "Budget", value: "Budget", kind: "text"}]});
+});
+
+test("serialized column width keys keep sparse lookup and cumulative offsets", () => {
+    assert.equal(columnIndex("2"), 2);
+    assert.equal(columnIndex(2), 2);
+    assert.equal(columnIndex("B"), 2);
+    assert.equal(columnIndex("AA"), 27);
+    assert.deepEqual(sparseColumns({"2": 200, "3": 80, AA: 160}), {2: 200, 3: 80, 27: 160});
+    assert.equal(parseNameRange("b5:c7"), "B5:C7");
+    assert.equal(parseNameRange("B5"), "B5");
+    assert.equal(parseNameRange("nope"), null);
+    assert.match(formulaErrorStatus({input: "=F15+'ToDo/test.sheet'!B5", value: "#REF!"}), /ToDo\/test\.sheet/);
+    assert.match(formulaErrorStatus({input: "=F15+'ToDo/test.sheet'!B5", value: "#REF!"}), /workspace root/);
+});
+
+test("Preview applies persisted column widths to headers, cells and later offsets", async () => {
+    await withGrid(async ({parent, grid}) => {
+        const panel = parent.children[0];
+        const headerB = find(panel, node => node.dataset?.column === 2);
+        const headerC = find(panel, node => node.dataset?.column === 3);
+        const headerD = find(panel, node => node.dataset?.column === 4);
+        const cellB = find(panel, node => node.dataset?.address === "B2");
+        const merge = find(panel, node => node.dataset?.address === "B3");
+        assert.equal(headerB.style.width, "200px");
+        assert.equal(headerC.style.width, "80px");
+        assert.equal(cellB.style.width, "200px");
+        assert.equal(headerD.style.left, `${68 + 114 + 200 + 80}px`);
+        assert.equal(merge.style.width, "280px");
+        const canvas = find(panel, node => node.className === "sheet-canvas");
+        const expected = 68 + (114 * 27) + (200 - 114) + (80 - 114) + (160 - 114);
+        assert.equal(canvas.style.width, `${expected}px`);
+        grid.update({
+            cells: [
+                {address: "B2", input: "3", value: "3", kind: "number"},
+                {address: "AA1", input: "1", value: "1", kind: "number"},
+            ],
+            names: [],
+            merges: [[2, 3, 3, 3]],
+            column_widths: {},
+        });
+        assert.equal(find(panel, node => node.dataset?.column === 2).style.width, "114px");
+        assert.equal(find(panel, node => node.dataset?.column === 4).style.left, `${68 + 114 * 3}px`);
+    }, {
+        column_widths: {"2": 200, "3": 80, "27": 160},
+        merges: [[2, 3, 3, 3]],
+        cells: [
+            {address: "B2", input: "3", value: "3", kind: "number"},
+            {address: "B3", input: "4", value: "4", kind: "number"},
+            {address: "AA1", input: "1", value: "1", kind: "number"},
+        ],
+    });
+});
+
+test("Preview includes a saved width for an empty far column in the scroll extent", async () => {
+    await withGrid(async ({parent}) => {
+        const panel = parent.children[0];
+        const canvas = find(panel, node => node.className === "sheet-canvas");
+        const scroll = find(panel, node => node.className === "sheet-scroll");
+        const expected = 68 + (114 * 27) + (200 - 114);
+        assert.equal(canvas.style.width, `${expected}px`);
+        assert.equal(find(panel, node => node.dataset?.column === 27), null);
+        scroll.scrollLeft = 114 * 26;
+        scroll.onscroll();
+        const headerAA = find(panel, node => node.dataset?.column === 27);
+        const grip = find(headerAA, node => node.className === "sheet-col-resize");
+        const cellAA = find(panel, node => node.dataset?.address === "AA1");
+        assert.equal(headerAA.style.width, "200px");
+        assert.equal(headerAA.style.left, `${68 + 114 * 26}px`);
+        assert.equal(grip.dataset.index, 27);
+        assert.equal(cellAA.style.width, "200px");
+        assert.equal(cellAA.style.left, headerAA.style.left);
+    }, {
+        column_widths: {"27": 200},
+        cells: [
+            {address: "A1", input: "1", value: "1", kind: "number"},
+            {address: "D1", input: "4", value: "4", kind: "number"},
+        ],
+        names: [],
+    });
+});
+
+function namesDialog(document) {
+    const dialog = document.createElement("dialog");
+    dialog.id = "sheet-names-dialog";
+    const form = document.createElement("form");
+    form.id = "sheet-names-form";
+    const add = (tag, id) => {
+        const node = document.createElement(tag);
+        node.id = id;
+        form.append(node);
+        return node;
+    };
+    add("p", "sheet-names-empty");
+    add("ul", "sheet-names-list");
+    add("input", "sheet-names-name");
+    add("output", "sheet-names-selection");
+    add("input", "sheet-names-range");
+    add("button", "sheet-names-use-selection");
+    add("p", "sheet-names-error");
+    add("p", "sheet-names-status");
+    add("button", "sheet-names-goto");
+    add("button", "sheet-names-rename");
+    add("button", "sheet-names-retarget");
+    add("button", "sheet-names-cancel");
+    add("button", "sheet-names-create");
+    dialog.append(form);
+    document.body.append(dialog);
+    return dialog;
+}
+
+test("Names creates a range from the labeled form and keeps invalid text", async () => {
+    const applied = [];
+    await withGrid(async ({parent, document}) => {
+        const dialog = namesDialog(document);
+        const panel = parent.children[0];
+        const button = find(panel, node => node.className === "sheet-names-button");
+        button.onclick();
+        assert.equal(dialog.open, true);
+        assert.equal(dialog.querySelector("#sheet-names-range").value, "A1");
+        dialog.querySelector("#sheet-names-name").value = "BudgetInputs";
+        dialog.querySelector("#sheet-names-range").value = "B5:C7";
+        await dialog.querySelector("#sheet-names-form").onsubmit({preventDefault() {}});
+        assert.deepEqual(applied, [{type: "nameCreate", name: "BudgetInputs", range: "B5:C7"}]);
+        assert.equal(dialog.querySelector("#sheet-names-status").textContent, "Created BudgetInputs = B5:C7");
+        assert.ok(find(dialog, node => node.textContent === "BudgetInputs = B5:C7"));
+        dialog.querySelector("#sheet-names-name").value = "budgetinputs";
+        await dialog.querySelector("#sheet-names-form").onsubmit({preventDefault() {}});
+        assert.equal(dialog.querySelector("#sheet-names-name").value, "budgetinputs");
+        assert.match(dialog.querySelector("#sheet-names-error").textContent, /already exists/);
+        dialog.querySelector("#sheet-names-cancel").onclick();
+        assert.equal(dialog.open, false);
+    }, {
+        names: [],
+        operate: async operation => {
+            if (operation.type !== "nameCreate") return {names: applied.map(item => ({name: item.name, range: item.range}))};
+            if (applied.some(item => item.name.toLowerCase() === operation.name.toLowerCase())) {
+                throw new Error("named range already exists");
+            }
+            applied.push(operation);
+            return {names: [{name: operation.name, range: operation.range}], source: "version: 2\n"};
+        },
+    });
+});
+
+function delayedNameApply(holder, state) {
+    return async (operation, copyOnly, guard) => {
+        const item = holder.item;
+        state.started();
+        await state.release;
+        const view = state.reply(operation);
+        const decision = acceptSheetOperationReply({
+            guard, item, current: item, source: item.text, copyOnly,
+        });
+        if (decision === "canceled") return;
+        if (decision !== "ok") throw new Error("The spreadsheet changed during validation. Try again.");
+        if (view.upgrade) {
+            state.prompts += 1;
+            return;
+        }
+        item.text = view.source;
+        state.history.push(operation);
+        return view;
+    };
+}
+
+test("Canceling Names before a delayed reply leaves the draft and history unchanged", async () => {
+    for (const cancel of ["escape", "cancel"]) {
+        for (const upgrade of [false, true]) {
+            let release, started;
+            const ready = new Promise(resolve => { started = resolve; });
+            const released = new Promise(resolve => { release = resolve; });
+            const state = {
+                started, release: released, prompts: 0, history: [],
+                reply: () => upgrade
+                    ? {upgrade: {source: "version: 2\nnamedRanges:\n  BudgetInputs: \"A1\"\n"}, source: "version: 1\n"}
+                    : {names: [{name: "BudgetInputs", range: "A1"}], source: "version: 2\nnamedRanges:\n  BudgetInputs: \"A1\"\n"},
+            };
+            const holder = {};
+            await withGrid(async ({parent, document, item, grid}) => {
+                holder.item = item;
+                const dialog = namesDialog(document);
+                const before = item.text;
+                find(parent.children[0], node => node.className === "sheet-names-button").onclick();
+                dialog.querySelector("#sheet-names-name").value = "BudgetInputs";
+                const pending = dialog.querySelector("#sheet-names-form").onsubmit({preventDefault() {}});
+                await ready;
+                if (cancel === "escape") dialog.oncancel({preventDefault() {}});
+                else dialog.querySelector("#sheet-names-cancel").onclick();
+                assert.equal(dialog.open, false);
+                release();
+                await pending;
+                assert.equal(item.text, before);
+                assert.deepEqual(state.history, []);
+                assert.equal(state.prompts, 0);
+                grid.selection();
+            }, {names: [], operate: delayedNameApply(holder, state)});
+        }
+    }
+});
+
+test("Names rename and retarget still apply when the dialog stays open", async () => {
+    const applied = [];
+    await withGrid(async ({parent, document}) => {
+        const dialog = namesDialog(document);
+        find(parent.children[0], node => node.className === "sheet-names-button").onclick();
+        dialog.querySelector("#sheet-names-list").children[0].children[0].onclick();
+        dialog.querySelector("#sheet-names-name").value = "BudgetVals";
+        await dialog.querySelector("#sheet-names-rename").onclick();
+        assert.deepEqual(applied.at(-1), {type: "nameRename", from: "Qty", to: "BudgetVals"});
+        dialog.querySelector("#sheet-names-range").value = "B5:C8";
+        await dialog.querySelector("#sheet-names-retarget").onclick();
+        assert.deepEqual(applied.at(-1), {type: "nameRetarget", name: "BudgetVals", range: "B5:C8"});
+        assert.equal(dialog.querySelector("#sheet-names-status").textContent, "BudgetVals now refers to B5:C8");
+    }, {
+        names: [{name: "Qty", range: "B5"}],
+        operate: async operation => {
+            applied.push(operation);
+            if (operation.type === "nameRename") return {names: [{name: operation.to, range: "B5"}], source: "version: 2\n"};
+            if (operation.type === "nameRetarget") return {names: [{name: operation.name, range: operation.range}], source: "version: 2\n"};
+            return {names: []};
+        },
+    });
+});
+
+test("Destroying the Names grid ignores a delayed reply on both sheets", async () => {
+    let release, started;
+    const ready = new Promise(resolve => { started = resolve; });
+    const released = new Promise(resolve => { release = resolve; });
+    const first = {text: "version: 2\n", path: "book.sheet", sheetSelection: [1, 1], sheetAnchor: [1, 1]};
+    const second = {text: "version: 2\ndata:\n  A1: 2\n", path: "other.sheet", sheetSelection: [1, 1], sheetAnchor: [1, 1]};
+    const state = {
+        started, release: released, prompts: 0, history: [],
+        reply: () => ({names: [{name: "BudgetInputs", range: "A1"}], source: "version: 2\nnamedRanges:\n  BudgetInputs: \"A1\"\n"}),
+    };
+    const previous = {document: globalThis.document, ResizeObserver: globalThis.ResizeObserver};
+    const {document} = sheetDom();
+    globalThis.document = document;
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+    const dialog = namesDialog(document);
+    const parent = document.createElement("div");
+    const grid = sheetGrid(parent, first, {
+        commit: async () => {}, cancel() {}, changed() {}, save: async () => {}, history() {}, report() {},
+        operate: delayedNameApply({item: first}, state),
+        clipboardWrite: async () => {}, clipboardRead: async () => ({text: ""}), formulaScan: async () => ({refs: []}),
+    });
+    grid.update({cells: [{address: "A1", input: "1", value: "1", kind: "number"}], names: [], merges: []});
+    try {
+        find(parent.children[0], node => node.className === "sheet-names-button").onclick();
+        dialog.querySelector("#sheet-names-name").value = "BudgetInputs";
+        const pending = dialog.querySelector("#sheet-names-form").onsubmit({preventDefault() {}});
+        await ready;
+        grid.destroy();
+        const otherParent = document.createElement("div");
+        const other = sheetGrid(otherParent, second, {
+            commit: async () => {}, cancel() {}, changed() {}, save: async () => {}, history() {}, report() {},
+            operate: async () => { throw new Error("the other sheet must stay idle"); },
+            clipboardWrite: async () => {}, clipboardRead: async () => ({text: ""}), formulaScan: async () => ({refs: []}),
+        });
+        other.update({cells: [{address: "A1", input: "2", value: "2", kind: "number"}], names: [], merges: []});
+        release();
+        await pending;
+        assert.equal(first.text, "version: 2\n");
+        assert.equal(second.text, "version: 2\ndata:\n  A1: 2\n");
+        assert.deepEqual(state.history, []);
+        other.destroy();
+    } finally {
+        globalThis.document = previous.document;
+        globalThis.ResizeObserver = previous.ResizeObserver;
+    }
 });
