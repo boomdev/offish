@@ -165,8 +165,6 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
     input.spellcheck = false;
     input.ariaLabel = "Formula or value";
     input.placeholder = "Enter a value or start a formula with =";
-    const legend = element("div", panel, "sheet-legend");
-    legend.hidden = true;
     const grid = element("div", panel, "sheet-scroll");
     grid.tabIndex = 0;
     grid.setAttribute("role", "grid");
@@ -181,9 +179,12 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
     let anchor = item.sheetAnchor ?? [col, row];
     let cells = new Map(), merges = [], busy = false, calculating = false, readOnly = false;
     let columns = 26, rows = 100, names = [], rowHeights = {}, columnWidths = {};
+    let reviewDirect = new Set(), reviewRecalculated = new Set();
+    let reviewStyles = new Map();
     let selecting = false, filling = false, fillTarget = null, fillAxis = null, resizing = null, pick = null;
     let headerSel = null, pickDrag = null, scanTicket = 0;
     let lastScan = null;
+    let formulaStatus = null, previousStatus = "";
     const address = () => {
         const merge = mergeBox(merges, col, row);
         return merge ? columnName(merge[0]) + merge[1] : columnName(col) + row;
@@ -200,6 +201,14 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
     const selection = () => {
         const box = bounds();
         return rangeLabel([box.left, box.top], [box.right, box.bottom]);
+    };
+    const selectionDisplay = () => {
+        const range = selection();
+        const merge = mergeBox(merges, col, row);
+        const exactMerge = merge && range === rangeLabel(merge.slice(0, 2), merge.slice(2));
+        const named = names.find(entry => entry.range === range)
+            ?? (exactMerge && names.find(entry => entry.range === address()));
+        return named ? `${named.name} (${named.range})` : range;
     };
     const bounds = () => axisBounds() ?? expandMerges(anchor, [col, row]);
     const colWidth = x => Number(columnWidths[x] ?? defaultWidth);
@@ -290,9 +299,16 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             const header = place(headers, x, 0, "columnheader", columnName(x));
             header.dataset.column = x;
             header.classList.toggle("current", x >= box.left && x <= box.right);
-            const grip = element("div", header, "sheet-col-resize");
-            grip.dataset.resize = "column";
-            grip.dataset.index = x;
+            const boundary = gutter + colOffset(x + 1);
+            if (boundary >= left + gutter) {
+                const grip = element("div", fragment, "sheet-col-resize");
+                grip.style.left = Math.max(left + gutter, boundary - 4) + "px";
+                grip.style.top = top + "px";
+                grip.style.width = Math.min(8, boundary - left - gutter + 4) + "px";
+                grip.style.height = defaultHeight + "px";
+                grip.dataset.resize = "column";
+                grip.dataset.index = x;
+            }
         }
         place(headers, 0, 0, "presentation", "");
         const drawn = new Set();
@@ -303,9 +319,16 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             const rowHead = place(line, 0, y, "rowheader", y);
             rowHead.dataset.row = y;
             rowHead.classList.toggle("current", y >= box.top && y <= box.bottom);
-            const grip = element("div", rowHead, "sheet-row-resize");
-            grip.dataset.resize = "row";
-            grip.dataset.index = y;
+            const boundary = defaultHeight + rowOffset(y + 1);
+            if (boundary >= top + defaultHeight) {
+                const grip = element("div", fragment, "sheet-row-resize");
+                grip.style.left = left + "px";
+                grip.style.top = Math.max(top + defaultHeight, boundary - 4) + "px";
+                grip.style.width = gutter + "px";
+                grip.style.height = Math.min(8, boundary - top - defaultHeight + 4) + "px";
+                grip.dataset.resize = "row";
+                grip.dataset.index = y;
+            }
             for (let x = x0; x <= x1; x++) {
                 const merge = mergeBox(merges, x, y);
                 const ax = merge ? merge[0] : x, ay = merge ? merge[1] : y;
@@ -314,22 +337,27 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
                 if (drawn.has(addr)) continue;
                 drawn.add(addr);
                 const cell = cells.get(addr);
+                const proposed = reviewStyles.get(addr);
+                const display = proposed?.display ?? cell?.value ?? "";
                 const spanX = merge ? merge[2] - merge[0] + 1 : 1;
                 const spanY = merge ? merge[3] - merge[1] + 1 : 1;
-                const node = place(line, ax, ay, "gridcell", cell?.value ?? "", spanX, spanY);
+                const node = place(line, ax, ay, "gridcell", display, spanX, spanY);
                 node.dataset.address = addr;
                 node.id = "sheet-" + addr;
                 node.setAttribute("aria-colindex", ax);
                 const selected = ax >= box.left && ax <= box.right && ay >= box.top && ay <= box.bottom;
                 node.setAttribute("aria-selected", selected);
-                node.ariaLabel = addr + " " + (cell?.value ?? "blank") + (merge ? " merged" : "");
+                node.ariaLabel = addr + " " + (display || "blank") + (merge ? " merged" : "");
                 if (cell) {
                     node.dataset.kind = cell.kind;
                     node.title = cell.input;
                     node.classList.toggle("cell-error", cell.error);
-                    applyStyle(node, cell.style);
                 }
+                applyStyle(node, proposed?.style ?? cell?.style);
                 if (pick?.dependents?.has(addr)) node.classList.add("dependent");
+                if (reviewDirect.has(addr)) node.classList.add("review-direct");
+                else if (reviewRecalculated.has(addr)) node.classList.add("review-recalculated");
+                if (proposed) node.classList.add("review-styled");
                 if (fillTarget && ax >= fillTarget.left && ax <= fillTarget.right && ay >= fillTarget.top && ay <= fillTarget.bottom) {
                     node.classList.add("fill-preview");
                 }
@@ -368,6 +396,11 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
                 : range;
             drawOutline(visibleRange, "sheet-reference-outline");
         }
+        if (item.sheetCut && targetUnchanged(item.sheetCut)) {
+            const [start, end] = item.sheetCut.range.split(":");
+            const a = coordinates(start), b = coordinates(end ?? start);
+            if (a && b) drawOutline(normalizeRange(a, b), "sheet-cut-outline");
+        }
         const corner = drawOutline(box, "sheet-selection-outline");
         if (!headerSel && corner) {
             const handle = element("div", fragment, "sheet-fill");
@@ -399,7 +432,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         }
         item.sheetSelection = [col, row];
         item.sheetAnchor = anchor;
-        name.value = selection();
+        name.title = name.value = selectionDisplay();
         input.value = item.cellDraft?.value ?? value();
         grid.setAttribute("aria-activedescendant", "sheet-" + address());
         grid.ariaLabel = `Spreadsheet selection ${selection()}, active cell ${address()}`;
@@ -410,7 +443,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             : cell?.kind === "formula" ? "Formula · " + cell.input + "  →  " + cell.value
             : "F2 to edit  ·  Enter or Tab to commit  ·  Esc to cancel";
         requestScan();
-        updateLegend();
+        updateFormulaReferences();
         size();
         if (!headerSel) {
             const left = colOffset(col), top = rowOffset(row);
@@ -443,28 +476,26 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
     }
     function requestScan() {
         const ticket = ++scanTicket;
-        const formula = document.activeElement === input ? input.value : value();
-        if (!formulaScan || !formula.startsWith("=") || document.activeElement !== input) {
-            if (document.activeElement !== input) {
-                legend.hidden = true;
-                pick = null;
-            }
-            return;
-        }
+        const formula = input.value;
+        if (!formulaScan || !formula.startsWith("=") || document.activeElement !== input) return;
         if (formula === value() || lastScan?.formula === formula) return;
         const owner = address();
         const source = formula;
         formulaScan(source).then(scan => {
-            if (ticket !== scanTicket || owner !== address() || (document.activeElement === input ? input.value : value()) !== source) return;
+            if (ticket !== scanTicket || owner !== address() || document.activeElement !== input || input.value !== source) return;
             lastScan = {formula, refs: scan.refs};
-            updateLegend();
+            updateFormulaReferences();
             draw();
         }).catch(() => {});
     }
-    function updateLegend() {
-        const formula = (document.activeElement === input ? input.value : value());
+    function clearFormulaStatus() {
+        if (foot.textContent === formulaStatus) foot.textContent = previousStatus;
+        formulaStatus = null;
+    }
+    function updateFormulaReferences() {
+        const formula = input.value;
         if (!formula.startsWith("=") || document.activeElement !== input) {
-            legend.hidden = true;
+            clearFormulaStatus();
             pick = null;
             return;
         }
@@ -479,15 +510,18 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             if (refs.some(range => covers(range, col, row))) dependents.add(cell.address);
         }
         pick = {ranges, dependents, owner: address()};
-        legend.hidden = false;
-        legend.textContent = `Precedents: ${ranges.map(range => range.label).join(", ") || "none"} · Dependents: ${[...dependents].join(", ") || "none"}`;
+        if (!busy && !calculating && !resizing && !pickDrag) {
+            if (foot.textContent !== formulaStatus) previousStatus = foot.textContent;
+            formulaStatus = `Precedents: ${ranges.map(range => range.label).join(", ") || "none"} · Dependents: ${[...dependents].join(", ") || "none"}`;
+            foot.textContent = formulaStatus;
+        }
     }
     function type() {
         const draft = item.cellDraft ??= {sheet: true, original: value(), source: item.text, address: address()};
         draft.value = input.value;
         changed();
         requestScan();
-        updateLegend();
+        updateFormulaReferences();
         draw();
     }
     function begin(replace) {
@@ -496,7 +530,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         if (replace !== undefined) { input.value = replace; type(); }
         input.setSelectionRange(input.value.length, input.value.length);
         requestScan();
-        updateLegend();
+        updateFormulaReferences();
     }
     function stepFrom(x, y, dx, dy) {
         const merge = mergeBox(merges, x, y);
@@ -521,8 +555,8 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             input.focus();
         } finally { busy = false; input.readOnly = calculating || readOnly; }
     }
-    async function run(operation) {
-        if (busy || calculating || readOnly || item.review || item.reviewBusy) return;
+    async function run(operation, guard) {
+        if (busy || calculating || readOnly || item.review || item.reviewBusy) return false;
         busy = true;
         const source = item.text;
         const path = item.path;
@@ -530,12 +564,14 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         const previousStatus = foot.textContent;
         try {
             const committed = await commit();
-            if (!panel.isConnected || item.path !== path || item.text !== (committed?.source ?? source)) return;
+            if (!panel.isConnected || item.path !== path || item.text !== (committed?.source ?? source)) return false;
+            if (guard && !guard()) return false;
             foot.textContent = updating;
-            await operate(operation);
+            return (await operate(operation, false, guard)) !== undefined;
         } catch (error) {
             report(error);
             foot.textContent = String(error);
+            return false;
         } finally {
             if (foot.textContent === updating) foot.textContent = previousStatus;
             busy = false;
@@ -546,30 +582,69 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         return {
             path: item.path,
             source: item.text,
+            revision: item.base?.revision,
             range: selection(),
             origin: columnName(box.left) + box.top,
         };
     }
     function targetUnchanged(target) {
-        return item.path === target.path && item.text === target.source;
+        return item.path === target.path && item.text === target.source && item.base?.revision === target.revision;
     }
-    async function copy() {
+    function clipboardMetadata(payload) {
+        try {
+            return typeof payload?.offish === "string" ? JSON.parse(payload.offish) : null;
+        } catch {
+            return null;
+        }
+    }
+    let clipboardWork = Promise.resolve();
+    function copy(cutting = false) {
         const target = captureTarget();
-        const payload = await operate({type: "copy", range: target.range}, true);
-        if (!payload || !targetUnchanged(target)) return;
-        await clipboardWrite(payload);
-        if (targetUnchanged(target)) foot.textContent = "Copied " + target.range;
+        const current = () => panel.isConnected && targetUnchanged(target);
+        const task = clipboardWork.then(async () => {
+            if (!current()) return;
+            const payload = await operate({type: "copy", range: target.range}, true);
+            if (!payload || !current()) return;
+            if (cutting) {
+                const marker = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+                const offish = JSON.stringify({...clipboardMetadata(payload), sheetCut: marker});
+                await clipboardWrite({...payload, offish});
+                if (current()) item.sheetCut = {...target, marker};
+            } else {
+                await clipboardWrite(payload);
+                item.sheetCut = null;
+            }
+            if (current()) {
+                foot.textContent = (cutting ? "Cut " : "Copied ") + target.range;
+                draw();
+            }
+        });
+        clipboardWork = task.catch(() => {});
+        return task;
     }
     async function paste(mode = "all") {
         const target = captureTarget();
+        await clipboardWork;
+        if (!panel.isConnected || !targetUnchanged(target)) return;
         const payload = await clipboardRead();
-        if (!targetUnchanged(target)) return;
+        if (!panel.isConnected || !targetUnchanged(target)) return;
+        const marker = clipboardMetadata(payload)?.sheetCut;
+        const cut = item.sheetCut;
+        if (mode === "all" && cut && marker === cut.marker) {
+            if (!targetUnchanged(cut)) throw new Error("The cut cells changed. Cut the selection again.");
+            const guard = () => panel.isConnected && targetUnchanged(cut) && item.sheetCut === cut;
+            if (await run({type: "move", range: cut.range, origin: target.origin}, guard)) {
+                item.sheetCut = null;
+                draw();
+            }
+            return;
+        }
         await run({type: "paste", origin: target.origin, mode, payload});
     }
     input.oninput = type;
-    input.onfocus = () => { requestScan(); updateLegend(); draw(); };
+    input.onfocus = () => { requestScan(); updateFormulaReferences(); draw(); };
     input.onblur = () => {
-        legend.hidden = true;
+        clearFormulaStatus();
         scanTicket++;
         if (pick) {
             pick = null;
@@ -578,19 +653,15 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
     };
     name.onfocus = () => name.select();
     name.onkeydown = e => {
-        if (e.key === "Escape") { name.value = selection(); grid.focus(); }
+        if (e.key === "Escape") { name.value = selectionDisplay(); grid.focus(); }
         if (e.key !== "Enter") return;
-        const named = names.find(item => item.name.toLowerCase() === name.value.trim().toLowerCase());
-            if (named) {
-                const [start, end] = named.range.split(":");
-                const a = coordinates(start), b = coordinates(end ?? start);
-                if (a && b) { anchor = a; move(...b, true); }
-                return;
-            }
-            const [start, end] = name.value.split(":");
-            const point = coordinates(start);
-            const last = coordinates(end ?? start);
-            if (point && last) { anchor = point; move(...last, Boolean(end)); }
+        const typed = name.value.trim();
+        const named = names.find(item => [item.name, `${item.name} (${item.range})`]
+            .some(label => label.toLowerCase() === typed.toLowerCase()));
+        const [start, end] = (named?.range ?? typed).split(":");
+        const point = coordinates(start);
+        const last = coordinates(end ?? start);
+        if (point && last) { anchor = point; move(...last, Boolean(end)); }
         else foot.textContent = "Enter an address from A1 to XFD1048576.";
     };
     namesButton.onclick = () => showNames();
@@ -692,7 +763,20 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
                 namesField("sheet-names-range").value = item.range;
                 setNamesError("");
             };
-            row.append(button);
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "sheet-name-delete";
+            remove.textContent = "×";
+            remove.ariaLabel = "Delete named range " + item.name;
+            remove.disabled = readOnly || Boolean(item.review || item.reviewBusy);
+            remove.onclick = async event => {
+                event.stopPropagation();
+                const ticket = namesTicket;
+                if (await applyNameOperation({type: "deleteName", name: item.name}) && ticket === namesTicket) {
+                    namesField("sheet-names-status").textContent = "Deleted " + item.name;
+                }
+            };
+            row.append(button, remove);
             list.append(row);
         }
         namesField("sheet-names-selection").textContent = selection();
@@ -732,6 +816,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             if (!view) return false;
             if (view.names) names = view.names;
             renderNamesDialog();
+            name.title = name.value = selectionDisplay();
             return true;
         } catch (error) {
             if (namesStillOwned(ticket, path)) setNamesError(String(error));
@@ -775,12 +860,15 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         fillTarget = null;
         pickDrag = null;
         resizing = null;
+        document.body.classList.remove("sheet-resizing-column", "sheet-resizing-row");
     }
     grid.onpointerdown = e => {
         if (e.button !== 0) return;
         grid.setPointerCapture?.(e.pointerId);
         if (e.target.dataset.resize) {
             resizing = {axis: e.target.dataset.resize, index: Number(e.target.dataset.index), start: e.target.dataset.resize === "column" ? e.clientX : e.clientY};
+            document.body.classList.toggle("sheet-resizing-column", e.target.dataset.resize === "column");
+            document.body.classList.toggle("sheet-resizing-row", e.target.dataset.resize === "row");
             e.preventDefault();
             return;
         }
@@ -874,6 +962,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             const size = (resizing.axis === "column" ? colWidth(resizing.index) : rowHeight(resizing.index)) + delta;
             const op = {type: "resize", axis: resizing.axis, index: resizing.index, size};
             resizing = null;
+            document.body.classList.remove("sheet-resizing-column", "sheet-resizing-row");
             await run(op);
             return;
         }
@@ -998,7 +1087,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             grid.focus({preventScroll: true});
             return;
         }
-        if (isSaveShortcut(e)) { e.preventDefault(); save().catch(report); return; }
+        if (isSaveShortcut(e)) { e.preventDefault(); save(e.shiftKey).catch(report); return; }
         if (busy || e.target === name) return;
         if (e.ctrlKey || e.metaKey) {
             const lower = key.toLowerCase();
@@ -1011,6 +1100,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
                 e.preventDefault();
                 history(e.shiftKey || lower === "y");
             } else if (lower === "c") { e.preventDefault(); return copy().catch(error => { report(error); foot.textContent = String(error); }); }
+            else if (lower === "x") { e.preventDefault(); return copy(true).catch(error => { report(error); foot.textContent = String(error); }); }
             else if (lower === "v") { e.preventDefault(); return paste(e.shiftKey ? "values" : "all").catch(error => { report(error); foot.textContent = String(error); }); }
             return;
         }
@@ -1050,11 +1140,11 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
     };
     grid.addEventListener("copy", e => {
         e.preventDefault();
-        copy();
+        copy().catch(report);
     });
     grid.addEventListener("paste", e => {
         e.preventDefault();
-        paste("all");
+        paste("all").catch(report);
     });
     const observer = new ResizeObserver(draw);
     observer.observe(grid);
@@ -1069,6 +1159,9 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         update(view, options = {}) {
             pending(false);
             readOnly = Boolean(options.readOnly);
+            reviewDirect = new Set(options.review?.direct_addresses ?? []);
+            reviewRecalculated = new Set(options.review?.recalculated_addresses ?? []);
+            reviewStyles = new Map(Object.entries(options.review?.styles ?? {}));
             input.readOnly = readOnly;
             cells = new Map(view.cells.map(c => [c.address, c]));
             merges = view.merges ?? [];
@@ -1086,6 +1179,10 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
                 columns = Math.max(columns, lastColumn);
                 rows = Math.max(rows, lastRow);
             }
+            for (const address of [...reviewDirect, ...reviewRecalculated]) {
+                const point = coordinates(address);
+                if (point) { columns = Math.max(columns, point[0]); rows = Math.max(rows, point[1]); }
+            }
             for (const column of Object.keys(columnWidths)) {
                 columns = Math.max(columns, Number(column));
             }
@@ -1095,7 +1192,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             if (keepHeader) draw();
         },
         focus() { grid.focus({preventScroll: true}); },
-        destroy() { closeNamesDialog(); document.removeEventListener?.("pointerdown", dismissMenu, true); observer.disconnect(); panel.remove(); },
+        destroy() { endDrag(); closeNamesDialog(); document.removeEventListener?.("pointerdown", dismissMenu, true); observer.disconnect(); panel.remove(); },
         selection,
         address,
     };

@@ -87,6 +87,33 @@ impl Draft {
     /// Resolve every owner against the same snapshot. Assemble the changed
     /// spans in byte order so one large batch needs just one recalculation.
     pub fn edited_batch(&self, edits: &BTreeMap<Address, Option<CellEdit>>) -> Result<Self> {
+        let (candidate, count) = self.write_cell_edits(edits, false)?;
+        if candidate == self.source() {
+            return Ok(self.clone());
+        }
+        let next = self.reopen(candidate)?;
+        let before = self.sheet();
+        let after = next.sheet();
+        if before.merges != after.merges
+            || before.styles != after.styles
+            || before.named_ranges != after.named_ranges
+            || before.row_heights != after.row_heights
+            || before.column_widths != after.column_widths
+            || before.version != after.version
+        {
+            return Err(Error::new("batch", "The edits changed unrelated layout."));
+        }
+        self.verify_cell_edits(&next, edits, count)?;
+        Ok(next)
+    }
+
+    /// Build source patches before installing layout and recalculating. A move checks its
+    /// translated merges separately and may carry formulas already inert in the original file.
+    pub(crate) fn write_cell_edits(
+        &self,
+        edits: &BTreeMap<Address, Option<CellEdit>>,
+        moving: bool,
+    ) -> Result<(String, usize)> {
         let before = self.sheet();
         let source = self.source();
         let nl = if source.contains("\r\n") {
@@ -99,10 +126,11 @@ impl Draft {
         let mut count = before.cells.len();
         for (&addr, edit) in edits {
             Address::new(addr.column, addr.row)?;
-            if let Some(range) = before
-                .merges
-                .iter()
-                .find(|r| r.contains(addr) && r.start != addr)
+            if !moving
+                && let Some(range) = before
+                    .merges
+                    .iter()
+                    .find(|r| r.contains(addr) && r.start != addr)
             {
                 return Err(Error::address(
                     addr.to_a1(),
@@ -118,7 +146,7 @@ impl Draft {
                 continue;
             }
             count = count + usize::from(edit.is_some()) - usize::from(old.is_some());
-            if let Some(CellEdit::Formula(formula)) = edit {
+            if !moving && let Some(CellEdit::Formula(formula)) = edit {
                 crate::formula::validate_formula_with(&addr.to_a1(), formula, before.features())?;
             }
             let token = edit.as_ref().map(encode_edit).transpose()?;
@@ -188,10 +216,16 @@ impl Draft {
         if !source.ends_with('\n') && candidate.ends_with(nl) {
             candidate.truncate(candidate.len() - nl.len());
         }
-        if candidate == source {
-            return Ok(self.clone());
-        }
-        let next = self.reopen(candidate)?;
+        Ok((candidate, count))
+    }
+
+    pub(crate) fn verify_cell_edits(
+        &self,
+        next: &Self,
+        edits: &BTreeMap<Address, Option<CellEdit>>,
+        count: usize,
+    ) -> Result<()> {
+        let before = self.sheet();
         let after = next.sheet();
         let correct = edits
             .iter()
@@ -201,12 +235,6 @@ impl Draft {
                 _ => false,
             });
         if !correct
-            || before.merges != after.merges
-            || before.styles != after.styles
-            || before.named_ranges != after.named_ranges
-            || before.row_heights != after.row_heights
-            || before.column_widths != after.column_widths
-            || before.version != after.version
             || after.cells.len() != count
             || before.cells.iter().any(|(a, c)| {
                 !edits.contains_key(a) && after.cells.get(a).is_none_or(|n| n.kind != c.kind)
@@ -217,6 +245,6 @@ impl Draft {
                 "The edits did not round-trip. No changes were made.",
             ));
         }
-        Ok(next)
+        Ok(())
     }
 }

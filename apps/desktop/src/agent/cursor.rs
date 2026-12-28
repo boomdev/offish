@@ -443,7 +443,7 @@ impl TurnInput {
             document: context.selection.map(|selection| selection.text.clone()),
             document_scope: context.selection.map(|selection| {
                 if super::sheet_path(&selection.path) {
-                    return "Offish Sheet v1".to_owned();
+                    return crate::sheet::SCOPE.to_owned();
                 }
                 match (selection.whole, context.mode) {
                     (false, _) => "selection",
@@ -1000,7 +1000,7 @@ fn interpret(text: &str, mode: Mode, find_target: bool) -> io::Result<Reply> {
 pub(super) fn sheet_reply(context: &ProviderContext<'_>, response: &str) -> Event {
     let input = TurnInput::from_context(context);
     let request = prompt_for(&input, false, false, &[]).unwrap();
-    assert_eq!(request["document_scope"], "Offish Sheet v1");
+    assert_eq!(request["document_scope"], crate::sheet::SCOPE);
     assert!(
         request["instructions"]
             .as_str()
@@ -1046,7 +1046,7 @@ fn prompt_for(
                 .map_err(|_| io::Error::other("The research grant has expired."))
         })
         .transpose()?;
-    let sheet = input.document_scope.as_deref() == Some("Offish Sheet v1");
+    let sheet = input.document_scope.as_deref() == Some(crate::sheet::SCOPE);
     let grant = grant.filter(|_| !sheet);
     let mut guidance = instructions(
         input.mode,

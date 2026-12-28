@@ -280,22 +280,26 @@ test("sheetGrid context menus follow the pointer and offer range merge actions",
     });
 });
 
-test("sheetGrid formula highlights use parsed ranges and ignore stale scans", async () => {
+test("sheetGrid shows formula references in the bottom status bar only while editing", async () => {
     await withGrid(async ({parent, document}) => {
         const panel = parent.children[0];
         const input = panel.children[0].children.find(node => node.className === "sheet-input");
-        const legend = panel.children.find(node => node.className === "sheet-legend");
+        const foot = find(panel, node => node.className === "sheet-foot");
         document.activeElement = input;
         input.value = "=SUM(A1:C10)";
         input.onfocus();
         await Promise.resolve();
         await Promise.resolve();
-        assert.match(legend.textContent, /A1:C10/);
-        assert.doesNotMatch(legend.textContent, /A1, A2, A3/);
+        assert.match(foot.textContent, /Precedents: A1:C10 · Dependents: D9/);
+        assert.equal(find(panel, node => node.className === "sheet-legend"), null);
+        assert.doesNotMatch(foot.textContent, /A1, A2, A3/);
         input.value = "=";
         input.oninput();
         await Promise.resolve();
-        assert.match(legend.textContent, /none/);
+        assert.match(foot.textContent, /Precedents: none/);
+        document.activeElement = null;
+        input.onblur();
+        assert.match(foot.textContent, /^F2 to edit/);
     });
 });
 
@@ -356,7 +360,7 @@ test("sheetGrid ignores out-of-order formula scans and labels a large range", as
     grid.update({cells: [{address: "A1", input: "1", value: "1", kind: "number"}], merges: [], names: []});
     const panel = parent.children[0];
     const input = panel.children[0].children.find(node => node.className === "sheet-input");
-    const legend = panel.children.find(node => node.className === "sheet-legend");
+    const foot = find(panel, node => node.className === "sheet-foot");
     const scroll = panel.children.find(node => node.className === "sheet-scroll");
     try {
         document.activeElement = input;
@@ -368,11 +372,11 @@ test("sheetGrid ignores out-of-order formula scans and labels a large range", as
         resolveFirst();
         await first;
         await Promise.resolve();
-        assert.match(legend.textContent, /A1:C10/);
-        assert.doesNotMatch(legend.textContent, /Z90|A1,/);
+        assert.match(foot.textContent, /A1:C10/);
+        assert.doesNotMatch(foot.textContent, /Z90|A1,/);
         scroll.scrollTop = 2000;
         scroll.onscroll();
-        assert.match(legend.textContent, /A1:C10/);
+        assert.match(foot.textContent, /A1:C10/);
     } finally {
         grid.destroy();
         globalThis.document = previous.document;
@@ -535,7 +539,7 @@ test("Preview includes a saved width for an empty far column in the scroll exten
         scroll.scrollLeft = 114 * 26;
         scroll.onscroll();
         const headerAA = find(panel, node => node.dataset?.column === 27);
-        const grip = find(headerAA, node => node.className === "sheet-col-resize");
+        const grip = find(scroll, node => node.className === "sheet-col-resize" && node.dataset.index === 27);
         const cellAA = find(panel, node => node.dataset?.address === "AA1");
         assert.equal(headerAA.style.width, "200px");
         assert.equal(headerAA.style.left, `${68 + 114 * 26}px`);
@@ -740,4 +744,64 @@ test("Destroying the Names grid ignores a delayed reply on both sheets", async (
         globalThis.document = previous.document;
         globalThis.ResizeObserver = previous.ResizeObserver;
     }
+});
+
+test("cut and paste sends one guarded move and puts only the selected cells on the clipboard", async () => {
+    let clipboard;
+    const calls = [];
+    await withGrid(async ({parent, item}) => {
+        const panel = parent.children[0];
+        const grid = find(panel, node => node.className === "sheet-scroll");
+        const key = value => panel.onkeydown({key:value, ctrlKey:true, target:grid, preventDefault() {}});
+        const cutting = key("x");
+        item.sheetSelection = [2, 1];
+        const target = find(grid, node => node.dataset?.address === "B1");
+        grid.onpointerdown({button:0, pointerId:1, target, preventDefault() {}});
+        await grid.onpointerup({pointerId:1});
+        await cutting;
+        assert.ok(JSON.parse(clipboard.offish).sheetCut);
+        assert.ok(find(parent, node => node.className === "sheet-cut-outline"));
+        assert.doesNotMatch(clipboard.offish, /book\.sheet|version:/);
+        await key("v");
+        assert.deepEqual(calls, [
+            {type:"copy", range:"A1"},
+            {type:"move", range:"A1", origin:"B1"},
+        ]);
+        assert.equal(item.sheetCut, null);
+        assert.equal(find(parent, node => node.className === "sheet-cut-outline"), null);
+        await key("v");
+        assert.equal(calls.at(-1).type, "paste");
+    }, {
+        operate: async (operation, copyOnly, guard) => {
+            calls.push(operation);
+            if (copyOnly) return {text:"1", offish:'{"version":1,"cells":[{"value":1}]}'};
+            if (operation.type === "move") assert.ok(guard());
+            return {};
+        },
+        clipboardWrite: async payload => { clipboard = payload; },
+        clipboardRead: async () => clipboard,
+    });
+});
+
+test("spreadsheet review previews styles and restores the current style when dismissed", async () => {
+    await withGrid(async ({grid, parent}) => {
+        const view = {cells: [{address: "A1", input: "1000", value: "1000", kind: "number", style: {color: "#123456"}}]};
+        const cell = address => find(parent, node => node.dataset?.address === address);
+        grid.update(view, {readOnly: true, review: {
+            direct_addresses: ["A1", "B1"],
+            styles: {
+                A1: {style: {color: "#FFFFFF", background: "#243447"}, display: "1,000.00"},
+                B1: {style: {background: "#243447"}, display: null},
+            },
+        }});
+        assert.equal(cell("A1").textContent, "1,000.00");
+        assert.equal(cell("A1").style.color, "#FFFFFF");
+        assert.equal(cell("B1").style.background, "#243447");
+        assert.ok(cell("A1").classList.contains("review-styled"));
+        grid.update(view);
+        assert.equal(cell("A1").textContent, "1000");
+        assert.equal(cell("A1").style.color, "#123456");
+        assert.equal(cell("B1").style.background, undefined);
+        assert.ok(!cell("A1").classList.contains("review-styled"));
+    });
 });

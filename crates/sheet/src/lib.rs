@@ -10,6 +10,7 @@ mod error;
 mod fill;
 mod formula;
 mod layout;
+mod moving;
 mod names;
 mod ops;
 mod parse;
@@ -32,7 +33,7 @@ pub use formula::{
     Features, FormulaScan, RefTarget, file_links, precedents, scan_formula, scan_formula_tolerant,
     translate_formula,
 };
-pub use layout::{CellStyle, format_display, supported_style};
+pub use layout::{CellStyle, format_display, style_properties, supported_style};
 pub use names::{NamedRange, valid_range_name};
 pub use ops::{SheetOp, copy_selection, operation_needs_upgrade};
 pub use parse::{Cell, CellKind, DataValue, Sheet, parse_document, parse_sheet};

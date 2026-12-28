@@ -141,3 +141,50 @@ pub fn upsert_block(
     }
     Ok(candidate)
 }
+
+pub(crate) struct Field {
+    pub(crate) key: String,
+    pub(crate) start: usize,
+    pub(crate) header_end: usize,
+    pub(crate) value_start: usize,
+    pub(crate) end: usize,
+}
+
+impl Field {
+    pub(crate) fn body(&self) -> std::ops::Range<usize> {
+        self.header_end..self.end
+    }
+}
+
+/// Find direct keys in an already validated TOON object. Trailing trivia belongs to the enclosing
+/// object, so replacing or deleting a field does not consume subsequent comments or blank lines.
+pub(crate) fn fields(source: &str, body: std::ops::Range<usize>, indent: usize) -> Vec<Field> {
+    let mut fields = Vec::<Field>::new();
+    let mut offset = body.start;
+    for line in source[body].split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let content = line.trim_start_matches(' ');
+        if content.trim().is_empty() || content.starts_with('#') {
+            continue;
+        }
+        let depth = line.len() - content.len();
+        if depth == indent
+            && let Ok((key, key_end)) = crate::token::parse_key(content, 1)
+            && let Some(colon) = content[key_end..].find(':')
+        {
+            fields.push(Field {
+                key,
+                start,
+                header_end: offset,
+                value_start: start + indent + key_end + colon + 1,
+                end: offset,
+            });
+        } else if depth > indent
+            && let Some(field) = fields.last_mut()
+        {
+            field.end = offset;
+        }
+    }
+    fields
+}

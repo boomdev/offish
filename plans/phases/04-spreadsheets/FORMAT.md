@@ -91,10 +91,10 @@ formula    = "=" expression
 expression = term { ("+" | "-") term }
 term       = factor { ("*" | "/") factor }
 factor     = ("+" | "-") factor | "(" expression ")" | decimal | string
-           | address | name | file "!" address [ ":" address ]
+           | address | name | "#REF!" | file "!" address [ ":" address ]
            | "SUM(" address ":" address ")"
            | "VLOOKUP(" expression "," table "," expression [ "," expression ] ")"
-table      = address ":" address | name | file "!" address ":" address
+table      = address ":" address | name | "#REF!" | file "!" address ":" address
 address    = [ "$" ] column [ "$" ] row
 decimal    = digits [ "." digits ]
 string     = '"' { character | '""' } '"'
@@ -161,7 +161,7 @@ Propose typed edits against a captured revision. Show direct changes separately 
 
 ### Desktop AI protocol
 
-The saved document remains local. The initial overview reports revision, occupied cell count, highest occupied row and column, formula and merge counts, and a first page. The `read_sheet` tool uses the current approved revision only. It accepts a single address or rectangle in `range`, a literal case-insensitive `query` over displayed values and formulas, `formulas_only`, and `precedents` for direct inputs of a formula. It skips blanks and walks populated addresses in column order. Repeat the same filters with the returned `next` fields until `next` is null. A long cell can span pages. Concatenate the UTF-8 fragments before decoding that cell's JSON. Each tool reply is bounded to 8 KiB. Calls have no cumulative byte quota. The normal editor file limit, turn deadlines and model context limits apply.
+The saved document remains local. The initial overview reports the schema version, revision, occupied cell count, highest occupied row and column, formula and merge counts, and a first page. The `read_sheet` tool uses the current approved revision only. It accepts a single address or rectangle in `range`, a literal case-insensitive `query` over displayed values and formulas, `formulas_only`, and `precedents` for direct inputs of a formula. It skips blanks and walks populated addresses in column order. Repeat the same filters with the returned `next` fields until `next` is null. A long cell can span pages. Concatenate the UTF-8 fragments before decoding that cell's JSON. Each tool reply is bounded to 8 KiB. Calls have no cumulative byte quota. The normal editor file limit, turn deadlines and model context limits apply.
 
 An Edit reply encodes a JSON array in the connector's replacement string. This example changes a rectangle and sets a formula in the same transaction.
 
@@ -175,7 +175,18 @@ An Edit reply encodes a JSON array in the connector's replacement string. This e
 ]
 ```
 
-A typed value can also be `{"text":"002"}` or `"clear"`. Each matrix row must match the specified width and the row count must match the height. A single operation object remains valid. Overlaps, duplicate targets, invalid addresses or covered cells reject the entire batch. No-ops drop out of the review. The existing 64 KiB provider replacement limit applies to the command, independently of the size of the saved worksheet. Review shows all changed cells and derived results. Acceptance replays the batch against the captured revision and creates one checkpoint.
+A typed value can also be `{"text":"002"}` or `"clear"`. Each matrix row must match the specified width and the row count must match the height. A single operation object remains valid. Overlaps, duplicate targets, invalid addresses or covered cells reject the entire batch. No-ops drop out of the review. The existing 64 KiB provider replacement limit applies to the command, independently of the size of the saved worksheet. Review lists the direct and recalculated changes and highlights both in Preview. Acceptance replays the batch against the captured revision and creates one checkpoint.
+
+Edit replies can also propose display styles over an `address` or a `range`. A `range` can be a single cell such as `A1` or an inclusive rectangle such as `A1:M1`. The same notation applies to value matrices, including a one-by-one matrix for a single cell.
+
+```json
+[
+  {"range":"A1:M1","style":{"background":"#243447","color":"#FFFFFF","bold":true,"align":"center"}},
+  {"range":"B2:M7","style":{"numberFormat":"#,##0.00"}}
+]
+```
+
+Style operations accept the six display properties in the style vocabulary. Omitted properties keep their current values. Later operations override overlapping properties and merged coordinates apply to the anchor. A batch can cover up to 4096 cells across its style operations. Style proposals can share a batch with value edits. Read projections include supported styles for occupied cells. Preview renders the proposed style and highlights each affected cell. The same source-preserving patch is replayed before acceptance.
 
 ## 9. Conformance and future work
 
@@ -197,22 +208,26 @@ Version 2 is a compatible superset of version 1. Existing valid v1 files open, e
 
 ### Named ranges
 
-`namedRanges` maps a sheet-local name to a quoted A1 address or inclusive rectangle. Names are case-insensitive. A name starts with a letter or underscore and continues with letters, digits, underscores or periods. Names cannot match an A1 or R1C1 address, `TRUE`, `FALSE`, `R`, `C`, `SUM` or `VLOOKUP`. Formulas resolve names in the engine. Rename rewrites matching formula tokens and leaves strings, function names and lookalike names unchanged.
+`namedRanges` maps a sheet-local name to a quoted A1 address or inclusive rectangle. Names are case-insensitive. A name starts with a letter or underscore and continues with letters, digits, underscores or periods. Names cannot match an A1 or R1C1 address, `TRUE`, `FALSE`, `R`, `C`, `SUM` or `VLOOKUP`. Formulas resolve names in the engine. Rename rewrites matching formula tokens and leaves strings, function names and lookalike names unchanged. Delete removes a name while preserving its target cells and any formulas that refer to that name. Those references become unresolved.
 
 ### Axis sizes
 
 `layout.rowHeights` maps row numbers to positive pixel heights. `layout.columnWidths` maps column letters to positive pixel widths. Persist only non-default sizes. Defaults are 28 px rows and 114 px columns. Resize is clamped to 16–240 px for rows and 32–480 px for columns.
 
+### Structural edits
+
+Row and column insertion shifts local references, including mixed and absolute references, and expands ranges that cross the insertion point. When columns are inserted or deleted inside a local VLOOKUP table, the constant return-column number follows the same data column. Deleting the return column makes the lookup report `#REF!`. Column edits that change a surviving lookup table's column positions require a constant return-column number.
+
 ### File links
 
-v2 formulas may reference another saved `.sheet` file with a workspace-root-relative path: `='inputs/rates.sheet'!B2` and `=SUM('inputs/rates.sheet'!$B$2:$B$5)`. Double a quote inside the path. Reject traversal, absolute paths, drive or UNC paths, URL schemes and symlink escapes. Linked cells read saved values, including when the target has an unsaved draft. Structural edits and workspace moves do not rewrite formulas in other files. Missing or invalid targets become reference errors. Cycles become circular-reference errors.
+v2 formulas may reference another saved `.sheet` file with a workspace-root-relative path: `='inputs/rates.sheet'!B2` and `=VLOOKUP(A1,'inputs/rates.sheet'!$B$2:$C$5,2,FALSE)`. Double a quote inside the path. Reject traversal, absolute paths, drive or UNC paths, URL schemes and symlink escapes. Linked cells read saved values, including when the target has an unsaved draft. Structural edits and workspace moves do not rewrite formulas in other files. Missing or invalid targets become reference errors. Cycles become circular-reference errors.
 
 ### Clipboard
 
-Copy writes tabular Unicode text, an HTML table and a versioned Offish payload with typed cells, formulas, source coordinates and supported styles. Paste All, Values Only, Formulas Only and Format Only apply at the selected top-left cell. Plain text that looks like a formula stays text when the origin is ambiguous.
+Copy writes tabular Unicode text, an HTML table and a versioned Offish payload with typed cells, formulas, source coordinates and supported styles. Paste All, Values Only, Formulas Only and Format Only apply at the selected top-left cell. Plain text that looks like a formula stays text when the origin is ambiguous. With Cut and Paste in the same sheet, the source is cleared in the same undoable edit as the destination write. Single-cell references and fully moved rectangles follow the move, including in formulas outside the selection. Rectangles that only partly intersect the selection keep their original bounds. Names follow the same rule.
 
 ### Styles and number formats
 
-The editor renders validated `#RRGGBB` colors, bold, bounded font sizes, `left`/`center`/`right` alignment and the number formats `0`, `0.0`, `0.00`, `#,##0`, `#,##0.00` and `yyyy-mm-dd`. Formatting changes display only. Unknown properties stay inert and preserved.
+The editor renders validated `#RRGGBB` colors, bold, bounded font sizes, `left`/`center`/`right` alignment and the date format `yyyy-mm-dd`. Use `0` for ungrouped numbers or `#,##0` for comma-separated thousands. Either pattern accepts a decimal point followed by up to 12 zeros. For example, `"#,##0.0"` displays 12345.6 as 12,345.6. Formatting changes display only. Unknown properties stay inert and preserved.
 
 **Deferred recommendations.** V1 accepts single formula addresses only. Implicit row numbering, multiple sheets, charts, conditional formatting, XLSX exchange and new merge or formatting tools need separate designs. Preserve v1 files through explicit migrations when compatibility changes.

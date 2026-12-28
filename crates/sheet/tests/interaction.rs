@@ -84,6 +84,161 @@ fn structural_insert_rewrites_formulas_and_tables() {
 }
 
 #[test]
+fn structural_insert_shifts_absolute_and_mixed_local_references_but_not_links() {
+    let draft = Draft::desktop(
+        "version: 2\ndata:\n  A2: 1\n  B2: 2\nformulas:\n  C1: \"=$A$2+A$2+$A2\"\n  D1: \"='other.sheet'!$A$2\"\n"
+            .into(),
+    )
+    .unwrap();
+    let inserted = draft.insert_axis("row", 2, 1).unwrap();
+    assert!(inserted.source().contains("=$A$3+A$3+$A3"));
+    assert!(inserted.source().contains("'other.sheet'!$A$2"));
+}
+
+#[test]
+fn inserting_a_column_preserves_vlookup_return_columns_and_range_spacing() {
+    let source = "version: 2\ndata:\n  A2: 10\n  B2: 20\n  C2: 30\nnamedRanges:\n  Prices: \"A2:C2\"\nformulas:\n  D1: \"=VLOOKUP(10, $A$2 : C2, 2, FALSE)\"  \n  E1: \"=VLOOKUP(10, Prices, 3, FALSE)\"\n  F1: \"=SUM(a2 : $C$2)\"\n";
+    let draft = Draft::desktop(source.into()).unwrap();
+    let inserted = draft.insert_axis("column", 2, 1).unwrap();
+    assert!(
+        inserted
+            .source()
+            .contains("E1: \"=VLOOKUP(10, $A$2 : D2, 3, FALSE)\"  ")
+    );
+    assert!(
+        inserted
+            .source()
+            .contains("F1: \"=VLOOKUP(10, Prices, 4, FALSE)\"")
+    );
+    assert!(inserted.source().contains("G1: \"=SUM(a2 : $D$2)\""));
+    assert_eq!(inserted.calculated().number("E1").unwrap(), 20.);
+    assert_eq!(inserted.calculated().number("F1").unwrap(), 30.);
+    assert_eq!(inserted.calculated().number("G1").unwrap(), 60.);
+    let dynamic = Draft::desktop(source.replace("Prices, 3", "Prices, 1+2")).unwrap();
+    assert!(dynamic.insert_axis("column", 2, 1).is_err());
+}
+
+#[test]
+fn deleting_columns_preserves_vlookup_return_columns_for_local_tables() {
+    let source = "version: 2\ndata:\n  B2: 10\n  C2: 20\n  D2: 30\n  E2: 40\n  F2: 50\nnamedRanges:\n  Prices: \"B2:F2\"\nformulas:\n  G1: \"=VLOOKUP(10, $B$2 : F2, 4, FALSE)\"  \n  H1: \"=VLOOKUP(10, Prices, 5, FALSE)\"\n  I1: \"=VLOOKUP(10, Prices, 1, FALSE)\"\n";
+    let draft = Draft::desktop(source.into()).unwrap();
+
+    let deleted = draft
+        .apply_op(&SheetOp::Delete {
+            axis: "column".into(),
+            index: 3,
+            count: 2,
+        })
+        .unwrap();
+    assert!(
+        deleted
+            .source()
+            .contains("E1: \"=VLOOKUP(10, $B$2 : D2, 2, FALSE)\"  ")
+    );
+    assert!(
+        deleted
+            .source()
+            .contains("F1: \"=VLOOKUP(10, Prices, 3, FALSE)\"")
+    );
+    assert!(
+        deleted
+            .source()
+            .contains("G1: \"=VLOOKUP(10, Prices, 1, FALSE)\"")
+    );
+    assert_eq!(deleted.calculated().number("E1").unwrap(), 40.);
+    assert_eq!(deleted.calculated().number("F1").unwrap(), 50.);
+    assert_eq!(deleted.calculated().number("G1").unwrap(), 10.);
+
+    let before = draft.delete_axis("column", 1, 1).unwrap();
+    assert!(
+        before
+            .source()
+            .contains("F1: \"=VLOOKUP(10, $A$2 : E2, 4, FALSE)\"")
+    );
+    assert_eq!(before.calculated().number("F1").unwrap(), 40.);
+
+    let removed = draft.delete_axis("column", 5, 1).unwrap();
+    assert!(
+        removed
+            .source()
+            .contains("F1: \"=VLOOKUP(10, $B$2 : E2, #REF!, FALSE)\"")
+    );
+    assert_eq!(removed.calculated().display("F1").unwrap(), "#REF!");
+    assert_eq!(removed.calculated().number("G1").unwrap(), 50.);
+    let table_removed = draft.delete_axis("column", 2, 5).unwrap();
+    assert_eq!(table_removed.calculated().display("B1").unwrap(), "#REF!");
+    assert_eq!(table_removed.calculated().display("C1").unwrap(), "#REF!");
+
+    let dynamic = Draft::desktop(source.replace("Prices, 5", "Prices, 3+2")).unwrap();
+    assert!(dynamic.delete_axis("column", 3, 1).is_err());
+}
+
+#[test]
+fn move_range_is_atomic_on_overlap_and_moves_references_without_copy_translation() {
+    use offish_sheet::{Address, MergeRange};
+    let draft = Draft::desktop(
+        "version: 2\ndata:\n  A1: 10\n  B1: 20\n  D1: 30\nformulas:\n  F1: \"=$A$1+B1+D1\"\n  G1: \"=A1+$B$1\"\n"
+            .into(),
+    )
+    .unwrap();
+    let moved = draft
+        .move_range(
+            MergeRange::parse("A1:B1").unwrap(),
+            Address::parse("B1").unwrap(),
+        )
+        .unwrap();
+    assert!(moved.source().contains("B1: 10"));
+    assert!(moved.source().contains("C1: 20"));
+    assert!(!moved.source().contains("A1: 10"));
+    assert!(moved.source().contains("=$B$1+C1+D1"));
+    assert!(moved.source().contains("=B1+$C$1"));
+    assert_eq!(moved.calculated().number("B1").unwrap(), 10.);
+    assert_eq!(moved.calculated().number("C1").unwrap(), 20.);
+}
+
+#[test]
+fn move_range_handles_table_backed_cells_without_losing_values() {
+    use offish_sheet::{Address, MergeRange};
+    let draft = Draft::desktop(BUDGET.into()).unwrap();
+    let moved = draft
+        .move_range(
+            MergeRange::parse("B5:C6").unwrap(),
+            Address::parse("F5").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(moved.calculated().number("F5").unwrap(), 2.);
+    assert_eq!(moved.calculated().number("G5").unwrap(), 150.);
+    assert_eq!(moved.calculated().number("F6").unwrap(), 4.);
+    assert_eq!(moved.calculated().number("G6").unwrap(), 50.);
+    assert!(moved.source().contains("D5: \"=F5*G5\""));
+    assert!(moved.source().contains("    5,\"Desk\",null,null"));
+    assert!(moved.source().contains("    7,\"Monitor\",3,250"));
+    assert_eq!(moved.calculated().number("D5").unwrap(), 300.);
+}
+
+#[test]
+fn moving_a_merge_preserves_its_style_name_and_references() {
+    use offish_sheet::{Address, MergeRange};
+    let source = "version: 2\r\ndata:\r\n  A2: 10\r\n  E2: 9\r\nnamedRanges:\r\n  Merged: \"A2:B2\"\r\nformulas:\r\n  A1: \"=A2+$B$2+SUM(A2:B2)\"\r\n  B1: \"='other.sheet'!A2\"\r\nlayout:\r\n  merges[1]: \"A2:B2\"\r\n  styles:\r\n    A2:\r\n      color: \"#444444\"\r\n    E2:\r\n      bold: false";
+    let draft = Draft::desktop(source.into()).unwrap();
+    let next = draft
+        .move_range(
+            MergeRange::parse("A2:B2").unwrap(),
+            Address::parse("D2").unwrap(),
+        )
+        .unwrap();
+    assert!(next.source().contains("merges[1]: \"D2:E2\""));
+    assert!(next.source().contains("Merged: \"D2:E2\""));
+    assert!(next.source().contains("=D2+$E$2+SUM(D2:E2)"));
+    assert!(next.source().contains("'other.sheet'!A2"));
+    assert!(
+        next.source()
+            .ends_with("    D2:\r\n      color: \"#444444\"")
+    );
+    assert_eq!(next.calculated().number("A1").unwrap(), 20.);
+}
+
+#[test]
 fn clipboard_round_trip_and_modes() {
     let draft = Draft::desktop(BUDGET.into()).unwrap();
     let payload = offish_sheet::copy_range(&draft, "B5:C6").unwrap();
@@ -469,4 +624,24 @@ fn operations_parse_from_json() {
             .get(&offish_sheet::Address::parse("B5").unwrap())
             .is_none()
     );
+}
+
+#[test]
+fn resizing_patches_only_the_axis_entry_and_preserves_a_leading_style_block() {
+    let source = "version: 2\r\nlayout:\r\n  styles:\r\n    A1:\r\n      numberFormat: \"#,##0.0\"\r\n  rowHeights:\r\n    \"2\": 33  ";
+    let draft = Draft::desktop(source.into()).unwrap();
+    let row = draft.resized("row", 2, 45.).unwrap();
+    assert_eq!(row.source(), source.replace("33", "45"));
+    let column = row.resized("column", 1, 150.).unwrap();
+    assert_eq!(column.sheet().styles, draft.sheet().styles);
+    assert_eq!(column.sheet().column_widths[&1], 150.);
+    assert_eq!(
+        column.resized("column", 1, 114.).unwrap().source(),
+        row.source()
+    );
+    assert_eq!(
+        draft.resized("row", 2, 28.).unwrap().source(),
+        source.split("\r\n  rowHeights:").next().unwrap()
+    );
+    assert!(!column.source().ends_with('\n'));
 }

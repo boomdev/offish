@@ -334,3 +334,47 @@ Both Linux builds, 163 Node tests, 25 spreadsheet engine tests, formatting and t
 ### Spreadsheet AI editing instructions · P4-04 follow-up
 
 The shared Edit instructions explicitly allow filling a blank worksheet with requested fictional data, including a sample profit-and-loss statement. They direct the provider to propose typed cell operations and use formulas for calculated totals. Offish builds the source patch and previews it for approval. All six spreadsheet agent tests passed with scripted providers. A live provider response to the reported prompt remains unverified.
+
+### Spreadsheet editing and review repairs · P4-09
+
+Codex implements and validates this follow-up directly. SHEET-01 and ED-01 cover the floating formula hints, resize hit areas and drag cursors, named selection display and deletion, grouped number formats, formula-safe insertion, and same-sheet Cut/Paste. CHG-01/02 cover highlighting the affected cells during Preview review. AI-02 covers a shared guide to TOON and the current worksheet tools. ED-01 also covers opening valid sheets directly in Preview while retaining Source recovery.
+
+Implement the grid and editor behavior alongside the source operations, then review the integrated changes for correctness, security, and performance before running the frontend, engine, desktop, and formatting checks. Verify reference rewrites, sparse and overlapping moves, source preservation, first-open behavior, and review highlighting. Inbound links from other files retain literal coordinates under ADR-0040.
+
+#### Verification
+
+The frontend build and 164 Node tests passed. A Chromium run with delayed worksheet replies verified that the editor hides Source until a valid Preview is ready, shows Source after validation fails, and keeps the grid stationary when formula hints appear. The same run exercised both separator hit targets, drag cursors, named selection and deletion, and direct and recalculated review highlights through rejection.
+
+The locked Linux desktop build passed. In an isolated Wayland session with WebKitGTK 2.54.3, the native keyboard and clipboard moved A1 to C1. Saving wrote the dependent formula as `=C1*2`, moved the name, and preserved the grouped number format. Dragging the column and row boundaries persisted a 151 px column and a 40 px row without altering the style. Windows and live signed-in provider checks remain open.
+
+The offline Rust workspace suite passed 334 desktop library, 11 Markdown, 25 workspace and 31 spreadsheet engine tests with 32 ignored. Both PDF isolation tests passed with access to the host systemd user bus. Rust formatting and the diff check passed.
+
+#### Column deletion in lookup formulas
+
+Extend P4-09 to remap the return-column argument of local `VLOOKUP` calls after column deletion. Verify direct and named tables, multi-column deletions, and the error when the referenced return column is removed.
+
+All 32 spreadsheet engine tests, Rust formatting, the diff check, and the locked Linux desktop build passed. In a native Wayland session, deleting column C from a local lookup table updated the return-column arguments of both a direct and a named lookup and saved the corrected formulas.
+
+#### Formula reference status
+
+The bottom status bar shows precedents and dependents while the formula bar has focus. It restores the prior status when formula editing ends. The frontend build, 164 Node tests and the locked Linux desktop build passed. A browser check confirmed that the column headers remain visible and clickable during formula editing.
+A native Wayland smoke test also confirmed both reference labels appeared in the bottom status bar while editing a formula.
+
+#### AI table styling · AI-02, CHG-01/02
+
+Extend the shared sheet proposal protocol with typed cell and range style operations. Keep proposals confined to the saved target and replay the same source patch before acceptance. Preview the supported formatting on the grid, preserve unrelated source and inert styles, and verify that rejection, acceptance and restoration use the existing review flow.
+
+A scripted Edit turn on the budget fixture proposed styles for a merged title and a total. Rejection left disk and review history unchanged. Acceptance preserved the data and formula bytes, and restoring the checkpoint recovered the original file. A browser check showed the proposed colors and grouped number in Preview and removed them on rejection.
+
+The frontend and locked Linux desktop builds passed. Verification passed 165 frontend tests, 336 desktop library tests with host systemd access, 11 Markdown tests, 25 workspace tests and 32 spreadsheet engine tests. Formatting and diff checks passed. Provider verification used scripted replies.
+
+##### Single-cell ranges in AI proposals
+
+Accept the same single-cell range notation in proposals as in worksheet reads. A provider can style `A1` using either `address` or `range`, and a ranged value operation on `A1` requires a one-by-one matrix. Merge declarations retain their rectangle syntax.
+
+All 19 targeted desktop tests passed. The scripted Edit regression proposed a style with `"range": "A1"` and exercised rejection, acceptance and restoration.
+The locked Linux desktop rebuild, formatting check and diff check passed.
+
+#### Cut selection feedback
+
+The Names dialog has a Close button. Cutting a grid selection draws a dotted outline until the cut is pasted, replaced or invalidated. The frontend build and 165 Node tests passed.

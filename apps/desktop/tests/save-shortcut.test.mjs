@@ -79,7 +79,7 @@ function harness() {
     content.addEventListener("compositionstart", () => { composing = true; });
     content.addEventListener("compositionend", () => { composing = false; });
     const view = { dom, get composing() { return composing; } };
-    const shortcut = createSaveShortcut(view, () => saves.push("save"));
+    const shortcut = createSaveShortcut(view, all => saves.push(all ? "save all" : "save"));
     return {
         content, saves, keymap, shortcut,
         setComposing(value) { composing = value; },
@@ -133,6 +133,6 @@ test("a normal Ctrl+S or Cmd+S saves exactly once", async () => {
     content.dispatch(key({ ctrlKey: true, shiftKey: true }));
     content.dispatch(key({ key: "a", code: "KeyA", ctrlKey: true }));
     await flush();
-    assert.deepEqual(saves, ["save", "save"]);
+    assert.deepEqual(saves, ["save", "save", "save all"]);
     assert.deepEqual(keymap, []);
 });

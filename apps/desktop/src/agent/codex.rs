@@ -350,7 +350,7 @@ impl Adapter for Codex {
                     return Err(protocol_error());
                 }
                 if mode == Mode::Ask
-                    && input["document_scope"] != "Offish Sheet v1"
+                    && input["document_scope"] != crate::sheet::SCOPE
                     && input.get("document_references").is_none()
                     && let Some(grant) = &research_grant
                     && let Some(prompt) = input["request"].as_str()
@@ -1018,7 +1018,7 @@ pub(super) fn provider_input(context: &ProviderContext<'_>) -> Value {
         "request": context.prompt,
         "document": context.selection.map(|selection| selection.text.as_str()),
         "document_scope": if context.selection.is_some_and(|s|super::sheet_path(&s.path)) {
-            Some("Offish Sheet v1")
+            Some(crate::sheet::SCOPE)
         } else if context.pdf_page.is_some() {
             Some("pdf page body")
         } else {
@@ -1300,7 +1300,7 @@ fn turn_with_relay_image(
         editing,
         creating,
         pdf_correction,
-        input["document_scope"] == "Offish Sheet v1",
+        input["document_scope"] == crate::sheet::SCOPE,
         expected,
         !persistent,
         production.is_some() && !pdf_correction,

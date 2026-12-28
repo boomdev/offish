@@ -32,7 +32,7 @@ pub(crate) fn overview(draft: &Draft, revision: &str) -> io::Result<String> {
     }
     let first = page(draft, &Query::default(), 4096, || Ok(()))?;
     Ok(
-        json!({"revision":revision, "occupied":sheet.cells.len(), "last_row":rows,
+        json!({"revision":revision, "version":sheet.version, "occupied":sheet.cells.len(), "last_row":rows,
         "last_column_number":columns,"formulas":formulas,"merges":sheet.merges.len(),
         "first_page":first})
         .to_string(),
@@ -115,6 +115,12 @@ pub(crate) fn page(
         let mut record = json!({"address":a,"kind":kind,"value":value});
         if let Some(f) = formula {
             record["formula"] = json!(f);
+        }
+        if let Some(style) = sheet.styles.get(&a) {
+            let style = offish_sheet::style_properties(style);
+            if !style.is_empty() {
+                record["style"] = json!(style);
+            }
         }
         let encoded = record.to_string();
         if offset == 0 && encoded.len() < remaining {

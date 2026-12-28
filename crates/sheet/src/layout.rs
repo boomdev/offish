@@ -1,11 +1,11 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Draft;
 use crate::address::{Address, MergeRange, column_name};
 use crate::error::{Error, Result};
-use crate::parse::Sheet;
-use crate::source::{ensure_v2, newline, section, upsert_block};
-use crate::token::parse_key;
+use crate::source::{ensure_v2, fields, insert, newline, section};
+use crate::token::{Primitive, parse_key, parse_value};
 
 pub const DEFAULT_ROW_HEIGHT: f64 = 28.0;
 pub const DEFAULT_COLUMN_WIDTH: f64 = 114.0;
@@ -57,6 +57,22 @@ pub fn supported_style(value: &Value) -> CellStyle {
     }
 }
 
+/// Project only style properties that the desktop can safely render.
+pub fn style_properties(value: &Value) -> Map<String, Value> {
+    let style = supported_style(value);
+    [
+        ("background", style.background.map(Value::from)),
+        ("color", style.color.map(Value::from)),
+        ("bold", style.bold.map(Value::from)),
+        ("fontSize", style.font_size.map(Value::from)),
+        ("align", style.align.map(Value::from)),
+        ("numberFormat", style.number_format.map(Value::from)),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
+    .collect()
+}
+
 pub fn valid_hex(color: &str) -> bool {
     color.len() == 7
         && color.starts_with('#')
@@ -64,27 +80,40 @@ pub fn valid_hex(color: &str) -> bool {
 }
 
 pub fn safe_number_format(format: &str) -> bool {
-    matches!(
-        format,
-        "0" | "0.00" | "0.0" | "#,##0" | "#,##0.00" | "yyyy-mm-dd" | "YYYY-MM-DD"
-    )
+    decimal_format(format).is_some() || matches!(format, "yyyy-mm-dd" | "YYYY-MM-DD")
+}
+
+fn decimal_format(format: &str) -> Option<(bool, usize)> {
+    let (whole, fraction) = match format.split_once('.') {
+        Some((whole, fraction))
+            if (1..=12).contains(&fraction.len()) && fraction.bytes().all(|byte| byte == b'0') =>
+        {
+            (whole, fraction.len())
+        }
+        Some(_) => return None,
+        None => (format, 0),
+    };
+    match whole {
+        "0" => Some((false, fraction)),
+        "#,##0" => Some((true, fraction)),
+        _ => None,
+    }
 }
 
 pub fn format_display(value: &str, number: Option<f64>, format: Option<&str>) -> String {
     let Some(format) = format else {
         return value.to_string();
     };
-    let Some(number) = number else {
+    let Some(number) = number.filter(|number| number.is_finite()) else {
         return value.to_string();
     };
-    match format {
-        "0" => format!("{:.0}", number),
-        "0.0" => format!("{:.1}", number),
-        "0.00" => format!("{:.2}", number),
-        "#,##0" => format_grouped(number, 0),
-        "#,##0.00" => format_grouped(number, 2),
-        "yyyy-mm-dd" | "YYYY-MM-DD" => serial_to_iso(number).unwrap_or_else(|| value.to_string()),
-        _ => value.to_string(),
+    match decimal_format(format) {
+        Some((true, decimals)) => format_grouped(number, decimals),
+        Some((false, decimals)) => format!("{number:.decimals$}"),
+        None if matches!(format, "yyyy-mm-dd" | "YYYY-MM-DD") => {
+            serial_to_iso(number).unwrap_or_else(|| value.to_string())
+        }
+        None => value.to_string(),
     }
 }
 
@@ -198,6 +227,51 @@ pub fn clamp_column_width(size: f64) -> Result<f64> {
 }
 
 impl Draft {
+    /// Apply allowlisted display properties while retaining any unrelated source and styles.
+    pub fn styled_source(&self, patches: &BTreeMap<Address, Map<String, Value>>) -> Result<String> {
+        if patches.is_empty() {
+            return Ok(self.source().to_owned());
+        }
+        let mut styles = match &self.sheet().styles {
+            Value::Object(styles) => styles.clone(),
+            Value::String(empty) if empty.is_empty() => Map::new(),
+            _ => return Err(Error::new("layout.styles", "expected a styles object")),
+        };
+        let mut changed = BTreeSet::new();
+        for (address, patch) in patches {
+            Address::new(address.column, address.row)?;
+            let address = address.to_a1();
+            if patch.is_empty()
+                || style_properties(&Value::Object(patch.clone())).len() != patch.len()
+            {
+                return Err(Error::address(
+                    address,
+                    "invalid or unsupported display style",
+                ));
+            }
+            let Some(current) = styles
+                .entry(address.clone())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+            else {
+                return Err(Error::address(
+                    address,
+                    "existing cell style must be an object",
+                ));
+            };
+            for (key, value) in patch {
+                if current.get(key) != Some(value) {
+                    current.insert(key.clone(), value.clone());
+                    changed.insert(address.clone());
+                }
+            }
+        }
+        if changed.is_empty() {
+            return Ok(self.source().to_owned());
+        }
+        write_style_source(self, styles, &changed)
+    }
+
     pub(crate) fn merge_cells(&self, range: MergeRange) -> Result<Self> {
         if range.start == range.end {
             return Err(Error::new("merge", "select more than one cell to merge"));
@@ -231,37 +305,35 @@ impl Draft {
     }
 
     pub fn resized(&self, axis: &str, index: u32, size: f64) -> Result<Self> {
-        let source = ensure_v2(self.source())?;
-        let draft = if source == self.source() {
-            self.clone()
-        } else {
-            self.reopen(source)?
-        };
-        let mut rows = draft.sheet().row_heights.clone();
-        let mut columns = draft.sheet().column_widths.clone();
-        match axis {
+        let (field, key, saved, default) = match axis {
             "row" => {
                 Address::new(1, index)?;
-                let size = clamp_row_height(size)?;
-                if (size - DEFAULT_ROW_HEIGHT).abs() < 0.5 {
-                    rows.remove(&index);
-                } else {
-                    rows.insert(index, size);
-                }
+                (
+                    "rowHeights",
+                    index.to_string(),
+                    clamp_row_height(size)?,
+                    DEFAULT_ROW_HEIGHT,
+                )
             }
             "column" => {
                 Address::new(index, 1)?;
-                let size = clamp_column_width(size)?;
-                if (size - DEFAULT_COLUMN_WIDTH).abs() < 0.5 {
-                    columns.remove(&index);
-                } else {
-                    columns.insert(index, size);
-                }
+                (
+                    "columnWidths",
+                    column_name(index),
+                    clamp_column_width(size)?,
+                    DEFAULT_COLUMN_WIDTH,
+                )
             }
             _ => return Err(Error::new(axis, "axis must be row or column")),
+        };
+        let source = ensure_v2(self.source())?;
+        let size = ((saved - default).abs() >= 0.5).then_some(saved);
+        let candidate = write_axis_size(source, field, &key, size)?;
+        if candidate == self.source() {
+            Ok(self.clone())
+        } else {
+            self.reopen(candidate)
         }
-        let next = write_layout(draft.source(), draft.sheet(), &rows, &columns)?;
-        draft.reopen(next)
     }
 }
 
@@ -319,58 +391,183 @@ pub(crate) fn write_merges(source: &str, merges: &[MergeRange]) -> String {
     next
 }
 
-fn write_layout(
-    source: &str,
-    sheet: &Sheet,
-    rows: &std::collections::BTreeMap<u32, f64>,
-    columns: &std::collections::BTreeMap<u32, f64>,
+fn write_axis_size(mut source: String, axis: &str, key: &str, size: Option<f64>) -> Result<String> {
+    let nl = newline(&source);
+    let had_final_newline = source.ends_with('\n');
+    if let Some((header, body, end)) = section(&source, "layout") {
+        let layout = fields(&source, body..end, 2);
+        if let Some(axis_field) = layout.iter().find(|field| field.key == axis) {
+            let entries = fields(&source, axis_field.body(), 4);
+            match (entries.iter().find(|entry| entry.key == key), size) {
+                (Some(entry), Some(size)) => {
+                    let start = entry.value_start;
+                    let raw = source[start..entry.header_end].trim_end_matches(['\r', '\n']);
+                    let (old, token, _) = parse_value(raw, start, 1)?;
+                    if old != Primitive::Number(size) {
+                        source.replace_range(token.start..token.end, &size.to_string());
+                    }
+                }
+                (Some(entry), None) => {
+                    source.replace_range(entry.start..entry.end, "");
+                    if entries.len() == 1 {
+                        source.replace_range(axis_field.start..axis_field.header_end, "");
+                        if layout.len() == 1 {
+                            source.replace_range(header..body, "");
+                        }
+                    }
+                }
+                (None, Some(size)) => {
+                    insert(
+                        &mut source,
+                        axis_field.header_end,
+                        &format!("    {key}: {size}"),
+                        nl,
+                    );
+                }
+                (None, None) => {}
+            }
+        } else if let Some(size) = size {
+            insert(
+                &mut source,
+                body,
+                &format!("  {axis}:{nl}    {key}: {size}"),
+                nl,
+            );
+        }
+    } else if let Some(size) = size {
+        let offset = source.len();
+        insert(
+            &mut source,
+            offset,
+            &format!("layout:{nl}  {axis}:{nl}    {key}: {size}"),
+            nl,
+        );
+    }
+    if !had_final_newline && source.ends_with(nl) {
+        source.truncate(source.len() - nl.len());
+    }
+    Ok(source)
+}
+
+pub(crate) fn write_styles(
+    draft: &Draft,
+    styles: Map<String, Value>,
+    changed: &BTreeSet<String>,
+) -> Result<Draft> {
+    draft.reopen(write_style_source(draft, styles, changed)?)
+}
+
+fn write_style_source(
+    draft: &Draft,
+    styles: Map<String, Value>,
+    changed: &BTreeSet<String>,
 ) -> Result<String> {
+    let source = draft.source();
     let nl = newline(source);
-    let mut lines = Vec::new();
-    if !sheet.merges.is_empty() {
-        let merges = sheet
-            .merges
-            .iter()
-            .map(|range| format!("\"{}:{}\"", range.start.to_a1(), range.end.to_a1()))
-            .collect::<Vec<_>>()
-            .join(",");
-        lines.push(format!("  merges[{}]: {merges}", sheet.merges.len()));
-    }
-    if !rows.is_empty() {
-        lines.push("  rowHeights:".into());
-        for (row, size) in rows {
-            lines.push(format!("    {row}: {size}"));
-        }
-    }
-    if !columns.is_empty() {
-        lines.push("  columnWidths:".into());
-        for (column, size) in columns {
-            lines.push(format!("    {}: {size}", column_name(*column)));
-        }
-    }
-    if sheet
-        .styles
-        .as_object()
-        .is_some_and(|object| !object.is_empty())
-    {
-        lines.push("  styles:".into());
-        if let Some((_, body, end)) = section(source, "layout") {
-            let layout = &source[body..end];
-            if let Some(styles_at) = layout.find("\n  styles:") {
-                let styles = layout[styles_at + 1..].trim_end_matches(['\r', '\n']);
-                for line in styles.lines().skip(1) {
-                    lines.push(line.trim_end_matches('\r').to_string());
+    let mut patches = Vec::new();
+    let layout = section(source, "layout");
+    let styles_field = layout.and_then(|(_, body, end)| {
+        fields(source, body..end, 2)
+            .into_iter()
+            .find(|field| field.key == "styles")
+    });
+    let existing = styles_field
+        .as_ref()
+        .map(|field| {
+            fields(source, field.body(), 4)
+                .into_iter()
+                .map(|field| (field.key.clone(), field))
+                .collect::<BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
+    let original = draft.sheet().styles.as_object();
+    let mut additions = String::new();
+    for address in changed {
+        let desired = styles.get(address).and_then(Value::as_object);
+        let Some(field) = existing.get(address) else {
+            if let Some(desired) = desired {
+                additions.push_str(&format!("    {address}:{nl}"));
+                for (key, value) in desired {
+                    additions.push_str(&format!("      {key}: {}{nl}", encode_style_value(value)));
                 }
             }
+            continue;
+        };
+        let Some(desired) = desired else {
+            patches.push((field.start..field.end, String::new()));
+            continue;
+        };
+        let old = original
+            .and_then(|styles| styles.get(address))
+            .and_then(Value::as_object);
+        let mut new_properties = String::new();
+        let properties = fields(source, field.body(), 6);
+        for property in &properties {
+            let previous = old.and_then(|object| object.get(&property.key));
+            let next = desired.get(&property.key);
+            if previous == next {
+                continue;
+            }
+            if let Some(value) = next {
+                let raw = source[property.value_start..property.header_end]
+                    .trim_end_matches(['\r', '\n']);
+                if let Ok((_, token, _)) = crate::token::parse_value(raw, property.value_start, 1) {
+                    patches.push((token.start..token.end, encode_style_value(value)));
+                } else {
+                    // A supported property can replace a previously inert nested value.
+                    patches.push((
+                        property.value_start..property.end,
+                        format!(" {}{nl}", encode_style_value(value)),
+                    ));
+                }
+            } else {
+                patches.push((property.start..property.end, String::new()));
+            }
+        }
+        for (key, value) in desired {
+            if !properties.iter().any(|property| property.key == *key) {
+                new_properties.push_str(&format!("      {key}: {}{nl}", encode_style_value(value)));
+            }
+        }
+        if !new_properties.is_empty() {
+            patches.push((field.end..field.end, new_properties));
         }
     }
-    let mut next = upsert_block(source, "layout", &lines, &[])?;
-    if !source.ends_with('\n') {
-        next = next.trim_end_matches(['\r', '\n']).to_string();
-        if source.contains("\r\n") {
-            // keep original ending policy of edited_batch
+    if !additions.is_empty() {
+        let offset = if let Some(field) = &styles_field {
+            field.end
+        } else {
+            additions.insert_str(0, &format!("  styles:{nl}"));
+            if let Some((_, _, end)) = layout {
+                end
+            } else {
+                additions.insert_str(0, &format!("layout:{nl}"));
+                source.len()
+            }
+        };
+        patches.push((offset..offset, additions));
+    }
+    // Stable ordering puts new properties before new address blocks at the same offset.
+    let mut next = String::with_capacity(source.len());
+    let mut offset = 0;
+    patches.sort_by_key(|(span, _)| (span.start, span.end));
+    for (span, replacement) in patches {
+        next.push_str(&source[offset..span.start]);
+        if span.is_empty() && span.start == source.len() && !next.ends_with('\n') {
+            next.push_str(nl);
         }
-        let _ = nl;
+        next.push_str(&replacement);
+        offset = span.end;
+    }
+    next.push_str(&source[offset..]);
+    if !source.ends_with('\n') {
+        next.truncate(next.trim_end_matches(['\r', '\n']).len());
     }
     Ok(next)
+}
+
+fn encode_style_value(value: &Value) -> String {
+    // All incoming display properties are validated primitives. JSON strings share the TOON
+    // escapes used by those properties (hex colors, alignment and number format patterns).
+    value.to_string()
 }

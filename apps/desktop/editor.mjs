@@ -1,7 +1,7 @@
 import { deleteLine, history, historyKeymap, isolateHistory, moveLineDown, moveLineUp, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { Compartment, EditorState, Transaction } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
-import { saveShortcut } from "./save-shortcut.mjs";
+import { isSaveShortcut, saveShortcut } from "./save-shortcut.mjs";
 import { citationRange, setupConversation } from "./conversation.mjs";
 import { fitPanes, paneWidth } from "./layout.mjs";
 import { setupTabDrag, setupTabScroll } from "./tab-scroll.mjs";
@@ -377,7 +377,7 @@ function sourceEditorActive(view) {
     if (!view?.hasFocus || view.state.readOnly || !active) return false;
     if (active.review || active.reviewBusy || active.readOnly) return false;
     if (active.kind === "sheet") return active.sheetMode === "source";
-    if (canPreview(active)) return markdownView(active) === "source";
+    if (canPreview(active)) return true;
     if (isSvg(active.path)) return active.svgMode === "source";
     return true;
 }
@@ -526,7 +526,7 @@ function renderSheetReview(item) {
         existing?.remove();
         return;
     }
-    const key = `${item.review.operation_id}:${item.reviewBusy ? 1 : 0}:${JSON.stringify(item.sheetReview ?? {})}`;
+    const key = `${item.review.operation_id}:${item.reviewBusy ? 1 : 0}`;
     if (existing?.dataset.key === key) return;
     existing?.remove();
     const panel = document.createElement("div");
@@ -725,7 +725,10 @@ function reviewFor(item, state) {
 
 function updateReviewEditor(item) {
     if (active === item && editor) {
-        if (item.kind === "sheet" && !item.reviewBusy) syncSheet(item);
+        if (item.kind === "sheet") {
+            if (item.reviewBusy) renderSheetReview(item);
+            else syncSheet(item);
+        }
         editor.dispatch({effects: [
             editorPreview.reconfigure(item.review ? [] : previewFor(item)),
             editorReview.reconfigure(reviewFor(item, editor.state)),
@@ -1061,6 +1064,7 @@ $("document-mode").onclick = () => cycleDocumentMode().catch(report);
 
 function focusEditorView() {
     if (grid) grid.focus();
+    else if ($("editor").classList.contains("sheet-preview-pending")) $("editor-pane").focus();
     else if (editor) editor.focus();
     else $("editor-pane").focus();
 }
@@ -1105,12 +1109,16 @@ function displayImage(item) {
 // Source is the single undoable draft. A grid is a disposable view of that revision.
 function syncSheet(item, focus = false) {
     if (item.kind !== "sheet" || item !== active || !editor) return;
+    const host = $("editor");
     const source = item.text;
     const ticket = item.sheetTicket = {};
     const view = editor;
+    const focusOrigin = document.activeElement;
     const current = () => item.sheetTicket === ticket && editor === view && item.text === source;
     const live = !item.readOnly && item.sheetMode !== "source";
+    if (live && !grid) host.classList.add("sheet-preview-pending");
     function showSource() {
+        host.classList.remove("sheet-preview-pending");
         grid?.destroy();
         grid = null;
         view.requestMeasure();
@@ -1131,17 +1139,24 @@ function syncSheet(item, focus = false) {
         renderDetails();
         renderSheetReview(item);
         if (!live) return;
-        grid ??= sheetGrid($("editor"),item,{
+        grid ??= sheetGrid(host,item,{
             commit:()=>applyCell(item), cancel:()=>finishCell(item,item.cellDraft),
-            changed:()=>{renderTabs(); renderDetails();}, save, report,
+            changed:()=>{renderTabs(); renderDetails();}, save: saveRequested, report,
             history:redoing=>(redoing ? redo : undo)(view),
             operate:(operation, copyOnly=false, guard)=>applySheetOperation(item, operation, copyOnly, guard),
             clipboardWrite: payload => invoke("sheet_clipboard_write", payload),
             clipboardRead: () => invoke("sheet_clipboard_read"),
             formulaScan: formula => invoke("sheet_formula", {formula}),
         });
-        grid.update(data, {readOnly: Boolean(item.review || item.reviewBusy)});
-        if (focus || document.activeElement === document.body && view.hasFocus) grid.focus();
+        grid.update(data, {
+            readOnly: Boolean(item.review || item.reviewBusy),
+            review: item.review ? item.sheetReview : null,
+        });
+        host.classList.remove("sheet-preview-pending");
+        const focused = document.activeElement;
+        if (focused === $("editor-pane") || (focus && focused === focusOrigin)) {
+            grid.focus();
+        }
     }
     if (item.nextSheetView?.source === source) {
         const data = item.nextSheetView;
@@ -1170,6 +1185,8 @@ function display(item, focusEditor = true) {
     $("add-to-chat").hidden = true;
     destroyEditor();
     $("editor").replaceChildren();
+    $("editor").classList.toggle("sheet-preview-pending",
+        item.kind === "sheet" && !item.readOnly && item.sheetMode !== "source");
     releaseEditorImage();
     active = item;
     if (isPng(item.path) || (isSvg(item.path) && item.svgMode !== "source")) {
@@ -1197,7 +1214,7 @@ function display(item, focusEditor = true) {
                     editorPreview.of(item.review ? [] : previewFor(item)),
                     editorLines.of(sourceLineNumbers(item)),
                     history(), normalizeCrlf, keymap.of(historyKeymap),
-                    saveShortcut(() => { save().catch(report); }),
+                    saveShortcut(all => { saveRequested(all).catch(report); }),
                     keymap.of([
                         {key: "Enter", run: continueList},
                         {key: "Tab", run: insertDocumentSpaces},
@@ -1555,11 +1572,10 @@ async function reloadTree() {
     renderDocumentPath();
 }
 
-async function save(base = active?.base) {
-    const item = active;
+async function save(base = active?.base, item = active) {
     if (choosing || mutating || !item || item.readOnly || item.saving) return;
     await applyCell(item);
-    if (choosing || mutating || active !== item || item.saving || !dirty(item)) return;
+    if (choosing || mutating || documents.get(item.path) !== item || item.saving || !dirty(item)) return;
     const text = item.text;
     const upgrading = item.kind === "sheet" && sheetVersion(item.base.text ?? "") === 1 && sheetVersion(text) === 2;
     if (upgrading) {
@@ -1594,6 +1610,22 @@ async function save(base = active?.base) {
         renderTabs();
         renderDetails();
     }
+}
+
+let saveAllOnShortcut = localStorage.getItem("offish.saveAllOnShortcut") === "true";
+async function saveRequested(all = false) {
+    if (!all && !saveAllOnShortcut) return save();
+    const failures = [];
+    for (const item of documents.values()) {
+        try {
+            await save(item.base, item);
+            if (item.conflict) failures.push(item.path);
+        } catch (error) {
+            failures.push(item.path);
+            report(error);
+        }
+    }
+    if (failures.length) status("Could not save " + failures.join(", "));
 }
 
 async function refresh() {
@@ -2596,11 +2628,15 @@ async function confirmWorkspaceFolders(result) {
 async function showWorkspaceAiSettings(returnFocus = $("file-menu")) {
     const show = $("workspace-ai-settings-show");
     const preview = $("settings-preview");
+    const saveAll = $("settings-save-all");
+    saveAll.checked = saveAllOnShortcut;
     show.checked = await invoke("workspace_ai_notice");
     preview.value = markdownVisible ? "visible" : "wysiwyg";
     const saved = await dialogResult($("workspace-ai-settings")) === "save";
     if (returnFocus?.isConnected) returnFocus.focus();
     if (!saved) return;
+    saveAllOnShortcut = saveAll.checked;
+    localStorage.setItem("offish.saveAllOnShortcut", String(saveAllOnShortcut));
     await invoke("workspace_ai_notice", {show: show.checked});
     const visible = preview.value === "visible";
     if (visible === markdownVisible) return;
@@ -2734,6 +2770,12 @@ function requestClose() {
 }
 
 $("close-offish").onclick = () => requestClose();
+
+document.addEventListener("keydown", event => {
+    if (event.defaultPrevented || !isSaveShortcut(event) || event.isComposing) return;
+    event.preventDefault();
+    saveRequested(event.shiftKey).catch(report);
+});
 
 document.addEventListener("keydown", event => {
     if (event.altKey || event.metaKey || event.isComposing) return;
@@ -2910,6 +2952,7 @@ $("file-menu").onclick = () => menus.open($("file-menu"), [
     {label: "Settings", run: () => showWorkspaceAiSettings($("file-menu"))},
     null,
     {label: "Save", run: () => save(), disabled: !active || active.readOnly || active.saving || !hasChanges(active)},
+    {label: "Save all", run: () => saveRequested(true), disabled: ![...documents.values()].some(item => !item.readOnly && hasChanges(item))},
     {label: "Close tab", run: () => closeTab(active), disabled: !active},
     {label: "Exit", run: requestClose},
 ]);

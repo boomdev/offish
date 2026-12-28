@@ -1,7 +1,7 @@
 import { ViewPlugin } from "@codemirror/view";
 
 export function isSaveShortcut(event) {
-    if (event.altKey || event.shiftKey || event.repeat) return false;
+    if (event.altKey || event.repeat) return false;
     if (!(event.ctrlKey || event.metaKey)) return false;
     const key = typeof event.key === "string" ? event.key.toLowerCase() : "";
     return key === "s" || event.code === "KeyS";
@@ -13,8 +13,9 @@ export function isSaveShortcut(event) {
 // compositionend or the next update where composing is false.
 export function createSaveShortcut(view, save) {
     let pending = false;
+    let pendingAll = false;
     let deferred = false;
-    let due = 0;
+    let due = [];
     let scheduled = false;
     let dead = false;
 
@@ -26,28 +27,32 @@ export function createSaveShortcut(view, save) {
             if (dead) return;
             if (view.composing) {
                 pending = true;
-                due = 0;
+                pendingAll ||= due.some(Boolean);
+                due = [];
                 deferred = false;
                 return;
             }
-            const count = due;
-            due = 0;
+            const requests = due;
+            due = [];
             deferred = false;
-            for (let index = 0; index < count; index += 1) save();
+            for (const all of requests) save(all);
         });
     };
 
-    const request = (fromComposition = false) => {
+    const request = (fromComposition = false, all = false) => {
         if (view.composing) {
             pending = true;
+            pendingAll ||= all;
             return;
         }
+        all ||= pendingAll;
+        pendingAll = false;
         pending = false;
         if (fromComposition) {
             if (deferred) return;
             deferred = true;
         }
-        due += 1;
+        due.push(all);
         schedule();
     };
 
@@ -55,7 +60,7 @@ export function createSaveShortcut(view, save) {
         if (!isSaveShortcut(event)) return;
         event.preventDefault();
         event.stopPropagation();
-        request();
+        request(false, event.shiftKey);
     };
 
     const onCompositionEnd = () => {

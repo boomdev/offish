@@ -5,7 +5,8 @@ use crate::error::{Error, Result};
 use crate::formula::rewrite_formula;
 use crate::names::{NamedRange, canonical_name, valid_range_name};
 use crate::parse::CellKind;
-use crate::source::{ensure_v2, upsert_block};
+use crate::source::{ensure_v2, newline, section, upsert_block};
+use crate::token::parse_key;
 use crate::{Address, Draft, MergeRange, grid_input};
 use std::collections::BTreeMap;
 
@@ -29,6 +30,10 @@ pub enum SheetOp {
         mode: String,
         payload: ClipboardPayload,
     },
+    Move {
+        range: String,
+        origin: String,
+    },
     Fill {
         origin: String,
         target: String,
@@ -44,6 +49,9 @@ pub enum SheetOp {
     NameRetarget {
         name: String,
         range: String,
+    },
+    NameDelete {
+        name: String,
     },
     Insert {
         axis: String,
@@ -106,6 +114,10 @@ impl SheetOp {
                         .ok_or_else(|| Error::new(kind, "missing payload"))?,
                 ),
             },
+            "move" => Self::Move {
+                range: text("range")?,
+                origin: text("origin")?,
+            },
             "fill" => Self::Fill {
                 origin: text("origin")?,
                 target: text("target")?,
@@ -121,6 +133,9 @@ impl SheetOp {
             "nameRetarget" => Self::NameRetarget {
                 name: text("name")?,
                 range: text("range")?,
+            },
+            "deleteName" => Self::NameDelete {
+                name: text("name")?,
             },
             "insert" => Self::Insert {
                 axis: text("axis")?,
@@ -171,10 +186,14 @@ impl Draft {
                 mode,
                 payload,
             } => paste_range(self, origin, PasteMode::parse(mode)?, payload),
+            SheetOp::Move { range, origin } => {
+                self.move_range(parse_rect(range)?, Address::parse(origin)?)
+            }
             SheetOp::Fill { origin, target } => self.filled(origin, target),
             SheetOp::NameCreate { name, range } => self.name_create(name, range),
             SheetOp::NameRename { from, to } => self.name_rename(from, to),
             SheetOp::NameRetarget { name, range } => self.name_retarget(name, range),
+            SheetOp::NameDelete { name } => self.name_delete(name),
             SheetOp::Insert { axis, index, count } => self.insert_axis(axis, *index, *count),
             SheetOp::Delete { axis, index, count } => self.delete_axis(axis, *index, *count),
             SheetOp::Resize { axis, index, size } => self.resized(axis, *index, *size),
@@ -237,6 +256,34 @@ impl Draft {
         };
         *item = NamedRange::parse(&item.name, range)?;
         write_names(self, &names)
+    }
+
+    fn name_delete(&self, name: &str) -> Result<Self> {
+        let Some(item) = self.sheet().named_range(name) else {
+            return Err(Error::new(name, "named range not found"));
+        };
+        let source = self.source();
+        let (header, body, end) = section(source, "namedRanges")
+            .ok_or_else(|| Error::new("namedRanges", "missing names section"))?;
+        let mut start = body;
+        for line in source[body..end].split_inclusive('\n') {
+            if line
+                .strip_prefix("  ")
+                .is_some_and(|entry| parse_key(entry, 1).is_ok_and(|(key, _)| key == item.name))
+            {
+                let mut candidate = source.to_string();
+                candidate.replace_range(start..start + line.len(), "");
+                if self.sheet().named_ranges.len() == 1 {
+                    candidate.replace_range(header..body, "");
+                }
+                if !source.ends_with('\n') && candidate.ends_with('\n') {
+                    candidate.truncate(candidate.len() - newline(source).len());
+                }
+                return self.reopen(candidate);
+            }
+            start += line.len();
+        }
+        Err(Error::new(name, "missing named range entry"))
     }
 }
 

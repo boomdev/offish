@@ -1,12 +1,12 @@
 use crate::address::{Address, MAX_COLUMN, MAX_ROW, MergeRange, column_name};
 use crate::draft::encode_edit;
 use crate::error::{Error, Result};
-use crate::formula::{CellRef, RefTarget, rewrite_formula_structural};
+use crate::formula::{CellRef, RefTarget, rewrite_formula_structural, scan_formula};
 use crate::names::canonical_name;
 use crate::parse::{CellKind, Sheet};
 use crate::token::{Primitive, encode_primitive, parse_key};
 use crate::{CellEdit, Draft};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
 enum Axis {
@@ -70,7 +70,8 @@ fn shift(draft: &Draft, axis: Axis, index: u32, count: u32, insert: bool) -> Res
         .filter(|named| map_target(&named.target(), axis, index, count, insert).is_none())
         .map(|named| canonical_name(&named.name))
         .collect::<BTreeSet<_>>();
-    let mut source = rewrite_source(draft.source(), axis, index, count, insert, &deleted_names)?;
+    let formulas = shifted_formulas(draft.sheet(), axis, index, count, insert, &deleted_names)?;
+    let mut source = rewrite_source(draft.source(), axis, index, count, insert, &formulas)?;
     if !draft.sheet().merges.is_empty() {
         let merges = draft
             .sheet()
@@ -96,6 +97,118 @@ fn shift(draft: &Draft, axis: Axis, index: u32, count: u32, insert: bool) -> Res
         ));
     }
     Ok(next)
+}
+
+fn shifted_formulas(
+    sheet: &Sheet,
+    axis: Axis,
+    index: u32,
+    count: u32,
+    insert: bool,
+    deleted_names: &BTreeSet<String>,
+) -> Result<BTreeMap<Address, String>> {
+    let mut formulas = BTreeMap::new();
+    for cell in sheet.cells.values() {
+        let CellKind::Formula(formula) = &cell.kind else {
+            continue;
+        };
+        if map_address(axis, index, count, insert, cell.address).is_none() {
+            continue;
+        }
+        let Ok(scan) = scan_formula(formula, sheet.features()) else {
+            // The structural preflight checked that no unsupported reference needs rewriting.
+            continue;
+        };
+        let mut adjusted = formula.clone();
+        if matches!(axis, Axis::Column) {
+            let mut columns = scan.lookup_columns;
+            columns.sort_unstable_by_key(|column| column.argument.start);
+            for column in columns.into_iter().rev() {
+                let (left, right) = match &scan.refs[column.table_ref] {
+                    RefTarget::Range { start, end, .. } if start.file.is_none() => {
+                        (start.column.min(end.column), start.column.max(end.column))
+                    }
+                    RefTarget::Name { name, .. } => {
+                        let Some(named) = sheet.named_range(name) else {
+                            continue;
+                        };
+                        (named.range.start.column, named.range.end.column)
+                    }
+                    _ => continue,
+                };
+                let deletion_end = index + count;
+                let changes_table = if insert {
+                    left < index && index <= right
+                } else {
+                    index <= right
+                        && deletion_end > left
+                        && !(index <= left && deletion_end > right)
+                };
+                if !changes_table {
+                    continue;
+                }
+                let argument = &formula[column.argument.clone()];
+                if argument == "#REF!" {
+                    continue;
+                }
+                let Some(value) = argument
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite() && value.fract() == 0.0 && *value >= 1.0)
+                else {
+                    return Err(Error::address(
+                        cell.address.to_a1(),
+                        "editing columns inside a VLOOKUP table requires a constant return-column number",
+                    ));
+                };
+                if insert {
+                    if value > f64::from(index - left) {
+                        adjusted.replace_range(
+                            column.argument,
+                            &(value + f64::from(count)).to_string(),
+                        );
+                    }
+                } else if value <= f64::from(right - left + 1) {
+                    let returned = left + value as u32 - 1;
+                    if (index..deletion_end).contains(&returned) {
+                        adjusted.replace_range(column.argument, "#REF!");
+                    } else {
+                        let removed_before =
+                            deletion_end.min(returned).saturating_sub(index.max(left));
+                        if removed_before > 0 {
+                            adjusted.replace_range(
+                                column.argument,
+                                &(value - f64::from(removed_before)).to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let rewritten = rewrite_formula_structural(
+            &adjusted,
+            matches!(axis, Axis::Row),
+            index,
+            count,
+            insert,
+            |name| {
+                deleted_names
+                    .contains(&canonical_name(name))
+                    .then(|| "#REF!".into())
+            },
+        )
+        .map_err(|error| Error::address(cell.address.to_a1(), error.reason))?;
+        if rewritten != *formula {
+            if insert && scan_formula(&rewritten, sheet.features()).is_err() {
+                return Err(Error::address(
+                    cell.address.to_a1(),
+                    "insert would put a formula reference outside supported bounds",
+                ));
+            }
+            formulas.insert(cell.address, rewritten);
+        }
+    }
+    Ok(formulas)
 }
 
 fn check_merges(sheet: &Sheet, axis: Axis, index: u32, count: u32, insert: bool) -> Result<()> {
@@ -282,7 +395,7 @@ fn rewrite_source(
     index: u32,
     count: u32,
     insert: bool,
-    deleted_names: &BTreeSet<String>,
+    formulas: &BTreeMap<Address, String>,
 ) -> Result<String> {
     let mut section = "";
     let mut table_columns: Vec<String> = Vec::new();
@@ -334,7 +447,7 @@ fn rewrite_source(
         }
         if depth == 1 {
             if let Some(rewritten) =
-                rewrite_entry(raw, section, axis, index, count, insert, deleted_names)?
+                rewrite_entry(raw, section, axis, index, count, insert, formulas)?
             {
                 lines.push(format!("{rewritten}{ending}"));
             }
@@ -497,7 +610,7 @@ fn rewrite_entry(
     index: u32,
     count: u32,
     insert: bool,
-    deleted_names: &BTreeSet<String>,
+    formulas: &BTreeMap<Address, String>,
 ) -> Result<Option<String>> {
     let indent_len = raw.len() - raw.trim_start().len();
     let indent = &raw[..indent_len];
@@ -510,12 +623,26 @@ fn rewrite_entry(
         let Some(next) = map_address(axis, index, count, insert, address) else {
             return Ok(None);
         };
-        let value = if section == "formulas" {
-            rewrite_formula_rest(rest, axis, index, count, insert, deleted_names)?
+        let mut value = rest.to_string();
+        if section == "formulas"
+            && let Some(formula) = formulas.get(&address)
+        {
+            let start = rest
+                .find(':')
+                .ok_or_else(|| Error::address(key.clone(), "missing formula value"))?
+                + 1;
+            let (_, span, _) = crate::token::parse_value(&rest[start..], start, 1)?;
+            value.replace_range(
+                span.start..span.end,
+                &encode_edit(&CellEdit::Formula(formula.clone()))?,
+            );
+        }
+        let key = if next == address {
+            &body[..key_end]
         } else {
-            rest.to_string()
+            &next.to_a1()
         };
-        return Ok(Some(format!("{indent}{next}{value}")));
+        return Ok(Some(format!("{indent}{key}{value}")));
     }
     if section == "namedRanges" {
         let target = rest
@@ -527,56 +654,7 @@ fn rewrite_entry(
         };
         return Ok(Some(format!("{indent}{key}: \"{mapped}\"")));
     }
-    if section == "formulas" {
-        let value = rewrite_formula_rest(rest, axis, index, count, insert, deleted_names)?;
-        return Ok(Some(format!("{indent}{key}{value}")));
-    }
     Ok(Some(raw.to_string()))
-}
-
-fn rewrite_formula_rest(
-    rest: &str,
-    axis: Axis,
-    index: u32,
-    count: u32,
-    insert: bool,
-    deleted_names: &BTreeSet<String>,
-) -> Result<String> {
-    let Some((_, value)) = rest.split_once(':') else {
-        return Ok(rest.to_string());
-    };
-    let trimmed = value.trim();
-    let formula = unquote(trimmed);
-    if !formula.starts_with('=') {
-        return Ok(rest.to_string());
-    }
-    let rewritten = rewrite_formula_structural(
-        &formula,
-        matches!(axis, Axis::Row),
-        index,
-        count,
-        insert,
-        |name| {
-            deleted_names
-                .contains(&canonical_name(name))
-                .then(|| "#REF!".into())
-        },
-    )?;
-    Ok(format!(": {}", encode_edit(&CellEdit::Formula(rewritten))?))
-}
-
-fn unquote(token: &str) -> String {
-    if token.starts_with('"') {
-        crate::token::parse_value(token, 0, 1)
-            .ok()
-            .and_then(|(value, _, _)| match value {
-                Primitive::String(text) => Some(text),
-                _ => None,
-            })
-            .unwrap_or_else(|| token.trim_matches('"').to_string())
-    } else {
-        token.to_string()
-    }
 }
 
 fn map_target(target: &str, axis: Axis, index: u32, count: u32, insert: bool) -> Option<String> {

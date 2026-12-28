@@ -81,6 +81,13 @@ pub struct FormulaScan {
     pub refs: Vec<RefTarget>,
     pub files: Vec<String>,
     pub names: Vec<String>,
+    pub(crate) lookup_columns: Vec<LookupColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LookupColumn {
+    pub table_ref: usize,
+    pub argument: std::ops::Range<usize>,
 }
 
 /// Check that a formula stays inside the supported subset for `features`.
@@ -132,6 +139,7 @@ pub fn scan_formula_tolerant(formula: &str) -> FormulaScan {
         refs: Vec::new(),
         files: Vec::new(),
         names: Vec::new(),
+        lookup_columns: Vec::new(),
     })
 }
 
@@ -146,6 +154,7 @@ fn parse(address: &str, formula: &str, features: Features, tolerant: bool) -> Re
                 refs: Vec::new(),
                 files: Vec::new(),
                 names: Vec::new(),
+                lookup_columns: Vec::new(),
             });
         }
         return Err(Error::address(address, "formula must start with '='"));
@@ -166,11 +175,16 @@ fn parse(address: &str, formula: &str, features: Features, tolerant: bool) -> Re
             refs: Vec::new(),
             files: Vec::new(),
             names: Vec::new(),
+            lookup_columns: Vec::new(),
         },
     };
     parser.skip_spaces();
-    if parser.parse_expr().is_err() && tolerant {
-        return Ok(scan_tokens(formula));
+    if let Err(error) = parser.parse_expr() {
+        return if tolerant {
+            Ok(scan_tokens(formula))
+        } else {
+            Err(error)
+        };
     }
     parser.skip_spaces();
     if parser.pos != parser.input.len() {
@@ -190,6 +204,7 @@ fn scan_tokens(formula: &str) -> FormulaScan {
         refs: Vec::new(),
         files: Vec::new(),
         names: Vec::new(),
+        lookup_columns: Vec::new(),
     };
     let bytes = formula.as_bytes();
     let mut i = 0;
@@ -319,6 +334,7 @@ impl Parser<'_> {
                 self.expect(b')')
             }
             Some(b'"') => self.parse_string(),
+            Some(b'#') => self.parse_broken_reference(),
             Some(b) if b.is_ascii_digit() || b == b'.' => self.parse_number(),
             Some(b'\'') => self.parse_file_ref(),
             Some(b'$') => self.parse_reference_or_range(None),
@@ -328,6 +344,15 @@ impl Parser<'_> {
                 "external sheet references are outside the supported subset",
             )),
             _ => Err(Error::address(self.address, "unsupported formula syntax")),
+        }
+    }
+
+    fn parse_broken_reference(&mut self) -> Result<()> {
+        if self.input[self.pos..].starts_with(b"#REF!") {
+            self.pos += b"#REF!".len();
+            Ok(())
+        } else {
+            Err(Error::address(self.address, "unsupported formula error"))
         }
     }
 
@@ -499,10 +524,15 @@ impl Parser<'_> {
             self.skip_spaces();
             self.expect(b',')?;
             self.skip_spaces();
+            let table_ref = self.scan.refs.len();
             self.parse_table_array()?;
+            let has_table_ref = table_ref < self.scan.refs.len();
             self.skip_spaces();
             self.expect(b',')?;
+            self.skip_spaces();
+            let start = self.pos;
             self.parse_expr()?;
+            let argument = start..start + self.source[start..self.pos].trim_end().len();
             self.skip_spaces();
             if self.peek() == Some(b',') {
                 self.pos += 1;
@@ -510,6 +540,12 @@ impl Parser<'_> {
                 self.skip_spaces();
             }
             self.expect(b')')?;
+            if has_table_ref {
+                self.scan.lookup_columns.push(LookupColumn {
+                    table_ref,
+                    argument,
+                });
+            }
             return Ok(());
         }
         Err(Error::address(
@@ -520,6 +556,9 @@ impl Parser<'_> {
 
     fn parse_table_array(&mut self) -> Result<()> {
         self.skip_spaces();
+        if self.peek() == Some(b'#') {
+            return self.parse_broken_reference();
+        }
         if self.peek() == Some(b'\'') {
             return self.parse_file_ref();
         }
@@ -845,13 +884,14 @@ pub fn rewrite_formula_structural(
                 {
                     continue;
                 }
-                replacements.push((
-                    cell.start,
-                    cell.end,
-                    map_structural_cell(cell, axis_row, index, count, insert)
-                        .map(|next| next.a1())
-                        .unwrap_or_else(|| "#REF!".into()),
-                ));
+                match map_structural_cell(cell, axis_row, index, count, insert) {
+                    Some(next) if next.address() != cell.address() => {
+                        replacements.push((cell.start, cell.end, next.a1()));
+                    }
+                    None if insert => return Err(insert_reference_overflow()),
+                    None => replacements.push((cell.start, cell.end, "#REF!".into())),
+                    _ => {}
+                }
             }
             RefTarget::Range {
                 start,
@@ -859,11 +899,19 @@ pub fn rewrite_formula_structural(
                 span_start,
                 span_end,
             } if start.file.is_none() => {
-                replacements.push((
-                    *span_start,
-                    *span_end,
-                    map_structural_range(start, end, axis_row, index, count, insert),
-                ));
+                if let Some((next_start, next_end)) =
+                    map_structural_range(start, end, axis_row, index, count, insert)
+                {
+                    for (old, next) in [(start, next_start), (end, next_end)] {
+                        if next.address() != old.address() {
+                            replacements.push((old.start, old.end, next.a1()));
+                        }
+                    }
+                } else if insert {
+                    return Err(insert_reference_overflow());
+                } else {
+                    replacements.push((*span_start, *span_end, "#REF!".into()));
+                }
             }
             RefTarget::Name { start, end, name } => {
                 if let Some(next) = rename(name) {
@@ -888,6 +936,13 @@ pub fn rewrite_formula_structural(
     Ok(out)
 }
 
+fn insert_reference_overflow() -> Error {
+    Error::new(
+        "formula",
+        "insert would put a reference outside the worksheet",
+    )
+}
+
 fn map_structural_range(
     start: &CellRef,
     end: &CellRef,
@@ -895,12 +950,12 @@ fn map_structural_range(
     index: u32,
     count: u32,
     insert: bool,
-) -> String {
+) -> Option<(CellRef, CellRef)> {
     let start_value = if axis_row { start.row } else { start.column };
     let end_value = if axis_row { end.row } else { end.column };
     let (low, high) = (start_value.min(end_value), start_value.max(end_value));
     if !insert && low >= index && high < index + count {
-        return "#REF!".into();
+        return None;
     }
     let mut next_start = start.clone();
     let mut next_end = end.clone();
@@ -933,12 +988,8 @@ fn map_structural_range(
                 None
             }
         };
-        let Some(mapped_start) = map_edge(start_value, true) else {
-            return "#REF!".into();
-        };
-        let Some(mapped_end) = map_edge(end_value, false) else {
-            return "#REF!".into();
-        };
+        let mapped_start = map_edge(start_value, start_value <= end_value)?;
+        let mapped_end = map_edge(end_value, end_value < start_value)?;
         if axis_row {
             next_start.row = mapped_start;
             next_end.row = mapped_end;
@@ -947,12 +998,9 @@ fn map_structural_range(
             next_end.column = mapped_end;
         }
     }
-    if Address::new(next_start.column, next_start.row).is_err()
-        || Address::new(next_end.column, next_end.row).is_err()
-    {
-        return "#REF!".into();
-    }
-    format!("{}:{}", next_start.a1(), next_end.a1())
+    Address::new(next_start.column, next_start.row).ok()?;
+    Address::new(next_end.column, next_end.row).ok()?;
+    Some((next_start, next_end))
 }
 
 fn map_structural_cell(

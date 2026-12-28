@@ -11,7 +11,7 @@ impl Adapter for Budget {
         assert!(selection.text.len() < 5000);
         assert!(selection.text.contains(&selection.base));
         let input = codex::provider_input(&context);
-        assert_eq!(input["document_scope"], "Offish Sheet v1");
+        assert_eq!(input["document_scope"], crate::sheet::SCOPE);
         assert_eq!(input["document"], selection.text);
         assert!(input.get("document_references").is_none());
         assert!(input.get("workspace_routes").is_none());
@@ -442,4 +442,92 @@ fn sheet_pages_are_bounded_scoped_and_revision_checked() {
     assert_eq!(serde_json::from_str::<Value>(&full).unwrap()["value"], long);
     fs::write(&target, SHEET).unwrap();
     assert!(read(json!({"tool":"read_sheet","range":"B5"})).is_err());
+}
+
+#[test]
+fn spreadsheet_style_proposals_follow_the_shared_review_flow() {
+    struct FormatBudget;
+    impl Adapter for FormatBudget {
+        fn start(&self, context: ProviderContext<'_>) -> Box<dyn Iterator<Item = Event> + Send> {
+            let response = serde_json::json!({
+                "summary": "Styled the title and total.",
+                "replacement": r##"[{"range":"A1:D1","style":{"background":"#243447","color":"#FFFFFF","bold":true}},{"range":"A1","style":{"align":"left"}},{"range":"D9","style":{"numberFormat":"#,##0.00"}}]"##,
+                "create": null,
+            });
+            Box::new(std::iter::once(cursor::sheet_reply(
+                &context,
+                &response.to_string(),
+            )))
+        }
+    }
+
+    let project = Project::new();
+    let target = project.root().join("budget.sheet");
+    fs::write(&target, SHEET).unwrap();
+    let history = project.history();
+    for reject in [true, false] {
+        let mut chat = Conversation::default();
+        let mut req = request(&project, Mode::Edit);
+        req.prompt = "Improve the styles of the table in this sheet.".into();
+        let prepared = chat
+            .prepare(&project.workspace, &project.private, req)
+            .unwrap();
+        chat.approve_with(
+            &prepared.id,
+            &project.workspace,
+            &project.private,
+            &history,
+            &FormatBudget,
+        )
+        .unwrap();
+        let (path, proposal) = loop {
+            match project.poll(&mut chat, &prepared.id) {
+                Update::Delta { .. } => continue,
+                Update::Done {
+                    staged: Some(Staged::Edit { path, proposal, .. }),
+                    ..
+                } => break (path, proposal),
+                _ => panic!("expected a reviewed style proposal"),
+            }
+        };
+        let (_, root, file) = project.workspace.route(&path).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), SHEET);
+        if reject {
+            note_review_decision(
+                &history,
+                &proposal.operation_id,
+                &proposal.base_revision,
+                "rejected",
+                &["document".into()],
+                &path,
+            )
+            .unwrap();
+            assert!(root.review_history(file).unwrap().checkpoints.is_empty());
+            assert_eq!(fs::read_to_string(&target).unwrap(), SHEET);
+            continue;
+        }
+        let Acceptance::Accepted {
+            revision,
+            checkpoint_id,
+            ..
+        } = accept_chat_hunk(&history, root, &proposal, "document", &path).unwrap()
+        else {
+            panic!("style proposal did not publish");
+        };
+        let edited = fs::read_to_string(&target).unwrap();
+        let summary = crate::sheet::review(SHEET, &edited).unwrap();
+        assert_eq!(summary.direct_addresses, ["A1", "D9"]);
+        assert!(summary.recalculated.is_empty());
+        assert_eq!(
+            &edited[..edited.find("layout:").unwrap()],
+            &SHEET[..SHEET.find("layout:").unwrap()]
+        );
+        let styles = offish_sheet::parse_document(&edited).unwrap().styles;
+        assert_eq!(styles["A1"]["background"], "#243447");
+        assert_eq!(styles["A1"]["align"], "left");
+        assert_eq!(styles["D9"]["numberFormat"], "#,##0.00");
+        root.restore_checkpoint(file, &revision, checkpoint_id)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), SHEET);
+    }
 }
