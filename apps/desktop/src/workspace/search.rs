@@ -380,11 +380,43 @@ pub struct NameHit {
     pub label: String,
 }
 
+const NAME_HIT_LIMIT: usize = 20;
+
+#[derive(Default)]
+struct NameHits {
+    prefix: Vec<NameHit>,
+    other: Vec<NameHit>,
+}
+
+impl NameHits {
+    fn full(&self) -> bool {
+        self.prefix.len() >= NAME_HIT_LIMIT
+    }
+
+    fn push(&mut self, name: &str, needle: &str, make_hit: impl FnOnce() -> NameHit) {
+        let name = name.to_lowercase();
+        if name.starts_with(needle) {
+            self.prefix.push(make_hit());
+        } else if self.other.len() < NAME_HIT_LIMIT && name.contains(needle) {
+            self.other.push(make_hit());
+        }
+    }
+
+    fn ranked(self) -> Vec<NameHit> {
+        self.prefix
+            .into_iter()
+            .chain(self.other)
+            .take(NAME_HIT_LIMIT)
+            .collect()
+    }
+}
+
 /// Match workspace entry names without reading file contents.
 pub fn find_names(
     roots: &[(SearchRoot, String)],
     private_paths: &[PathBuf],
     query: &str,
+    files_only: bool,
 ) -> io::Result<Vec<NameHit>> {
     let query = query.trim();
     if query.is_empty() || query.len() > 256 || query.contains(['\r', '\n', '\0']) {
@@ -405,10 +437,10 @@ pub fn find_names(
                 .map(|metadata| identity(&metadata))
         })
         .collect();
-    let mut hits = Vec::new();
+    let mut hits = NameHits::default();
     let mut visits = 0usize;
     for (root, label) in roots {
-        if hits.len() >= 20 || visits >= 4_000 {
+        if hits.full() || visits >= 4_000 {
             break;
         }
         let root_path = match platform::real_path(&root.directory) {
@@ -434,16 +466,13 @@ pub fn find_names(
                     .map(str::to_owned)
             })
             .collect();
-        if hits.len() < 20 && label.to_lowercase().contains(&needle) {
-            hits.push(NameHit {
+        if !files_only {
+            hits.push(label, &needle, || NameHit {
                 path: format!("root-{}", root.index),
                 name: label.clone(),
                 directory: true,
                 label: label.clone(),
             });
-        }
-        if hits.len() >= 20 || visits >= 4_000 {
-            break;
         }
         walk_names(
             &root.directory,
@@ -454,12 +483,13 @@ pub fn find_names(
             &private_ids,
             &private_relative,
             &needle,
+            files_only,
             &mut hits,
             &mut visits,
             0,
         );
     }
-    Ok(hits)
+    Ok(hits.ranked())
 }
 
 fn walk_names(
@@ -471,11 +501,12 @@ fn walk_names(
     private_ids: &[(u64, u64)],
     private_relative: &[String],
     needle: &str,
-    hits: &mut Vec<NameHit>,
+    files_only: bool,
+    hits: &mut NameHits,
     visits: &mut usize,
     depth: usize,
 ) {
-    if hits.len() >= 20 || *visits >= 4_000 || depth > 32 || relative.len() > 4096 {
+    if hits.full() || *visits >= 4_000 || depth > 32 || relative.len() > 4096 {
         return;
     }
     let Ok(local) = rules::DirectoryRules::read(directory, relative) else {
@@ -487,7 +518,7 @@ fn walk_names(
         return;
     };
     for entry in entries {
-        if hits.len() >= 20 || *visits >= 4_000 {
+        if hits.full() || *visits >= 4_000 {
             break;
         }
         *visits += 1;
@@ -512,10 +543,9 @@ fn walk_names(
         if private_relative.contains(&path) || rules::excluded(rules, &path, &name, kind.is_dir()) {
             continue;
         }
-        let routed = format!("root-{root}/{path}");
-        if hits.len() < 20 && name.to_lowercase().contains(needle) {
-            hits.push(NameHit {
-                path: routed.clone(),
+        if !files_only || !kind.is_dir() {
+            hits.push(&name, needle, || NameHit {
+                path: format!("root-{root}/{path}"),
                 name: name.clone(),
                 directory: kind.is_dir(),
                 label: format!("{label}/{path}"),
@@ -536,6 +566,7 @@ fn walk_names(
                         private_ids,
                         private_relative,
                         needle,
+                        files_only,
                         hits,
                         visits,
                         depth + 1,
@@ -566,19 +597,19 @@ mod tests {
         fs::write(root.join("my file.md"), "spaced\n").unwrap();
         let workspace = Workspace::open(&root).unwrap();
         let roots = vec![(SearchRoot::new(0, &workspace).unwrap(), "pilot".into())];
-        let found = find_names(&roots, &[], "plain").unwrap();
+        let found = find_names(&roots, &[], "plain", false).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, "root-0/notes/plain.md");
         assert!(!found[0].directory);
         assert!(
-            find_names(&roots, &[], "UNIQUE-CONTENT")
+            find_names(&roots, &[], "UNIQUE-CONTENT", false)
                 .unwrap()
                 .is_empty()
         );
-        assert!(find_names(&roots, &[], "secret").unwrap().is_empty());
-        assert!(find_names(&roots, &[], "config").unwrap().is_empty());
+        assert!(find_names(&roots, &[], "secret", false).unwrap().is_empty());
+        assert!(find_names(&roots, &[], "config", false).unwrap().is_empty());
         assert_eq!(
-            find_names(&roots, &[], "my file").unwrap()[0].name,
+            find_names(&roots, &[], "my file", false).unwrap()[0].name,
             "my file.md"
         );
         let _ = fs::remove_dir_all(&temp);
@@ -595,7 +626,38 @@ mod tests {
         }
         let workspace = Workspace::open(&root).unwrap();
         let roots = vec![(SearchRoot::new(0, &workspace).unwrap(), "pilot".into())];
-        assert_eq!(find_names(&roots, &[], "match").unwrap().len(), 20);
+        assert_eq!(find_names(&roots, &[], "match", false).unwrap().len(), 20);
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn filename_lookup_ranks_prefixes_before_the_capped_substring_results() {
+        let temp = std::env::temp_dir().join(format!("offish-names-rank-{}", std::process::id()));
+        let earlier = temp.join("earlier");
+        let later = temp.join("later");
+        fs::create_dir_all(&earlier).unwrap();
+        fs::create_dir_all(later.join("api folder")).unwrap();
+        for index in 0..25 {
+            fs::write(earlier.join(format!("legacy-api-{index}.md")), "x\n").unwrap();
+        }
+        fs::write(later.join("API reference.md"), "x\n").unwrap();
+        let first = Workspace::open(&earlier).unwrap();
+        let second = Workspace::open(&later).unwrap();
+        let roots = [
+            (SearchRoot::new(0, &first).unwrap(), "earlier".into()),
+            (SearchRoot::new(1, &second).unwrap(), "later".into()),
+        ];
+        let all = find_names(&roots, &[], "api", false).unwrap();
+        assert_eq!(all.len(), 20);
+        assert!(
+            all[..2]
+                .iter()
+                .all(|hit| hit.name.to_lowercase().starts_with("api"))
+        );
+        let files = find_names(&roots, &[], "api", true).unwrap();
+        assert_eq!(files.len(), 20);
+        assert_eq!(files[0].name, "API reference.md");
+        assert!(files.iter().all(|hit| !hit.directory));
         let _ = fs::remove_dir_all(&temp);
     }
 }

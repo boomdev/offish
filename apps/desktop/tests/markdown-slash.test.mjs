@@ -19,6 +19,11 @@ test("slash command filtering searches names and aliases", () => {
         ["Bold", "Italic", "Strikethrough", "Inline code"]);
 });
 
+test("slash filtering ranks exact and prefix matches before substring matches", () => {
+    assert.deepEqual(matchingSlashCommands("code").map(command => command.label), ["Inline code", "Code block"]);
+    assert.deepEqual(matchingSlashCommands("table").map(command => command.label), ["Table", "Table of contents"]);
+});
+
 test("slash trigger is limited to the current line and empty selection", () => {
     const state = EditorState.create({doc: "Text\n/hea", selection: {anchor: 9}});
     assert.deepEqual(slashMatch(state), {from: 5, to: 9, query: "hea"});

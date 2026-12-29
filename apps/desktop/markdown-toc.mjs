@@ -3,6 +3,34 @@ import {Decoration, EditorView, WidgetType} from "@codemirror/view";
 
 const tocMarker = "<!-- offish:toc -->";
 
+function headingTitle(source, node) {
+    let title = "", position = node.from;
+    node.cursor().iterate(child => {
+        if (!/^(?:HeaderMark|LinkMark|EmphasisMark|StrikethroughMark|CodeMark|URL|LinkTitle|Comment)$/.test(child.name)) return;
+        title += source.slice(position, child.from);
+        position = child.to;
+        return false;
+    });
+    return (title + source.slice(position, node.to)).trim().replace(/\s+/g, " ");
+}
+
+export function markdownAnchor(doc, parser, anchor) {
+    const source = doc.toString();
+    const used = new Set();
+    let position;
+    parser.parse(source).iterate({enter(node) {
+        if (position != null) return false;
+        if (!/^(?:ATX|Setext)Heading[1-6]$/.test(node.name)) return true;
+        const base = headingTitle(source, node.node).toLowerCase().replace(/[^\p{L}\p{M}\p{N}_ -]/gu, "").replaceAll(" ", "-");
+        let id = base;
+        for (let suffix = 1; used.has(id); suffix++) id = `${base}-${suffix}`;
+        used.add(id);
+        if (id === anchor) position = node.from;
+        return false;
+    }});
+    return position;
+}
+
 export function tocContents(doc, parser) {
     const source = doc.toString();
     const entries = [], placeholders = [];
@@ -14,15 +42,7 @@ export function tocContents(doc, parser) {
         }
         const heading = /^(?:ATX|Setext)Heading([1-6])$/.exec(node.name);
         if (!heading) continue;
-        let title = "", position = node.from;
-        node.cursor().iterate(child => {
-            if (!/^(?:HeaderMark|LinkMark|EmphasisMark|StrikethroughMark|CodeMark|URL|LinkTitle|Comment)$/.test(child.name)) return;
-            title += source.slice(position, child.from);
-            position = child.to;
-            return false;
-        });
-        title += source.slice(position, node.to);
-        title = title.trim().replace(/\s+/g, " ");
+        const title = headingTitle(source, node);
         if (title) entries.push({title, depth: Number(heading[1]), from: node.from});
     }
     return {entries, placeholders};

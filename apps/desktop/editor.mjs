@@ -1,5 +1,6 @@
 import { deleteCharBackward, deleteLine, history, historyKeymap, isolateHistory, moveLineDown, moveLineUp, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { Compartment, EditorState, Transaction } from "@codemirror/state";
+import { syntaxTree } from "@codemirror/language";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { isSaveShortcut, saveShortcut } from "./save-shortcut.mjs";
 import { citationRange, setupConversation } from "./conversation.mjs";
@@ -10,6 +11,9 @@ import { listEnter, listTab } from "./list-enter.mjs";
 import { markdownPreview, previewLanguage } from "./markdown-preview.mjs";
 import { markdownReview } from "./markdown-review.mjs";
 import { markdownControls } from "./markdown-controls.mjs";
+import { previewLinkTarget, workspaceDocumentLink } from "./markdown-format.mjs";
+import { tableExit, tableStructureChanges } from "./markdown-table.mjs";
+import { jumpToMarkdown, markdownAnchor } from "./markdown-toc.mjs";
 import {createExportTemplatePicker} from "./export-templates.mjs";
 import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
@@ -106,6 +110,9 @@ const hasChanges = item => dirty(item) || editedCell(item);
 const unsaved = () => [...documents.values()].some(hasChanges);
 const filename = path => path.split("/").at(-1);
 const shownPath = path => displayPath(path, branches.get("") ?? []);
+const listOpenFiles = () => [...documents.values()].filter(item => item.text !== null).map(item => ({
+    path: item.path, name: filename(item.path), label: shownPath(item.path), directory: false,
+}));
 
 function button(label, action) {
     const element = document.createElement("button");
@@ -611,7 +618,7 @@ function tableActions(item) {
                 }
             }
             const stillOpening = () => request === latestRequest && editor === view &&
-                active === item && !item.cellDraft && wysiwygPreview(item);
+                active === item && !item.cellDraft && usePreview(item) && !item.review && !item.reviewBusy;
             if (!stillOpening()) return;
             const source = item.text;
             try {
@@ -634,7 +641,38 @@ function tableActions(item) {
         },
         apply: draft => applyCell(item, draft),
         cancel: draft => finishCell(item, draft),
+        async leave(address, direction) {
+            const request = ++latestRequest;
+            const view = editor;
+            if (active !== item || !view || view.state.readOnly) return;
+            const source = item.text;
+            const {number} = view.state.doc.lineAt(direction > 0 ? address.table_to : address.table_from);
+            if (direction < 0 && number === 1) return;
+            // Cell line breaks are encoded as <br>, so the boundary line
+            // number stays valid even when committing changes its offsets.
+            const applied = await applyCell(item);
+            if (request !== latestRequest || active !== item || editor !== view || item.cellDraft ||
+                !usePreview(item) || item.review || item.reviewBusy || view.state.readOnly ||
+                (applied?.source ?? source) !== item.text || !view.dom.contains(document.activeElement)) return;
+            const exit = tableExit(view.state, number, direction, view.state.field(item.markdownReview.field));
+            if (exit) {
+                view.dispatch(exit);
+                view.focus();
+            }
+        },
     };
+}
+
+async function openPreviewLink(item, destination) {
+    if (active !== item) return;
+    const target = previewLinkTarget(item.path, destination);
+    if (!target) throw new Error("This link does not point to a workspace document or a supported URL.");
+    if (target.external) return invoke("open_markdown_url", {destination: target.external});
+    const opened = target.path === item.path ? item : await open(target.path, isMarkdown(target.path) ? "markdown" : "reference");
+    if (!opened || !target.anchor || active !== opened || !editor || opened.kind !== "markdown") return;
+    const anchor = markdownAnchor(editor.state.doc, previewLanguage.parser, target.anchor);
+    if (anchor == null) return status("Heading not found: " + target.anchor);
+    jumpToMarkdown(editor, anchor);
 }
 
 function previewFor(item) {
@@ -643,19 +681,44 @@ function previewFor(item) {
         path: item.path, reference,
     }), {
         simple,
-        actions: simple ? tableActions(item) : undefined,
-        structure(view, node, edits) {
-            if (active !== item || editor !== view || item.review || item.reviewBusy || view.state.readOnly) return;
-            if (item.cellDraft) return status("Apply or cancel the open cell edit first.");
-            const state = view.state;
-            let changes = state.changes(edits);
-            if (item.trackMarkdownChanges) {
-                const text = changes.apply(state.doc).sliceString(
-                    changes.mapPos(node.from, -1), changes.mapPos(node.to, 1), state.lineBreak);
-                changes = {from: node.from, to: node.to, insert: text};
+        actions: tableActions(item),
+        openLink: destination => openPreviewLink(item, destination).catch(report),
+        async structure(view, from, to, operation, row, column) {
+            const available = () => active === item && editor === view && usePreview(item) &&
+                !item.review && !item.reviewBusy && !view.state.readOnly;
+            if (!available()) return;
+            const draft = item.cellDraft;
+            try {
+                const applied = await applyCell(item, draft);
+                if (!available() || item.cellDraft) return;
+                if (applied) {
+                    if (applied.source !== item.text) return;
+                    from = applied.changes.mapPos(from, -1);
+                    to = applied.changes.mapPos(to, 1);
+                }
+                const state = view.state;
+                let node = syntaxTree(state).resolveInner(from, 1);
+                while (node && node.name !== "Table") node = node.parent;
+                if (node?.from !== from || node.to !== to) return;
+                const edits = tableStructureChanges(state, node, operation, row, column);
+                if (!edits.length) return;
+                let changes = state.changes(edits);
+                if (item.trackMarkdownChanges) {
+                    const text = changes.apply(state.doc).sliceString(
+                        changes.mapPos(from, -1), changes.mapPos(to, 1), state.lineBreak);
+                    changes = {from, to, insert: text};
+                }
+                view.dispatch({changes, userEvent: "input.table", annotations: isolateHistory.of("full")});
+                const table = view.dom.querySelector(`[data-table-start="${from}"]`);
+                const targetRow = table?.rows[Math.min(row, table.rows.length - 1)];
+                const targetCell = targetRow?.cells[Math.min(column, targetRow.cells.length - 1)];
+                const control = targetCell?.querySelector("button");
+                if (control) control.focus();
+                else view.focus();
+            } catch (error) {
+                draft?.focus?.();
+                report(error);
             }
-            view.dispatch({changes, userEvent: "input.table", annotations: isolateHistory.of("full")});
-            view.focus();
         },
     }) : [];
 }
@@ -1290,7 +1353,7 @@ function display(item, focusEditor = true) {
                         {key: "Escape", run: markdownUI.escape},
                         {key: "Backspace", run: view => Boolean(item.trackMarkdownChanges && !view.composing && deleteCharBackward(view))},
                         {key: "Enter", run: continueList},
-                        {key: "Tab", run: insertDocumentSpaces},
+                        {key: "Tab", run: view => !view.composing && (markdownUI.focus() || insertDocumentSpaces(view))},
                         {key: "Shift-Tab", run: removeDocumentSpaces},
                         {key: "Ctrl-l", run: addSelectionToChat},
                         {key: "Ctrl-k", run: sourceLineCommand(deleteLine), preventDefault: true},
@@ -3066,6 +3129,9 @@ for (const menu of [$("file-menu"), $("edit-menu")]) {
 const markdownUI = markdownControls({
     toolbar: $("markdown-selection"), review: $("markdown-inline-review"), popup: $("markdown-edit-popup"),
     current: () => ({view: editor, item: active}), parser: previewLanguage.parser, status,
+    findDocuments: query => query ? invoke("find_workspace_names", {query, filesOnly: true}) : listOpenFiles().slice(0, 20),
+    documentLink: workspaceDocumentLink,
+    openLink: (item, destination) => openPreviewLink(item, destination).catch(report),
 });
 $("add-to-chat").onclick = () => addSelectionToChat();
 $("editor").addEventListener("scroll", markdownUI.position, true);
@@ -3505,9 +3571,7 @@ const resetConversation = setupConversation({
     fullPathFor: path => workspaceFilePath(path, branches.get("") ?? []),
     onEditApproved: dismissCreationUndoFor,
     getFolder: () => folder || null,
-    listOpenFiles: () => [...documents.values()].filter(item => item.text !== null).map(item => ({
-        path: item.path, name: filename(item.path), label: shownPath(item.path), directory: false,
-    })),
+    listOpenFiles,
     revealAttachment,
     confirmSelection(attached) {
         if (!attached) return "";

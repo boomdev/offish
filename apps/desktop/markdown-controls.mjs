@@ -1,7 +1,11 @@
 import {isolateHistory} from "@codemirror/commands";
-import {formatSelection, headingChanges, linkAt, linkChanges, tableInsertion} from "./markdown-format.mjs";
+import {syntaxTree} from "@codemirror/language";
+import {
+    formatSelection, headingChanges, linkAt, linkChanges, listChanges, selectionHeading, selectionList, tableInsertion, unlinkChanges,
+} from "./markdown-format.mjs";
 import {commentChange, resolveReviewRange} from "./markdown-review.mjs";
 import {icon} from "./icons.mjs";
+import {highlightWorkspaceOption, workspaceOption} from "./workspace-options.mjs";
 
 function button(label, run, symbol) {
     const control = document.createElement("button");
@@ -19,7 +23,7 @@ function button(label, run, symbol) {
     return control;
 }
 
-export function markdownControls({toolbar, review, popup, current, parser, status}) {
+export function markdownControls({toolbar, review, popup, current, parser, status, findDocuments, documentLink, openLink}) {
     let form, reviewState, clickedPosition, dismissed;
     const available = ({view, item}) => view && item?.markdownReview && !item.review && !item.reviewBusy;
     const editable = context => available(context) && !context.view.state.readOnly;
@@ -38,20 +42,31 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
     const chat = toolbar.querySelector("#add-to-chat");
     const formatting = toolbar.querySelector(".markdown-formatting");
     const linkButton = button("Add link", () => open("link"), icon("chain"));
-    const headingButton = button("Heading", () => open("heading"), "H⌄");
+    linkButton.className = "markdown-link-action";
+    const openLinkButton = button("Open link", () => {
+        const {view, item} = current();
+        if (!view) return;
+        const link = linkAt(syntax(view.state), view.state, view.state.selection.main);
+        if (link?.destination) openLink(item, link.destination);
+    }, "↗");
+    openLinkButton.className = "markdown-link-action";
+    openLinkButton.hidden = true;
+    const headingButton = button("Heading", () => open("heading"), "H");
     headingButton.setAttribute("aria-haspopup", "dialog");
     linkButton.setAttribute("aria-haspopup", "dialog");
-    const tableButton = button("Insert table", () => open("table"), icon("file-sheet"));
-    tableButton.setAttribute("aria-haspopup", "dialog");
+    const listButtons = [
+        ["bullet", button("Bulleted list", () => formatList("bullet"), "• ☰")],
+        ["number", button("Numbered list", () => formatList("number"), "1 ☰")],
+    ];
     const commentButton = button("Add comment", () => open("comment"), icon("chats-circle"));
     commentButton.setAttribute("aria-haspopup", "dialog");
     formatting.append(
+        headingButton,
         button("Bold", () => format("bold"), "𝐁"),
         button("Italic", () => format("italic"), "𝐼"),
-        headingButton,
         button("Strikethrough", () => format("strike"), "S̶"),
-        button("Inline code", () => format("code"), "‹/›"),
-        linkButton, tableButton, commentButton,
+        button("Inline code", () => format("code"), "</>"),
+        linkButton, openLinkButton, ...listButtons.map(([, control]) => control), commentButton,
     );
     toolbar.onmousedown = event => {
         if (event.target.closest("button")) event.preventDefault();
@@ -67,6 +82,105 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         if (!editable(context)) return;
         const {view} = context;
         apply(view, formatSelection(view.state, syntax(view.state), kind));
+    }
+
+    function formatList(kind) {
+        const context = current();
+        if (!editable(context)) return;
+        const {view} = context;
+        apply(view, listChanges(view.state, syntax(view.state), kind));
+    }
+
+    function addDocumentPicker(actions, text, url, item) {
+        const picker = document.createElement("section");
+        picker.className = "markdown-document-picker";
+        picker.hidden = true;
+        const label = document.createElement("label");
+        label.textContent = "Find a workspace document";
+        const query = document.createElement("input");
+        query.type = "search";
+        query.autocomplete = "off";
+        query.setAttribute("role", "combobox");
+        query.setAttribute("aria-autocomplete", "list");
+        query.setAttribute("aria-controls", "markdown-document-results");
+        query.setAttribute("aria-expanded", "true");
+        label.append(query);
+        const message = document.createElement("div");
+        message.setAttribute("role", "status");
+        const results = document.createElement("div");
+        results.id = "markdown-document-results";
+        results.className = "workspace-options markdown-document-results";
+        results.setAttribute("role", "listbox");
+        results.setAttribute("aria-label", "Matching files");
+        picker.append(label, message, results);
+        let request = 0, selected = 0, timer;
+        const toggle = button("Find a workspace document", () => showPicker(picker.hidden), icon("folder-open"));
+        toggle.setAttribute("aria-expanded", "false");
+        const row = document.createElement("div");
+        row.className = "markdown-link-destination";
+        const urlLabel = url.parentElement;
+        urlLabel.replaceWith(row);
+        row.append(urlLabel, toggle);
+        actions.append(picker);
+
+        function showPicker(show) {
+            picker.hidden = !show;
+            toggle.setAttribute("aria-expanded", String(show));
+            position();
+            if (show) {
+                query.focus();
+                search();
+            } else {
+                request++;
+                clearTimeout(timer);
+                url.focus();
+            }
+        }
+
+        function search() {
+            const latest = ++request;
+            const name = query.value.trim();
+            clearTimeout(timer);
+            selected = 0;
+            query.removeAttribute("aria-activedescendant");
+            results.replaceChildren();
+            message.textContent = name ? "Searching…" : "";
+            timer = setTimeout(async () => {
+                try {
+                    const hits = await findDocuments(name);
+                    if (latest !== request || !picker.isConnected) return;
+                    const files = hits.filter(hit => !hit.directory);
+                    message.textContent = files.length ? "" : name ? "No matching documents." : "No open documents.";
+                    results.replaceChildren(...files.map((hit, index) =>
+                        workspaceOption(hit, `markdown-document-option-${index}`, index === selected, target => {
+                            url.value = documentLink(item.path, target.path);
+                            if (!text.value.trim()) text.value = target.name;
+                            showPicker(false);
+                        })));
+                    results.scrollTop = 0;
+                    highlightWorkspaceOption(results, query, selected);
+                } catch (error) {
+                    if (latest === request && picker.isConnected) message.textContent = String(error);
+                }
+            }, name ? 180 : 0);
+        }
+        query.oninput = search;
+        query.onkeydown = event => {
+            if (event.isComposing) return;
+            const count = results.children.length;
+            if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                showPicker(false);
+            } else if (event.key === "Enter") {
+                event.preventDefault();
+                results.children[selected]?.click();
+            } else if (count && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+                event.preventDefault();
+                selected = (selected + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
+                highlightWorkspaceOption(results, query, selected);
+            }
+        };
     }
 
     function place(element, view, position, end, clearance = 0) {
@@ -95,7 +209,7 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
     function open(kind, range = current().view?.state.selection.main, slash = false) {
         const context = current();
         if (!editable(context) || !range || (kind === "comment" && !canComment(context, range))) return false;
-        const {view} = context;
+        const {view, item} = context;
         const state = view.state;
         const link = kind === "link" && !slash ? linkAt(syntax(state), state, range) : null;
         form = {view, doc: state.doc, position: range.from};
@@ -107,15 +221,17 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         popup.append(actions);
         const cancel = button("Cancel", () => closeForm());
         if (kind === "heading") {
-            for (let level = 1; level <= 6; level++) {
-                actions.append(button("Level " + level, () => {
+            const selectedLevel = selectionHeading(state, syntax(state));
+            for (const level of [1, 2, 3, 4, 5, 6, 0]) {
+                const option = button(level === 0 ? "Normal text" : "Level " + level, () => {
                     closeForm(false);
-                    if (view.state.doc === state.doc && editable(current())) {
+                    if (view === current().view && view.state.doc === state.doc && editable(current())) {
                         apply(view, headingChanges(view.state, syntax(view.state), level));
                     }
-                }));
+                });
+                option.setAttribute("aria-pressed", String(selectedLevel === level));
+                actions.append(option);
             }
-            actions.append(cancel);
         } else if (kind === "comment") {
             const label = document.createElement("label");
             label.textContent = "Comment on selected text";
@@ -153,8 +269,13 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             };
             const text = kind === "link" ? field("Text", "text", link?.text ?? (slash ? "" : state.sliceDoc(range.from, range.to))) : field("Rows (including header)", "number", "3");
             const url = kind === "link" ? field("URL", "text", link?.destination ?? "") : field("Columns", "number", "2");
-            if (kind === "link") url.inputMode = "url";
-            else {
+            if (kind === "link") {
+                const close = button("Close link editor", () => closeForm(), icon("x"));
+                close.className = "icon-button markdown-link-close";
+                actions.prepend(close);
+                url.inputMode = "url";
+                addDocumentPicker(actions, text, url, item);
+            } else {
                 text.min = url.min = "1";
                 text.max = "100";
                 url.max = "30";
@@ -163,20 +284,27 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             controls.className = "entry-buttons";
             const submit = document.createElement("button");
             submit.textContent = link ? "Save link" : title;
-            controls.append(submit, cancel);
+            controls.append(submit);
+            if (link) {
+                const remove = button("Delete link", () => {
+                    if (view !== current().view || view.state.doc !== state.doc || !editable(current())) return;
+                    closeForm(false);
+                    apply(view, unlinkChanges(link));
+                }, icon("trash-simple"));
+                controls.append(remove);
+            } else if (kind !== "link") {
+                controls.append(cancel);
+            }
             actions.append(controls);
             actions.onsubmit = event => {
                 event.preventDefault();
                 if (!text.value.trim() || !url.value.trim()) return;
                 closeForm(false);
-                if (view.state.doc !== state.doc || !editable(current())) return;
+                if (view !== current().view || view.state.doc !== state.doc || !editable(current())) return;
                 if (kind === "link") {
                     apply(view, linkChanges(range, link, text.value, url.value));
                 } else {
-                    // A selection anchors insertion at the end of its line.
-                    const end = state.doc.lineAt(Math.max(range.from, range.to - 1)).to;
-                    const target = slash ? range : {from: end, to: end};
-                    const insertion = tableInsertion(state, target, text.valueAsNumber, url.valueAsNumber);
+                    const insertion = tableInsertion(state, range, text.valueAsNumber, url.valueAsNumber);
                     view.dispatch({changes: insertion, selection: {anchor: insertion.cursor},
                         scrollIntoView: true, userEvent: "input.table", annotations: isolateHistory.of("full")});
                     view.focus();
@@ -184,7 +312,10 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             };
         }
         position();
-        (link ? actions.querySelectorAll("input")[1] : actions.querySelector("input, textarea, button"))?.focus();
+        const initial = actions.querySelector('[aria-pressed="true"]') ??
+            (link ? actions.querySelectorAll("input")[1] :
+                actions.querySelector("input, textarea") ?? actions.querySelector("button"));
+        initial?.focus();
         return true;
     }
 
@@ -240,8 +371,11 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
                         if (!changes) return status("Resolve the overlapping comment or change first.");
                         apply(view, changes, "input.review");
                     };
-                    if (range.kind === "comment") actions.append(button("Delete comment", () => resolve(true)));
-                    else actions.append(button("Accept", () => resolve(true)), button("Reject", () => resolve(false)));
+                    if (range.kind === "comment") {
+                        const remove = button("Delete comment", () => resolve(true), icon("trash-simple"));
+                        remove.className = "icon-button";
+                        actions.append(remove);
+                    } else actions.append(button("Accept", () => resolve(true)), button("Reject", () => resolve(false)));
                     section.append(actions);
                 }
                 review.append(section);
@@ -265,17 +399,27 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             return;
         }
         const selection = view.state.selection.main;
-        if (!selection.empty && !dismissed) {
-            formatting.hidden = !editable(context);
+        const canFormat = editable(context);
+        const activeLink = !dismissed && canFormat && (!selection.empty || view.hasFocus || toolbar.contains(document.activeElement))
+            ? linkAt(selection.empty ? syntaxTree(view.state) : syntax(view.state), view.state, selection) : null;
+        toolbar.toggleAttribute("data-link-only", selection.empty);
+        if (!dismissed && (!selection.empty || activeLink)) {
+            formatting.hidden = !canFormat;
             if (!formatting.hidden) {
-                commentButton.disabled = !canComment(context, selection);
-                const label = linkAt(syntax(view.state), view.state, selection) ? "Edit link" : "Add link";
-                if (linkButton.title !== label) {
-                    linkButton.title = linkButton.ariaLabel = label;
-                    linkButton.replaceChildren(icon(label === "Edit link" ? "pencil-simple" : "chain"));
+                linkButton.title = linkButton.ariaLabel = activeLink ? "Edit link" : "Add link";
+                openLinkButton.hidden = !activeLink?.destination;
+                if (!selection.empty) {
+                    const tree = syntax(view.state);
+                    const level = selectionHeading(view.state, tree);
+                    headingButton.setAttribute("aria-pressed", String(Boolean(level)));
+                    headingButton.firstElementChild.textContent = level ? `H${level}` : "H";
+                    headingButton.title = headingButton.ariaLabel = level ? `Heading, level ${level}` : "Heading";
+                    const list = selectionList(view.state, tree);
+                    for (const [kind, control] of listButtons) control.setAttribute("aria-pressed", String(list === kind));
+                    commentButton.disabled = !canComment(context, selection);
                 }
             }
-            place(toolbar, view, selection.from, selection.to);
+            place(toolbar, view, selection.from, selection.empty ? undefined : selection.to);
         } else toolbar.hidden = true;
         updateReview(context);
     }
@@ -336,8 +480,9 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         },
         focus() {
             position();
-            const target = !review.hidden ? review : !toolbar.hidden ? toolbar : null;
-            const first = target === toolbar && formatting.hidden ? chat : target?.querySelector("button:not([disabled])");
+            const target = !popup.hidden ? popup : !review.hidden ? review : !toolbar.hidden ? toolbar : null;
+            const first = target !== toolbar ? target?.querySelector("button:not([disabled]), input, textarea") :
+                formatting.hidden ? chat : toolbar.hasAttribute("data-link-only") ? linkButton : formatting.firstElementChild;
             first?.focus();
             return Boolean(first);
         },

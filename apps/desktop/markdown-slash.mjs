@@ -23,8 +23,19 @@ export const slashCommands = [
 
 export function matchingSlashCommands(query) {
     const needle = query.trim().toLocaleLowerCase();
-    return slashCommands.filter(command => `${command.label} ${command.group} ${command.match}`.toLocaleLowerCase().includes(needle));
+    if (!needle) return slashCommands;
+    return slashCommands.map(command => {
+        const label = command.label.toLocaleLowerCase();
+        const keys = [label, command.match];
+        const rank = keys.includes(needle) ? 0 : keys.some(key => key.startsWith(needle)) ? 1 :
+            [...keys, command.group.toLocaleLowerCase()].some(key => key.includes(needle)) ? 2 : 3;
+        return {command, rank};
+    }).filter(({rank}) => rank < 3).sort((a, b) => a.rank - b.rank).map(({command}) => command);
 }
+
+const headings = slashCommands.filter(command => command.group === "Headings");
+const headingMenu = {label: "Heading"};
+const rootCommands = [headingMenu, ...slashCommands.filter(command => !headings.includes(command))];
 
 export function slashMatch(state) {
     const selection = state.selection.main;
@@ -117,7 +128,6 @@ export function markdownSlashCommands(isEnabled = () => true, openForm = () => f
 
         updateMenu() {
             const match = slashMatch(this.view.state);
-            const commands = match ? matchingSlashCommands(match.query) : [];
             if (!match && this.hadMatch) {
                 this.dismissed = false;
                 this.hadMatch = false;
@@ -127,21 +137,39 @@ export function markdownSlashCommands(isEnabled = () => true, openForm = () => f
                 this.dismissed = false;
                 this.hadMatch = true;
                 this.lastFrom = match.from;
+                this.submenu = false;
             }
+            if (match?.query !== this.query) {
+                this.selected = 0;
+                this.submenu = false;
+                this.query = match?.query;
+            }
+            const commands = !match ? [] : this.submenu ? headings :
+                match.query ? matchingSlashCommands(match.query) : rootCommands;
             this.match = commands.length ? match : null;
             this.commands = commands;
             this.selected = Math.min(this.selected, Math.max(0, commands.length - 1));
             this.menu.replaceChildren();
             this.menu.hidden = !commands.length || !this.view.hasFocus || this.dismissed || !isEnabled() || this.view.state.readOnly;
             if (!commands.length) return;
+            if (this.submenu) {
+                const back = document.createElement("button");
+                back.type = "button";
+                back.textContent = "←";
+                back.title = back.ariaLabel = "Back to Markdown commands";
+                back.addEventListener("mousedown", event => event.preventDefault());
+                back.addEventListener("click", () => this.navigate(false));
+                this.menu.append(back);
+            }
             commands.forEach((command, index) => {
                 const button = document.createElement("button");
                 button.type = "button";
                 button.setAttribute("role", "option");
                 button.setAttribute("aria-selected", String(index === this.selected));
-                button.textContent = command.label;
+                button.textContent = command === headingMenu ? "Heading ›" : command.label;
+                if (command === headingMenu) button.ariaLabel = command.label;
                 button.addEventListener("mousedown", event => event.preventDefault());
-                button.addEventListener("click", () => run(this.view, command, this.match));
+                button.addEventListener("click", () => this.activate(command));
                 this.menu.append(button);
             });
             this.scheduleMeasure();
@@ -181,7 +209,7 @@ export function markdownSlashCommands(isEnabled = () => true, openForm = () => f
             if (!this.match || this.menu.hidden || this.view.composing) return false;
             const delta = event.key === "ArrowDown" ? 1 : -1;
             this.selected = (this.selected + delta + this.commands.length) % this.commands.length;
-            [...this.menu.children].forEach((button, index) => {
+            this.menu.querySelectorAll('[role="option"]').forEach((button, index) => {
                 button.setAttribute("aria-selected", String(index === this.selected));
                 if (index === this.selected) button.scrollIntoView({block: "nearest"});
             });
@@ -190,7 +218,21 @@ export function markdownSlashCommands(isEnabled = () => true, openForm = () => f
 
         choose() {
             if (!this.match || this.menu.hidden || this.view.composing) return false;
-            run(this.view, this.commands[this.selected], this.match);
+            return this.activate(this.commands[this.selected]);
+        }
+
+        activate(command) {
+            if (command === headingMenu) return this.navigate(true);
+            run(this.view, command, this.match);
+            return true;
+        }
+
+        navigate(entering) {
+            if (!this.match || this.menu.hidden || this.view.composing) return false;
+            if (entering === this.submenu) return false;
+            this.submenu = entering;
+            this.selected = 0;
+            this.updateMenu();
             return true;
         }
 
@@ -211,7 +253,13 @@ export function markdownSlashCommands(isEnabled = () => true, openForm = () => f
     return [slashPlugin, Prec.highest(keymap.of([
         {key: "ArrowDown", run: view => view.plugin(slashPlugin)?.moveSelection({key: "ArrowDown"}) ?? false},
         {key: "ArrowUp", run: view => view.plugin(slashPlugin)?.moveSelection({key: "ArrowUp"}) ?? false},
+        {key: "ArrowRight", run: view => {
+            const menu = view.plugin(slashPlugin);
+            return menu?.commands[menu.selected] === headingMenu && menu.navigate(true);
+        }},
+        {key: "ArrowLeft", run: view => view.plugin(slashPlugin)?.navigate(false) ?? false},
         {key: "Tab", run: view => view.plugin(slashPlugin)?.choose() ?? false},
+        {key: "Enter", run: view => view.plugin(slashPlugin)?.choose() ?? false},
         {key: "Escape", run: view => view.plugin(slashPlugin)?.escape() ?? false},
     ]))];
 }

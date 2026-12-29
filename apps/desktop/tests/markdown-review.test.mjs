@@ -4,6 +4,7 @@ import {EditorState} from "@codemirror/state";
 import {previewLanguage} from "../markdown-preview.mjs";
 import {commentChange, markdownReview, resolveReviewRange, reviewRanges} from "../markdown-review.mjs";
 import {tocContents} from "../markdown-toc.mjs";
+import {tableExit} from "../markdown-table.mjs";
 
 const parser = previewLanguage.parser;
 const date = "2026-01-02T03:04:05.000Z";
@@ -70,6 +71,20 @@ test("continued typing inside a proposed insertion does not add nested revisions
     const ranges = next.field(review.field);
     assert.equal(ranges.length, 1);
     assert.equal(next.sliceDoc(ranges[0].contentFrom, ranges[0].contentTo), "AB");
+});
+
+test("the paragraph separator from a table exit leaves new prose tracked", () => {
+    const table = "| A |\r\n| --- |\r\n| B |";
+    const {state, review} = trackedState(table);
+    const exited = state.update(tableExit(state, 3, 1)).state;
+    assert.equal(exited.sliceDoc(), table + "\r\n\r\n");
+    assert.equal(exited.field(review.field).length, 0);
+    const typed = exited.update({
+        changes: {from: exited.selection.main.head, insert: "Next paragraph"},
+        userEvent: "input.type",
+    }).state;
+    const [range] = typed.field(review.field);
+    assert.equal(typed.sliceDoc(range.contentFrom, range.contentTo), "Next paragraph");
 });
 
 test("tracking a CRLF-spanning edit keeps line separators and remains rejectable", () => {

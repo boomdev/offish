@@ -5,8 +5,11 @@ import {syntaxTree} from "@codemirror/language";
 import {Compartment, EditorState} from "@codemirror/state";
 import {EditorView} from "@codemirror/view";
 import {inlineDecorations, markdownPreview, previewLanguage} from "../markdown-preview.mjs";
-import {headingChanges, linkAt, linkChanges, tableInsertion} from "../markdown-format.mjs";
-import {tableStructureChanges} from "../markdown-table.mjs";
+import {
+    headingChanges, linkAt, linkChanges, listChanges, previewLinkTarget, selectionHeading,
+    selectionList, tableInsertion, unlinkChanges, workspaceDocumentLink,
+} from "../markdown-format.mjs";
+import {tableExit, tableStructureChanges} from "../markdown-table.mjs";
 import {sourceEditBatch} from "../source-edits.mjs";
 
 const brief = readFileSync(new URL("../../../plans/research/phase-0/fixtures/pilot/brief.md", import.meta.url), "utf8")
@@ -80,6 +83,20 @@ test("the active line keeps its source markers and inactive headings, links and 
     assert.equal(moved.sliceDoc(), doc);
 });
 
+test("Preview reveals the active Markdown label but hides both link destinations", () => {
+    const doc = "Before [first](one.md) and [second](two.md)";
+    const state = EditorState.create({doc, extensions: previewLanguage});
+    const active = state.update({selection: {anchor: doc.indexOf("first") + 1}}).state;
+    for (const simple of [false, true]) {
+        const ranges = [];
+        inlineDecorations(active, [{from: 0, to: doc.length}], () => {}, simple, () => {})
+            .between(0, doc.length, (from, to, {spec}) => ranges.push({from, to, spec}));
+        const hidden = ranges.filter(({from, to, spec}) => from < to && !spec.class).sort((a, b) => a.from - b.from);
+        assert.deepEqual(hidden.map(({from, to}) => doc.slice(from, to)), ["(one.md)", "[", "](two.md)"]);
+        assert.deepEqual(ranges.flatMap(({spec}) => spec.widget ? [spec.widget.destination] : []), ["one.md", "two.md"]);
+    }
+});
+
 test("table preview yields to source when the caret enters it", () => {
     const state = EditorState.create({doc: brief, extensions: markdownPreview(() => {})});
     const table = syntaxTree(state).topNode.getChild("Table");
@@ -90,6 +107,36 @@ test("table preview yields to source when the caret enters it", () => {
     const restored = inTable.facet(EditorView.decorations).filter(value => typeof value !== "function");
     assert.equal(restored[0].size, 0);
     assert.equal(inTable.sliceDoc(), brief);
+});
+
+test("table exits use existing prose and create a writable paragraph at EOF", () => {
+    const table = "| A |\r\n| --- |\r\n| B |";
+    const extensions = [EditorState.lineSeparator.of("\r\n"), previewLanguage];
+    for (const ending of ["", "\r\n", "\r\n\r\n"]) {
+        const state = EditorState.create({doc: table + ending, extensions});
+        const exited = state.update(tableExit(state, 3, 1)).state;
+        assert.equal(exited.sliceDoc(), table + "\r\n\r\n");
+        assert.equal(exited.selection.main.head, exited.doc.length);
+        assert.equal(syntaxTree(exited).topNode.getChild("Table").to, state.doc.line(3).to);
+    }
+    const state = EditorState.create({doc: "Above\r\n\r\n" + table + "\r\n\r\nBelow", extensions});
+    assert.equal(state.update(tableExit(state, 3, -1)).state.selection.main.head, 0);
+    const below = state.update(tableExit(state, 5, 1));
+    assert.equal(below.docChanged, false);
+    assert.equal(below.state.selection.main.head, state.doc.line(7).from);
+});
+
+test("exiting a table before a following table or hidden review footer leaves a place to write", () => {
+    const table = "| A |\n| --- |\n| B |";
+    const state = EditorState.create({doc: table + "\n\n" + table, extensions: previewLanguage});
+    const exited = state.update(tableExit(state, 3, 1)).state;
+    assert.equal(exited.sliceDoc(), table + "\n\n\n\n" + table);
+    assert.equal(exited.selection.main.head, table.length + 2);
+    const footer = EditorState.create({doc: table + '\n\n<!-- offish:review-meta {"id":"test"} -->', extensions: previewLanguage});
+    const record = {from: table.length, to: footer.doc.length};
+    const beforeFooter = footer.update(tableExit(footer, 3, 1, [{record}])).state;
+    assert.equal(beforeFooter.selection.main.head, table.length + 2);
+    assert.equal(beforeFooter.sliceDoc(), table + "\n\n" + footer.sliceDoc(table.length));
 });
 
 test("Simple mode hides supported markers on the active line and keeps tables rendered", () => {
@@ -295,11 +342,71 @@ test("link edits preserve an inline title and leave shared reference definitions
     assert.equal(local.sliceDoc(), source.replace('[shared][ref]', '[shared](/private "Shared title")'));
 });
 
+test("deleting a link preserves its label markup and shared reference definitions", () => {
+    const source = '[**inline**](<one> "Title") and [shared][ref] and <https://example.test/>.\n\n[ref]: /two';
+    const state = EditorState.create({doc: source});
+    const tree = previewLanguage.parser.parse(source);
+    for (const [label, markup, remaining] of [
+        ["inline", '[**inline**](<one> "Title")', "**inline**"],
+        ["shared", "[shared][ref]", "shared"],
+        ["https://example.test/", "<https://example.test/>", "https://example.test/"],
+    ]) {
+        const from = source.indexOf(label);
+        const link = linkAt(tree, state, {from, to: from + label.length});
+        assert.equal(state.update({changes: unlinkChanges(link)}).state.sliceDoc(), source.replace(markup, remaining));
+    }
+});
+
 test("changing a setext heading keeps the following paragraph intact", () => {
     const state = EditorState.create({doc: "Heading\n-------\n\nParagraph.", selection: {anchor: 0, head: 7}});
     const tree = previewLanguage.parser.parse(state.sliceDoc());
     const changes = headingChanges(state, tree, 3);
     assert.equal(state.update({changes}).state.sliceDoc(), "### Heading\n\nParagraph.");
+});
+
+test("normal text removes only the heading markers and selection detects heading levels", () => {
+    for (const [source, level, expected] of [
+        ["## Heading ##\n\nTail", 2, "Heading\n\nTail"],
+        ["Heading\n======\n\nTail", 1, "Heading\n\nTail"],
+        ["> ## Heading ##\n\nTail", 2, "> Heading\n\nTail"],
+    ]) {
+        const state = EditorState.create({doc: source, selection: {anchor: source.indexOf("Heading"), head: source.indexOf("Heading") + 7}});
+        const tree = previewLanguage.parser.parse(source);
+        assert.equal(selectionHeading(state, tree), level);
+        assert.equal(state.update({changes: headingChanges(state, tree, 0)}).state.sliceDoc(), expected);
+    }
+});
+
+test("list formatting converts selected lines and toggles their markers off", () => {
+    const state = EditorState.create({doc: "Alpha\nBeta\nTail", selection: {anchor: 0, head: 11}});
+    const parse = state => previewLanguage.parser.parse(state.doc.toString());
+    const bullets = state.update({changes: listChanges(state, parse(state), "bullet")}).state;
+    assert.equal(bullets.sliceDoc(), "- Alpha\n- Beta\nTail");
+    assert.equal(selectionList(bullets, parse(bullets)), "bullet");
+    const ordered = bullets.update({changes: listChanges(bullets, parse(bullets), "number")}).state;
+    assert.equal(ordered.sliceDoc(), "1. Alpha\n2. Beta\nTail");
+    assert.equal(ordered.update({changes: listChanges(ordered, parse(ordered), "number")}).state.sliceDoc(), state.sliceDoc());
+});
+
+test("numbering continues across list item continuations and restarts for a separate list", () => {
+    const source = "- Alpha\n  continued\n\n- Beta\n\nSeparate paragraph\n\n* Gamma\n* Delta";
+    const state = EditorState.create({doc: source, selection: {anchor: 0, head: source.length}});
+    const tree = previewLanguage.parser.parse(source);
+    assert.equal(state.update({changes: listChanges(state, tree, "number")}).state.sliceDoc(),
+        "1. Alpha\n  continued\n\n2. Beta\n\n1. Separate paragraph\n\n1. Gamma\n2. Delta");
+});
+
+test("workspace links round-trip relative paths, other roots and reserved URL characters", () => {
+    const source = "root-1/folder/source.md";
+    for (const [path, destination] of [
+        ["root-1/Other #1.md", "../Other%20%231.md"],
+        ["root-2/notes.md", "/root-2/notes.md"],
+    ]) {
+        assert.equal(workspaceDocumentLink(source, path), destination);
+        assert.deepEqual(previewLinkTarget(source, destination + "#summary"), {path, anchor: "summary"});
+    }
+    assert.equal(previewLinkTarget(source, "../../outside.md"), null);
+    assert.equal(previewLinkTarget(source, "file:///outside.md"), null);
 });
 
 test("table structure changes preserve escaped pipes, other alignment and CRLF", () => {
@@ -311,4 +418,13 @@ test("table structure changes preserve escaped pipes, other alignment and CRLF",
     assert.equal(updated.sliceDoc(), "| A | B |\r\n| :--- | ---: |\r\n| a\\|b | text |\r\n\r\nTail");
     const insertion = tableInsertion(state, {from: state.doc.length, to: state.doc.length}, 2, 1);
     assert.match(insertion.insert, /^\r\n\r\n\| Column 1 \|\r\n\| --- \|\r\n\|  \|$/);
+});
+
+test("deleting a column from a table with no outer pipes keeps the remaining column a table", () => {
+    const source = "A | B\n--- | ---:\none | two";
+    const state = EditorState.create({doc: source, extensions: previewLanguage});
+    const table = syntaxTree(state).topNode.getChild("Table");
+    const updated = state.update({changes: tableStructureChanges(state, table, "removeColumn", 1, 0)}).state;
+    assert.equal(updated.sliceDoc(), "| B|\n| ---:|\n| two|");
+    assert.ok(syntaxTree(updated).topNode.getChild("Table"));
 });

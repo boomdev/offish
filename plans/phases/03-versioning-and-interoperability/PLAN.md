@@ -434,6 +434,28 @@ DOC-01, ED-01, IO-01 and IO-02. Add the same slash menu to Preview and Source. E
 
 Verify keyboard filtering and insertion in both modes, editable source and clickable TOC entries, selection comments across save and reopen, and accept/reject for tracked insertions, deletions and replacements. Inspect native OOXML fields, comment ranges and revision elements in an exported package and reimport it through the ordinary conversion path. Retain the converter isolation and file publication rules from ADR-0023.
 
+Extend the Markdown controls under DOC-01 and ED-01. Verify slash command ranking and Heading submenu navigation, reversible selection formatting, cell-focused table editing and structure operations, and preview link activation and workspace document selection. Retain source-span edits and the existing workspace access boundary.
+
+The frontend build and 191 Node tests passed. Chromium with a simulated workspace bridge verified both Preview styles, including heading and list formatting, slash navigation, table operations, link activation and workspace document selection. Native Linux WebKitGTK verified clicking a plain-text cell, moving to the next row with the arrow key, and saving both edits with exact surrounding Markdown in a table without outer pipes. The locked Linux build, Rust formatting and diff checks passed. The full Rust run hit two PDF tests that require a systemd user manager. The remaining suite passed with 407 tests and 33 existing ignores.
+
+The selection toolbar follow-up under ED-01 passed the frontend build and 192 Node tests. Chromium verified the new toolbar order, the Chat shortcut hint, the shared add and edit link icon, popup dismissal and undoable link deletion in both Preview styles.
+
+A second ED-01 follow-up moved Normal text after the six heading levels and made numbered-list conversion increment item markers. The frontend build and 193 Node tests passed. Chromium verified both changes in both Preview styles.
+
+The table follow-up under DOC-01 and ED-01 uses icon buttons at the focused row and column. Validate editable cell spans against the Markdown parser so that inline markup, sparse rows and preceding closed blocks do not prevent in-place editing.
+
+Chromium verified icon alignment, row and column operations, cell clicking and arrow navigation, heading order and sequential list numbering in both Preview styles. Native Linux WebKitGTK saved edits to a formatted cell and an implicit empty cell in a table below a fenced block. The surrounding Markdown bytes were preserved. The frontend and locked Linux builds, 193 Node tests, and 409 Rust tests passed. The same two systemd-dependent PDF tests were excluded from the Rust run.
+
+The link follow-up under ED-01 covers caret navigation and editing in Preview, and reuses chat's workspace result rows in the link picker. Verify that long result lists scroll without moving the editor actions.
+
+The frontend and locked Linux builds and 194 Node tests passed. Chromium verified caret motion, selection, editing and deletion, opening links, matching chat result rows, and a single scrolling result list with 20 records at a 420-pixel viewport height in both Preview styles. Native Linux WebKitGTK crossed a link with unmodified arrows in both directions and saved text entered on either side while preserving the link.
+
+The table navigation follow-up under ED-01 moves the caret out of the table at its edges, preserving the blank separator before any prose added below. The comment popup uses a trash icon with the Delete comment label. The frontend and locked Linux builds and 197 Node tests passed. Chromium verified keyboard entry and exit, preserving a cell edit, writing below a table at EOF, and deleting a comment in both Preview styles. Native Linux WebKitGTK entered a table from the keyboard, edited a cell, exited downward, and saved the new paragraph and the cell update.
+
+The next ED-01 follow-up keeps link destinations concealed during label editing and lets Tab enter visible floating controls. Workspace filename suggestions in the link editor and chat rank prefix matches before substring matches and show each path on a separate line.
+
+The frontend build, 197 Node tests, and 410 Rust tests passed. The two systemd-dependent PDF tests were excluded from the Rust run. Chromium verified character movement and editing within a label, Tab focus for link, selection and review tools, link opening, and the shared two-line result layout in both Preview styles. Native Linux WebKitGTK saved an edited label with its destination intact and displayed the prefix match first in both pickers with 24 competing substring matches.
+
 The clean frontend build and 180 Node tests passed. Chromium verified slash filtering and keyboard selection in Source and Preview, TOC navigation, review highlights and acceptance. A separate Chromium run of the app shell with simulated workspace calls verified comment creation, the review dialog, the tracking toggle and the visibility of annotations in Source.
 
 The isolated Pandoc 3.11 round trip verified a native TOC field, a comment spanning two paragraphs, inserted and deleted runs, and reimport of all three kinds of data. Word calculates page numbers when the exported field is updated. Microsoft Word itself and the Windows runtime were outside this verification run.

@@ -39,13 +39,7 @@ fn simple_cell_edit_preserves_pilot_bytes_outside_the_cell() {
         let mut result = source.clone();
         result.replace_range(span, &changed.text);
         assert_eq!(result, source.replacen("2,500", "日本語 😀", 1));
-        for invalid in [
-            "extra | cell",
-            "line\rbreak",
-            "**bold**",
-            " padded ",
-            "literal<br>",
-        ] {
+        for invalid in ["extra | cell", "line\rbreak", " padded "] {
             assert!(table_cell::edit(&source, &address, invalid).is_err());
         }
     }
@@ -87,12 +81,20 @@ fn simple_cell_breaks_round_trip_with_crlf_and_preserve_surrounding_source() {
     assert_eq!(table_cell::inspect(&updated, &next).unwrap().text, "5");
     assert!(table_cell::edit(&updated, &next, "6\nconfirmed").is_ok());
 
-    let unsupported = updated.replace("<br>日本語", "<img src=x>日本語");
-    let changed = first.replace("<br>日本語", "<img src=x>日本語");
-    assert!(
-        table_cell::inspect(&unsupported, &table_address(&unsupported, &changed, 1, 1)).is_err()
-    );
-    assert!(table_cell::inspect(&unsupported, &table_address(&unsupported, second, 1, 1)).is_err());
+    let markup = updated.replace("<br>日本語", "<img src=x>日本語");
+    let next = table_address(&markup, second, 1, 1);
+    assert_eq!(table_cell::inspect(&markup, &next).unwrap().text, "5");
+}
+
+#[test]
+fn cell_edits_preserve_tables_without_outer_pipes() {
+    let source = "Name | Count\n:-- | -:\nSeats | 5\n";
+    let table = source.trim_end();
+    let address = table_address(source, table, 1, 1);
+    assert_eq!(table_cell::inspect(source, &address).unwrap().text, "5");
+    let edit = table_cell::edit(source, &address, "6\nconfirmed").unwrap();
+    assert_eq!(&source[edit.from..edit.to], "5");
+    assert_eq!(edit.text, "6<br>confirmed");
 }
 
 #[test]
@@ -106,7 +108,9 @@ fn simple_cell_spans_allow_empty_values_and_reject_ambiguous_tables() {
     assert_eq!(result, table.replace("| a |   |", "| a |   filled|"));
     let address = table_address(&result, &result, 1, 1);
     assert!(table_cell::edit(&result, &address, "").is_ok());
-    for (row, column) in [(2, 1), (3, 0), (0, 2)] {
+    let bold = table_address(table, table, 2, 1);
+    assert_eq!(table_cell::inspect(table, &bold).unwrap().text, "**bold**");
+    for (row, column) in [(3, 0), (0, 2)] {
         assert!(table_cell::inspect(table, &table_address(table, table, row, column)).is_err());
     }
     for source in [
@@ -116,8 +120,46 @@ fn simple_cell_spans_allow_empty_values_and_reject_ambiguous_tables() {
     ] {
         assert!(table_cell::inspect(&source, &table_address(&source, table, 0, 0)).is_err());
     }
-    let invalid = table.replace(":---", "::---");
+    let invalid = table.replace(":---", "text");
     assert!(table_cell::inspect(&invalid, &table_address(&invalid, &invalid, 0, 0)).is_err());
+}
+
+#[test]
+fn formatted_cells_after_closed_blocks_keep_inline_markup_and_escaped_pipes() {
+    let table = "| Key | Value |\n| --- | --- |\n| `<br>` | **old** \\| text |";
+    let source = format!("# Notes\n\n```text\nignored\n```\n\n<!-- note -->\n\n{table}\n\nEnd");
+    let code = table_address(&source, table, 1, 0);
+    assert_eq!(table_cell::inspect(&source, &code).unwrap().text, "`<br>`");
+    let address = table_address(&source, table, 1, 1);
+    let original = "**old** \\| text";
+    assert_eq!(
+        table_cell::inspect(&source, &address).unwrap().text,
+        original
+    );
+    let replacement = "**new** \\| text";
+    let edit = table_cell::edit(&source, &address, replacement).unwrap();
+    assert_eq!(&source[edit.from..edit.to], original);
+    assert_eq!(edit.text, replacement);
+}
+
+#[test]
+fn filling_missing_cells_preserves_physical_cells_and_row_padding() {
+    for (row, expected) in [
+        ("| one |  ", "| one |  | **filled** |  "),
+        ("one", "one |  | **filled** |"),
+    ] {
+        let table = format!("| A | B | C |\n| --- | --- | --- |\n{row}");
+        let mut source = format!("{table}\n\nTail");
+        let address = table_address(&source, &table, 1, 2);
+        assert_eq!(table_cell::inspect(&source, &address).unwrap().text, "");
+        let edit = table_cell::edit(&source, &address, "**filled**").unwrap();
+        assert_eq!(edit.from, edit.to);
+        source.insert_str(edit.from, &edit.text);
+        assert_eq!(
+            source,
+            table.strip_suffix(row).unwrap().to_owned() + expected + "\n\nTail"
+        );
+    }
 }
 
 fn batch(edits: Vec<SourceEdit>) -> SourceEdits {
@@ -382,14 +424,7 @@ fn outline_preserves_tables_and_ignores_headings_in_examples() {
             column: 1,
         };
         assert_eq!(&source[section.tables[0].clone()], table);
-        let cell = table_cell::inspect(&source, &address);
-        if at == 0 {
-            assert_eq!(cell.unwrap().text, "30");
-        } else {
-            // A preceding code fence excludes the second table from Simple
-            // mode editing. Its read-only outline span is still valid.
-            assert!(cell.is_err());
-        }
+        assert_eq!(table_cell::inspect(&source, &address).unwrap().text, "30");
     }
     assert!(sections[2].tables.is_empty());
 }

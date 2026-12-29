@@ -6,6 +6,7 @@ import { setupDocumentReview } from "./document-review.mjs";
 import { createComposer } from "./composer.mjs";
 import { fillFormatted } from "./history-format.mjs";
 import { icon } from "./icons.mjs";
+import { highlightWorkspaceOption, workspaceOption } from "./workspace-options.mjs";
 
 const $ = id => document.getElementById(id);
 const HISTORY_LIMIT = 20;
@@ -491,7 +492,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
             list.style.setProperty("--space-above-caret", `${Math.max(0, caret.top - 2 * gap)}px`);
             list.style.left = `${box.left}px`;
             list.style.bottom = `${window.innerHeight - caret.top + gap}px`;
-            highlightPickerOption();
+            highlightWorkspaceOption(list, composer.contentDOM(), attachmentHooks.index);
         });
     }
 
@@ -502,20 +503,6 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         };
         prompt.addEventListener("scroll", reposition, true);
         window.addEventListener("resize", reposition);
-    }
-
-    function highlightPickerOption() {
-        const list = $("composer-picker");
-        const content = composer.contentDOM();
-        const active = list?.children[attachmentHooks.index];
-        if (!content || !active) return;
-        list.querySelector('[aria-selected="true"]')?.setAttribute("aria-selected", "false");
-        active.setAttribute("aria-selected", "true");
-        content.setAttribute("aria-activedescendant", active.id);
-        const option = active.getBoundingClientRect();
-        const box = list.getBoundingClientRect();
-        if (option.top < box.top) list.scrollTop -= box.top - option.top;
-        else if (option.bottom > box.top + list.clientHeight) list.scrollTop += option.bottom - box.top - list.clientHeight;
     }
 
     function renderPicker() {
@@ -529,25 +516,12 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         if (active) content?.setAttribute("aria-activedescendant", `composer-option-${attachmentHooks.index}`);
         else content?.removeAttribute("aria-activedescendant");
         if (!mention) return;
-        list.replaceChildren(...attachmentHooks.items.map((item, index) => {
-            const button = document.createElement("button");
-            button.type = "button";
-            const kind = item.directory ? "folder" : "file";
-            button.textContent = `${item.label || item.path}${item.directory ? "/" : ""}`;
-            button.setAttribute("aria-description", kind);
-            button.id = `composer-option-${index}`;
-            button.setAttribute("role", "option");
-            button.setAttribute("aria-selected", index === attachmentHooks.index ? "true" : "false");
-            button.tabIndex = -1;
-            button.onmousedown = event => event.preventDefault();
-            button.onclick = event => {
-                event.preventDefault();
+        list.replaceChildren(...attachmentHooks.items.map((item, index) =>
+            workspaceOption(item, `composer-option-${index}`, index === attachmentHooks.index, () => {
                 const error = composer.insertAttachment({...item, kind: item.directory ? "folder" : "file"});
                 if (error) status(error);
                 composer.focus();
-            };
-            return button;
-        }));
+            })));
         if (content) positionPicker();
     }
 
@@ -704,7 +678,7 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
         if (!attachmentHooks.items.length) return;
         attachmentHooks.navigated = true;
         attachmentHooks.index = (attachmentHooks.index + (key === "ArrowDown" ? 1 : -1) + attachmentHooks.items.length) % attachmentHooks.items.length;
-        highlightPickerOption();
+        highlightWorkspaceOption($("composer-picker"), composer.contentDOM(), attachmentHooks.index);
     };
     attachmentHooks.onDoc = () => { refreshPicker().catch(error => status(String(error))); };
     function positionTooltip(text) {

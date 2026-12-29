@@ -1,10 +1,13 @@
 import {Language, defineLanguageFacet, languageDataProp, syntaxTree} from "@codemirror/language";
-import {StateField} from "@codemirror/state";
-import {Decoration, EditorView, ViewPlugin, WidgetType} from "@codemirror/view";
+import {cursorCharLeft, cursorCharRight, selectCharLeft, selectCharRight} from "@codemirror/commands";
+import {Prec, StateField} from "@codemirror/state";
+import {Decoration, EditorView, ViewPlugin, WidgetType, keymap} from "@codemirror/view";
 import {Strikethrough, Table, parser} from "@lezer/markdown";
 import {markdownToc} from "./markdown-toc.mjs";
 import {tableStructureChanges} from "./markdown-table.mjs";
 import {reviewMarkerText} from "./markdown-review.mjs";
+import {linkAt} from "./markdown-format.mjs";
+import {icon} from "./icons.mjs";
 
 const isClosingFence = line => line === "---" || line === "...";
 const languageData = defineLanguageFacet();
@@ -49,6 +52,8 @@ export const previewLanguage = new Language(languageData, markdown.configure({
 
 const selected = (state, from, to) =>
     state.selection.ranges.some(range => range.from <= to && range.to >= from);
+const hiddenLinkSyntax = Decoration.replace({});
+const linkStyle = "cm-preview-link";
 const mark = className => Decoration.mark({class: className});
 const lineStyle = className => Decoration.line({class: className});
 
@@ -97,7 +102,36 @@ function hide(range, state, node, widget, consumeSpace = false) {
     range.push(Decoration.replace({widget}).range(start, end));
 }
 
-export function inlineDecorations(state, visibleRanges, loadImage, simple = false) {
+class PreviewLink extends WidgetType {
+    constructor(destination, open) {
+        super();
+        Object.assign(this, {destination, open});
+    }
+
+    eq(other) {
+        return this.destination === other.destination && this.open === other.open;
+    }
+
+    toDOM(view) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "cm-preview-open-link";
+        button.tabIndex = -1;
+        button.textContent = "↗";
+        button.ariaLabel = "Open link";
+        button.title = "Open link: " + this.destination;
+        button.onmousedown = event => event.preventDefault();
+        button.onclick = () => this.open(this.destination);
+        button.onkeydown = event => {
+            if (event.key !== "Escape") return;
+            event.preventDefault();
+            view.focus();
+        };
+        return button;
+    }
+}
+
+export function inlineDecorations(state, visibleRanges, loadImage, simple = false, openLink) {
     const ranges = [];
     const lines = new Set();
     const tree = syntaxTree(state);
@@ -127,7 +161,21 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                 case "Emphasis": ranges.push(mark("cm-preview-emphasis").range(node.from, node.to)); break;
                 case "Strikethrough": ranges.push(mark("cm-preview-strikethrough").range(node.from, node.to)); break;
                 case "InlineCode": ranges.push(mark("cm-preview-code").range(node.from, node.to)); break;
-                case "Link": ranges.push(mark("cm-preview-link").range(node.from, node.to)); break;
+                case "Link": case "Autolink": {
+                    const link = linkAt(tree, state, {from: node.from, to: node.from});
+                    if (!link) break;
+                    const active = selected(state, node.from, node.to);
+                    ranges.push(mark(linkStyle).range(node.from, node.to));
+                    if (!active) ranges.push(hiddenLinkSyntax.range(node.from, link.label.from));
+                    // Reveal the label delimiters for editing while keeping the
+                    // destination and any reference or title out of caret motion.
+                    const end = active ? link.label.to + 1 : link.label.to;
+                    if (end < node.to) ranges.push(hiddenLinkSyntax.range(end, node.to));
+                    if (openLink && link.destination) ranges.push(Decoration.widget({
+                        widget: new PreviewLink(link.destination, openLink), side: 1,
+                    }).range(node.to));
+                    break;
+                }
                 case "QuoteMark":
                     styleLine("cm-preview-quote");
                     if (!editing) hide(ranges, state, node);
@@ -136,13 +184,8 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                     if (!editing) hide(ranges, state, node, undefined, true);
                     return false;
                 case "EmphasisMark": case "StrikethroughMark": case "CodeMark":
-                    if (!editing) hide(ranges, state, node);
+                    if (!editing && !activeLinkLabel(state, node.node)) hide(ranges, state, node);
                     return false;
-                case "LinkMark": case "URL": case "LinkTitle": {
-                    const parent = node.node.parent;
-                    if (!editing && parent?.name === "Link" && parent.getChild("URL")) hide(ranges, state, node);
-                    return false;
-                }
                 case "ListMark":
                     if (!editing && /^[*+-]$/.test(state.sliceDoc(node.from, node.to))) {
                         ranges.push(mark("cm-preview-list-mark").range(node.from, node.to));
@@ -166,6 +209,13 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
     return Decoration.set(ranges, true);
 }
 
+function activeLinkLabel(state, node) {
+    for (let parent = node.parent; parent; parent = parent.parent) {
+        if (parent.name === "Link") return selected(state, parent.from, parent.to);
+    }
+    return false;
+}
+
 class PreviewTable extends WidgetType {
     constructor(rows, from, to, actions, structure) {
         super();
@@ -185,7 +235,10 @@ class PreviewTable extends WidgetType {
     toDOM(view) {
         const table = document.createElement("table");
         table.className = "cm-preview-table";
-        if (this.actions) table.classList.add("cm-editable-table");
+        if (this.actions) {
+            table.classList.add("cm-editable-table");
+            table.dataset.tableStart = this.from;
+        }
         for (const [index, cells] of this.rows.entries()) {
             const row = table.insertRow();
             for (const [column, text] of cells.entries()) {
@@ -216,51 +269,65 @@ class PreviewTable extends WidgetType {
         wrapper.className = "cm-table-wrapper";
         const controls = document.createElement("div");
         controls.className = "cm-table-controls";
-        controls.setAttribute("role", "group");
-        controls.ariaLabel = "Table structure";
-        let targetRow = this.rows.length - 1;
-        let targetColumn = this.rows[0].length - 1;
+        controls.hidden = true;
+        let targetCell;
         const buttons = new Map();
+        const rowControls = document.createElement("div");
+        const columnControls = document.createElement("div");
+        rowControls.className = "cm-table-row-controls";
+        columnControls.className = "cm-table-column-controls";
+        controls.append(rowControls, columnControls);
         for (const [operation, label] of [
-            ["addRow", "Add row"], ["removeRow", "Delete row"],
-            ["addColumn", "Add column"], ["removeColumn", "Delete column"],
+            ["addRow", "Insert row below"], ["removeRow", "Delete row"],
+            ["addColumn", "Insert column after"], ["removeColumn", "Delete column"],
         ]) {
             const button = document.createElement("button");
             button.type = "button";
-            button.textContent = label;
+            button.className = "icon-button";
+            button.append(icon(operation.startsWith("add") ? "plus" : "trash-simple"));
+            button.onmousedown = event => event.preventDefault();
             button.onclick = () => {
-                const state = view.state;
-                const table = syntaxTree(state).resolveInner(this.from, 1);
-                let node = table;
-                while (node && node.name !== "Table") node = node.parent;
-                if (!wrapper.isConnected || node?.from !== this.from || node.to !== this.to) return;
-                const changes = tableStructureChanges(state, node, operation, targetRow, targetColumn);
-                if (changes.length) this.structure(view, node, changes);
+                if (!targetCell || !wrapper.isConnected) return;
+                this.structure(view, this.from, this.to, operation,
+                    targetCell.parentElement.rowIndex, targetCell.cellIndex);
             };
-            buttons.set(operation, button);
-            controls.append(button);
+            buttons.set(operation, {button, label});
+            (operation.endsWith("Row") ? rowControls : columnControls).append(button);
         }
-        function identify() {
-            for (const [name, button] of buttons) {
-                const row = name.endsWith("Row");
-                const index = row ? targetRow : targetColumn;
-                button.disabled = name.startsWith("remove") &&
-                    (row ? table.rows.length < 2 : table.rows[0].cells.length < 2);
-                const suffix = name.startsWith("add") ? (row ? " after row " : " after column ") : " ";
-                button.title = button.ariaLabel = button.textContent + suffix + (index + 1);
+        function positionControls() {
+            if (!targetCell) return;
+            const cell = targetCell.getBoundingClientRect();
+            const host = wrapper.getBoundingClientRect();
+            const viewport = view.scrollDOM.getBoundingClientRect();
+            const rowLeft = Math.max(viewport.left, Math.min(host.right, viewport.right - rowControls.offsetWidth));
+            const columnCenter = cell.left + (cell.width - columnControls.offsetWidth) / 2;
+            const columnLeft = Math.max(viewport.left, Math.min(columnCenter, viewport.right - columnControls.offsetWidth));
+            rowControls.style.left = `${rowLeft - host.left}px`;
+            rowControls.style.top = `${cell.top - host.top + (cell.height - rowControls.offsetHeight) / 2}px`;
+            columnControls.style.left = `${columnLeft - host.left}px`;
+            columnControls.style.top = `${host.height}px`;
+        }
+        table.addEventListener("focusin", event => {
+            targetCell = event.target.closest("td, th");
+            if (!targetCell) return;
+            controls.hidden = false;
+            for (const [operation, {button, label}] of buttons) {
+                const row = operation.endsWith("Row");
+                const index = row ? targetCell.parentElement.rowIndex : targetCell.cellIndex;
+                button.disabled = row ? operation === "removeRow" && table.rows.length < 2 :
+                    index >= table.rows[0].cells.length || (operation === "removeColumn" && table.rows[0].cells.length < 2);
+                button.title = button.ariaLabel = `${label} (${row ? "row" : "column"} ${index + 1})`;
             }
-        }
-        const target = event => {
-            const cell = event.target.closest("td, th");
-            if (!cell) return;
-            targetRow = cell.parentElement.rowIndex;
-            targetColumn = Math.min(cell.cellIndex, table.rows[0].cells.length - 1);
-            identify();
-        };
-        table.addEventListener("pointerover", target);
-        table.addEventListener("focusin", target);
-        identify();
-        wrapper.append(controls, table);
+            positionControls();
+        });
+        table.addEventListener("input", positionControls);
+        wrapper.addEventListener("focusout", () => queueMicrotask(() => {
+            if (!wrapper.contains(document.activeElement)) {
+                controls.hidden = true;
+                targetCell = null;
+            }
+        }));
+        wrapper.append(table, controls);
         return wrapper;
     }
 
@@ -270,11 +337,40 @@ class PreviewTable extends WidgetType {
 const cellKey = ({table_from, table_to, row, column}) => `${table_from}:${table_to}:${row}:${column}`;
 const cellLabel = ({row, column}) => `Row ${row + 1}, column ${column + 1}`;
 
+function moveCell(cell, event, actions, address, input) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+    const row = cell.parentElement;
+    let target, direction, edge;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        const left = event.key === "ArrowLeft";
+        if (input && (input.selectionStart !== input.selectionEnd ||
+            input.selectionStart !== (left ? 0 : input.value.length))) return false;
+        direction = left ? -1 : 1;
+        target = row.cells[cell.cellIndex + direction];
+        const rows = cell.closest("table").rows;
+        edge = row.rowIndex === (left ? 0 : rows.length - 1);
+    } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        const up = event.key === "ArrowUp";
+        if (input && (input.selectionStart !== input.selectionEnd ||
+            (up ? input.value.slice(0, input.selectionStart) : input.value.slice(input.selectionEnd)).includes("\n"))) return false;
+        direction = up ? -1 : 1;
+        const next = cell.closest("table").rows[row.rowIndex + direction];
+        if (next) target = next.cells[Math.min(cell.cellIndex, next.cells.length - 1)];
+        edge = !next;
+    } else return false;
+    const button = target?.querySelector("button[data-table-cell]");
+    if (!button && (!edge || !actions.leave)) return false;
+    event.preventDefault();
+    if (button) button.click();
+    else actions.leave(address, direction).catch(actions.report);
+    return true;
+}
+
 function showCellInput(cell, button, draft, actions, focus) {
     const input = document.createElement("textarea");
     input.dataset.tableCell = button.dataset.tableCell;
     input.ariaLabel = cellLabel(draft.address);
-    input.title = "Shift+Enter for a line break. Enter to apply. Escape to cancel.";
+    input.title = "Edit cell Markdown. Shift+Enter for a line break. Enter to apply. Escape to cancel.";
     input.value = draft.value;
     input.cols = 12;
     const fitRows = () => { input.rows = Math.min(8, input.value.split("\n").length); };
@@ -292,6 +388,7 @@ function showCellInput(cell, button, draft, actions, focus) {
     };
     input.onkeydown = event => {
         if (event.isComposing) return;
+        if (moveCell(cell, event, actions, draft.address, input)) return;
         if (event.key === "Escape") {
             event.preventDefault();
             actions.cancel(draft);
@@ -329,6 +426,10 @@ function editableCell(cell, text, address, actions, view) {
     button.dataset.tableCell = cellKey(address);
     button.textContent = text;
     button.ariaLabel = `${cellLabel(address)}: ${text.replaceAll("\n", " ") || "Empty"}`;
+    cell.onclick = event => {
+        if (event.target === cell && button.isConnected) button.click();
+    };
+    button.onkeydown = event => { if (!event.isComposing) moveCell(cell, event, actions, address); };
     button.onclick = async () => {
         try {
             const draft = await actions.begin(address);
@@ -389,8 +490,9 @@ function parsedTables(state, actions, structure) {
                 if (pipe.from !== row.from) addCell(pipe.from);
                 from = pipe.to;
             }
-            if (from < row.to) addCell(row.to);
-            rows.push(cells);
+            if (from < row.to && (from === row.from || state.sliceDoc(from, row.to).trim())) addCell(row.to);
+            const columns = rows[0]?.length ?? cells.length;
+            rows.push(Array.from({length: columns}, (_, index) => cells[index] ?? ""));
         }
         tables.push(Decoration.replace({block: true, widget: new PreviewTable(rows, node.from, node.to, actions, structure)}).range(node.from, node.to));
         return false;
@@ -400,31 +502,83 @@ function parsedTables(state, actions, structure) {
 
 function tablePreview(simple, actions, structure) {
     function tableState(state, tables = parsedTables(state, actions, structure)) {
-        const visible = simple ? tables : tables.filter(({from, to}) => !selected(state, from, to));
+        const visible = simple || actions ? tables : tables.filter(({from, to}) => !selected(state, from, to));
         return {tables, decorations: Decoration.set(visible, true)};
     }
-    return StateField.define({
+    const field = StateField.define({
         create: tableState,
         update(value, transaction) {
             const treeChanged = syntaxTree(transaction.startState) !== syntaxTree(transaction.state);
             if (!transaction.docChanged && !treeChanged) {
-                return !simple && transaction.selection ? tableState(transaction.state, value.tables) : value;
+                return !simple && !actions && transaction.selection ? tableState(transaction.state, value.tables) : value;
             }
             return tableState(transaction.state);
         },
         provide: field => EditorView.decorations.from(field, value => value.decorations),
     });
+    const enter = (view, direction, horizontal = false) => {
+        const {empty, head} = view.state.selection.main;
+        if (!empty || view.composing) return false;
+        const line = view.state.doc.lineAt(head);
+        const candidate = line.number + direction;
+        const next = candidate > 0 && candidate <= view.state.doc.lines ? view.state.doc.line(candidate) : line;
+        const range = view.state.field(field).tables.find(({from, to}) => horizontal ?
+            head === (direction > 0 ? from : to) :
+            (head >= from && head <= to) || (next.from <= to && next.to >= from));
+        if (!range) return false;
+        const table = view.dom.querySelector(`[data-table-start="${range.from}"]`);
+        if (!table) return false;
+        const rowIndex = head < range.from ? 0 : head > range.to ? table.rows.length - 1 :
+            Math.min(table.rows.length - 1, Math.max(0, line.number - view.state.doc.lineAt(range.from).number - 1));
+        const row = table.rows[rowIndex];
+        const x = view.coordsAtPos(head)?.left;
+        const cell = horizontal ? row.cells[direction > 0 ? 0 : row.cells.length - 1] :
+            [...row.cells].find(cell => x == null || x < cell.getBoundingClientRect().right) ?? row.cells[row.cells.length - 1];
+        const button = cell?.querySelector("button[data-table-cell]");
+        if (!button) return false;
+        button.click();
+        return true;
+    };
+    return [field, actions ? Prec.high(keymap.of([
+        {key: "ArrowUp", run: view => enter(view, -1)},
+        {key: "ArrowDown", run: view => enter(view, 1)},
+        {key: "ArrowLeft", run: view => enter(view, -1, true)},
+        {key: "ArrowRight", run: view => enter(view, 1, true)},
+    ])) : []];
 }
 
-export function markdownPreview(loadImage, {simple = false, actions, structure} = {}) {
+export function markdownPreview(loadImage, {simple = false, actions, structure, openLink} = {}) {
     const inline = ViewPlugin.fromClass(class {
-        constructor(view) { this.decorations = inlineDecorations(view.state, view.visibleRanges, loadImage, simple); }
+        constructor(view) { this.draw(view); }
+        draw(view) {
+            this.decorations = inlineDecorations(view.state, view.visibleRanges, loadImage, simple, openLink);
+            this.linkSyntax = this.decorations.update({filter: (_, __, value) => value === hiddenLinkSyntax});
+        }
         update(update) {
             if (update.docChanged || update.selectionSet || update.viewportChanged ||
                 syntaxTree(update.startState) !== syntaxTree(update.state)) {
-                this.decorations = inlineDecorations(update.state, update.view.visibleRanges, loadImage, simple);
+                this.draw(update.view);
             }
         }
     }, {decorations: plugin => plugin.decorations});
-    return [previewLanguage, inline, tablePreview(simple, actions, structure), markdownToc(previewLanguage.parser)];
+    // Native character motion can get stuck at the inline Open link button
+    // or a hidden delimiter. Use CodeMirror's visual motion around links.
+    const moveNearLink = command => view => {
+        if (view.composing) return false;
+        const {head} = view.state.selection.main;
+        let linkNearby = false;
+        view.plugin(inline)?.decorations.between(Math.max(0, head - 1), Math.min(view.state.doc.length, head + 1),
+            (_, __, decoration) => {
+                if (decoration.spec.class !== linkStyle) return;
+                linkNearby = true;
+                return false;
+            });
+        return linkNearby && command(view);
+    };
+    return [previewLanguage, inline, tablePreview(simple, actions, structure), markdownToc(previewLanguage.parser),
+        EditorView.atomicRanges.of(view => view.plugin(inline)?.linkSyntax ?? Decoration.none),
+        Prec.high(keymap.of([
+            {key: "ArrowLeft", run: moveNearLink(cursorCharLeft), shift: moveNearLink(selectCharLeft)},
+            {key: "ArrowRight", run: moveNearLink(cursorCharRight), shift: moveNearLink(selectCharRight)},
+        ]))];
 }

@@ -2451,6 +2451,30 @@ mod desktop {
     }
 
     #[tauri::command]
+    fn open_markdown_url(destination: String) -> Response<()> {
+        let url = url::Url::parse(&destination).map_err(|error| error.to_string())?;
+        if !matches!(url.scheme(), "http" | "https" | "mailto")
+            || destination.chars().any(char::is_control)
+        {
+            return Err("Only HTTP, HTTPS and mail links can open externally.".into());
+        }
+        #[cfg(windows)]
+        return offish::platform::windows::secret::open_system_url(url.as_str())
+            .map_err(|error| error.to_string());
+        #[cfg(target_os = "linux")]
+        {
+            let mut child = std::process::Command::new("/usr/bin/xdg-open")
+                .arg(url.as_str())
+                .spawn()
+                .map_err(|error| format!("Cannot open the link. {error}"))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+    }
+
+    #[tauri::command]
     fn list_directory(state: State<'_, Current>, path: String) -> Response<Vec<Entry>> {
         with_workspace(state, |workspace| {
             if path.is_empty() {
@@ -2495,6 +2519,7 @@ mod desktop {
     async fn find_workspace_names(
         state: State<'_, Current>,
         query: String,
+        files_only: Option<bool>,
     ) -> Response<Vec<NameHit>> {
         let (roots, private_paths) = {
             let current = state.lock().map_err(|error| error.to_string())?;
@@ -2518,8 +2543,13 @@ mod desktop {
             (roots, current.private_paths.clone())
         };
         tauri::async_runtime::spawn_blocking(move || {
-            offish::workspace::search::find_names(&roots, &private_paths, &query)
-                .map_err(|error| error.to_string())
+            offish::workspace::search::find_names(
+                &roots,
+                &private_paths,
+                &query,
+                files_only.unwrap_or(false),
+            )
+            .map_err(|error| error.to_string())
         })
         .await
         .map_err(|error| error.to_string())?
@@ -3556,6 +3586,7 @@ mod desktop {
                 open_containing_folder,
                 search_workspace,
                 find_workspace_names,
+                open_markdown_url,
                 create_entry,
                 rename_entry,
                 move_entry,

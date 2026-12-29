@@ -133,7 +133,7 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
     const trackingFilter = Prec.high(EditorState.transactionFilter.of(tr => {
         if (!tr.docChanged || (!tr.isUserEvent("input") && !tr.isUserEvent("delete") && !tr.isUserEvent("move")) ||
             tr.isUserEvent("input.review")) return tr;
-        const recording = tracking();
+        const recording = tracking() && !tr.isUserEvent("input.table-exit");
         if (!recording && !preview()) return tr;
         const state = tr.startState;
         const ranges = state.field(field);

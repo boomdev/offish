@@ -14,15 +14,15 @@ block quotes, code, pipe tables using the [GFM table extension](https://github.g
 and workspace-relative images.
 
 In Simple mode, supported preview markers stay hidden on the active line.
-The first in-place table editor covers plain-text cells in top-level tables
-with leading and trailing pipes, consistent column counts, and delimiter
-rows of three or more hyphens per cell with optional alignment colons.
-It accepts blank cells and preserves surrounding cell padding. Shift+Enter
-inserts a line break. Rust stores each break as an exact `<br>` tag on
-the same source row, including consecutive breaks. The table previews
-render those tags as line breaks. Use Source for other inline Markdown,
-escapes, and tables whose boundaries the span validator cannot confirm,
-including tables following possible code fences or raw HTML blocks.
+Both Preview styles support in-place editing of Markdown table cells,
+including inline markup, escaped pipes and empty cells in short rows.
+Rust uses the table parser to identify the cell and preserve its surrounding
+padding. Shift+Enter inserts a line break. Rust stores each break as an exact
+`<br>` tag on the same source row, including consecutive breaks. The table
+previews render those tags as line breaks. A literal pipe inside a cell
+uses the Markdown escape `\|`. Tables with pending inline review markers
+appear as annotated Markdown so their review controls remain accessible.
+Source remains available for spans whose boundaries the parser cannot confirm.
 
 A complete leading front matter fence is metadata. After an optional UTF-8
 BOM, the opening line must be exactly three hyphens. The block ends at a

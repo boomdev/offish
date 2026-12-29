@@ -154,6 +154,10 @@ pub fn open_browser(url: &str) -> io::Result<()> {
     if !url.starts_with("https://") {
         return Err(io::Error::other("Only https links open in the browser."));
     }
+    open_system_url(url)
+}
+
+pub fn open_system_url(url: &str) -> io::Result<()> {
     let verb = wide(OsStr::new("open"));
     let target = wide(OsStr::new(url));
     let result = unsafe {

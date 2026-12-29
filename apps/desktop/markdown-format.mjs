@@ -25,11 +25,11 @@ export function linkAt(tree, state, {from, to}) {
     const text = state.sliceDoc(label.from, label.to);
     const span = {from: link.from, to: link.to};
     if (link.name === "Autolink") {
-        return {span, text, destination: /^[a-z][a-z\d+.-]*:/i.test(text) ? text : "mailto:" + text};
+        return {span, label, text, destination: /^[a-z][a-z\d+.-]*:/i.test(text) ? text : "mailto:" + text};
     }
     if (url || (paren && state.sliceDoc(paren.from, paren.to) === "(")) {
         const urlSpan = url ? {from: url.from, to: url.to} : {from: paren.to, to: paren.to};
-        return {label, url: urlSpan, text, destination: destinationText(state.sliceDoc(urlSpan.from, urlSpan.to))};
+        return {span, label, url: urlSpan, text, destination: destinationText(state.sliceDoc(urlSpan.from, urlSpan.to))};
     }
     const reference = link.getChild("LinkLabel");
     const name = reference ? state.sliceDoc(reference.from, reference.to) : "[]";
@@ -45,8 +45,12 @@ export function linkAt(tree, state, {from, to}) {
     const referenceUrl = definition?.getChild("URL");
     if (!referenceUrl) return null;
     const title = definition.getChild("LinkTitle");
-    return {span, text, destination: destinationText(state.sliceDoc(referenceUrl.from, referenceUrl.to)),
+    return {span, label, text, destination: destinationText(state.sliceDoc(referenceUrl.from, referenceUrl.to)),
         title: title && state.sliceDoc(title.from, title.to)};
+}
+
+export function unlinkChanges({span, label}) {
+    return [{from: span.from, to: label.from}, {from: label.to, to: span.to}];
 }
 
 export function linkChanges(range, link, text, destination) {
@@ -63,6 +67,43 @@ export function linkChanges(range, link, text, destination) {
     const {from, to} = link?.span ?? range;
     const title = link?.title ? " " + link.title : "";
     return [{from, to, insert: `[${label}](${url}${title})`}];
+}
+
+const encodePath = parts => parts.map(encodeURIComponent).join("/");
+
+export function workspaceDocumentLink(source, target) {
+    const from = source.split("/").slice(0, -1);
+    const to = target.split("/");
+    if (from[0] !== to[0]) return "/" + encodePath(to);
+    while (from.length && to.length > 1 && from[0] === to[0]) {
+        from.shift();
+        to.shift();
+    }
+    return "../".repeat(from.length) + encodePath(to);
+}
+
+export function previewLinkTarget(source, destination) {
+    const value = destination.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~])/g, "$1");
+    if (/^(?:https?:\/\/|mailto:)/i.test(value)) return {external: value};
+    if (/^[a-z][a-z\d+.-]*:|^\/\//i.test(value)) return null;
+    const [, pathname, fragment] = /^([^#?]*)(?:\?[^#]*)?(?:#(.*))?$/.exec(value);
+    const anchor = fragment && decodeURIComponent(fragment);
+    if (!pathname) return anchor ? {path: source, anchor} : null;
+    const base = source.split("/");
+    const parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
+    const path = pathname.startsWith("/") ? [base[0]] : base.slice(0, -1);
+    if (pathname.startsWith("/") && /^root-\d+$/.test(parts[0]) && parts.length > 1) path[0] = parts.shift();
+    for (const part of parts) {
+        if (part === ".") continue;
+        if (part === "..") {
+            if (path.length <= 1) return null;
+            path.pop();
+        } else {
+            if (/[\/\\\u0000-\u001f]/.test(part)) return null;
+            path.push(part);
+        }
+    }
+    return path.length > 1 ? {path: path.join("/"), anchor} : null;
 }
 
 export function formatSelection(state, tree, format) {
@@ -113,29 +154,97 @@ function formatLine(state, tree, format, from, to) {
     ];
 }
 
-export function headingChanges(state, tree, level) {
+const headingLevel = name => Number(/^(?:ATX|Setext)Heading([1-6])$/.exec(name)?.[1]) || 0;
+const opaqueBlock = node => ["FencedCode", "CodeBlock", "FrontMatter", "Table", "HTMLBlock", "CommentBlock"].includes(node.name);
+
+function selectedLines(state) {
     const {from, to} = state.selection.main;
+    const first = state.doc.lineAt(from).number;
     const last = state.doc.lineAt(to > from ? to - 1 : to).number;
+    return Array.from({length: last - first + 1}, (_, index) => state.doc.line(first + index));
+}
+
+function headingOnLine(tree, line) {
+    let heading;
+    tree.iterate({from: line.from, to: line.to, enter(node) {
+        if (heading) return false;
+        if (!headingLevel(node.name)) return true;
+        heading = node.node;
+        return false;
+    }});
+    return heading;
+}
+
+export function selectionHeading(state, tree) {
+    const levels = selectedLines(state).map(line => headingLevel(headingOnLine(tree, line)?.name));
+    return levels.every(level => level === levels[0]) ? levels[0] : null;
+}
+
+export function headingChanges(state, tree, level) {
     const edits = [];
-    for (let number = state.doc.lineAt(from).number; number <= last; number++) {
-        const line = state.doc.line(number);
+    let through = 0;
+    for (const line of selectedLines(state)) {
+        if (line.number <= through) continue;
         const first = line.from + line.text.match(/^ {0,3}/)[0].length;
-        if (surrounding(tree, first, first, node =>
-            ["FencedCode", "CodeBlock", "FrontMatter", "Table", "HTMLBlock", "CommentBlock"].includes(node.name))) continue;
-        const heading = surrounding(tree, first, first, node => /^(ATX|Setext)Heading/.test(node.name));
+        if (surrounding(tree, first, first, opaqueBlock)) continue;
+        const heading = headingOnLine(tree, line);
+        if (headingLevel(heading?.name) === level) continue;
         const [open, close] = heading?.getChildren("HeaderMark") ?? [];
-        const prefix = "#".repeat(level) + " ";
+        const prefix = level ? "#".repeat(level) + " " : "";
         if (heading?.name.startsWith("Setext")) {
             const underline = state.doc.lineAt(open.from);
-            edits.push({from: first, insert: prefix}, {from: underline.from - 1, to: underline.to});
-            number = underline.number;
+            if (prefix) edits.push({from: heading.from, insert: prefix});
+            edits.push({from: underline.from - 1, to: underline.to});
+            through = underline.number;
         } else if (line.text.trim()) {
-            edits.push({from: first, to: open ? open.to + state.sliceDoc(open.to, line.to).match(/^[ \t]*/)[0].length : first,
+            edits.push({from: open?.from ?? first, to: open ? open.to + state.sliceDoc(open.to, line.to).match(/^[ \t]*/)[0].length : first,
                 insert: prefix});
-            if (close) edits.push({from: close.from, to: close.to});
+            if (close) {
+                const padding = state.sliceDoc(open.to, close.from).match(/[ \t]*$/)[0].length;
+                edits.push({from: Math.max(edits.at(-1).to, close.from - padding), to: close.to});
+            }
         }
     }
     return edits;
+}
+
+function listLines(state, tree) {
+    const lines = selectedLines(state);
+    return lines.flatMap(line => {
+        const indent = line.text.match(/^[ \t]*/)[0];
+        const from = line.from + indent.length;
+        if (from === line.to || surrounding(tree, from, from, opaqueBlock)) return [];
+        const item = surrounding(tree, from, from, node => node.name === "ListItem");
+        const mark = item?.getChild("ListMark");
+        if (mark && mark.from < line.from && mark.from >= lines[0].from) return [];
+        const marker = mark?.from === from ? state.sliceDoc(from, mark.to) : "";
+        const to = marker ? mark.to + state.sliceDoc(mark.to, line.to).match(/^[ \t]*/)[0].length : from;
+        const number = Number.parseInt(marker, 10);
+        const kind = marker ? (Number.isNaN(number) ? "bullet" : "number") : null;
+        return [{from, to, kind, number, indent, line: line.number, list: marker ? item.parent.from : null}];
+    });
+}
+
+export function selectionList(state, tree) {
+    const lines = listLines(state, tree);
+    return lines.every(line => line.kind === lines[0]?.kind) ? lines[0]?.kind : null;
+}
+
+export function listChanges(state, tree, kind) {
+    const lines = listLines(state, tree);
+    if (lines.every(line => line.kind === kind)) return lines.map(({from, to}) => ({from, to}));
+    if (kind === "bullet") {
+        return lines.filter(line => line.kind !== kind).map(({from, to}) => ({from, to, insert: "- "}));
+    }
+
+    const previousByIndent = new Map();
+    return lines.flatMap(({from, to, kind: current, number, indent, line, list}) => {
+        const previous = previousByIndent.get(indent);
+        const continues = previous && (previous.line + 1 === line || (list != null && previous.list === list));
+        const next = current === "number" ? number : continues ? previous.number + 1 : 1;
+        previousByIndent.set(indent, {line, list, number: next});
+        return current === "number" ? [] : [{from, to, insert: `${next}. `}];
+    });
 }
 
 export function tableInsertion(state, range, rows, columns) {
