@@ -115,45 +115,47 @@ export function sheetStyleTools(bar, selected, apply) {
 }
 
 export function sheetLinkNamePrompt(bar) {
-    const form = element(bar, "form");
-    form.className = "sheet-bar-popup sheet-link-name";
-    form.ariaLabel = "Name linked cell";
-    form.hidden = true;
+    const dialog = element(bar, "dialog");
+    dialog.className = "sheet-link-name-dialog";
+    dialog.ariaLabel = "Name linked cell";
+    const dismissButton = element(dialog, "button");
+    dismissButton.type = "button";
+    dismissButton.className = "icon-button sheet-link-name-close";
+    dismissButton.title = dismissButton.ariaLabel = "Close naming prompt";
+    dismissButton.append(icon("x"));
+    const form = element(dialog, "form");
+    form.className = "sheet-link-name";
     const label = element(form, "label");
     const question = element(label, "span");
     const input = element(label, "input");
     Object.assign(input, {required: true, spellcheck: false, maxLength: 255, placeholder: "Cell name"});
-    const buttons = element(form, "div");
-    const keep = element(buttons, "button", "Keep address");
-    keep.type = "button";
-    const use = element(buttons, "button", "Use name");
-    use.type = "submit";
+    const upgrade = element(form, "small", "Saving upgrades the linked sheet to Offish Sheet v2.");
+    const save = element(form, "button", "Save");
+    save.type = "submit";
     const status = element(form, "div");
     status.setAttribute("role", "status");
     let choice = null;
 
     function close() {
         choice = null;
-        form.hidden = true;
+        if (dialog.open) dialog.close();
     }
-    keep.onclick = () => {
-        const current = choice;
-        close();
-        current?.next();
-    };
-    form.onkeydown = event => {
-        if (event.key !== "Escape" || use.disabled) return;
-        event.preventDefault();
-        event.stopPropagation();
+    function dismiss() {
+        if (dismissButton.disabled) return;
         const current = choice;
         close();
         current?.focus();
+    }
+    dismissButton.onclick = dismiss;
+    dialog.oncancel = event => {
+        event.preventDefault();
+        dismiss();
     };
     form.onsubmit = async event => {
         event.preventDefault();
-        if (!choice || use.disabled || !input.value.trim()) return;
+        if (!choice || save.disabled || !input.value.trim()) return;
         const current = choice;
-        input.disabled = keep.disabled = use.disabled = true;
+        input.disabled = save.disabled = dismissButton.disabled = true;
         status.textContent = "";
         try {
             await current.apply(input.value.trim());
@@ -164,7 +166,7 @@ export function sheetLinkNamePrompt(bar) {
         } catch (error) {
             if (choice === current) status.textContent = String(error);
         } finally {
-            if (choice === current) input.disabled = keep.disabled = use.disabled = false;
+            if (choice === current) input.disabled = save.disabled = dismissButton.disabled = false;
         }
     };
     return {
@@ -172,11 +174,11 @@ export function sheetLinkNamePrompt(bar) {
         show(offer, actions) {
             choice = actions;
             question.textContent = "Use a name for " + offer.file + "!" + offer.address + "?";
-            input.disabled = keep.disabled = use.disabled = false;
+            input.disabled = save.disabled = dismissButton.disabled = false;
             input.value = offer.name ?? "";
-            use.textContent = offer.upgrade ? "Use name and upgrade to v2" : "Use name";
+            upgrade.hidden = !offer.upgrade;
             status.textContent = "";
-            form.hidden = false;
+            if (!dialog.open) dialog.showModal();
             input.focus();
             input.select();
         },

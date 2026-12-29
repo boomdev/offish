@@ -974,16 +974,19 @@ dialog::backdrop { background: #0006; }
 }
 .sheet-style-tools:not([hidden]) { display:flex; flex-wrap:wrap; align-items:flex-end; gap:.55rem; }
 .sheet-style-tools label, .sheet-link-name label { display:grid; gap:.2rem; }
-.sheet-bar-popup :is(input, select) { color:inherit; background:var(--surface); border:1px solid var(--line); border-radius:var(--control-radius); font:inherit; min-width:0; }
+.sheet-bar-popup :is(input, select), .sheet-link-name input { color:inherit; background:var(--surface); border:1px solid var(--line); border-radius:var(--control-radius); font:inherit; min-width:0; }
 .sheet-style-tools input[type=color] { width:2.4rem; height:1.75rem; }
 .sheet-style-tools input[type=number] { width:5.25rem; }
 .sheet-style-tools input[list] { width:8rem; }
 .sheet-style-tools [data-state=mixed] { border-style:dashed; }
 .sheet-style-bold { font-weight:700; }
 .sheet-style-bold[aria-pressed=true], .sheet-style-toggle[aria-expanded=true] { border-color:var(--accent); color:var(--accent); }
-.sheet-link-name:not([hidden]) { display:grid; gap:.4rem; width:max-content; }
-.sheet-link-name label span { overflow-wrap:anywhere; }
-.sheet-link-name button + button { margin-inline-start:.35rem; }
+.sheet-link-name-dialog { width:min(24rem, calc(100vw - 2rem)); max-height:calc(100vh - 2rem); border-radius:var(--control-radius); overflow:auto; }
+.sheet-link-name-close { position:absolute; inset-block-start:.45rem; inset-inline-end:.45rem; }
+.sheet-link-name { display:grid; gap:.65rem; }
+.sheet-link-name label span { overflow-wrap:anywhere; padding-inline-end:2rem; }
+.sheet-link-name input { padding:.3rem .45rem; }
+.sheet-link-name button { justify-self:end; }
 .sheet-link-name [role=status]:empty { display:none; }
 .sheet-name,.sheet-input { background:var(--surface); color:inherit; border:1px solid var(--line); border-radius:4px; font:inherit; height:2rem; padding:.26rem .5rem; }
 .sheet-name { width:7rem; font-variant-numeric:tabular-nums; text-align:center; }

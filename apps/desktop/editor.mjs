@@ -649,7 +649,7 @@ function offerAddressNames(item, address, formula) {
     async function next(restoreFocus = false) {
         if (!current()) return;
         const offers = await invoke("sheet_link_names", {workspaceId: workspace, path, formula});
-        if (!current()) return;
+        if (!current() || document.querySelector("dialog[open]")) return;
         const offer = offers.find(candidate => !seen.has(candidate.file + "!" + candidate.address));
         if (!offer) { if (restoreFocus) owner.focus(); return; }
         seen.add(offer.file + "!" + offer.address);

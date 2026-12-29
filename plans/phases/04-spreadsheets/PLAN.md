@@ -383,6 +383,10 @@ Native Linux Offish verified qualified-name formulas, prefilled name reuse, mult
 
 Passed 223 JavaScript tests and 416 Rust tests, including revision conflicts, confinement, name resolution, merged style anchors, and clearing supported style properties. The editor bundle, locked desktop build, formatting, and diff checks passed. The two PDF tests that require a systemd user bus were excluded. Windows runtime verification remains open.
 
+The naming prompt now opens at the center of the Offish window. Save confirms the name and Escape keeps the address. Native Linux verification checked the dialog position, the single Save action, cancellation, v1 upgrade messaging, and successive prompts for multiple references. The locked desktop build and all 223 JavaScript tests passed.
+
+The naming prompt has a top-right close icon. Native Linux verification checked its position, cancellation with the icon and Escape, and saving. The locked desktop build, all 223 JavaScript tests, and diff checks passed.
+
 #### Cut selection feedback
 
 The Names dialog has a Close button. Cutting a grid selection draws a dotted outline until the cut is pasted, replaced or invalidated. The frontend build and 165 Node tests passed.
