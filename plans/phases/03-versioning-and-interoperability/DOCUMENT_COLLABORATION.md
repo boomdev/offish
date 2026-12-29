@@ -533,6 +533,10 @@ Native Linux Offish verified the Edit menu and Ctrl+F, Markdown text and table m
 
 On Windows, the accelerator handler routes Ctrl+F to Offish before WebView2 opens browser search. Windows runtime verification remains open. [Microsoft WebView2 accelerator documentation](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2acceleratorkeypressedeventargs2)
 
+DC-33N Preview follow-up · Backspace after an image and Delete before it remove the whole Markdown image reference. Find in File floats over the top right of the editor and preserves the document viewport dimensions.
+
+Native Linux Offish verified both keys after pasting and reopening a document, undo, and deletion with Track Changes enabled. The pasted asset remained available on disk. The Markdown and spreadsheet viewport bounds stayed identical when Find opened. The editor bundle, 222 JavaScript tests, locked desktop build, and diff checks passed.
+
 DC-33N follow-up · Keep chat selection attachments bound to the saved revision (DC-03 and DC-08). Show attachment blockers at the selection and offer an explicit save-and-attach action for unsaved edits.
 Chromium with simulated desktop IPC verified direct attachment from saved text, explicit save-and-attach, cancel without saving, Ctrl+L, and a disk conflict without an attachment. The 186 JavaScript tests, editor bundle, locked native build and diff checks passed.
 

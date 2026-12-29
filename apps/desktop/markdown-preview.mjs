@@ -280,6 +280,23 @@ function inlineAtomicRanges(decorations) {
     return Decoration.set(hidden);
 }
 
+export function deletePreviewImage(view, forward) {
+    const {state} = view;
+    const {main, ranges} = state.selection;
+    if (view.composing || state.readOnly || ranges.length !== 1 || !main.empty) return false;
+    const caret = main.head;
+    let node = syntaxTree(state).resolveInner(caret, forward ? 1 : -1);
+    while (node && node.name !== "Image") node = node.parent;
+    if (!node?.getChild("URL") || caret !== (forward ? node.from : node.to)) return false;
+    view.dispatch({
+        changes: {from: node.from, to: node.to},
+        selection: {anchor: node.from},
+        scrollIntoView: true,
+        userEvent: forward ? "delete.forward" : "delete.backward",
+    });
+    return true;
+}
+
 class PreviewTable extends WidgetType {
     constructor(rows, from, to, actions, structure, match = null) {
         super();
@@ -646,5 +663,7 @@ export function markdownPreview(loadImage, {simple = false, actions, structure, 
         Prec.high(keymap.of([
             {key: "ArrowLeft", run: move(cursorCharLeft), shift: move(selectCharLeft)},
             {key: "ArrowRight", run: move(cursorCharRight), shift: move(selectCharRight)},
+            {key: "Backspace", run: view => deletePreviewImage(view, false)},
+            {key: "Delete", run: view => deletePreviewImage(view, true)},
         ]))];
 }

@@ -4,7 +4,7 @@ import test from "node:test";
 import {syntaxTree} from "@codemirror/language";
 import {Compartment, EditorState} from "@codemirror/state";
 import {EditorView} from "@codemirror/view";
-import {inlineDecorations, markdownPreview, markdownWordCount, previewLanguage} from "../markdown-preview.mjs";
+import {deletePreviewImage, inlineDecorations, markdownPreview, markdownWordCount, previewLanguage} from "../markdown-preview.mjs";
 import {
     formatCursor, formatSelection, headingChanges, linkAt, linkChanges, listChanges, previewLinkTarget, selectionFormat, selectionHeading,
     selectionList, tableInsertion, unlinkChanges, workspaceDocumentLink,
@@ -44,6 +44,24 @@ function decorations(state, load = () => {}, simple = false) {
         .between(0, state.doc.length, (from, to, value) => result.push({from, to, spec: value.spec}));
     return result;
 }
+
+test("the deletion keys remove only the adjacent image at its Preview boundary", () => {
+    const first = "![First](images/first.png)", second = "![Second](images/second.png)";
+    const doc = `Before ${first}${second} after`;
+    const anchor = "Before ".length + first.length;
+    const state = EditorState.create({doc, selection: {anchor}, extensions: previewLanguage});
+    for (const [forward, kept, event] of [[false, second, "delete.backward"], [true, first, "delete.forward"]]) {
+        const view = {state, dispatch(spec) {
+            const transaction = state.update(spec);
+            assert.equal(transaction.isUserEvent(event), true);
+            assert.equal(transaction.state.sliceDoc(), `Before ${kept} after`);
+        }};
+        assert.equal(deletePreviewImage(view, forward), true);
+    }
+    const inside = state.update({selection: {anchor: anchor - 1}}).state;
+    assert.equal(deletePreviewImage({state: inside}, false), false);
+    assert.equal(deletePreviewImage({state, composing: true}, true), false);
+});
 
 test("preview parses closed metadata fences without interpreting their contents as Markdown", () => {
     for (const closer of ["---", "..."]) {

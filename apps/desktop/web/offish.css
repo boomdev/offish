@@ -269,15 +269,22 @@ h2 { font-size: .9rem; }
   background: var(--hover);
 }
 .tab button:focus-visible, .tree-row button:focus-visible { outline-offset: -2px; }
+#editor-body { position: relative; flex: 1; display: flex; flex-direction: column; min-height: 0; }
 #editor { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 #file-find:not([hidden]) {
+  position: absolute;
+  z-index: 7;
+  inset-block-start: .4rem;
+  inset-inline-end: .5rem;
+  max-width: calc(100% - 1rem);
   display: flex;
   align-items: center;
-  justify-content: flex-end;
   gap: .3rem;
   padding: .3rem .55rem;
   background: var(--rail);
-  border-bottom: 1px solid var(--line);
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  box-shadow: 0 .25rem .9rem #0003;
 }
 #file-find-query {
   flex: 0 1 17rem;
@@ -321,7 +328,7 @@ h2 { font-size: .9rem; }
 .cm-slash-menu button[aria-selected="true"], .cm-slash-menu button:hover { background: var(--hover); }
 .composer-pill.focused { outline: 2px solid var(--accent); }
 #composer-tooltip { position: fixed; z-index: 6; max-width: min(24rem, calc(100vw - 8px)); overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; padding: .3rem .45rem; border: 1px solid var(--line); background: var(--surface); }
-#editor-tabs[hidden] + #editor {
+#editor-tabs[hidden] + #editor-body > #editor {
   display: grid;
   place-items: center;
   padding-inline: 1rem;

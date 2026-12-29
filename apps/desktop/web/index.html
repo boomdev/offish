@@ -143,14 +143,16 @@
           <button id="document-mode" type="button" hidden>Preview</button>
         </div>
       </div>
-      <form id="file-find" role="search" aria-label="Find in File" hidden>
-        <input id="file-find-query" type="search" aria-label="Find in File" placeholder="Find in File" autocomplete="off" spellcheck="false">
-        <span id="file-find-status" role="status" aria-atomic="true"></span>
-        <button id="file-find-previous" type="button" class="icon-button" aria-label="Previous match" title="Previous match (Shift+Enter)"><span data-icon="caret-down"></span></button>
-        <button id="file-find-next" type="button" class="icon-button" aria-label="Next match" title="Next match (Enter)"><span data-icon="caret-down"></span></button>
-        <button id="file-find-close" type="button" class="icon-button" aria-label="Close Find in File" title="Close Find in File (Esc)"><span data-icon="x"></span></button>
-      </form>
-      <div id="editor">Select a file.</div>
+      <div id="editor-body">
+        <form id="file-find" role="search" aria-label="Find in File" hidden>
+          <input id="file-find-query" type="search" aria-label="Find in File" placeholder="Find in File" autocomplete="off" spellcheck="false">
+          <span id="file-find-status" role="status" aria-atomic="true"></span>
+          <button id="file-find-previous" type="button" class="icon-button" aria-label="Previous match" title="Previous match (Shift+Enter)"><span data-icon="caret-down"></span></button>
+          <button id="file-find-next" type="button" class="icon-button" aria-label="Next match" title="Next match (Enter)"><span data-icon="caret-down"></span></button>
+          <button id="file-find-close" type="button" class="icon-button" aria-label="Close Find in File" title="Close Find in File (Esc)"><span data-icon="x"></span></button>
+        </form>
+        <div id="editor">Select a file.</div>
+      </div>
       <div id="markdown-changes-toolbar" class="pane-popover" popover="manual" role="toolbar" aria-label="Tracked change actions">
         <button id="markdown-change-previous" class="icon-button" type="button" title="Previous change" aria-label="Previous change"><span data-icon="caret-down"></span></button>
         <button id="markdown-change-next" class="icon-button" type="button" title="Next change" aria-label="Next change"><span data-icon="caret-down"></span></button>
