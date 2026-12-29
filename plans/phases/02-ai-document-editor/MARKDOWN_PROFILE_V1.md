@@ -31,7 +31,9 @@ terminating newline. Preserve the entire span. An unclosed fence remains
 in the body. YAML values remain opaque in this contract.
 
 Preserve raw HTML, comments, and unsupported syntax in source mode.
-The preview treats raw HTML as opaque and uses a source or read-only
+Paired inline `<u>` and `</u>` tags represent underline in Preview and
+remain literal markup in Source. The preview treats other raw HTML as
+opaque and uses a source or read-only
 fallback for unsupported structures. Additional GFM extensions and custom
 syntax require a profile update. Images resolve relative to the document
 through the authorised workspace boundary. The desktop preview accepts

@@ -6,7 +6,7 @@ import {Compartment, EditorState} from "@codemirror/state";
 import {EditorView} from "@codemirror/view";
 import {inlineDecorations, markdownPreview, previewLanguage} from "../markdown-preview.mjs";
 import {
-    headingChanges, linkAt, linkChanges, listChanges, previewLinkTarget, selectionHeading,
+    formatCursor, formatSelection, headingChanges, linkAt, linkChanges, listChanges, previewLinkTarget, selectionFormat, selectionHeading,
     selectionList, tableInsertion, unlinkChanges, workspaceDocumentLink,
 } from "../markdown-format.mjs";
 import {tableExit, tableStructureChanges} from "../markdown-table.mjs";
@@ -72,7 +72,7 @@ test("the active line keeps its source markers and inactive headings, links and 
     const doc = "# Heading\n\n* **bold** [link](note.md)\n  1. Nested\n";
     const extensions = markdownPreview(() => {});
     const state = EditorState.create({doc, extensions});
-    const headingMark = ({from, to, spec}) => from === 0 && to === 2 && "widget" in spec;
+    const headingMark = ({from, to, spec}) => from === 0 && to === 2 && !spec.class;
     const initial = decorations(state);
     assert.equal(initial.some(headingMark), false);
     assert.ok(initial.some(({spec}) => spec.class?.includes("cm-preview-heading-1")));
@@ -98,6 +98,56 @@ test("Preview keeps link labels formatted while editing", () => {
             assert.ok(ranges.some(({spec}) => spec.class === "cm-preview-" + className));
         }
         assert.deepEqual(ranges.flatMap(({spec}) => spec.widget ? [spec.widget.destination] : []), ["one.md", "two.md"]);
+    }
+});
+
+test("inline formatting toggles preserve the selection and report the active formats", () => {
+    const parser = previewLanguage.parser;
+    const source = "Plain text here";
+    for (const [kind, marked] of [
+        ["bold", "**text**"], ["italic", "*text*"], ["underline", "<u>text</u>"],
+        ["strike", "~~text~~"], ["code", "`text`"],
+    ]) {
+        const state = EditorState.create({doc: source, selection: {anchor: 6, head: 10}});
+        const styled = state.update({changes: formatSelection(state, parser.parse(source), kind)}).state;
+        assert.equal(styled.sliceDoc(), source.replace("text", marked));
+        assert.equal(styled.sliceDoc(styled.selection.main.from, styled.selection.main.to), "text");
+        const tree = parser.parse(styled.sliceDoc());
+        assert.equal(selectionFormat(styled, tree, kind), true);
+        assert.equal(styled.update({changes: formatSelection(styled, tree, kind)}).state.sliceDoc(), source);
+    }
+    const mixed = EditorState.create({doc: "**first**\nsecond", selection: {anchor: 2, head: 16}});
+    assert.equal(selectionFormat(mixed, parser.parse(mixed.sliceDoc()), "bold"), false);
+});
+
+test("underline renders as a span and its shortcut starts a new span at the cursor", () => {
+    const state = EditorState.create({doc: "Before ", selection: {anchor: 7}, extensions: previewLanguage});
+    const ready = state.update(formatCursor(state, syntaxTree(state), "underline")).state;
+    const styled = ready.update(ready.replaceSelection("text")).state;
+    assert.equal(styled.sliceDoc(), "Before <u>text</u>");
+    assert.ok(decorations(styled, undefined, true).some(({spec}) => spec.class === "cm-preview-underline"));
+    const code = EditorState.create({doc: "`<u>text</u>`", selection: {anchor: 4, head: 8}, extensions: previewLanguage});
+    assert.equal(selectionFormat(code, syntaxTree(code), "underline"), false);
+    assert.deepEqual(formatSelection(code, syntaxTree(code), "underline"), []);
+    assert.ok(!decorations(code, undefined, true).some(({spec}) => spec.class === "cm-preview-underline"));
+});
+
+test("nested inline formats stay active when the selection includes their delimiters", () => {
+    function toggle(state, kind) {
+        return state.update({changes: formatSelection(state, syntaxTree(state), kind)}).state;
+    }
+
+    for (const [first, second, remaining] of [
+        ["bold", "italic", "*word*"], ["italic", "bold", "**word**"],
+        ["bold", "underline", "<u>word</u>"], ["underline", "strike", "~~word~~"],
+    ]) {
+        const plain = EditorState.create({doc: "word", selection: {anchor: 4, head: 0}, extensions: previewLanguage});
+        const styled = toggle(toggle(plain, first), second);
+        for (const state of [styled, styled.update({selection: {anchor: 0, head: styled.doc.length}}).state]) {
+            assert.equal(selectionFormat(state, syntaxTree(state), first), true, state.sliceDoc());
+            assert.equal(selectionFormat(state, syntaxTree(state), second), true, state.sliceDoc());
+            assert.equal(toggle(state, first).sliceDoc(), remaining);
+        }
     }
 });
 
@@ -148,7 +198,7 @@ test("Simple mode hides supported markers on the active line and keeps tables re
     const heading = syntaxTree(state).topNode.getChild("ATXHeading1");
     const editing = state.update({selection: {anchor: heading.from + 2}}).state;
     assert.ok(decorations(editing, undefined, true)
-        .some(({from, to, spec}) => from === heading.from && to === heading.from + 2 && "widget" in spec));
+        .some(({from, to, spec}) => from === heading.from && to === heading.from + 2 && !spec.class));
     const table = syntaxTree(state).topNode.getChild("Table");
     const inTable = state.update({selection: {anchor: table.from + 2}}).state;
     const ranges = inTable.facet(EditorView.decorations).filter(value => typeof value !== "function");

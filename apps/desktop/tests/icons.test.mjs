@@ -10,6 +10,7 @@ const EXPECTED = [
   "plus",
   "chats-circle",
   "chain",
+  "comment",
   "dots-three",
   "x",
   "caret-right",

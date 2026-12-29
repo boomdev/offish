@@ -1,5 +1,5 @@
 import { deleteCharBackward, deleteLine, history, historyKeymap, isolateHistory, moveLineDown, moveLineUp, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
-import { Compartment, EditorState, Transaction } from "@codemirror/state";
+import { Compartment, EditorState, Prec, Transaction } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { isSaveShortcut, saveShortcut } from "./save-shortcut.mjs";
@@ -1348,6 +1348,11 @@ function display(item, focusEditor = true) {
                     ...(item.kind === "markdown" ? [markdownSlashCommands(() => !item.readOnly && !item.review && !item.reviewBusy, markdownUI.slash)] : []),
                     ...(item.markdownReview?.extensions ?? []),
                     saveShortcut(all => { saveRequested(all).catch(report); }),
+                    ...(item.kind === "markdown" ? [Prec.high(keymap.of([
+                        {key: "Ctrl-b", run: () => markdownUI.format("bold")},
+                        {key: "Ctrl-i", run: () => markdownUI.format("italic")},
+                        {key: "Ctrl-u", run: () => markdownUI.format("underline")},
+                    ]))] : []),
                     keymap.of([
                         {key: "Alt-F10", run: markdownUI.focus},
                         {key: "Escape", run: markdownUI.escape},

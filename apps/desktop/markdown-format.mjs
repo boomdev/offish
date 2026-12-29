@@ -3,6 +3,7 @@ import {slashInsertion} from "./markdown-slash.mjs";
 const formats = {
     bold: ["StrongEmphasis", "EmphasisMark", "**"],
     italic: ["Emphasis", "EmphasisMark", "*"],
+    underline: ["Underline", "UnderlineMark", "<u>", "</u>"],
     strike: ["Strikethrough", "StrikethroughMark", "~~"],
     code: ["InlineCode", "CodeMark", "`"],
 };
@@ -106,27 +107,60 @@ export function previewLinkTarget(source, destination) {
     return path.length > 1 ? {path: path.join("/"), anchor} : null;
 }
 
+const inlineFormatMarks = new Set(Object.values(formats).map(([, mark]) => mark));
+
+function formatNode(tree, from, to, format) {
+    // A rendered selection can include delimiters from any of its nested formats.
+    while (from < to) {
+        const node = tree.resolveInner(from, 1);
+        if (!inlineFormatMarks.has(node.name)) break;
+        from = node.to;
+    }
+    while (from < to) {
+        const node = tree.resolveInner(to, -1);
+        if (!inlineFormatMarks.has(node.name)) break;
+        to = node.from;
+    }
+    if (from < to) return surrounding(tree, from, to, node => node.name === formats[format][0]);
+}
+const unformattable = (tree, from, to, format) => surrounding(tree, from, to, node =>
+    ["FencedCode", "CodeBlock", "FrontMatter"].includes(node.name) || (format !== "code" && node.name === "InlineCode"));
+
+function inlineSelectionLines(state) {
+    const {from, to} = state.selection.main;
+    return selectedLines(state).flatMap(line => {
+        const start = Math.max(from, line.from);
+        const text = state.sliceDoc(start, Math.min(to, line.to));
+        if (!text.trim()) return [];
+        return [{from: start + text.length - text.trimStart().length, to: start + text.trimEnd().length}];
+    });
+}
+
+export function selectionFormat(state, tree, format) {
+    const {from, to, empty} = state.selection.main;
+    if (empty) return false;
+    if (formatNode(tree, from, to, format)) return true;
+    const lines = inlineSelectionLines(state);
+    return lines.length > 0 && lines.every(line => formatNode(tree, line.from, line.to, format));
+}
+
 export function formatSelection(state, tree, format) {
     const {from, to} = state.selection.main;
-    if (surrounding(tree, from, to, node => node.name === formats[format][0])) {
-        return formatLine(state, tree, format, from, to);
-    }
-    const first = state.doc.lineAt(from).number;
-    const last = state.doc.lineAt(to).number;
-    const changes = [];
-    for (let number = first; number <= last; number++) {
-        const line = state.doc.line(number);
-        const start = Math.max(line.from, from);
-        const end = Math.min(line.to, to);
-        if (start < end) changes.push(...formatLine(state, tree, format, start, end));
-    }
-    return changes;
+    if (formatNode(tree, from, to, format)) return formatLine(state, tree, format, from, to);
+    return inlineSelectionLines(state).flatMap(line => formatLine(state, tree, format, line.from, line.to));
+}
+
+export function formatCursor(state, tree, format) {
+    const {head, empty} = state.selection.main;
+    if (!empty || unformattable(tree, head, head, format)) return null;
+    const [, , open, close = open] = formats[format];
+    return {changes: {from: head, insert: open + close}, selection: {anchor: head + open.length}};
 }
 
 function formatLine(state, tree, format, from, to) {
-    if (surrounding(tree, from, to, node => ["FencedCode", "CodeBlock", "FrontMatter"].includes(node.name))) return [];
-    const [type, marks, delimiter] = formats[format];
-    const node = surrounding(tree, from, to, node => node.name === type);
+    if (unformattable(tree, from, to, format)) return [];
+    const [, marks, delimiter, closing] = formats[format];
+    const node = formatNode(tree, from, to, format);
     if (node) {
         const [open, close] = node.getChildren(marks);
         if (open && close) {
@@ -150,7 +184,7 @@ function formatLine(state, tree, format, from, to) {
     const padding = format === "code" && (text.startsWith("`") || text.endsWith("`")) ? " " : "";
     return [
         {from: from + leading, insert: marker + padding},
-        {from: from + leading + text.length, insert: padding + marker},
+        {from: from + leading + text.length, insert: padding + (closing ?? marker)},
     ];
 }
 

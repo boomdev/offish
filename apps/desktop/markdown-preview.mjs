@@ -1,5 +1,5 @@
-import {Language, defineLanguageFacet, languageDataProp, syntaxTree} from "@codemirror/language";
 import {cursorCharLeft, cursorCharRight, selectCharLeft, selectCharRight} from "@codemirror/commands";
+import {Language, defineLanguageFacet, languageDataProp, syntaxTree} from "@codemirror/language";
 import {Prec, StateField} from "@codemirror/state";
 import {Decoration, EditorView, ViewPlugin, WidgetType, keymap} from "@codemirror/view";
 import {Strikethrough, Table, parser} from "@lezer/markdown";
@@ -11,7 +11,27 @@ import {icon} from "./icons.mjs";
 
 const isClosingFence = line => line === "---" || line === "...";
 const languageData = defineLanguageFacet();
-const markdown = parser.configure([Table, Strikethrough, {props: [languageDataProp.add(type => type.isTop ? languageData : undefined)]}]);
+const underlineDelimiter = {resolve: "Underline", mark: "UnderlineMark"};
+const inlineUnderline = {
+    defineNodes: ["Underline", "UnderlineMark"],
+    parseInline: [{
+        name: "Underline",
+        before: "HTMLTag",
+        parse(context, next, position) {
+            if (next !== 60 /* '<' */) return -1;
+            if (context.slice(position, position + 3).toLowerCase() === "<u>") {
+                return context.addDelimiter(underlineDelimiter, position, position + 3, true, false);
+            }
+            if (context.slice(position, position + 4).toLowerCase() === "</u>" &&
+                context.findOpeningDelimiter(underlineDelimiter) != null) {
+                return context.addDelimiter(underlineDelimiter, position, position + 4, false, true);
+            }
+            return -1;
+        },
+    }],
+};
+const markdown = parser.configure([Table, Strikethrough, inlineUnderline,
+    {props: [languageDataProp.add(type => type.isTop ? languageData : undefined)]}]);
 const frontMatterParser = markdown.configure({
     defineNodes: [{name: "FrontMatter", block: true}],
     parseBlock: [{
@@ -52,7 +72,7 @@ export const previewLanguage = new Language(languageData, markdown.configure({
 
 const selected = (state, from, to) =>
     state.selection.ranges.some(range => range.from <= to && range.to >= from);
-const hiddenLinkSyntax = Decoration.replace({});
+const hiddenSyntax = Decoration.replace({});
 const linkStyle = "cm-preview-link";
 const mark = className => Decoration.mark({class: className});
 const lineStyle = className => Decoration.line({class: className});
@@ -96,10 +116,9 @@ function releaseImage(wrapper) {
     }
 }
 
-function hide(range, state, node, widget, consumeSpace = false) {
-    const start = node.from;
-    const end = (widget || consumeSpace) && state.sliceDoc(node.to, node.to + 1) === " " ? node.to + 1 : node.to;
-    range.push(Decoration.replace({widget}).range(start, end));
+function hide(ranges, state, node, consumeSpace = false) {
+    const end = consumeSpace && state.sliceDoc(node.to, node.to + 1) === " " ? node.to + 1 : node.to;
+    ranges.push(hiddenSyntax.range(node.from, end));
 }
 
 class PreviewLink extends WidgetType {
@@ -160,6 +179,7 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                     return false;
                 case "StrongEmphasis": ranges.push(mark("cm-preview-strong").range(node.from, node.to)); break;
                 case "Emphasis": ranges.push(mark("cm-preview-emphasis").range(node.from, node.to)); break;
+                case "Underline": ranges.push(mark("cm-preview-underline").range(node.from, node.to)); break;
                 case "Strikethrough": ranges.push(mark("cm-preview-strikethrough").range(node.from, node.to)); break;
                 case "InlineCode": ranges.push(mark("cm-preview-code").range(node.from, node.to)); break;
                 case "Link": case "Autolink": {
@@ -167,8 +187,8 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                     if (!link) break;
                     renderedLinks.add(node.from);
                     ranges.push(mark(linkStyle).range(node.from, node.to));
-                    ranges.push(hiddenLinkSyntax.range(node.from, link.label.from));
-                    ranges.push(hiddenLinkSyntax.range(link.label.to, node.to));
+                    ranges.push(hiddenSyntax.range(node.from, link.label.from));
+                    ranges.push(hiddenSyntax.range(link.label.to, node.to));
                     if (openLink && link.destination) ranges.push(Decoration.widget({
                         widget: new PreviewLink(link.destination, openLink), side: 1,
                     }).range(node.to));
@@ -179,12 +199,10 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                     if (!editing) hide(ranges, state, node);
                     return false;
                 case "HeaderMark":
-                    if (!editing) hide(ranges, state, node, undefined, true);
+                    if (!editing) hide(ranges, state, node, true);
                     return false;
-                case "EmphasisMark": case "StrikethroughMark": case "CodeMark":
-                    if (insideRenderedLink(node.node, renderedLinks)) {
-                        ranges.push(hiddenLinkSyntax.range(node.from, node.to));
-                    } else if (!editing) hide(ranges, state, node);
+                case "EmphasisMark": case "UnderlineMark": case "StrikethroughMark": case "CodeMark":
+                    if (!editing || insideRenderedLink(node.node, renderedLinks)) hide(ranges, state, node);
                     return false;
                 case "ListMark":
                     if (!editing && /^[*+-]$/.test(state.sliceDoc(node.from, node.to))) {
@@ -216,18 +234,18 @@ function insideRenderedLink(node, renderedLinks) {
     return false;
 }
 
-function linkAtomicRanges(decorations) {
-    const syntax = [];
+function inlineAtomicRanges(decorations) {
+    const hidden = [];
     for (let cursor = decorations.iter(); cursor.value; cursor.next()) {
-        if (cursor.value !== hiddenLinkSyntax) continue;
-        const previous = syntax.at(-1);
+        if (cursor.value !== hiddenSyntax && !(cursor.value.spec.widget instanceof PreviewImage)) continue;
+        const previous = hidden.at(-1);
         if (previous && cursor.from <= previous.to) {
-            syntax[syntax.length - 1] = hiddenLinkSyntax.range(previous.from, Math.max(previous.to, cursor.to));
+            hidden[hidden.length - 1] = hiddenSyntax.range(previous.from, Math.max(previous.to, cursor.to));
         } else {
-            syntax.push(hiddenLinkSyntax.range(cursor.from, cursor.to));
+            hidden.push(hiddenSyntax.range(cursor.from, cursor.to));
         }
     }
-    return Decoration.set(syntax);
+    return Decoration.set(hidden);
 }
 
 class PreviewTable extends WidgetType {
@@ -566,7 +584,7 @@ export function markdownPreview(loadImage, {simple = false, actions, structure, 
         constructor(view) { this.draw(view); }
         draw(view) {
             this.decorations = inlineDecorations(view.state, view.visibleRanges, loadImage, simple, openLink);
-            this.linkSyntax = linkAtomicRanges(this.decorations);
+            this.atomic = inlineAtomicRanges(this.decorations);
         }
         update(update) {
             if (update.docChanged || update.selectionSet || update.viewportChanged ||
@@ -575,24 +593,12 @@ export function markdownPreview(loadImage, {simple = false, actions, structure, 
             }
         }
     }, {decorations: plugin => plugin.decorations});
-    // Native character motion can get stuck at the inline Open link button
-    // or a hidden delimiter. Use CodeMirror's visual motion around links.
-    const moveNearLink = command => view => {
-        if (view.composing) return false;
-        const {head} = view.state.selection.main;
-        let linkNearby = false;
-        view.plugin(inline)?.decorations.between(Math.max(0, head - 1), Math.min(view.state.doc.length, head + 1),
-            (_, __, decoration) => {
-                if (decoration.spec.class !== linkStyle) return;
-                linkNearby = true;
-                return false;
-            });
-        return linkNearby && command(view);
-    };
+    // CodeMirror's cursor commands can cross inline replacements without relying on DOM caret positions.
+    const move = command => view => !view.composing && command(view);
     return [previewLanguage, inline, tablePreview(simple, actions, structure), markdownToc(previewLanguage.parser),
-        EditorView.atomicRanges.of(view => view.plugin(inline)?.linkSyntax ?? Decoration.none),
+        EditorView.atomicRanges.of(view => view.plugin(inline)?.atomic ?? Decoration.none),
         Prec.high(keymap.of([
-            {key: "ArrowLeft", run: moveNearLink(cursorCharLeft), shift: moveNearLink(selectCharLeft)},
-            {key: "ArrowRight", run: moveNearLink(cursorCharRight), shift: moveNearLink(selectCharRight)},
+            {key: "ArrowLeft", run: move(cursorCharLeft), shift: move(selectCharLeft)},
+            {key: "ArrowRight", run: move(cursorCharRight), shift: move(selectCharRight)},
         ]))];
 }

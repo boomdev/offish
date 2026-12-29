@@ -3,7 +3,9 @@ import test from "node:test";
 import {EditorState} from "@codemirror/state";
 import {history, undo} from "@codemirror/commands";
 import {previewLanguage} from "../markdown-preview.mjs";
-import {commentChange, editCommentChange, markdownReview, resolveReviewRange, reviewGroupsAt, reviewRanges} from "../markdown-review.mjs";
+import {
+    commentChange, commentGroupsIn, editCommentChange, markdownReview, resolveReviewRange, reviewGroupsAt, reviewRanges,
+} from "../markdown-review.mjs";
 import {tocContents} from "../markdown-toc.mjs";
 import {tableExit} from "../markdown-table.mjs";
 
@@ -11,7 +13,7 @@ const parser = previewLanguage.parser;
 const date = "2026-01-02T03:04:05.000Z";
 
 test("the contents list follows Markdown headings and excludes code, quotes and metadata", () => {
-    const source = "---\ntitle: Ignored\n---\n\n<!-- offish:toc -->\n\n# First **title**\n\n" +
+    const source = "---\ntitle: Ignored\n---\n\n<!-- offish:toc -->\n\n# <u>First</u> **title**\n\n" +
         "> # Quote\n\n```\n# Example\n<!-- offish:toc -->\n```\n\nSubheading\n----------\n\n## Subheading\n";
     const state = EditorState.create({doc: source});
     const {entries, placeholders} = tocContents(state.doc, parser);
@@ -59,6 +61,28 @@ test("comments on the same visible text group by creation date and can be edited
     state = state.update({changes: resolveReviewRange(edited, true, editedRanges)}).state;
     assert.deepEqual(reviewRanges(state.doc, parser).map(range => range.metadata.id), ["later", "shorter"]);
     assert.match(state.sliceDoc(), /ighlighted text/);
+});
+
+test("comment selection finds each intersecting anchor once", () => {
+    let state = EditorState.create({doc: "Before first and second after"});
+    function add(from, to, id) {
+        state = state.update({changes: commentChange(from, to, id, id, date, state, parser)}).state;
+    }
+
+    add(7, 12, "first");
+    const [original] = reviewRanges(state.doc, parser);
+    add(original.contentFrom, original.contentTo, "reply");
+    const second = state.sliceDoc().indexOf("second");
+    add(second, second + 6, "second");
+    const ranges = reviewRanges(state.doc, parser);
+    const first = ranges.find(range => range.metadata.id === "reply").contentFrom;
+    const last = ranges.find(range => range.metadata.id === "second");
+    const groups = (from, to) => commentGroupsIn(ranges, {from, to})
+        .map(thread => thread.map(range => range.metadata.id));
+    assert.deepEqual(groups(first + 1, first + 3), [["first", "reply"]]);
+    assert.deepEqual(groups(0, first + 1), [["first", "reply"]]);
+    assert.deepEqual(groups(first + 5, last.from), []);
+    assert.deepEqual(groups(0, last.contentFrom + 1), [["first", "reply"], ["second"]]);
 });
 
 function trackedState(doc) {

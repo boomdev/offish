@@ -125,13 +125,24 @@ export function editCommentChange(range, text) {
 }
 
 export function reviewGroupsAt(ranges, position) {
-    const atPosition = range => position >= range.contentFrom && position <= range.contentTo;
-    const active = new Set(ranges.filter(range => range.kind === "comment" && atPosition(range))
+    return reviewGroups(ranges, range => position >= range.contentFrom && position <= range.contentTo);
+}
+
+export function commentGroupsIn(ranges, {from, to}) {
+    if (from >= to) return [];
+    return reviewGroups(ranges.filter(range => range.kind === "comment"),
+        range => overlaps(from, to, range.contentFrom, range.contentTo))
+        .filter(group => group.every(range => range.contentFrom < range.contentTo &&
+            overlaps(from, to, range.contentFrom, range.contentTo)));
+}
+
+function reviewGroups(ranges, matches) {
+    const active = new Set(ranges.filter(range => range.kind === "comment" && matches(range))
         .map(range => range.commentAnchor));
     const threads = new Map(), groups = [];
     for (const range of ranges) {
         if (range.kind !== "comment") {
-            if (atPosition(range)) groups.push([range]);
+            if (matches(range)) groups.push([range]);
         } else if (active.has(range.commentAnchor)) {
             if (!threads.has(range.commentAnchor)) {
                 const group = [];

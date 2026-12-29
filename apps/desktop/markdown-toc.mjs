@@ -6,7 +6,7 @@ const tocMarker = "<!-- offish:toc -->";
 function headingTitle(source, node) {
     let title = "", position = node.from;
     node.cursor().iterate(child => {
-        if (!/^(?:HeaderMark|LinkMark|EmphasisMark|StrikethroughMark|CodeMark|URL|LinkTitle|Comment)$/.test(child.name)) return;
+        if (!/^(?:HeaderMark|LinkMark|EmphasisMark|UnderlineMark|StrikethroughMark|CodeMark|URL|LinkTitle|Comment)$/.test(child.name)) return;
         title += source.slice(position, child.from);
         position = child.to;
         return false;

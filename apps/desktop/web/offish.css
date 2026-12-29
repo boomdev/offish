@@ -368,7 +368,8 @@ h2 { font-size: .9rem; }
 .workspace-options > button:is(:hover, [aria-selected="true"]) { background: light-dark(#d5e5ec, #293e50); }
 .workspace-option-name, .workspace-option-path { display: block; }
 .workspace-option-path { font-size: .82em; color: var(--muted); }
-#add-to-chat kbd { margin-inline-start: .4em; color: var(--muted); font: inherit; font-size: .8em; }
+#add-to-chat { display: inline-flex; align-items: center; gap: .28rem; }
+#add-to-chat kbd { color: var(--muted); font: inherit; font-size: .8em; }
 #conversation-toolbar { display: flex; align-items: stretch; gap: .2rem; font-size: .85rem; }
 #conversation-toolbar > button { padding: .15rem .35rem; }
 #conversation-mode { flex: none; font: inherit; color: var(--accent); }
@@ -464,6 +465,7 @@ h2 { font-size: .9rem; }
 .cm-preview-heading-3 { font-size: 1.15em; }
 .cm-preview-strong { font-weight: 750; }
 .cm-preview-emphasis { font-style: italic; }
+.cm-preview-underline { text-decoration: underline; }
 .cm-preview-strikethrough { text-decoration: line-through; }
 .cm-preview-link { color: var(--accent); text-decoration: underline; }
 .cm-preview-open-link {
@@ -894,10 +896,17 @@ dialog::backdrop { background: #0006; }
     background: var(--rail);
     box-shadow: 0 .3rem .9rem #0004;
 }
-#markdown-selection { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
-.markdown-formatting { display: inline-flex; gap: .12rem; }
+#markdown-selection { display: flex; flex-wrap: wrap; align-items: center; gap: .12rem; }
+.markdown-formatting { display: contents; }
 #markdown-selection[hidden], .markdown-formatting[hidden], .markdown-float[hidden] { display: none; }
 #markdown-selection[data-link-only] :is(#add-to-chat, .markdown-formatting > button:not(.markdown-link-action)) { display: none; }
+#markdown-selection button:not([hidden]) {
+    block-size: 1.85rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding-block: 0;
+}
 .markdown-formatting button { min-width: 1.8rem; padding-inline: .2rem; }
 .markdown-formatting button[hidden] { display: none; }
 .markdown-float button[aria-pressed="true"] { background: var(--hover); color: var(--accent); }

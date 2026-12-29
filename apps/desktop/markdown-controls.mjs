@@ -1,9 +1,10 @@
 import {isolateHistory} from "@codemirror/commands";
 import {syntaxTree} from "@codemirror/language";
 import {
-    formatSelection, headingChanges, linkAt, linkChanges, listChanges, selectionHeading, selectionList, tableInsertion, unlinkChanges,
+    formatCursor, formatSelection, headingChanges, linkAt, linkChanges, listChanges, selectionFormat,
+    selectionHeading, selectionList, tableInsertion, unlinkChanges,
 } from "./markdown-format.mjs";
-import {commentChange, editCommentChange, resolveReviewRange, reviewGroupsAt} from "./markdown-review.mjs";
+import {commentChange, commentGroupsIn, editCommentChange, resolveReviewRange, reviewGroupsAt} from "./markdown-review.mjs";
 import {icon} from "./icons.mjs";
 import {highlightWorkspaceOption, workspaceOption} from "./workspace-options.mjs";
 
@@ -24,13 +25,10 @@ function button(label, run, symbol) {
 }
 
 export function markdownControls({toolbar, review, popup, current, parser, status, findDocuments, documentLink, openLink}) {
-    let form, reviewState, clickedPosition, dismissed;
+    let form, reviewState, clickedPosition, showSelectedComment, dismissed;
     const available = ({view, item}) => view && item?.markdownReview && !item.review && !item.reviewBusy;
     const editable = context => available(context) && !context.view.state.readOnly;
-    const canComment = ({view, item}, {from, to}) => from < to &&
-        !view.state.field(item.markdownReview.field).some(range =>
-            (from < range.contentFrom && to > range.from) ||
-            (from < range.to && to > range.contentTo));
+    const reviewRanges = ({view, item}) => view.state.field(item.markdownReview.field);
     let parsedDoc, tree;
     const syntax = state => {
         if (parsedDoc !== state.doc) {
@@ -58,14 +56,26 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         ["bullet", button("Bulleted list", () => formatList("bullet"), "• ☰")],
         ["number", button("Numbered list", () => formatList("number"), "1 ☰")],
     ];
-    const commentButton = button("Add comment", () => open("comment"), icon("chats-circle"));
+    const inlineButtons = [
+        ["bold", "Bold", "𝐁", "B"],
+        ["italic", "Italic", "𝐼", "I"],
+        ["underline", "Underline", "U̲", "U"],
+        ["strike", "Strikethrough", "S̶"],
+        ["code", "Inline code", "</>"],
+    ].map(([kind, label, symbol, shortcut]) => {
+        const control = button(label, () => format(kind), symbol);
+        control.setAttribute("aria-pressed", "false");
+        if (shortcut) {
+            control.setAttribute("aria-keyshortcuts", `Control+${shortcut}`);
+            control.title = `${label} (Ctrl+${shortcut})`;
+        }
+        return [kind, control];
+    });
+    const commentButton = button("Add comment", commentSelection, icon("comment"));
     commentButton.setAttribute("aria-haspopup", "dialog");
     formatting.append(
         headingButton,
-        button("Bold", () => format("bold"), "𝐁"),
-        button("Italic", () => format("italic"), "𝐼"),
-        button("Strikethrough", () => format("strike"), "S̶"),
-        button("Inline code", () => format("code"), "</>"),
+        ...inlineButtons.map(([, control]) => control),
         linkButton, openLinkButton, ...listButtons.map(([, control]) => control), commentButton,
     );
     toolbar.onmousedown = event => {
@@ -81,9 +91,19 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
 
     function format(kind) {
         const context = current();
-        if (!editable(context)) return;
+        if (!editable(context) || context.view.composing) return false;
         const {view} = context;
-        apply(view, formatSelection(view.state, syntax(view.state), kind));
+        const tree = syntax(view.state);
+        const changes = formatSelection(view.state, tree, kind);
+        if (changes.length) apply(view, changes);
+        else {
+            const insertion = formatCursor(view.state, tree, kind);
+            if (insertion) {
+                view.dispatch({...insertion, userEvent: "input.format", annotations: isolateHistory.of("full")});
+                view.focus();
+            }
+        }
+        return true;
     }
 
     function formatList(kind) {
@@ -208,9 +228,29 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         position();
     }
 
+    function commentSelection() {
+        const context = current();
+        if (!editable(context)) return;
+        const range = context.view.state.selection.main;
+        if (range.empty) return;
+        const groups = commentGroupsIn(reviewRanges(context), range);
+        if (groups.length === 0) open("comment", range);
+        else if (groups.length === 1) {
+            showSelectedComment = true;
+            position();
+            if (!review.hidden) review.querySelector("button")?.focus();
+        }
+    }
+
     function open(kind, range = current().view?.state.selection.main, {slash = false, comment, reply = false} = {}) {
         const context = current();
-        if (!editable(context) || !range || (kind === "comment" && !comment && !reply && !canComment(context, range))) return false;
+        if (!editable(context) || !range) return false;
+        if (kind === "comment" && !comment && !reply && reviewRanges(context).some(marker =>
+            [range.from, range.to].some(pos => (pos > marker.from && pos < marker.contentFrom) ||
+                (pos > marker.contentTo && pos < marker.to)))) {
+            status("Select text outside the review markers.");
+            return false;
+        }
         const {view, item} = context;
         const state = view.state;
         const link = kind === "link" && !slash ? linkAt(syntax(state), state, range) : null;
@@ -242,6 +282,12 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             body.maxLength = 16000;
             body.required = true;
             body.value = comment?.metadata.text ?? "";
+            body.title = "Enter to save. Shift+Enter for a new line.";
+            body.onkeydown = event => {
+                if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+                event.preventDefault();
+                actions.requestSubmit();
+            };
             label.append(body);
             const controls = document.createElement("div");
             controls.className = "entry-buttons";
@@ -328,7 +374,7 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         return true;
     }
 
-    function updateReview(context) {
+    function updateReview(context, selectionComments) {
         const {view, item} = context;
         if (!available(context)) {
             review.hidden = true;
@@ -336,21 +382,24 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             return;
         }
         const {head, empty} = view.state.selection.main;
-        const position = clickedPosition ?? head;
-        const ranges = view.state.field(item.markdownReview.field);
-        if (!view.hasFocus && !review.contains(document.activeElement)) {
+        const selectedThread = showSelectedComment && selectionComments.length === 1 ? selectionComments[0] : null;
+        const position = selectedThread ? selectedThread[0].contentFrom : clickedPosition ?? head;
+        const ranges = reviewRanges(context);
+        if (!view.hasFocus && !review.contains(document.activeElement) &&
+            !(selectedThread && toolbar.contains(document.activeElement))) {
             review.hidden = true;
             return;
         }
-        const groups = dismissed || (!empty && clickedPosition == null) ? [] : reviewGroupsAt(ranges, position);
+        const groups = dismissed ? [] : selectedThread ? [selectedThread] : empty ? reviewGroupsAt(ranges, position) : [];
         if (!groups.length) {
             review.hidden = true;
             reviewState = null;
             return;
         }
-        if (reviewState?.position !== position || reviewState?.ranges !== ranges) {
+        const anchor = selectedThread?.[0].commentAnchor;
+        if (reviewState?.position !== position || reviewState?.ranges !== ranges || reviewState?.anchor !== anchor) {
             review.replaceChildren();
-            reviewState = {position, ranges};
+            reviewState = {position, ranges, anchor};
             const stillCurrent = () => current().view === view && view.state.field(item.markdownReview.field) === ranges;
             for (const group of groups) renderReviewGroup(group, ranges, view, stillCurrent);
             if (!groups.some(group => group[0].kind === "comment")) {
@@ -438,6 +487,7 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         }
         const selection = view.state.selection.main;
         const canFormat = editable(context);
+        const selectionComments = canFormat ? commentGroupsIn(reviewRanges(context), selection) : [];
         const activeLink = !dismissed && canFormat && (!selection.empty || view.hasFocus || toolbar.contains(document.activeElement))
             ? linkAt(selection.empty ? syntaxTree(view.state) : syntax(view.state), view.state, selection) : null;
         toolbar.toggleAttribute("data-link-only", selection.empty);
@@ -445,21 +495,28 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             formatting.hidden = !canFormat;
             if (!formatting.hidden) {
                 linkButton.title = linkButton.ariaLabel = activeLink ? "Edit link" : "Add link";
+                linkButton.setAttribute("aria-pressed", String(Boolean(activeLink)));
                 openLinkButton.hidden = !activeLink?.destination;
                 if (!selection.empty) {
                     const tree = syntax(view.state);
+                    for (const [kind, control] of inlineButtons) {
+                        control.setAttribute("aria-pressed", String(selectionFormat(view.state, tree, kind)));
+                    }
                     const level = selectionHeading(view.state, tree);
                     headingButton.setAttribute("aria-pressed", String(Boolean(level)));
                     headingButton.firstElementChild.textContent = level ? `H${level}` : "H";
                     headingButton.title = headingButton.ariaLabel = level ? `Heading, level ${level}` : "Heading";
                     const list = selectionList(view.state, tree);
                     for (const [kind, control] of listButtons) control.setAttribute("aria-pressed", String(list === kind));
-                    commentButton.disabled = !canComment(context, selection);
+                    commentButton.disabled = selectionComments.length > 1;
+                    commentButton.setAttribute("aria-pressed", String(selectionComments.length === 1));
+                    commentButton.ariaLabel = selectionComments.length ? "View comments" : "Add comment";
+                    commentButton.title = commentButton.disabled ? "Selection contains multiple comment threads" : commentButton.ariaLabel;
                 }
             }
             place(toolbar, view, selection.from, selection.empty ? undefined : selection.to);
         } else toolbar.hidden = true;
-        updateReview(context);
+        updateReview(context, selectionComments);
     }
 
     function chatFeedback({from, to}, message, saveAndAttach) {
@@ -512,12 +569,13 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
     }
     return {
         position,
+        format,
         chatFeedback,
         reset() {
-            form = reviewState = clickedPosition = dismissed = null;
+            form = reviewState = clickedPosition = showSelectedComment = dismissed = null;
             popup.hidden = toolbar.hidden = review.hidden = true;
         },
-        selectionChanged() { clickedPosition = dismissed = null; },
+        selectionChanged() { clickedPosition = showSelectedComment = dismissed = null; },
         click(view, event) {
             if (!event.target.closest(".cm-markdown-comment, .cm-markdown-insertion, .cm-markdown-deletion")) return;
             clickedPosition = view.posAtCoords({x: event.clientX, y: event.clientY});

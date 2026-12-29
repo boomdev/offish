@@ -466,6 +466,14 @@ The frontend and locked Linux builds and 201 Node tests passed. Chromium verifie
 
 The UI follow-up under ED-01 keeps formatting delimiters hidden while editing a link label in Preview and moves each comment's edit and delete controls into its author and date header. The frontend and locked Linux builds and 201 Node tests passed. Chromium verified rendered link formatting, label edits, and the placement and function of both header actions in both Preview styles.
 
+The formatting follow-up under DOC-01 and ED-01 adds source-preserving underline, inline-format shortcut and selection states, and keyboard submission for comments. Verify the distinction and spacing between comment and chat controls.
+
+The frontend and locked Linux builds and 203 Node tests passed. Chromium verified all three shortcuts, active inline-format buttons, equal toolbar gaps, distinct comment and chat icons, and Enter and Shift+Enter in the comment form in both Preview styles. Native Linux WebKitGTK saved an underlined selection using Ctrl+U and a two-line comment using Shift+Enter and Enter.
+
+The Preview follow-up under ED-01 gives selection and link toolbar buttons a shared height and uses CodeMirror cursor commands to cross hidden inline syntax. Nested inline formatting states use the selected text beneath the delimiters. The frontend and locked Linux builds and 204 Node tests passed. Chromium checked both Preview styles, including Shift+Arrow selection and existing link, comment and table navigation. Native Linux WebKitGTK saved edits on opposite sides of formatted text after crossing it with the left and right arrows.
+
+The selection toolbar follow-up under DOC-01 and ED-01 marks existing links and comment threads as active. The comment button opens the thread when the selection overlaps one anchor and is disabled for selections with multiple anchors. The frontend and locked Linux builds and 205 Node tests passed. Chromium verified partial link labels, partial and reversed comment selections, multiple comments on a single anchor, and distinct anchors in both Preview styles.
+
 The clean frontend build and 180 Node tests passed. Chromium verified slash filtering and keyboard selection in Source and Preview, TOC navigation, review highlights and acceptance. A separate Chromium run of the app shell with simulated workspace calls verified comment creation, the review dialog, the tracking toggle and the visibility of annotations in Source.
 
 The isolated Pandoc 3.11 round trip verified a native TOC field, a comment spanning two paragraphs, inserted and deleted runs, and reimport of all three kinds of data. Word calculates page numbers when the exported field is updated. Microsoft Word itself and the Windows runtime were outside this verification run.
