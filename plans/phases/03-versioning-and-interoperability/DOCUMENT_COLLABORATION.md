@@ -527,6 +527,12 @@ DC-33N toolbar follow-up · Track Changes uses a split button with a thin divide
 
 Chromium verified the split layout, outside pointer clicks, tab switches, and the dismissal controls. Native Offish verified the split layout, revision navigation, and dismissal with Escape, the chevron, and file close. The editor bundle, 219 JavaScript tests, locked desktop build, and diff checks passed.
 
+DC-33N file authoring follow-up · Add Ctrl+F and an Edit menu action for finding text in Markdown and spreadsheets. Find uses the open draft and the current document mode. Paste clipboard images into Markdown as editable relative links to sibling `images/` assets. Verify file confinement, naming collisions, keyboard navigation, and rendering after save and reopen.
+
+Native Linux Offish verified the Edit menu and Ctrl+F, Markdown text and table matches, spreadsheet navigation to an offscreen cell, and PNG insertion and rendering after save and reopen. A second paste used a distinct filename. Rust covered collision handling and rejection of an image folder symlink. The locked desktop build, formatting and diff checks, 221 JavaScript tests, and 413 Rust tests passed. Two PDF tests require a systemd user bus and were excluded from the passing run.
+
+On Windows, the accelerator handler routes Ctrl+F to Offish before WebView2 opens browser search. Windows runtime verification remains open. [Microsoft WebView2 accelerator documentation](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2acceleratorkeypressedeventargs2)
+
 DC-33N follow-up · Keep chat selection attachments bound to the saved revision (DC-03 and DC-08). Show attachment blockers at the selection and offer an explicit save-and-attach action for unsaved edits.
 Chromium with simulated desktop IPC verified direct attachment from saved text, explicit save-and-attach, cancel without saving, Ctrl+L, and a disk conflict without an attachment. The 186 JavaScript tests, editor bundle, locked native build and diff checks passed.
 

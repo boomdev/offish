@@ -7,7 +7,7 @@ mod omarchy_theme;
 #[cfg(any(target_os = "linux", windows))]
 mod desktop {
     #[cfg(windows)]
-    use crate::windows_shell::register_tab_shortcuts;
+    use crate::windows_shell::register_editor_shortcuts;
     #[cfg(target_os = "linux")]
     use gtk::{gdk, glib::Propagation, prelude::*};
     use offish::agent::codex::auth::AccountStore;
@@ -3516,6 +3516,34 @@ mod desktop {
     }
 
     #[tauri::command]
+    async fn store_markdown_image(
+        app: AppHandle,
+        workspace_id: String,
+        path: String,
+        encoded: String,
+    ) -> Response<(String, Option<String>)> {
+        use base64::Engine;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            if encoded.len() > (4 * 1024 * 1024_usize).div_ceil(3) * 4 {
+                return Err("The clipboard image exceeds 4 MiB.".into());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|error| error.to_string())?;
+            with_workspace(app.state(), |workspace| {
+                if workspace.record.id.to_string() != workspace_id {
+                    return Err(io::Error::other("The active workspace changed."));
+                }
+                let (_, root, document) = workspace.route(&path)?;
+                root.store_markdown_image(document, &bytes)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    #[tauri::command]
     async fn read_standalone_image(app: AppHandle, path: String) -> Response<PreviewImage> {
         tauri::async_runtime::spawn_blocking(move || {
             with_root(app.state(), &path, |root, relative| {
@@ -3563,7 +3591,7 @@ mod desktop {
     }
 
     #[cfg(target_os = "linux")]
-    fn register_tab_shortcuts(window: WebviewWindow) -> tauri::Result<()> {
+    fn register_editor_shortcuts(window: WebviewWindow) -> tauri::Result<()> {
         let gtk_window = window.gtk_window()?;
         gtk_window.connect_key_press_event(move |_, event| {
             let modifiers = event.state() & gtk::accelerator_get_default_mod_mask();
@@ -3600,7 +3628,7 @@ mod desktop {
                 app.manage(Mutex::new(current));
                 app.manage(ReviewControl::default());
                 if let Some(window) = app.get_webview_window("main") {
-                    register_tab_shortcuts(window)?;
+                    register_editor_shortcuts(window)?;
                 }
                 Ok(())
             })
@@ -3726,6 +3754,7 @@ mod desktop {
                 inspect_table_cell,
                 edit_table_cell,
                 read_preview_image,
+                store_markdown_image,
                 read_standalone_image,
                 recovery_draft,
                 discard_recovery,

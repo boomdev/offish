@@ -1,4 +1,5 @@
 import {isSaveShortcut} from "./save-shortcut.mjs";
+import {literalSearch} from "./file-find.mjs";
 
 export const isSheet = path => /\.sheet$/i.test(path);
 export function sheetVersion(source) {
@@ -181,6 +182,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
     let columns = 26, rows = 100, names = [], rowHeights = {}, columnWidths = {};
     let reviewDirect = new Set(), reviewRecalculated = new Set();
     let reviewStyles = new Map();
+    let findHighlights = new Set(), currentFind = null;
     let selecting = false, filling = false, fillTarget = null, fillAxis = null, resizing = null, pick = null;
     let headerSel = null, pickDrag = null, scanTicket = 0;
     let lastScan = null;
@@ -344,6 +346,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
                 const node = place(line, ax, ay, "gridcell", display, spanX, spanY);
                 node.dataset.address = addr;
                 node.id = "sheet-" + addr;
+                if (findHighlights.has(addr)) node.classList.add(addr === currentFind ? "sheet-find-current" : "sheet-find-match");
                 node.setAttribute("aria-colindex", ax);
                 const selected = ax >= box.left && ax <= box.right && ay >= box.top && ay <= box.bottom;
                 node.setAttribute("aria-selected", selected);
@@ -1220,6 +1223,28 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             select(col, row, false, anchor[0] !== col || anchor[1] !== row || Boolean(keepHeader));
             headerSel = keepHeader;
             if (keepHeader) draw();
+        },
+        find(query) {
+            if (!query) return [];
+            const pattern = literalSearch(query);
+            const matches = [];
+            for (const address of new Set([...cells.keys(), ...reviewStyles.keys()])) {
+                const cell = cells.get(address);
+                const display = reviewStyles.get(address)?.display ?? cell?.value ?? "";
+                if (String(display).search(pattern) < 0 && (cell?.input ?? "").search(pattern) < 0) continue;
+                const point = coordinates(address);
+                if (!point) continue;
+                const merge = mergeBox(merges, ...point);
+                if (merge && (point[0] !== merge[0] || point[1] !== merge[1])) continue;
+                matches.push({address, point});
+            }
+            return matches.sort((a, b) => a.point[1] - b.point[1] || a.point[0] - b.point[0]);
+        },
+        highlightFind(matches, current, scroll) {
+            findHighlights = new Set(matches.map(match => match.address));
+            currentFind = current?.address;
+            if (current && scroll && !item.cellDraft) select(...current.point, false);
+            else draw();
         },
         focus() { grid.focus({preventScroll: true}); },
         destroy() { endDrag(); closeNamesDialog(); document.removeEventListener?.("pointerdown", dismissMenu, true); observer.disconnect(); panel.remove(); },

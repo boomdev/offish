@@ -1,5 +1,5 @@
 //! Windows shell integration: the common file dialog, the clipboard, and
-//! tab cycling keys that WebView2 would otherwise use for focus.
+//! editor shortcuts that WebView2 would otherwise consume.
 
 use std::path::{Path, PathBuf};
 use tauri::{Emitter, WebviewWindow};
@@ -271,7 +271,7 @@ fn tab_cycle_direction(key: u32, control: bool, shift: bool, alt: bool) -> Optio
     (key == u32::from(VK_TAB) && control && !alt).then_some(shift)
 }
 
-pub fn register_tab_shortcuts(window: WebviewWindow) -> tauri::Result<()> {
+pub fn register_editor_shortcuts(window: WebviewWindow) -> tauri::Result<()> {
     let target = window.clone();
     window.with_webview(move |webview| {
         let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
@@ -288,9 +288,14 @@ pub fn register_tab_shortcuts(window: WebviewWindow) -> tauri::Result<()> {
                 return Ok(());
             }
             let held = |key| unsafe { GetKeyState(i32::from(key)) } < 0;
-            let Some(backward) =
-                tab_cycle_direction(key, held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU))
-            else {
+            let (control, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
+            if key == u32::from(b'F') && control && !shift && !alt {
+                // Route Ctrl+F to Offish before WebView2 opens its own find panel.
+                unsafe { args.SetHandled(true)? };
+                let _ = target.emit_to(target.label(), "offish-find-in-file", ());
+                return Ok(());
+            }
+            let Some(backward) = tab_cycle_direction(key, control, shift, alt) else {
                 return Ok(());
             };
             // Consume the shortcut before WebView2 can use it to move focus.

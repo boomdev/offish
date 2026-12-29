@@ -270,6 +270,31 @@ h2 { font-size: .9rem; }
 }
 .tab button:focus-visible, .tree-row button:focus-visible { outline-offset: -2px; }
 #editor { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+#file-find:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: .3rem;
+  padding: .3rem .55rem;
+  background: var(--rail);
+  border-bottom: 1px solid var(--line);
+}
+#file-find-query {
+  flex: 0 1 17rem;
+  min-width: 0;
+  padding: .25rem .45rem;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+#file-find-status { color: var(--muted); font-size: .82rem; white-space: nowrap; }
+#file-find-previous svg { transform: rotate(180deg); }
+.cm-file-match, .cm-preview-table .file-find-cell { background: color-mix(in srgb, var(--accent) 25%, var(--surface)); }
+.cm-file-match-current { background: color-mix(in srgb, var(--accent) 40%, var(--surface)); outline: 1px solid var(--accent); }
+.sheet-row .gridcell.sheet-find-match { outline: 2px solid color-mix(in srgb, var(--accent) 60%, var(--surface)); outline-offset: -2px; }
+.sheet-row .gridcell.sheet-find-current { outline: 3px solid var(--accent); outline-offset: -3px; }
 .cm-slash-menu {
   position: absolute;
   z-index: 8;

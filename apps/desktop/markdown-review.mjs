@@ -450,5 +450,8 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
             commentsRemovedBy(view.state.field(field), view.state.selection.ranges.filter(range => !range.empty)).size > 0 &&
             command(view);
     }
-    return {field, trackingEnabled, extensions: [document, field, previousBackspace, metadata, trackingFilter, previewMarks, markerKeys]};
+    const hiddenSpans = state => mergeSpans([
+        ...metadataSpans(state), ...state.field(field).flatMap(markerSpans),
+    ]);
+    return {field, trackingEnabled, hiddenSpans, extensions: [document, field, previousBackspace, metadata, trackingFilter, previewMarks, markerKeys]};
 }

@@ -26,6 +26,8 @@ import { sourceExcerpt } from "./composer.mjs";
 import {defaultBundleName, displayPath, editTargetSelection, fileImportAction, folderImportActions, gitRowLabel, importBundleName, isDocx, isMarkdown, isPng, isSvg, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
 import {createGitDetails, renderGitDetails, withGitDetailsAction} from "./git-details.mjs";
 import { fileIconName, icon, hydrateIcons } from "./icons.mjs";
+import {fileFindExtensions, revealTextMatches, showFindMatches, textMatches} from "./file-find.mjs";
+import {imagePasteExtension, pasteTarget, readClipboardImage, setPasteTarget} from "./markdown-image-paste.mjs";
 
 const { invoke } = window.__TAURI__.core;
 const $ = id => document.getElementById(id);
@@ -51,6 +53,7 @@ let editor = null;
 let grid = null;
 const closedDocumentScroll = new Map();
 function destroyEditor() {
+    closeFileFind(false);
     if (active && editor) {
         const scroll = editor.scrollDOM;
         active.editorScroll = {doc: editor.state.doc, effect: editor.scrollSnapshot(),
@@ -1528,6 +1531,7 @@ async function setMarkdownMode(item, mode) {
         await applyCell(item);
         if (active !== item) return;
         configureMarkdownMode(item, mode);
+        refreshFileFind();
         editor.focus();
     } catch (error) { report(error); }
 }
@@ -1562,6 +1566,106 @@ function focusEditorView() {
     else if (editor) editor.focus();
     else $("editor-pane").focus();
 }
+
+const findBar = $("file-find");
+const findQuery = $("file-find-query");
+const findPrevious = $("file-find-previous");
+const findNext = $("file-find-next");
+let fileMatches = [], fileMatchIndex = -1, fileMatchView = null;
+
+const canFindInFile = () => Boolean(editor && (active?.kind === "markdown" || active?.kind === "sheet"));
+
+function showFileMatch(scroll) {
+    const match = fileMatches[fileMatchIndex];
+    if (grid) grid.highlightFind(fileMatches, match, scroll);
+    else if (!$("editor").classList.contains("sheet-preview-pending")) {
+        revealTextMatches(editor, fileMatches, fileMatchIndex, scroll);
+    }
+    findPrevious.disabled = findNext.disabled = !match;
+    $("file-find-status").textContent = match ? `${fileMatchIndex + 1} of ${fileMatches.length}${grid ? ` · ${match.address}` : ""}`
+        : !findQuery.value ? "" : $("editor").classList.contains("sheet-preview-pending") ? "Loading…" : "No matches";
+}
+
+function refreshFileFind(scroll = false) {
+    if (findBar.hidden || !canFindInFile()) return;
+    const previous = fileMatches[fileMatchIndex];
+    const sameView = fileMatchView === (grid ?? editor);
+    fileMatchView = grid ?? editor;
+    if (grid) fileMatches = grid.find(findQuery.value);
+    else if ($("editor").classList.contains("sheet-preview-pending")) fileMatches = [];
+    else {
+        const hidden = usePreview(active) ? active.markdownReview.hiddenSpans(editor.state) : [];
+        fileMatches = textMatches(editor.state.doc.toString(), findQuery.value, hidden);
+    }
+    if (scroll || !sameView || fileMatchIndex < 0) {
+        const position = grid ? grid.address() : editor.state.selection.main.from;
+        const index = fileMatches.findIndex(match => grid ? match.address === position : match.from >= position);
+        fileMatchIndex = fileMatches.length ? Math.max(0, index) : -1;
+    } else {
+        const index = fileMatches.findIndex(match => grid ? match.address === previous?.address : match.from === previous?.from);
+        fileMatchIndex = index >= 0 ? index : Math.min(fileMatchIndex, fileMatches.length - 1);
+    }
+    showFileMatch(scroll);
+}
+
+function moveFileMatch(step) {
+    if (!fileMatches.length) return;
+    fileMatchIndex = (fileMatchIndex + step + fileMatches.length) % fileMatches.length;
+    showFileMatch(true);
+}
+
+async function openFileFind() {
+    if (!canFindInFile() || document.querySelector("dialog[open]")) return;
+    menus.close();
+    const item = active;
+    if (grid && item.cellDraft) await applyCell(item);
+    if (active !== item || !canFindInFile()) return;
+    if (findBar.hidden) {
+        const {from, to} = editor.state.selection.main;
+        const selected = editor.state.doc.sliceString(from, to);
+        if (!grid && selected && !selected.includes("\n")) findQuery.value = selected;
+        findBar.hidden = false;
+        refreshFileFind(true);
+    }
+    findQuery.focus();
+    findQuery.select();
+}
+
+function closeFileFind(focus = true) {
+    if (findBar.hidden) return;
+    findBar.hidden = true;
+    fileMatches = [];
+    fileMatchIndex = -1;
+    fileMatchView = null;
+    grid?.highlightFind([], null, false);
+    editor?.dispatch({effects: showFindMatches.of(null)});
+    if (focus) focusEditorView();
+}
+
+findQuery.oninput = () => refreshFileFind(true);
+findBar.onsubmit = event => { event.preventDefault(); moveFileMatch(1); };
+findPrevious.onclick = () => moveFileMatch(-1);
+findNext.onclick = () => moveFileMatch(1);
+$("file-find-close").onclick = () => closeFileFind();
+findQuery.onkeydown = event => {
+    if (event.key === "Enter" && event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        moveFileMatch(-1);
+    }
+};
+
+document.addEventListener("keydown", event => {
+    if (event.isComposing || event.altKey || event.metaKey || document.querySelector("dialog[open]")) return;
+    if (event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === "f" && canFindInFile()) {
+        event.preventDefault();
+        openFileFind().catch(report);
+    } else if (event.key === "Escape" && !findBar.hidden &&
+        (findBar.contains(event.target) || $("editor").contains(event.target))) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeFileFind(findBar.contains(event.target));
+    }
+}, true);
 
 let editorImageUrl = null;
 let editorImageRequest = 0;
@@ -1617,6 +1721,7 @@ function syncSheet(item, focus = false) {
         grid = null;
         view.requestMeasure();
         if (focus) view.focus();
+        queueMicrotask(() => { if (editor === view) refreshFileFind(); });
     }
     if (!live) showSource();
     renderDocumentMode();
@@ -1647,6 +1752,7 @@ function syncSheet(item, focus = false) {
             review: item.review ? item.sheetReview : null,
         });
         host.classList.remove("sheet-preview-pending");
+        queueMicrotask(() => { if (editor === view) refreshFileFind(); });
         const focused = document.activeElement;
         if (focused === $("editor-pane") || (focus && focused === focusOrigin)) {
             grid.focus();
@@ -1720,7 +1826,8 @@ function display(item, focusEditor = true) {
                     editorLabel.of(labelFor(item)),
                     editorPreview.of(reviewPreviewFor(item)),
                     editorLines.of(sourceLineNumbers(item)),
-                    history(), normalizeCrlf, keymap.of(historyKeymap),
+                    history(), normalizeCrlf, keymap.of(historyKeymap), fileFindExtensions,
+                    ...(item.kind === "markdown" ? [imagePasteExtension((file, view) => pasteMarkdownImage(item, view, file).catch(report))] : []),
                     ...(item.kind === "markdown" ? [markdownSlashCommands(() => !item.readOnly && !item.review && !item.reviewBusy, markdownUI.slash)] : []),
                     ...(item.markdownReview?.extensions ?? []),
                     saveShortcut(all => { saveRequested(all).catch(report); }),
@@ -1758,6 +1865,7 @@ function display(item, focusEditor = true) {
                         if (!update.docChanged) return;
                         const wasDirty = dirty(item);
                         item.text = bom + update.state.sliceDoc();
+                        if (!findBar.hidden) queueMicrotask(() => { if (editor === update.view) refreshFileFind(); });
                         syncSheet(item);
                         if (dirty(item)) dismissCreationUndoFor(item.path);
                         if (wasDirty !== dirty(item)) renderTabs();
@@ -3321,6 +3429,45 @@ async function clipboardAction(action) {
     if (editor === view) view.focus();
 }
 
+async function pasteMarkdownImage(item, view, file) {
+    if (item.review || item.reviewBusy || editedCell(item)) {
+        throw new Error("Finish the current review or cell edit before pasting an image.");
+    }
+    if (view.state.field(pasteTarget)) throw new Error("Wait for the current image to finish pasting.");
+    const path = item.path;
+    const updateTarget = spec => {
+        if (active === item) editor.dispatch(spec);
+        else item.editorState = item.editorState.update(spec).state;
+    };
+    view.dispatch({effects: setPasteTarget.of({range: view.state.selection.main})});
+    let reference, warning;
+    try {
+        const encoded = await readClipboardImage(file);
+        if (item.path !== path || documents.get(path) !== item || !item.editorState?.field(pasteTarget)) return;
+        [reference, warning] = await invoke("store_markdown_image", {workspaceId, path, encoded});
+        if (documents.get(path) !== item || item.path !== path) throw new Error(`Image saved as ${reference}. The document was closed or moved.`);
+        const state = item.editorState;
+        const target = state?.field(pasteTarget);
+        if (!target || item.review || item.reviewBusy || state.readOnly) throw new Error(`Image saved as ${reference}. Paste the link after the current review.`);
+        const {from, to} = target.range;
+        const changes = state.changes({from, to, insert: `![Pasted image](${reference})`});
+        const selection = state.selection.main.eq(target.range) ? {anchor: changes.mapPos(to, 1)} : undefined;
+        updateTarget({changes, selection, userEvent: "input.paste", annotations: isolateHistory.of("full"),
+            effects: setPasteTarget.of(null)});
+        if (state.doc.eq(item.editorState.doc)) throw new Error(`Image saved as ${reference}. The link could not be inserted at the paste location.`);
+        if (active !== item) {
+            item.text = (item.text.startsWith("\uFEFF") ? "\uFEFF" : "") + item.editorState.sliceDoc();
+            renderTabs();
+        }
+        if (warning) status(warning);
+    } finally {
+        if (documents.get(item.path) === item && item.editorState?.field(pasteTarget)) {
+            updateTarget({effects: setPasteTarget.of(null)});
+        }
+        if (reference) reloadTree().catch(report);
+    }
+}
+
 function requestClose() {
     if (choosing || mutating || [...documents.values()].some(item => item.saving)) return status("Wait for the current operation to finish.");
     if (!unsaved() || window.confirm("Discard unsaved drafts and close Offish?")) return invoke("close_offish");
@@ -3547,6 +3694,7 @@ $("edit-menu").onclick = () => {
         {label: "Copy", run: () => clipboardAction("copy"), disabled: !selection},
         {label: "Paste", run: () => clipboardAction("paste"), disabled: !editable},
         null,
+        {label: "Find in File…", shortcut: "Ctrl+F", run: openFileFind, disabled: !canFindInFile()},
         {label: "Find in Workspace…", run: showSearch, disabled: !workspace},
         {label: "Add selection to chat", run: addSelectionToChat, disabled: !selection || !active || !isMarkdown(active.path)},
     ]);
@@ -3601,6 +3749,7 @@ window.__TAURI__.event.listen("offish-close-request", () => {
     Promise.resolve().then(requestClose).catch(report);
 }).catch(report);
 await window.__TAURI__.event.listen("offish-cycle-tab", ({payload}) => cycleTabs(payload)).catch(report);
+await window.__TAURI__.event.listen("offish-find-in-file", () => openFileFind().catch(report)).catch(report);
 
 function setCreationUndo(path) {
     creationUndoPath = path;

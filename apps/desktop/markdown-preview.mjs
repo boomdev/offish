@@ -8,6 +8,7 @@ import {tableStructureChanges} from "./markdown-table.mjs";
 import {reviewMarkerText} from "./markdown-review.mjs";
 import {linkAt} from "./markdown-format.mjs";
 import {icon} from "./icons.mjs";
+import {findMatches} from "./file-find.mjs";
 
 const isClosingFence = line => line === "---" || line === "...";
 const languageData = defineLanguageFacet();
@@ -280,17 +281,19 @@ function inlineAtomicRanges(decorations) {
 }
 
 class PreviewTable extends WidgetType {
-    constructor(rows, from, to, actions, structure) {
+    constructor(rows, from, to, actions, structure, match = null) {
         super();
         this.rows = rows;
         this.from = from;
         this.to = to;
         this.actions = actions;
         this.structure = structure;
+        this.match = match;
     }
 
     eq(other) {
         return this.actions === other.actions && this.structure === other.structure &&
+            this.match?.from === other.match?.from && this.match?.to === other.match?.to &&
             (!(this.actions || this.structure) || this.from === other.from && this.to === other.to) &&
             JSON.stringify(this.rows) === JSON.stringify(other.rows);
     }
@@ -304,8 +307,9 @@ class PreviewTable extends WidgetType {
         }
         for (const [index, cells] of this.rows.entries()) {
             const row = table.insertRow();
-            for (const [column, text] of cells.entries()) {
+            for (const [column, {text, from, to}] of cells.entries()) {
                 const cell = document.createElement(index === 0 ? "th" : "td");
+                if (this.match && this.match.from < to && from < this.match.to) cell.classList.add("file-find-cell");
                 if (index === 0) cell.scope = "col";
                 if (this.actions) {
                     editableCell(cell, text, {
@@ -544,10 +548,10 @@ function parsedTables(state, actions, structure, revisions) {
             const addCell = to => {
                 const node = parsed[nextCell];
                 if (node && node.from >= from && node.to <= to) {
-                    cells.push(displayCell(state, node));
+                    cells.push({text: displayCell(state, node), from: node.from, to: node.to});
                     nextCell++;
                 } else {
-                    cells.push(state.sliceDoc(from, to).trim());
+                    cells.push({text: state.sliceDoc(from, to).trim(), from, to});
                 }
             };
             for (const pipe of row.getChildren("TableDelimiter")) {
@@ -556,7 +560,7 @@ function parsedTables(state, actions, structure, revisions) {
             }
             if (from < row.to && (from === row.from || state.sliceDoc(from, row.to).trim())) addCell(row.to);
             const columns = rows[0]?.length ?? cells.length;
-            rows.push(Array.from({length: columns}, (_, index) => cells[index] ?? ""));
+            rows.push(Array.from({length: columns}, (_, index) => cells[index] ?? {text: ""}));
         }
         tables.push(Decoration.replace({block: true, widget: new PreviewTable(rows, node.from, node.to, actions, structure)}).range(node.from, node.to));
         return false;
@@ -567,14 +571,23 @@ function parsedTables(state, actions, structure, revisions) {
 function tablePreview(simple, actions, structure, revisions) {
     function tableState(state, tables = parsedTables(state, actions, structure, revisions(state))) {
         const visible = simple || actions ? tables : tables.filter(({from, to}) => !selected(state, from, to));
-        return {tables, decorations: Decoration.set(visible, true)};
+        const found = state.field(findMatches, false);
+        const match = found?.matches[found.index];
+        const decorations = match ? visible.map(range => {
+            if (match.from >= range.to || match.to <= range.from) return range;
+            const {rows, from, to} = range.value.widget;
+            const widget = new PreviewTable(rows, from, to, actions, structure, match);
+            return Decoration.replace({block: true, widget}).range(from, to);
+        }) : visible;
+        return {tables, decorations: Decoration.set(decorations, true)};
     }
     const field = StateField.define({
         create: tableState,
         update(value, transaction) {
             const treeChanged = syntaxTree(transaction.startState) !== syntaxTree(transaction.state);
             if (!transaction.docChanged && !treeChanged) {
-                return !simple && !actions && transaction.selection ? tableState(transaction.state, value.tables) : value;
+                const searchChanged = transaction.startState.field(findMatches, false) !== transaction.state.field(findMatches, false);
+                return searchChanged || (!simple && !actions && transaction.selection) ? tableState(transaction.state, value.tables) : value;
             }
             return tableState(transaction.state);
         },

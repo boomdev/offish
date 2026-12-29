@@ -652,6 +652,86 @@ impl Workspace {
         Ok(document(&metadata, bytes))
     }
 
+    pub fn store_markdown_image(
+        &self,
+        document: &str,
+        bytes: &[u8],
+    ) -> io::Result<(String, Option<String>)> {
+        if bytes.len() as u64 > PREVIEW_IMAGE_LIMIT || !is_markdown(Path::new(document)) {
+            return Err(invalid(
+                "Choose an image up to 4 MiB and an open Markdown file.",
+            ));
+        }
+        let extension = match bytes {
+            [137, b'P', b'N', b'G', 13, 10, 26, 10, ..] => "png",
+            [255, 216, 255, ..] => "jpg",
+            [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "gif",
+            [
+                b'R',
+                b'I',
+                b'F',
+                b'F',
+                _,
+                _,
+                _,
+                _,
+                b'W',
+                b'E',
+                b'B',
+                b'P',
+                ..,
+            ] => "webp",
+            _ => return Err(invalid("The clipboard does not contain a supported image.")),
+        };
+        let (parent, name) = self.parent(document)?;
+        let file = open(&descriptor(&parent).join(&name), false)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("Choose a regular Markdown file."));
+        }
+        let destination = descriptor(&parent).join("images");
+        match fs::create_dir(&destination) {
+            Ok(()) => platform::sync_dir(&parent)?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+        let directory = open(&destination, true)?;
+        let _lock = platform::lock(&directory)?;
+        let stem: String = name
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .chars()
+            .take(64)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let stem = if stem.is_empty() {
+            "image".to_owned()
+        } else {
+            format!("{stem}-image")
+        };
+        let (mut file, mut stage) = stage_file(&directory)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        let mut index = 1;
+        loop {
+            let name = if index == 1 {
+                format!("{stem}.{extension}")
+            } else {
+                format!("{stem}-{index}.{extension}")
+            };
+            match stage.publish_to(&directory, Path::new(&name)) {
+                Ok(()) => return Ok((format!("images/{name}"), entry_sync_warning(&directory))),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => index += 1,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub fn read_preview_image(&self, document: &str, reference: &str) -> io::Result<PreviewImage> {
         let document = Path::new(document);
         if !is_markdown(document)
@@ -972,6 +1052,10 @@ pub(crate) fn stage_file(directory: &File) -> io::Result<(File, Staged)> {
 pub(crate) struct Staged(Option<PathBuf>);
 impl Staged {
     pub(crate) fn publish(mut self, directory: &File, target: &Path) -> io::Result<()> {
+        self.publish_to(directory, target)
+    }
+
+    fn publish_to(&mut self, directory: &File, target: &Path) -> io::Result<()> {
         let name = self
             .0
             .as_ref()
@@ -1360,6 +1444,51 @@ fn set_attribute(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_images_use_a_sibling_folder_and_never_replace_existing_entries() {
+        let path = std::env::temp_dir().join(format!("offish-pasted-image-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let _cleanup = TestDirectory(&path);
+        fs::create_dir(path.join("notes")).unwrap();
+        fs::write(path.join("notes/My Draft.md"), "Draft").unwrap();
+        let root = Workspace::open(&path).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nfirst";
+        let next_png = b"\x89PNG\r\n\x1a\nsecond";
+        let (name, _) = root.store_markdown_image("notes/My Draft.md", png).unwrap();
+        assert_eq!(name, "images/my-draft-image.png");
+        assert_eq!(
+            root.read_preview_image("notes/My Draft.md", &name)
+                .unwrap()
+                .bytes,
+            png
+        );
+        assert_eq!(
+            root.store_markdown_image("notes/My Draft.md", next_png)
+                .unwrap()
+                .0,
+            "images/my-draft-image-2.png"
+        );
+        assert_eq!(fs::read(path.join("notes").join(name)).unwrap(), png);
+        assert!(!path.join("images").exists());
+        assert!(
+            root.store_markdown_image("notes/My Draft.md", b"not an image")
+                .is_err()
+        );
+        assert!(root.store_markdown_image("notes/missing.md", png).is_err());
+        assert!(
+            root.store_markdown_image("notes/../outside.md", png)
+                .is_err()
+        );
+
+        fs::write(path.join("escape.md"), "Draft").unwrap();
+        let other = path.join("elsewhere");
+        fs::create_dir(&other).unwrap();
+        if platform::test_symlink(&other, &path.join("images")) {
+            assert!(root.store_markdown_image("escape.md", png).is_err());
+            assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+        }
+    }
 
     #[test]
     fn containing_folder_resolves_files_directories_and_roots_without_traversal() {
