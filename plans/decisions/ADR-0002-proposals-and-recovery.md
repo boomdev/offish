@@ -44,6 +44,23 @@ Use typed operations with staged output and a private checkpoint journal.
 - Serialize Offish writers per document and retain both revisions when an
   external conflict is known or recovery is ambiguous.
 
+### Single-document AI revisions
+
+After validation against the originating chat and private workspace review,
+Offish can publish a pending Edit proposal for an existing Markdown or
+spreadsheet file as source metadata. The metadata is an escaped JSON comment
+after the document body. It records the AI author, timestamp, body digest and
+revision hunks. Markdown projects these hunks into the tracked change controls.
+Spreadsheet Preview reads the accepted values and shows its spreadsheet
+review panel. The recorded proposal can be reviewed again after restart.
+
+Acceptance requires the current saved revision, an unchanged body digest,
+and matching spreadsheet dependency stamps where applicable. Partial decisions
+update the pending record and rebase remaining hunks. Acceptance uses the
+checkpoint journal. Reject removes the selected revision metadata. Multi-file
+changesets, new-file proposals, and PDF corrections continue through their
+dedicated review transactions.
+
 | Disk state after durable journal | Recovery action |
 | --- | --- |
 | Matches preimage | Content remains at base. Report the interrupted operation and offer a fresh review. |

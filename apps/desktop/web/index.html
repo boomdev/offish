@@ -54,6 +54,9 @@
       <label for="settings-preview-width">Preview text width (inches)
         <input id="settings-preview-width" type="number" min="2" max="24" step="0.1" value="6.5" required>
       </label>
+      <label for="settings-author-name">Author Name
+        <input id="settings-author-name" type="text" placeholder="Offish User" maxlength="160" autocomplete="off">
+      </label>
       <label><input id="settings-save-all" type="checkbox"> Save all open files with Ctrl+S</label>
       <label><input id="workspace-ai-settings-show" type="checkbox"> Show the AI access notice when opening new workspace folders</label>
       <fieldset id="appearance-settings">
@@ -66,7 +69,7 @@
         <button id="settings-export-templates" type="button">Export templates…</button>
       </div>
       <div class="entry-buttons">
-        <button value="cancel" formnovalidate autofocus>Cancel</button>
+        <button id="settings-cancel" type="button" value="cancel" autofocus>Cancel</button>
         <button value="save">Save</button>
       </div>
     </form>
@@ -131,11 +134,24 @@
           aria-label="Scroll document tabs" aria-controls="tabs">
         <button id="pdf-correct-open" type="button" hidden>Correct PDF page…</button>
         <div class="document-controls">
-          <button id="markdown-track-changes" type="button" aria-pressed="false" aria-keyshortcuts="Alt+T" title="Track Changes (Alt+T)" hidden>Track Changes</button>
+          <div id="markdown-tracking" class="track-changes-split" role="group" aria-label="Track Changes" hidden>
+            <button id="markdown-track-changes" type="button" aria-pressed="false" aria-keyshortcuts="Alt+T" title="Track Changes (Alt+T)">Track Changes</button>
+            <button id="markdown-changes-open" type="button" popovertarget="markdown-changes-toolbar"
+              aria-controls="markdown-changes-toolbar" aria-expanded="false" title="Tracked change actions"
+              aria-label="Tracked change actions"><span data-icon="caret-down"></span></button>
+          </div>
           <button id="document-mode" type="button" hidden>Preview</button>
         </div>
       </div>
       <div id="editor">Select a file.</div>
+      <div id="markdown-changes-toolbar" class="pane-popover" popover="manual" role="toolbar" aria-label="Tracked change actions">
+        <button id="markdown-change-previous" class="icon-button" type="button" title="Previous change" aria-label="Previous change"><span data-icon="caret-down"></span></button>
+        <button id="markdown-change-next" class="icon-button" type="button" title="Next change" aria-label="Next change"><span data-icon="caret-down"></span></button>
+        <button id="markdown-change-accept" class="icon-button" type="button" title="Accept change (Ctrl+click to stay)" aria-label="Accept change"><span data-icon="check"></span></button>
+        <button id="markdown-change-reject" class="icon-button" type="button" title="Reject change (Ctrl+click to stay)" aria-label="Reject change"><span data-icon="x"></span></button>
+        <button id="markdown-change-accept-all" class="icon-button" type="button" title="Accept all changes" aria-label="Accept all changes"><span data-icon="checks"></span></button>
+        <button id="markdown-change-reject-all" class="icon-button" type="button" title="Reject all changes" aria-label="Reject all changes"><span data-icon="x-circle"></span></button>
+      </div>
       <div id="markdown-selection" class="markdown-float" role="group" aria-label="Selection actions" aria-keyshortcuts="Alt+F10" hidden>
         <span class="markdown-formatting"></span>
         <button id="add-to-chat" type="button" aria-label="Add to chat" title="Add to chat (Ctrl+L)" aria-keyshortcuts="Control+L">

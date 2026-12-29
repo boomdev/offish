@@ -135,3 +135,39 @@ export function inlineReview(hunks, busy, decide, jump, reference = null) {
         EditorView.decorations.of(Decoration.set(ranges, true)),
     ];
 }
+
+class TrackedAddition extends WidgetType {
+    constructor(text, from) {
+        super();
+        this.text = text;
+        this.from = from;
+    }
+
+    eq(other) { return this.text === other.text && this.from === other.from; }
+
+    toDOM() {
+        const addition = document.createElement("span");
+        addition.className = "cm-markdown-insertion cm-ai-addition";
+        addition.dataset.aiChange = this.from;
+        addition.textContent = this.text;
+        return addition;
+    }
+
+    ignoreEvent(event) { return event.type !== "click"; }
+}
+
+export function trackedAIReview(hunks, bodyEnd, state, preview) {
+    const decorations = hunks.flatMap(({from, to, edit}) => [
+        ...(from < to ? [Decoration.mark({class: "cm-markdown-deletion"}).range(from, to)] : []),
+        ...(edit.replacement && preview ? [
+            Decoration.widget({widget: new TrackedAddition(edit.replacement, from), side: 1}).range(to),
+        ] : []),
+    ]);
+    if (preview && bodyEnd < state.doc.length) {
+        decorations.push(Decoration.replace({block: true, inclusiveStart: false}).range(bodyEnd, state.doc.length));
+    }
+    return [
+        EditorState.readOnly.of(true), EditorView.editable.of(false),
+        EditorView.decorations.of(Decoration.set(decorations, true)),
+    ];
+}

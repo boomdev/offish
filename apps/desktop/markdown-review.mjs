@@ -9,6 +9,7 @@ const markerPattern = /<!-- offish:(comment|insertion|deletion)-(start|end)(?: (
 const metadataPattern = /^<!-- offish:review-meta (\{[^\r\n]*?\}) -->$/gm;
 export const reviewMarkerText = /<!-- offish:(?:(?:comment|insertion|deletion)-(?:start|end)|review-meta)\b/;
 const trackChangesMarker = "<!-- offish:track-changes -->";
+export const DEFAULT_AUTHOR = "Offish User";
 
 function trackingHeader(doc, parser) {
     const first = doc.sliceString(0, 4) === "---\n" ? parser.parse(doc.toString()).topNode.firstChild : null;
@@ -133,8 +134,8 @@ function canAppendMetadata(doc, parser) {
     return parser.parse(source + probe).resolveInner(source.length, 1).name === "CommentBlock";
 }
 
-export function commentChange(from, to, text, id, date, state, parser) {
-    const metadata = {id, author: "Offish", date};
+export function commentChange(from, to, text, id, date, state, parser, author = DEFAULT_AUTHOR) {
+    const metadata = {id, author, date};
     const footer = canAppendMetadata(state.doc, parser);
     return [
         {from, insert: marker("comment-start", footer ? {id, text} : {...metadata, text})},
@@ -233,7 +234,7 @@ function commentsRemovedBy(ranges, deletions) {
     return new Set(comments.filter(comment => affectedAnchors.has(comment.commentAnchor)));
 }
 
-export function markdownReview(parser, {tracking, preview, blocked}) {
+export function markdownReview(parser, {tracking, preview, blocked, author = () => DEFAULT_AUTHOR}) {
     const document = StateField.define({
         create: state => reviewDocument(state.doc, parser),
         update: (value, tr) => tr.docChanged ? reviewDocument(tr.newDoc, parser) : value,
@@ -291,7 +292,8 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
         const keepAdjacentEditsOutside = !trackingOn && tr.isUserEvent("input");
         if (!protectMarkers && (!keepAdjacentEditsOutside || !ranges.length)) return tr;
         const removedRecords = recording ? [] : orphanedRecords(ranges, removedComments);
-        const metadata = recording ? {author: "Offish", date: new Date().toISOString()} : null;
+        const metadata = recording ? {author: author(), date: new Date().toISOString()} : null;
+        const sameAuthor = range => range.metadata.author === metadata.author || range.metadata.author === "Offish";
         const extra = [], metadataEdits = [];
         const {records} = state.field(document);
         let appendMetadata;
@@ -333,7 +335,7 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
                     : from > header.from && from <= header.to)));
             if (touchesHeader || touchesProtected || records.some(record => !removedRecords.includes(record) &&
                 (overlaps(from, to, record.from, record.to) || (from === to && from > record.from && from <= record.to))) ||
-                (insertion && insertion.metadata.author !== "Offish") ||
+                (insertion && !sameAuthor(insertion)) ||
                 (recording && reviewMarkerText.test(inserted.toString()))) {
                 prohibited = true;
                 return;
@@ -357,7 +359,7 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
                 const deleted = state.sliceDoc(from, to);
                 const adjacent = start === end && tr.isUserEvent("delete.backward") &&
                     state.field(previousBackspace) && state.selection.main.empty && ranges.find(range =>
-                        range.kind === "deletion" && range.from === to && range.metadata.author === "Offish");
+                        range.kind === "deletion" && range.from === to && sameAuthor(range));
                 if (adjacent) {
                     const opening = state.sliceDoc(adjacent.from, adjacent.contentFrom);
                     extra.push({from: start, to: start + opening.length, insert: opening + deleted});

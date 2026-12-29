@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 pub mod changesets;
 mod locations;
+pub mod persisted;
 
 #[cfg(test)]
 mod tests;
@@ -37,7 +38,7 @@ pub struct SourceReference {
     pub body_to: usize,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proposal {
     pub operation_id: String,
@@ -49,7 +50,7 @@ pub struct Proposal {
     pub source_reference: Option<SourceReference>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hunk {
     pub id: String,
@@ -604,6 +605,23 @@ impl Workspace {
         expected: Option<&[crate::sheet::LinkStamp]>,
         hook: impl FnMut(SaveStep) -> io::Result<()>,
     ) -> io::Result<Acceptance> {
+        self.accept_candidate(
+            proposal,
+            selected,
+            expected,
+            |source| proposal.select(source, selected),
+            hook,
+        )
+    }
+
+    fn accept_candidate(
+        &self,
+        proposal: &Proposal,
+        selected: &[String],
+        expected: Option<&[crate::sheet::LinkStamp]>,
+        candidate: impl FnOnce(&str) -> io::Result<(String, Vec<Hunk>)>,
+        hook: impl FnMut(SaveStep) -> io::Result<()>,
+    ) -> io::Result<Acceptance> {
         let locked = self.locked_document(&proposal.path)?;
         let captured = ReviewSnapshot::read(&locked)?;
         if captured.revision != proposal.base_revision {
@@ -612,7 +630,7 @@ impl Workspace {
             });
         }
         let source = std::str::from_utf8(&captured.bytes).map_err(io::Error::other)?;
-        let (output, remaining) = proposal.select(source, selected)?;
+        let (output, remaining) = candidate(source)?;
         let mut reviewed_stamps = None;
         if is_sheet(&locked.name) {
             if proposal.hunks.len() != 1 {
@@ -622,7 +640,9 @@ impl Workspace {
                 Ok(document) => Ok(document.text.map(|text| (text, document.revision))),
                 Err(_) => Ok(None),
             };
-            let (links, stamps) = crate::sheet::load_link_graph_snapshot(&[source, &output], read)?;
+            let before = persisted::document_body(&proposal.path, source)?;
+            let after = persisted::document_body(&proposal.path, &output)?;
+            let (links, stamps) = crate::sheet::load_link_graph_snapshot(&[before, after], read)?;
             if let Some(expected) = expected
                 && !crate::sheet::stamps_match(expected, &stamps)
             {
@@ -630,7 +650,7 @@ impl Workspace {
                     "A linked spreadsheet changed. Review the current revision.",
                 ));
             }
-            crate::sheet::review_linked(source, &output, &links)?;
+            crate::sheet::review_linked(before, after, &links)?;
             reviewed_stamps = Some(stamps);
         }
         let private = self.review_private()?;

@@ -24,11 +24,11 @@ function button(label, run, symbol) {
     return control;
 }
 
-export function markdownControls({toolbar, review, popup, current, parser, status, findDocuments, documentLink, openLink}) {
+export function markdownControls({toolbar, review, popup, current, parser, status, findDocuments, documentLink, openLink, author, pendingRanges, resolveAI}) {
     let form, reviewState, clickedPosition, showSelectedComment, dismissed;
-    const available = ({view, item}) => view && item?.markdownReview && !item.review && !item.reviewBusy;
+    const available = ({view, item}) => view && item?.markdownReview && (!item.review || item.pendingAI) && !item.reviewBusy;
     const editable = context => available(context) && !context.view.state.readOnly;
-    const reviewRanges = ({view, item}) => view.state.field(item.markdownReview.field);
+    const reviewRanges = ({view, item}) => item.pendingAI ? pendingRanges(item, view.state) : view.state.field(item.markdownReview.field);
     let parsedDoc, tree;
     const syntax = state => {
         if (parsedDoc !== state.doc) {
@@ -306,7 +306,7 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
                     else view.focus();
                 } else {
                     const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-                    apply(view, commentChange(range.from, range.to, text, id, new Date().toISOString(), state, parser),
+                    apply(view, commentChange(range.from, range.to, text, id, new Date().toISOString(), state, parser, author()),
                         "input.review", range.from);
                 }
             };
@@ -400,7 +400,7 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         if (reviewState?.position !== position || reviewState?.ranges !== ranges || reviewState?.anchor !== anchor) {
             review.replaceChildren();
             reviewState = {position, ranges, anchor};
-            const stillCurrent = () => current().view === view && view.state.field(item.markdownReview.field) === ranges;
+            const stillCurrent = () => current().view === view && reviewRanges(context) === ranges;
             for (const group of groups) renderReviewGroup(group, ranges, view, stillCurrent);
         }
         place(review, view, position, undefined, toolbar.hidden ? 0 : toolbar.offsetHeight + 4);
@@ -425,7 +425,7 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             }
             const title = document.createElement("strong");
             const {author, date, text} = range.metadata;
-            const kind = {comment: "Comment", insertion: "Insertion", deletion: "Deletion"}[range.kind];
+            const kind = {comment: "Comment", insertion: "Insertion", deletion: "Deletion", replacement: "Replacement"}[range.kind];
             title.textContent = isComment && author ? kind + " by " + author : kind;
             details.append(title);
             if (!isComment && author) {
@@ -446,11 +446,12 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
                 message.textContent = text;
                 entry.append(message);
             }
-            if (!view.state.readOnly) {
+            if (!view.state.readOnly || range.ai) {
                 const actions = document.createElement("div");
                 actions.className = "entry-buttons";
                 const resolve = accept => {
                     if (!stillCurrent()) return;
+                    if (range.ai) return resolveAI(range, accept);
                     const changes = resolveReviewRange(range, accept, ranges);
                     if (!changes) return status("Resolve the overlapping comment or change first.");
                     apply(view, changes, "input.review", isComment ? target.from : undefined);
@@ -587,7 +588,9 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         selectionChanged() { clickedPosition = showSelectedComment = dismissed = null; },
         click(view, event) {
             if (!event.target.closest(".cm-markdown-comment, .cm-markdown-insertion, .cm-markdown-deletion")) return;
-            clickedPosition = view.posAtCoords({x: event.clientX, y: event.clientY});
+            const addition = event.target.closest("[data-ai-change]");
+            clickedPosition = addition ? Number(addition.dataset.aiChange) :
+                view.posAtCoords({x: event.clientX, y: event.clientY});
             dismissed = false;
             position();
         },

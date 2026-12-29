@@ -80,6 +80,120 @@ fn proposal(workspace: &Workspace) -> Proposal {
     }
 }
 
+#[test]
+fn pending_ai_markdown_reopens_rebases_and_keeps_a_checkpoint() {
+    let fixture = Fixture::new();
+    let workspace = fixture.open();
+    workspace
+        .stage_ai_edit(
+            PATH,
+            &proposal(&workspace),
+            1,
+            "2026-01-02T03:04:05Z".into(),
+        )
+        .unwrap();
+    let reopened = fixture.open();
+    let staged = reopened.read(PATH).unwrap();
+    let pending = reopened.pending_ai_edit(PATH).unwrap().unwrap();
+    assert!(!pending.stale);
+    assert_eq!(pending.author, "AI");
+    assert_eq!(
+        &staged.text.as_deref().unwrap()[..pending.body_bytes],
+        ORIGINAL
+    );
+    let accepted = reopened
+        .decide_ai_edit(PATH, &staged.revision, &["seats".into()], true, None)
+        .unwrap();
+    assert!(accepted.checkpoint_id.is_some());
+    let remaining = reopened.pending_ai_edit(PATH).unwrap().unwrap();
+    assert_eq!(remaining.proposal.hunks[0].id, "marker");
+    assert_eq!(
+        &accepted.disk.text.as_deref().unwrap()[..remaining.body_bytes],
+        PARTIAL
+    );
+    let rejected = reopened
+        .decide_ai_edit(
+            PATH,
+            &accepted.disk.revision,
+            &["marker".into()],
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(rejected.disk.text.as_deref(), Some(PARTIAL));
+    assert!(reopened.pending_ai_edit(PATH).unwrap().is_none());
+}
+
+#[test]
+fn pending_ai_sheet_is_ignored_by_the_grid_and_detects_external_body_changes() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("workspace");
+    let path = "book.sheet";
+    let source = "version: 1\r\ndata:\r\n  A1: 1\r\n";
+    fs::write(root.join(path), source).unwrap();
+    let workspace = fixture.open();
+    let proposal = Proposal {
+        operation_id: "sheet-tracked".into(),
+        path: path.into(),
+        base_revision: workspace.read(path).unwrap().revision,
+        profile: PROFILE_VERSION,
+        hunks: vec![hunk(source, "a1", "A1: 1", "A1: 2")],
+        source_reference: None,
+    };
+    workspace
+        .stage_ai_edit(path, &proposal, 1, String::new())
+        .unwrap();
+    let disk = workspace.read(path).unwrap();
+    let source_with_markers = disk.text.unwrap();
+    assert_eq!(
+        offish_sheet::parse_document(&source_with_markers)
+            .unwrap()
+            .cells,
+        offish_sheet::parse_document(source).unwrap().cells,
+    );
+    let accepted = fixture
+        .open()
+        .decide_ai_edit(path, &disk.revision, &["a1".into()], true, Some(&[]))
+        .unwrap();
+    assert!(accepted.checkpoint_id.is_some());
+    assert_eq!(
+        accepted.disk.text.as_deref(),
+        Some("version: 1\r\ndata:\r\n  A1: 2\r\n")
+    );
+    assert!(workspace.pending_ai_edit(path).unwrap().is_none());
+    fs::write(
+        root.join(path),
+        source_with_markers.replacen("A1: 1", "A1: 3", 1),
+    )
+    .unwrap();
+    let pending = fixture.open().pending_ai_edit(path).unwrap().unwrap();
+    assert!(pending.stale);
+    assert!(
+        workspace
+            .decide_ai_edit(
+                path,
+                &pending.proposal.base_revision,
+                &["a1".into()],
+                true,
+                None
+            )
+            .is_err()
+    );
+    let rejected = workspace
+        .decide_ai_edit(
+            path,
+            &pending.proposal.base_revision,
+            &["a1".into()],
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        rejected.disk.text.as_deref(),
+        Some("version: 1\r\ndata:\r\n  A1: 3\r\n")
+    );
+}
+
 fn commit(
     workspace: &Workspace,
     proposal: &Proposal,

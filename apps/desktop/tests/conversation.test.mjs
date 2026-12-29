@@ -912,15 +912,18 @@ test("workspace session reset keeps the chat transcript and draft", async t => {
     assert.equal(document.activeElement, $("chat-library-open"));
 });
 
-test("switching and closing chats isolate drafts and late replies", async t => {
+test("switching chats isolates drafts and saves a completed background edit without revealing it", async t => {
     const $ = fixtureDOM(t);
     const deferred = Promise.withResolvers();
     t.mock.timers.enable({apis: ["setTimeout"]});
     let active = 1;
     let entries = [{id: 1, title: "Alder", open: true}, {id: 2, title: "Birch", open: true}];
     const request = [];
+    const stagedReviews = [];
     const scope = 9;
-    const reset = setupChatConversation({...setting, invoke(command, args) {
+    const reset = setupChatConversation({...setting, reviewProposal(value, options) {
+        stagedReviews.push({value, options});
+    }, invoke(command, args) {
         switch (command) {
             case "list_chats": return {...structuredClone({active, chats: entries}), scope};
             case "chat_settings": return {provider: "", model: "", effort: "", fast: false, mode: "ask"};
@@ -968,14 +971,16 @@ test("switching and closing chats isolate drafts and late replies", async t => {
     await $("chat-library-list").children.item(1).children.item(0).onclick();
     assert.equal(prompt.value, "Birch draft");
 
+    const staged = {kind: "edit", path: "root-0/brief.md", proposal: {operation_id: "alder-turn"}};
     deferred.resolve({type: "done", title: "Alder planning", message: {id: "alder-turn", prompt: "Alder fact",
-        answer: "Alder completed in the background", outcome: "complete"}, staged: null});
+        answer: "Alder completed in the background", outcome: "complete"}, staged});
     await deferred.promise;
     await Promise.resolve();
     assert.equal(transcript.children.length, 1);
     assert.equal(tab(0).textContent, "Alder planning");
     assert.equal(tab(1).textContent, "Birch");
     assert.equal(transcript.children.item(0).children.item(1).textContent, "Birch answer");
+    assert.deepEqual(stagedReviews, [{value: {...staged, chatId: 1}, options: {reveal: false}}]);
 
     $("conversation-provider").value = "offline";
     await $("conversation-form").onsubmit({preventDefault() {}});

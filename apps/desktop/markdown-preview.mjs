@@ -525,12 +525,13 @@ function displayCell(state, cell) {
     return lines.join("\n");
 }
 
-function parsedTables(state, actions, structure) {
+function parsedTables(state, actions, structure, revisions) {
     const tables = [];
     syntaxTree(state).iterate({enter(node) {
         if (node.name !== "Table") return !["Paragraph", "FrontMatter", "HTMLBlock", "CommentBlock"].includes(node.name);
         // Keep annotated cells in the editor so their inline review ranges stay visible.
-        if (reviewMarkerText.test(state.sliceDoc(node.from, node.to))) return false;
+        if (reviewMarkerText.test(state.sliceDoc(node.from, node.to)) ||
+            revisions.some(range => range.from <= node.to && range.to >= node.from)) return false;
         const rows = [];
         for (let row = node.node.firstChild; row; row = row.nextSibling) {
             if (row.name !== "TableHeader" && row.name !== "TableRow") continue;
@@ -563,8 +564,8 @@ function parsedTables(state, actions, structure) {
     return tables;
 }
 
-function tablePreview(simple, actions, structure) {
-    function tableState(state, tables = parsedTables(state, actions, structure)) {
+function tablePreview(simple, actions, structure, revisions) {
+    function tableState(state, tables = parsedTables(state, actions, structure, revisions(state))) {
         const visible = simple || actions ? tables : tables.filter(({from, to}) => !selected(state, from, to));
         return {tables, decorations: Decoration.set(visible, true)};
     }
@@ -610,7 +611,7 @@ function tablePreview(simple, actions, structure) {
     ])) : []];
 }
 
-export function markdownPreview(loadImage, {simple = false, actions, structure, openLink} = {}) {
+export function markdownPreview(loadImage, {simple = false, actions, structure, openLink, revisions = () => []} = {}) {
     const inline = ViewPlugin.fromClass(class {
         constructor(view) { this.draw(view); }
         draw(view) {
@@ -627,7 +628,7 @@ export function markdownPreview(loadImage, {simple = false, actions, structure, 
     // CodeMirror's cursor commands can cross inline replacements without relying on DOM caret positions.
     const move = command => view => !view.composing && command(view);
     return [previewLanguage, EditorView.editorAttributes.of({class: "cm-markdown-preview"}),
-        inline, tablePreview(simple, actions, structure), markdownToc(previewLanguage.parser),
+        inline, tablePreview(simple, actions, structure, revisions), markdownToc(previewLanguage.parser),
         EditorView.atomicRanges.of(view => view.plugin(inline)?.atomic ?? Decoration.none),
         Prec.high(keymap.of([
             {key: "ArrowLeft", run: move(cursorCharLeft), shift: move(selectCharLeft)},

@@ -1363,6 +1363,17 @@ export function setupConversation({invoke, revealCitation, getActiveDocument, ge
                         : "The turn was interrupted.";
                 }
                 if (owner !== chat) {
+                    if (owner.staged?.kind === "edit" && !owner.staged.proposal?.source_reference) {
+                        try {
+                            await reviewProposal({...owner.staged, chatId: owner.id}, {reveal: false});
+                            if (!current()) return;
+                            owner.staged = null;
+                            owner.status = "Pending revisions saved in the document.";
+                        } catch (error) {
+                            if (!current()) return;
+                            owner.status = `Proposal ready. ${error}`;
+                        }
+                    }
                     render();
                     return;
                 }

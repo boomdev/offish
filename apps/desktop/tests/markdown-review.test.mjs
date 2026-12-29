@@ -114,7 +114,7 @@ test("comments on the same visible text group by creation date and can be edited
     const edited = editedRanges.find(range => range.metadata.id === "earlier");
     assert.equal(edited.metadata.text, corrected);
     assert.equal(edited.metadata.date, date);
-    assert.equal(edited.metadata.author, "Offish");
+    assert.equal(edited.metadata.author, "Offish User");
     assert.equal(reviewGroupsAt(editedRanges, state.doc.toString().indexOf("ighlighted"))[0].length, 2);
     state = state.update({changes: resolveReviewRange(edited, true, editedRanges)}).state;
     assert.deepEqual(reviewRanges(state.doc, parser).map(range => range.metadata.id), ["later", "shorter"]);
@@ -323,7 +323,7 @@ test("consecutive Backspaces share one deletion and one footer record", () => {
     assert.equal(second.sliceDoc(range.contentFrom, range.contentTo), "😀 ");
     assert.equal(second.selection.main.head, range.from);
     assert.equal(second.sliceDoc().match(/offish:review-meta/g).length, 1);
-    assert.equal(range.metadata.author, "Offish");
+    assert.equal(range.metadata.author, "Offish User");
     assert.doesNotMatch(second.sliceDoc(range.from, range.contentFrom), /author|date/);
     const rejected = second.update({changes: resolveReviewRange(range, false), userEvent: "input.review"});
     assert.equal(rejected.newDoc.toString(), state.doc.toString());

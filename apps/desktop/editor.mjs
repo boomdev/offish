@@ -6,10 +6,10 @@ import { isSaveShortcut, saveShortcut } from "./save-shortcut.mjs";
 import { citationRange, setupConversation } from "./conversation.mjs";
 import { fitPanes, paneWidth, toggleFocusMode, toggleSidePane } from "./layout.mjs";
 import { setupTabDrag, setupTabScroll } from "./tab-scroll.mjs";
-import { inlineReview, reviewHunks } from "./inline-review.mjs";
+import { inlineReview, reviewHunks, trackedAIReview } from "./inline-review.mjs";
 import { listEnter, listTab } from "./list-enter.mjs";
 import { markdownPreview, markdownWordCount, previewLanguage } from "./markdown-preview.mjs";
-import { markdownReview, markdownStart, trackChangesEdit } from "./markdown-review.mjs";
+import { DEFAULT_AUTHOR, markdownReview, markdownStart, resolveReviewRange, trackChangesEdit } from "./markdown-review.mjs";
 import { markdownControls } from "./markdown-controls.mjs";
 import { previewLinkTarget, workspaceDocumentLink } from "./markdown-format.mjs";
 import { tableExit, tableStructureChanges } from "./markdown-table.mjs";
@@ -29,6 +29,7 @@ import { fileIconName, icon, hydrateIcons } from "./icons.mjs";
 
 const { invoke } = window.__TAURI__.core;
 const $ = id => document.getElementById(id);
+let markdownAuthor = localStorage.getItem("offish.markdownAuthor")?.trim() || DEFAULT_AUTHOR;
 const themes = setupThemes(invoke);
 hydrateIcons();
 document.querySelectorAll(".tab-scroll").forEach(setupTabScroll);
@@ -225,8 +226,43 @@ function anchorPanePopover(popover, anchor) {
 }
 anchorPanePopover(checkpointPopover, $("checkpoint-open"));
 anchorPanePopover($("conversation-settings"), $("conversation-toolbar"));
+const changesToolbar = $("markdown-changes-toolbar");
+const trackingControl = $("markdown-tracking");
+const changesToggle = $("markdown-changes-open");
+let changesToolbarDocument = null;
+function closeChangesToolbar() {
+    if (changesToolbar.matches(":popover-open")) changesToolbar.hidePopover();
+}
+function positionChangesToolbar() {
+    if (!changesToolbar.matches(":popover-open")) return;
+    const bounds = (trackingControl.hidden ? $("editor-tabs") : trackingControl).getBoundingClientRect();
+    const left = trackingControl.hidden ? bounds.right - changesToolbar.offsetWidth : bounds.left;
+    changesToolbar.style.left = `${Math.max(4, Math.min(left, innerWidth - changesToolbar.offsetWidth - 4))}px`;
+    changesToolbar.style.top = `${bounds.bottom + 4}px`;
+}
+changesToolbar.addEventListener("beforetoggle", event => {
+    changesToolbarDocument = event.newState === "open" ? active : null;
+});
+changesToolbar.addEventListener("toggle", () => {
+    changesToggle.setAttribute("aria-expanded", String(changesToolbar.matches(":popover-open")));
+    positionChangesToolbar();
+});
+new ResizeObserver(positionChangesToolbar).observe($("editor-tabs"));
+window.addEventListener("resize", positionChangesToolbar);
+document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || event.isComposing || !changesToolbar.matches(":popover-open")) return;
+    const fromToolbar = changesToolbar.contains(document.activeElement);
+    closeChangesToolbar();
+    if (fromToolbar) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (trackingControl.hidden) focusEditorView();
+        else changesToggle.focus();
+    }
+}, true);
 
 function renderTabs() {
+    if (changesToolbarDocument && documents.get(changesToolbarDocument.path) !== changesToolbarDocument) closeChangesToolbar();
     resetConversation.refreshDocument();
     $("editor-tabs").hidden = documents.size === 0;
     const pdfDerivative = Boolean(active && canPreview(active) && active.pdfInspection?.recognized);
@@ -256,6 +292,7 @@ function closeTab(item) {
     if (choosing || mutating) return;
     if (item.saving) return status("Wait for the save to finish.");
     if (hasChanges(item) && !window.confirm(`Discard unsaved changes to ${filename(item.path)}?`)) return;
+    if (item === active || item === changesToolbarDocument) closeChangesToolbar();
     item.cellDraft = null;
     clearPdfReviewSource(item);
     const tabs = [...documents.values()];
@@ -390,6 +427,8 @@ function setBase(item, base) {
     item.editorState = null;
     item.cellDraft = null;
     item.review = null;
+    item.pendingAI = null;
+    item.aiRanges = null;
     item.reviewPreimage = null;
     const text = base.text ?? "";
     const unsupported = /\r(?!\n)/.test(text) ||
@@ -464,16 +503,18 @@ function renderDocumentMode() {
     const button = $("document-mode");
     const current = activeDocumentMode();
     const tracking = $("markdown-track-changes");
-    tracking.hidden = !canPreview(active);
+    trackingControl.hidden = !canPreview(active);
     tracking.disabled = Boolean(active?.saving || active?.review || active?.reviewBusy || active?.conflict);
     tracking.setAttribute("aria-pressed", String(Boolean(active?.editorState && active.markdownReview?.trackingEnabled(active.editorState))));
+    updateChangeToolbar();
     button.hidden = !current;
-    if (!current) return;
+    if (!current) return positionChangesToolbar();
     const options = documentModes[current.kind];
     const label = options.find(([value]) => value === current.value)?.[1] ?? options[0][1];
     button.textContent = label;
     button.disabled = Boolean(active?.reviewBusy);
     button.setAttribute("aria-label", `${label}. Switch mode`);
+    positionChangesToolbar();
 }
 
 function sourceLineNumbers(item) {
@@ -647,17 +688,18 @@ function renderSheetReview(item) {
     title.textContent = "Proposed spreadsheet changes";
     const direct = document.createElement("div");
     direct.className = "sheet-results";
-    direct.textContent = (summary.direct ?? []).join("\n") || "No cell changes";
+    direct.textContent = item.pendingAI?.stale ? "The spreadsheet changed. Reject this review before requesting another." :
+        (summary.direct ?? []).join("\n") || "No cell changes";
     const recalc = document.createElement("div");
     recalc.className = "sheet-results";
     recalc.textContent = "Recalculated\n" + ((summary.recalculated ?? []).join("\n") || "No other results changed");
     const actions = document.createElement("div");
     actions.className = "review-actions";
-    const hunk = item.editorState ? reviewHunks(item.editorState, item.text, item.review)[0] : {id: item.review.hunks[0]?.id};
+    const hunk = item.review.hunks[0];
     const accept = document.createElement("button");
     accept.type = "button";
     accept.textContent = "Accept";
-    accept.disabled = Boolean(item.reviewBusy);
+    accept.disabled = Boolean(item.reviewBusy || item.pendingAI?.stale);
     accept.dataset.reviewAccept = hunk.id ?? "document";
     accept.onclick = () => decideReview(item, true, hunk).catch(report);
     const reject = document.createElement("button");
@@ -764,6 +806,7 @@ function previewFor(item) {
         path: item.path, reference,
     }), {
         simple,
+        revisions: state => item.pendingAI ? pendingRanges(item, state) : [],
         actions: tableActions(item),
         openLink: destination => openPreviewLink(item, destination).catch(report),
         async structure(view, from, to, operation, row, column) {
@@ -811,6 +854,7 @@ function markdownReviewFor(item) {
         tracking: state => !item.review && !item.reviewBusy && review.trackingEnabled(state),
         preview: () => usePreview(item) && !item.review,
         blocked: status,
+        author: () => markdownAuthor,
     });
     return review;
 }
@@ -859,6 +903,168 @@ async function toggleMarkdownTracking() {
     }
 }
 $("markdown-track-changes").onclick = () => toggleMarkdownTracking().catch(report);
+
+function trackedChanges(state = editor?.state) {
+    if (!state || !active?.markdownReview || active.reviewBusy) return [];
+    if (active.pendingAI) return state.sliceDoc() === active.text.replace(/^\uFEFF/, "") ? pendingRanges(active, state) : [];
+    if (active.review) return [];
+    return state.field(active.markdownReview.field, false)?.filter(range => range.kind !== "comment") ?? [];
+}
+
+function pendingRanges(item, state) {
+    if (!item.pendingAI || item.pendingAI.stale) return [];
+    if (item.aiRanges?.doc === state.doc) return item.aiRanges.ranges;
+    const ranges = reviewHunks(state, item.text, item.review).map(hunk => ({
+        ...hunk, ai: true, contentFrom: hunk.from, contentTo: hunk.to,
+        kind: hunk.edit.expected ? (hunk.edit.replacement ? "replacement" : "deletion") : "insertion",
+        metadata: {author: item.pendingAI.author, date: item.pendingAI.date},
+    }));
+    item.aiRanges = {doc: state.doc, ranges};
+    return ranges;
+}
+
+function decodePrefix(source, bytes) {
+    return new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(new TextEncoder().encode(source).subarray(0, bytes));
+}
+
+async function readPendingAI(path, base, kind) {
+    if (!base.text?.includes("offish:ai-review ")) return;
+    const pending = await invoke("pending_ai_edit", {path});
+    if (!pending || pending.proposal.base_revision !== base.revision) return;
+    if (kind === "sheet" && !pending.stale) {
+        const source = decodePrefix(base.text, pending.body_bytes);
+        const [{edit}] = pending.proposal.hunks;
+        const candidate = decodePrefix(source, edit.from) + edit.replacement +
+            source.slice(decodePrefix(source, edit.to).length);
+        try {
+            pending.sheetReview = await invoke("sheet_review", {source, candidate, path});
+        } catch (error) {
+            pending.stale = true;
+            report(error);
+        }
+    }
+    return pending;
+}
+
+function installPendingAI(item, pending) {
+    if (!pending) return;
+    item.pendingAI = pending;
+    item.review = pending.proposal;
+    item.sheetReview = pending.sheetReview;
+}
+
+async function loadPendingAI(item) {
+    const {path, base, kind} = item;
+    const pending = await readPendingAI(path, base, kind);
+    if (item.base === base) installPendingAI(item, pending);
+}
+
+async function stageDocumentRevision(path, proposal, chatId, item, reveal) {
+    const epoch = viewEpoch;
+    if (item) {
+        item.saving = item.reviewBusy = true;
+        updateReviewEditor(item);
+        renderTabs();
+    }
+    try {
+        const result = await invoke("stage_ai_edit", {path, proposal, chatId, date: new Date().toISOString()});
+        if (result.status === "conflict") throw new Error("The document changed. Request a new edit.");
+        if (!item || epoch !== viewEpoch || documents.get(path) !== item) return;
+        const staged = await invoke("read_document", {path});
+        if (staged.revision !== result.revision) throw new Error("The document changed after staging the review.");
+        const pending = await readPendingAI(path, staged, item.kind);
+        if (epoch !== viewEpoch || documents.get(path) !== item) return;
+        setBase(item, staged);
+        installPendingAI(item, pending);
+    } finally {
+        if (item) {
+            item.saving = item.reviewBusy = false;
+            if (epoch === viewEpoch && documents.get(path) === item) {
+                if (item.pendingAI && (reveal || active === item)) display(item, false);
+                else if (item.editorState) updateReviewEditor(item);
+                renderTabs();
+                renderDetails();
+            }
+        }
+    }
+    if (reveal) focusReviewHunk(item);
+}
+
+function currentChange(changes, position) {
+    return changes.find(range => position >= range.from && position <= range.to);
+}
+
+function updateChangeToolbar() {
+    const changes = trackedChanges();
+    const current = changes.length && currentChange(changes, editor.state.selection.main.head);
+    for (const action of ["previous", "next", "accept-all", "reject-all"]) {
+        $("markdown-change-" + action).disabled = !changes.length;
+    }
+    if (active?.pendingAI?.stale && !active.reviewBusy) $("markdown-change-reject-all").disabled = false;
+    for (const action of ["accept", "reject"]) $("markdown-change-" + action).disabled = !current;
+}
+
+function goToChange(direction) {
+    if (!editor) return;
+    const changes = trackedChanges();
+    const position = editor.state.selection.main.head;
+    const next = direction > 0
+        ? changes.find(range => range.from > position) ?? changes[0]
+        : changes.findLast(range => range.to < position) ?? changes.at(-1);
+    if (next) editor.dispatch({selection: {anchor: next.contentFrom}, scrollIntoView: true});
+    editor.focus();
+}
+
+function resolveChangesFromToolbar(accept, all, stay) {
+    const view = editor;
+    const changes = trackedChanges();
+    if (!view) return;
+    if (active?.pendingAI) {
+        const item = active;
+        const position = view.state.selection.main.head;
+        const ids = all ? item.review.hunks.map(hunk => hunk.id)
+            : [currentChange(changes, position)?.id].filter(Boolean);
+        if (ids.length) {
+            decidePendingAI(item, accept, ids, all || stay).then(resolved => {
+                if (resolved && all && active === item && !item.pendingAI) resolveChangesFromToolbar(accept, true, true);
+            }).catch(report);
+        }
+        return;
+    }
+    if (view.state.readOnly || !changes.length) return;
+    const field = active.markdownReview.field;
+    const {state} = view;
+    let draft = state;
+    let combined = state.changes([]);
+    const current = currentChange(changes, state.selection.main.head);
+    if (!all && !current) return;
+    for (let remaining = all ? changes : [current]; remaining.length;) {
+        const range = remaining[0];
+        const resolved = resolveReviewRange(range, accept, draft.field(field));
+        if (!resolved) return status("Resolve the overlapping comment or change first.");
+        const step = draft.changes(resolved);
+        combined = combined.compose(step);
+        if (!all) break;
+        draft = draft.update({changes: step, filter: false}).state;
+        remaining = trackedChanges(draft);
+    }
+    const position = combined.mapPos(state.selection.main.head);
+    let next;
+    if (!all && !stay) {
+        const after = trackedChanges(state.update({changes: combined, filter: false}).state);
+        next = after.find(range => range.from >= combined.mapPos(current.to)) ?? after[0];
+    }
+    view.dispatch({changes: combined, selection: {anchor: next?.contentFrom ?? position},
+        scrollIntoView: true, userEvent: "input.review", annotations: isolateHistory.of("full")});
+    view.focus();
+}
+
+$("markdown-change-previous").onclick = () => goToChange(-1);
+$("markdown-change-next").onclick = () => goToChange(1);
+$("markdown-change-accept").onclick = event => resolveChangesFromToolbar(true, false, event.ctrlKey);
+$("markdown-change-reject").onclick = event => resolveChangesFromToolbar(false, false, event.ctrlKey);
+$("markdown-change-accept-all").onclick = () => resolveChangesFromToolbar(true, true, true);
+$("markdown-change-reject-all").onclick = () => resolveChangesFromToolbar(false, true, true);
 
 function bytesToBlobUrl(bytes, mime = "image/png") {
     return URL.createObjectURL(new Blob([new Uint8Array(bytes)], {type: mime}));
@@ -948,13 +1154,22 @@ function reviewFor(item, state) {
         loading: true,
         error: "",
     }) : null;
-    const hunks = reviewHunks(state, item.text, item.review);
     if (item.kind === "sheet") {
         return [EditorState.readOnly.of(true), EditorView.editable.of(false)];
     }
+    if (item.pendingAI) {
+        const body = decodePrefix(item.text, item.pendingAI.body_bytes).replace(/^\uFEFF/, "");
+        const hunks = item.pendingAI.stale ? [] : reviewHunks(state, item.text, item.review);
+        return trackedAIReview(hunks, state.toText(body).length, state, usePreview(item));
+    }
+    const hunks = reviewHunks(state, item.text, item.review);
     return inlineReview(hunks, item.reviewBusy,
         (accept, hunk) => decideReview(item, accept, hunk).catch(report),
         index => focusReviewHunk(item, index), reference);
+}
+
+function reviewPreviewFor(item) {
+    return item.review && !item.pendingAI ? [] : previewFor(item);
 }
 
 function updateReviewEditor(item) {
@@ -964,12 +1179,12 @@ function updateReviewEditor(item) {
             else syncSheet(item);
         }
         editor.dispatch({effects: [
-            editorPreview.reconfigure(item.review ? [] : previewFor(item)),
+            editorPreview.reconfigure(reviewPreviewFor(item)),
             editorReview.reconfigure(reviewFor(item, editor.state)),
         ]});
     } else if (item.editorState) {
         item.editorState = item.editorState.update({effects: [
-            editorPreview.reconfigure(item.review ? [] : previewFor(item)),
+            editorPreview.reconfigure(reviewPreviewFor(item)),
             editorReview.reconfigure(reviewFor(item, item.editorState)),
         ]}).state;
     }
@@ -981,7 +1196,7 @@ const canReview = item => reviewable(item) && !item.sheetProblem && !hasChanges(
 
 function renderReview() {
     const item = active;
-    const reviewing = Boolean(item?.review);
+    const reviewing = Boolean(item?.review && (!item.pendingAI || item.kind === "sheet" || item.pendingAI.stale));
     const pending = item?.reviewHistory?.recovery === "conflict";
     const available = canReview(item) && !pending;
     const checkpoints = item?.reviewHistory?.checkpoints ?? [];
@@ -1016,7 +1231,7 @@ function renderReview() {
     $("review-preimage").hidden = $("review-preimage").labels[0].hidden =
         $("review-keep-disk").hidden = preimage == null;
     if ($("review-preimage").value !== (preimage ?? "")) $("review-preimage").value = preimage ?? "";
-    const message = {
+    const message = item?.pendingAI?.stale ? "The document or a linked input changed. Reject the pending AI revisions before starting another review." : {
         original_on_disk: "Review was interrupted. The original is on disk. You can start a fresh review.",
         committed: "An interrupted review was recovered. Check the current file and its checkpoints.",
         conflict: "Review was interrupted and the file changed. Compare the saved preimage with the current file.",
@@ -1052,6 +1267,13 @@ function focusReviewHunk(item, index = 0) {
         });
         return;
     }
+    if (item.pendingAI) {
+        const ranges = pendingRanges(item, view.state);
+        const range = ranges[Math.min(index, ranges.length - 1)];
+        if (range) view.dispatch({selection: {anchor: range.contentFrom}, scrollIntoView: true});
+        view.focus();
+        return;
+    }
     const hunks = reviewHunks(view.state, item.text, proposal);
     const {id, anchor} = hunks[Math.min(index, hunks.length - 1)];
     view.dispatch({effects: EditorView.scrollIntoView(anchor, {y: "center"})});
@@ -1084,12 +1306,13 @@ async function reviewOperation(item, operation, action) {
     }
 }
 
-function installReviewVersion(item, base, remaining = null) {
+async function installReviewVersion(item, base, remaining = null) {
     setBase(item, base);
     if (!remaining) clearPdfReviewSource(item);
     item.review = remaining;
     item.conflict = null;
     item.reviewHistory = null;
+    if (!remaining) await loadPendingAI(item).catch(report);
     if (active === item) display(item, false);
     loadPdfInspection(item).catch(() => {});
 }
@@ -1111,6 +1334,7 @@ async function confirmCheckpoint(action, id, message) {
 async function decideReview(item, accept, hunk) {
     const proposal = item.review;
     if (!proposal || item.saving || active !== item) return;
+    if (item.pendingAI) return decidePendingAI(item, accept, [hunk.id]);
     if (item.kind === "sheet" && item.editorState) {
         hunk = reviewHunks(item.editorState, item.text, proposal).find(entry => entry.id === hunk.id) ?? hunk;
     }
@@ -1163,10 +1387,10 @@ async function decideReview(item, accept, hunk) {
                 dependencies: item.kind === "sheet" ? item.sheetReview?.dependencies ?? [] : null,
             });
             if (result.status === "conflict") {
-                installReviewVersion(item, result.disk);
+                await installReviewVersion(item, result.disk);
                 status("The file changed on disk. The proposal was dismissed.");
             } else {
-                installReviewVersion(item, {revision: result.revision, text}, result.remaining);
+                await installReviewVersion(item, {revision: result.revision, text}, result.remaining);
                 status(`Change accepted. Checkpoint #${result.checkpoint_id} saved.`);
             }
             await loadReviewHistory(item).catch(report);
@@ -1175,9 +1399,44 @@ async function decideReview(item, accept, hunk) {
     focusReviewHunk(item, index);
 }
 
+async function decidePendingAI(item, accept, ids, stay = false) {
+    if (!item.pendingAI || (accept && item.pendingAI.stale) || item.saving) return;
+    const aliases = matchingFileViews(item.path, fileViews(), branches.get("") ?? []);
+    if (aliases.some(view => view.path !== item.path && view.blocked)) {
+        return status("Save or close the other view of this file before resolving the change.");
+    }
+    const state = editor.state;
+    let position = state.selection.main.head;
+    if (stay && accept && item.kind === "markdown") {
+        const applied = pendingRanges(item, state).filter(range => ids.includes(range.id));
+        position = state.changes(applied.map(({from, to, edit}) => ({from, to, insert: edit.replacement}))).mapPos(position);
+    }
+    const index = Math.max(0, item.review.hunks.findIndex(hunk => hunk.id === ids[0]));
+    const resolved = await reviewOperation(item, "Could not resolve the AI change", async ({path, base}) => {
+        const result = await invoke("decide_ai_edit", {path, base, selected: ids, accept,
+            dependencies: item.kind === "sheet" ? item.sheetReview?.dependencies ?? null : null});
+        if (documents.get(path) !== item) return;
+        setBase(item, result.disk);
+        item.reviewHistory = null;
+        await loadPendingAI(item);
+        if (active === item) display(item, false);
+        if (result.conflict) status("The file changed on disk. Review the current revision.");
+        else status(result.checkpoint_id ? `Change accepted. Checkpoint #${result.checkpoint_id} saved.` : "Change rejected.");
+        await loadReviewHistory(item).catch(report);
+        return !result.conflict;
+    });
+    if (active !== item || !resolved) return false;
+    if (stay && item.kind === "markdown" && editor) {
+        editor.dispatch({selection: {anchor: Math.min(position, editor.state.doc.length)}, scrollIntoView: true});
+        editor.focus();
+    } else focusReviewHunk(item, index < (item.review?.hunks.length ?? 0) ? index : 0);
+    return true;
+}
+
 $("review-jump").onclick = () => focusReviewHunk(active);
 $("review-close").onclick = () => {
     const item = active;
+    if (item?.pendingAI) return decidePendingAI(item, false, item.review.hunks.map(hunk => hunk.id), true).catch(report);
     const proposal = item?.review;
     if ((proposal?.source_reference || proposal?.operation_id?.startsWith("ws-")) && item.reviewChat != null) {
         invoke("note_review_decision", {
@@ -1206,10 +1465,10 @@ $("review-restore").onclick = async () => {
     await reviewOperation(item, "Could not restore checkpoint", async args => {
         const [result, text] = await invoke("restore_review_checkpoint", {...args, id});
         if (result.status === "conflict") {
-            installReviewVersion(item, result.disk);
+            await installReviewVersion(item, result.disk);
             status("Restore stopped because the disk version changed.");
         } else {
-            installReviewVersion(item, {revision: result.revision, text});
+            await installReviewVersion(item, {revision: result.revision, text});
             status(`Checkpoint #${id} restored.`);
         }
         await loadReviewHistory(item).catch(report);
@@ -1256,14 +1515,15 @@ $("review-keep-disk").onclick = async () => {
 function configureMarkdownMode(item, mode) {
     item.markdownMode = mode;
     editor.dispatch({effects: [
-        editorPreview.reconfigure(previewFor(item)),
+        editorPreview.reconfigure(reviewPreviewFor(item)),
         editorLines.reconfigure(sourceLineNumbers(item)),
+        ...(item.pendingAI ? [editorReview.reconfigure(reviewFor(item, editor.state))] : []),
     ]});
     renderDocumentMode();
 }
 
 async function setMarkdownMode(item, mode) {
-    if (!editor || !canPreview(item) || item.review || item.reviewBusy) return;
+    if (!editor || !canPreview(item) || (item.review && !item.pendingAI) || item.reviewBusy) return;
     try {
         await applyCell(item);
         if (active !== item) return;
@@ -1458,7 +1718,7 @@ function display(item, focusEditor = true) {
                     EditorState.lineSeparator.of(separator), EditorState.readOnly.of(item.readOnly),
                     EditorView.editable.of(!item.readOnly), EditorView.lineWrapping, editorChrome,
                     editorLabel.of(labelFor(item)),
-                    editorPreview.of(item.review ? [] : previewFor(item)),
+                    editorPreview.of(reviewPreviewFor(item)),
                     editorLines.of(sourceLineNumbers(item)),
                     history(), normalizeCrlf, keymap.of(historyKeymap),
                     ...(item.kind === "markdown" ? [markdownSlashCommands(() => !item.readOnly && !item.review && !item.reviewBusy, markdownUI.slash)] : []),
@@ -1489,6 +1749,7 @@ function display(item, focusEditor = true) {
                     }),
                     EditorView.updateListener.of(update => {
                         item.editorState = update.state;
+                        if (update.selectionSet || update.docChanged) updateChangeToolbar();
                         if (update.selectionSet || update.docChanged) markdownUI.selectionChanged();
                         if (update.selectionSet || update.docChanged || update.focusChanged || update.geometryChanged ||
                             update.transactions.some(transaction => transaction.reconfigured)) {
@@ -1579,6 +1840,7 @@ async function open(path, kind, focusEditor = true) {
         if ((choosing && !restoringDocuments) || mutating || epoch !== viewEpoch) return;
         item = {path, kind};
         setBase(item, base);
+        await loadPendingAI(item).catch(report);
         if (kind === "markdown" || kind === "sheet") {
             try { item.recovered = await invoke("recovery_draft", {path}); }
             catch (error) { report(error); }
@@ -1932,7 +2194,15 @@ async function refresh() {
             else {
                 const reviewing = item.review;
                 const focused = editor?.hasFocus || $("editor").contains(document.activeElement);
+                const pending = await readPendingAI(path, disk, item.kind).catch(report);
+                if (epoch !== viewEpoch || mutating || item.saving || item.cellDraft || item.base !== base ||
+                    item.path !== path || documents.get(path) !== item) continue;
+                if (dirty(item)) {
+                    item.conflict = disk;
+                    continue;
+                }
                 setBase(item, disk);
+                installPendingAI(item, pending);
                 clearPdfReviewSource(item);
                 item.conflict = null;
                 item.reviewHistory = null;
@@ -2034,7 +2304,7 @@ async function changeEntry(action, name) {
     dismissCreationUndoFor(path);
     documents.clear();
     for (const [newPath, item] of entries) {
-        if (item.path !== newPath && item.review) {
+        if (item.path !== newPath && item.review && !item.pendingAI) {
             clearPdfReviewSource(item);
             item.review = null;
             updateReviewEditor(item);
@@ -2821,6 +3091,7 @@ $("entry-form").onsubmit = async event => {
 
 function setWorkspace(name, id = "") {
     viewEpoch++;
+    closeChangesToolbar();
     workspace = name;
     workspaceId = id == null ? "" : String(id);
     creationReviewId = null;
@@ -2901,6 +3172,8 @@ async function showWorkspaceAiSettings(returnFocus = $("file-menu")) {
     const show = $("workspace-ai-settings-show");
     const preview = $("settings-preview");
     const saveAll = $("settings-save-all");
+    const authorName = $("settings-author-name");
+    authorName.value = localStorage.getItem("offish.markdownAuthor") ?? "";
     saveAll.checked = saveAllOnShortcut;
     show.checked = await invoke("workspace_ai_notice");
     await themes.openSettings();
@@ -2909,6 +3182,9 @@ async function showWorkspaceAiSettings(returnFocus = $("file-menu")) {
     const saved = await dialogResult($("workspace-ai-settings")) === "save";
     if (returnFocus?.isConnected) returnFocus.focus();
     if (!saved) return;
+    const name = authorName.value.trim();
+    localStorage.setItem("offish.markdownAuthor", name);
+    markdownAuthor = name || DEFAULT_AUTHOR;
     if (previewWidthInput.valueAsNumber !== previewWidth) {
         previewWidth = previewWidthInput.valueAsNumber;
         localStorage.setItem(previewWidthKey, String(previewWidth));
@@ -2926,6 +3202,7 @@ async function showWorkspaceAiSettings(returnFocus = $("file-menu")) {
         await setMarkdownMode(active, "preview");
     }
 }
+$("settings-cancel").onclick = () => $("workspace-ai-settings").close("cancel");
 
 $("settings-export-templates").onclick = event => {
     event.preventDefault();
@@ -3284,7 +3561,8 @@ for (const menu of [$("file-menu"), $("edit-menu")]) {
 }
 const markdownUI = markdownControls({
     toolbar: $("markdown-selection"), review: $("markdown-inline-review"), popup: $("markdown-edit-popup"),
-    current: () => ({view: editor, item: active}), parser: previewLanguage.parser, status,
+    current: () => ({view: editor, item: active}), parser: previewLanguage.parser, status, author: () => markdownAuthor,
+    pendingRanges, resolveAI: (range, accept) => decidePendingAI(active, accept, [range.id]).catch(report),
     findDocuments: query => query ? invoke("find_workspace_names", {query, filesOnly: true}) : listOpenFiles().slice(0, 20),
     documentLink: workspaceDocumentLink,
     openLink: (item, destination) => openPreviewLink(item, destination).catch(report),
@@ -3296,11 +3574,11 @@ window.addEventListener("resize", markdownUI.position);
 $("keep").onclick = () => {
     if (active?.conflict && window.confirm("Replace the disk version with your draft?")) save(active.conflict).catch(report);
 };
-$("reload").onclick = () => {
-    if (!active?.conflict || !window.confirm("Discard your draft and load the disk version?")) return;
-    setBase(active, active.conflict);
-    active.conflict = null;
-    display(active);
+$("reload").onclick = async () => {
+    const item = active;
+    if (!item?.conflict || !window.confirm("Discard your draft and load the disk version?")) return;
+    await installReviewVersion(item, item.conflict);
+    if (active === item) focusEditorView();
 };
 $("recover").onclick = () => {
     if (!active?.recovered || hasChanges(active)) return;
@@ -3753,7 +4031,7 @@ const resetConversation = setupConversation({
         if (mutating && (matchingFileViews(path, views, roots).length || affectedTabs(path).length)) return undefined;
         return editTargetSelection(path, views, roots);
     },
-    async reviewProposal({kind, id, path, proposal, text, fixture_chat, group, chatId}) {
+    async reviewProposal({kind, id, path, proposal, text, fixture_chat, group, chatId}, {reveal = true} = {}) {
         if (kind === "group") return showChangesetReview(group);
         if (kind === "create") {
             if (choosing || mutating || document.querySelector("dialog[open]")) {
@@ -3779,12 +4057,14 @@ const resetConversation = setupConversation({
         if (mutating && (matchingFileViews(path, fileViews(), roots).length || affectedTabs(path).length)) {
             throw new Error("Wait for the file operation to finish before reviewing this proposal.");
         }
-        const item = documents.get(path) ?? await open(path, "markdown");
+        const item = documents.get(path) ?? (reveal ? await open(path, "markdown") : null);
         if (reviewTarget(path, fileViews(), roots).blocked) throw new Error(savedTarget);
-        if (epoch !== viewEpoch || choosing || mutating || item?.path !== path ||
-            item?.base.revision !== proposal.base_revision || !canReview(item) || item.review || item.reviewBusy) {
+        if (epoch !== viewEpoch || choosing || mutating || (reveal && !item) ||
+            (item && (item.path !== path || item.base.revision !== proposal.base_revision ||
+                !canReview(item) || item.review || item.reviewBusy))) {
             throw new Error("Open the saved revision before reviewing this proposal.");
         }
+        if (!proposal.source_reference) return stageDocumentRevision(path, proposal, chatId, item, reveal);
         if (item.kind === "sheet") {
             if (proposal.hunks.length !== 1) throw new Error("Expected one spreadsheet batch.");
             const [hunk] = reviewHunks(item.editorState, item.text, proposal);

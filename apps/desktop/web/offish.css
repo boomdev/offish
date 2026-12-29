@@ -212,7 +212,7 @@ h2 { font-size: .9rem; }
   gap: .3rem;
   margin-inline: .45rem;
 }
-.document-controls:not(:has(> button:not([hidden]))) { display: none; }
+.document-controls:not(:has(> :not([hidden]))) { display: none; }
 .document-controls > button {
   font-size: .8rem;
   color: var(--accent);
@@ -982,8 +982,31 @@ dialog::backdrop { background: #0006; }
 .cm-markdown-comment { background: var(--comment); }
 .cm-markdown-insertion { color: var(--insertion); text-decoration: underline; }
 .cm-markdown-deletion { color: var(--danger); text-decoration: line-through; }
-#markdown-track-changes { color: inherit; }
-#markdown-track-changes[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--hover); }
+.cm-ai-addition { white-space: pre-wrap; cursor: pointer; }
+.document-controls:has(> .track-changes-split:not([hidden])) { grid-template-columns: max-content max-content; }
+.track-changes-split:not([hidden]) {
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: var(--rail);
+  font-size: .8rem;
+  white-space: nowrap;
+}
+.track-changes-split:has(#markdown-track-changes[aria-pressed="true"]) { border-color: var(--accent); background: var(--hover); }
+.track-changes-split button { border: 0; border-radius: 0; background: transparent; }
+.track-changes-split button:focus-visible { outline-offset: -2px; }
+#markdown-track-changes[aria-pressed="true"] { color: var(--accent); }
+#markdown-changes-open {
+  display: grid;
+  place-items: center;
+  border-inline-start: 1px solid var(--line);
+  padding: 0 .25rem;
+  color: var(--muted);
+}
+#markdown-changes-open:is(:hover, [aria-expanded="true"]) { color: var(--accent); }
+#markdown-changes-toolbar:popover-open { display: flex; padding: .3rem; gap: .12rem; }
+#markdown-change-previous svg { transform: rotate(180deg); }
+#settings-author-name { display: block; width: 100%; margin-block: .2rem .75rem; font: inherit; }
 .markdown-comment-text { white-space: pre-wrap; }
 
 .markdown-float {

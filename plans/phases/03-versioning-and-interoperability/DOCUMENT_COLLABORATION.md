@@ -519,6 +519,14 @@ Tracked revisions use a single-row popup with Accept and Reject icons, the revis
 
 Native Offish and Chromium verified the compact revision row and the saved tracking state after Alt+T. Chromium also exercised Accept and Reject, keyboard focus, Escape and comment controls. All 219 JavaScript tests and six native binary tests passed, along with the editor bundle and locked desktop build.
 
+DC-33N revision follow-up · Add the Author Name preference and use Offish User when the preference is empty. The toolbar beside Track Changes navigates revisions and accepts or rejects them individually or in bulk. Ctrl-click keeps the caret at the resolved change. Existing-file AI edits use the pending source record described in ADR-0002. The record carries author AI and leaves the accepted body intact until acceptance. Markdown projects the pending edits into the tracked change controls and preserves the current document mode through review. Spreadsheet Preview retains its review panel.
+
+Chromium verified the configured author on comments and tracked edits, toolbar navigation, Ctrl-click, and bulk actions. Native Offish reopened pending Markdown and spreadsheet revisions, preserved Markdown Preview and Source through decisions, and accepted a spreadsheet change through its Preview panel. Rust covered revision rebasing, checkpoints, and stale body rejection. The desktop build, six native binary tests, 219 JavaScript tests, and 412 Rust tests passed. The two PDF tests that require a systemd user bus were excluded from the Rust run.
+
+DC-33N toolbar follow-up · Track Changes uses a split button with a thin divider between its label and chevron. The toolbar stays open during editing and tab switches. The chevron, Escape, closing the active or originating document, and exiting Offish dismiss it.
+
+Chromium verified the split layout, outside pointer clicks, tab switches, and the dismissal controls. Native Offish verified the split layout, revision navigation, and dismissal with Escape, the chevron, and file close. The editor bundle, 219 JavaScript tests, locked desktop build, and diff checks passed.
+
 DC-33N follow-up · Keep chat selection attachments bound to the saved revision (DC-03 and DC-08). Show attachment blockers at the selection and offer an explicit save-and-attach action for unsaved edits.
 Chromium with simulated desktop IPC verified direct attachment from saved text, explicit save-and-attach, cancel without saving, Ctrl+L, and a disk conflict without an attachment. The 186 JavaScript tests, editor bundle, locked native build and diff checks passed.
 

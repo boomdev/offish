@@ -3110,6 +3110,93 @@ mod desktop {
     }
 
     #[tauri::command]
+    fn pending_ai_edit(
+        state: State<'_, Current>,
+        path: String,
+    ) -> Response<Option<offish::workspace::review::persisted::PendingEdit>> {
+        with_root(state, &path, |root, relative| {
+            root.pending_ai_edit(relative)
+        })
+    }
+
+    #[tauri::command]
+    fn stage_ai_edit(
+        state: State<'_, Current>,
+        path: String,
+        proposal: Proposal,
+        chat_id: u32,
+        date: String,
+    ) -> Response<Save> {
+        let current = state
+            .lock()
+            .map_err(|_| "Workspace state is unavailable.")?;
+        let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+        let (_, root, relative) = workspace.route(&path).map_err(|error| error.to_string())?;
+        let history = HistoryStore::new(&current.chat, workspace)
+            .map_err(|error| error.to_string())?
+            .for_chat(chat_id);
+        if !history
+            .load()
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(|message| message.id == proposal.operation_id)
+        {
+            return Err("The review does not belong to this chat.".into());
+        }
+        if proposal.operation_id.starts_with("ws-") {
+            current
+                .conversations
+                .get(&chat_id)
+                .ok_or("The private review has expired.")?
+                .verify_workspace_review(
+                    workspace,
+                    &proposal.operation_id,
+                    Some((&path, &proposal)),
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        root.stage_ai_edit(relative, &proposal, chat_id, date)
+            .map_err(|error| error.to_string())
+    }
+
+    #[tauri::command]
+    fn decide_ai_edit(
+        state: State<'_, Current>,
+        path: String,
+        base: String,
+        selected: Vec<String>,
+        accept: bool,
+        dependencies: Option<Vec<offish::sheet::LinkStamp>>,
+    ) -> Response<offish::workspace::review::persisted::Decision> {
+        let current = state
+            .lock()
+            .map_err(|_| "Workspace state is unavailable.")?;
+        let workspace = current.active.as_ref().ok_or("Open a workspace first.")?;
+        let (_, root, relative) = workspace.route(&path).map_err(|error| error.to_string())?;
+        let result = root
+            .decide_ai_edit(relative, &base, &selected, accept, dependencies.as_deref())
+            .map_err(|error| error.to_string())?;
+        if !result.conflict
+            && let Ok(history) = HistoryStore::new(&current.chat, workspace)
+            && let history = history.for_chat(result.chat_id)
+            && let Ok(messages) = history.load()
+            && messages
+                .iter()
+                .any(|message| message.id == result.operation_id)
+        {
+            let _ = offish::agent::record_review_decision(
+                &history,
+                &result.operation_id,
+                &result.disk.revision,
+                if accept { "accepted" } else { "rejected" },
+                &selected,
+                &path,
+            );
+        }
+        Ok(result)
+    }
+
+    #[tauri::command]
     fn accept_review_hunk(
         state: State<'_, Current>,
         path: String,
@@ -3624,6 +3711,9 @@ mod desktop {
                 publish_sheet_upgrade,
                 save_document,
                 save_source_edits,
+                pending_ai_edit,
+                stage_ai_edit,
+                decide_ai_edit,
                 accept_review_hunk,
                 note_review_decision,
                 rollback_provider_sessions,
