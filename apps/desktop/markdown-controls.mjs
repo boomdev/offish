@@ -402,9 +402,6 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             reviewState = {position, ranges, anchor};
             const stillCurrent = () => current().view === view && view.state.field(item.markdownReview.field) === ranges;
             for (const group of groups) renderReviewGroup(group, ranges, view, stillCurrent);
-            if (!groups.some(group => group[0].kind === "comment")) {
-                review.append(button("Close", () => { dismissed = true; review.hidden = true; view.focus(); }));
-            }
         }
         place(review, view, position, undefined, toolbar.hidden ? 0 : toolbar.offsetHeight + 4);
     }
@@ -416,7 +413,7 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             from: Math.max(...group.map(range => range.contentFrom)),
             to: Math.min(...group.map(range => range.contentTo)),
         };
-        if (isComment) section.className = "markdown-comment-group";
+        section.className = isComment ? "markdown-comment-group" : "markdown-revision";
         for (const range of group) {
             const entry = document.createElement("article");
             const header = isComment ? document.createElement("div") : entry;
@@ -429,8 +426,14 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             const title = document.createElement("strong");
             const {author, date, text} = range.metadata;
             const kind = {comment: "Comment", insertion: "Insertion", deletion: "Deletion"}[range.kind];
-            title.textContent = author ? kind + " by " + author : kind;
+            title.textContent = isComment && author ? kind + " by " + author : kind;
             details.append(title);
+            if (!isComment && author) {
+                const byline = document.createElement("span");
+                byline.className = "markdown-revision-author";
+                byline.title = byline.textContent = author;
+                details.append(byline);
+            }
             if (date && Number.isFinite(Date.parse(date))) {
                 const time = document.createElement("time");
                 time.dateTime = date;
@@ -459,8 +462,14 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
                     const remove = button("Delete comment", () => resolve(true), icon("trash-simple"));
                     edit.className = remove.className = "icon-button";
                     actions.append(edit, remove);
-                } else actions.append(button("Accept", () => resolve(true)), button("Reject", () => resolve(false)));
-                header.append(actions);
+                    header.append(actions);
+                } else {
+                    const accept = button(`Accept ${kind.toLowerCase()}`, () => resolve(true), icon("check"));
+                    const reject = button(`Reject ${kind.toLowerCase()}`, () => resolve(false), icon("x"));
+                    accept.className = reject.className = "icon-button";
+                    actions.append(accept, reject);
+                    entry.prepend(actions);
+                }
             }
             section.append(entry);
         }

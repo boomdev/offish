@@ -8,6 +8,27 @@ import {Decoration, EditorView, ViewPlugin, keymap} from "@codemirror/view";
 const markerPattern = /<!-- offish:(comment|insertion|deletion)-(start|end)(?: (\{[^\r\n]*?\}))? -->/g;
 const metadataPattern = /^<!-- offish:review-meta (\{[^\r\n]*?\}) -->$/gm;
 export const reviewMarkerText = /<!-- offish:(?:(?:comment|insertion|deletion)-(?:start|end)|review-meta)\b/;
+const trackChangesMarker = "<!-- offish:track-changes -->";
+
+function trackingHeader(doc, parser) {
+    const first = doc.sliceString(0, 4) === "---\n" ? parser.parse(doc.toString()).topNode.firstChild : null;
+    const from = first?.name === "FrontMatter" ? first.to : 0;
+    const insert = from === 0 ? trackChangesMarker + "\n\n" : "\n\n" + trackChangesMarker;
+    const to = from + insert.length;
+    const present = doc.sliceString(from, to) === insert &&
+        (from === 0 || to === doc.length || doc.sliceString(to, to + 1) === "\n");
+    return {from, to, insert, present};
+}
+
+export function trackChangesEdit(doc, lineBreak, parser, enabled) {
+    const {from, to, insert, present} = trackingHeader(doc, parser);
+    if (enabled === present) return [];
+    return enabled ? {from, insert: insert.replaceAll("\n", lineBreak)} : {from, to};
+}
+
+export function markdownStart(source, lineBreak) {
+    return source.startsWith(trackChangesMarker + lineBreak + lineBreak) ? trackChangesMarker.length + 2 : 0;
+}
 
 function marker(name, data) {
     const json = data && JSON.stringify(data).replace(/--|[<>|]/g, character =>
@@ -49,7 +70,9 @@ const markerSpans = range => [
 
 function reviewDocument(doc, parser) {
     const source = doc.toString();
-    if (!reviewMarkerText.test(source)) return {ranges: [], records: []};
+    const header = source.includes(trackChangesMarker) ? trackingHeader(doc, parser) : null;
+    const tracking = header?.present ? {from: header.from, to: header.to} : null;
+    if (!reviewMarkerText.test(source)) return {ranges: [], records: [], tracking};
     const tree = parser.parse(source);
     const isLiteral = from => {
         for (let node = tree.resolveInner(from, 1); node; node = node.parent) {
@@ -93,7 +116,7 @@ function reviewDocument(doc, parser) {
         const to = visibleBoundary(spans, range.contentTo);
         range.commentAnchor = `${from}:${to}`;
     }
-    return {ranges: ranges.sort((left, right) => left.from - right.from), records: [...records.values()]};
+    return {ranges: ranges.sort((left, right) => left.from - right.from), records: [...records.values()], tracking};
 }
 
 export function reviewRanges(doc, parser) {
@@ -227,14 +250,35 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
             return tr.docChanged && tr.isUserEvent("delete.backward") && tr.startState.selection.main.empty;
         },
     });
-    const footer = EditorView.decorations.compute([document, language], state => preview()
-        ? Decoration.set(state.field(document).records.map(({from, to}) => Decoration.replace({block: true}).range(from, to)), true)
-        : Decoration.none);
+    const trackingEnabled = state => Boolean(state.field(document).tracking);
+    const metadataSpans = state => {
+        const {records, tracking} = state.field(document);
+        return tracking ? [tracking, ...records] : records;
+    };
+    const metadataBlock = Decoration.replace({block: true});
+    // The leading directive ends where the first body line's decoration begins.
+    const trackingBlock = Decoration.replace({block: true, inclusiveEnd: false});
+    const metadata = EditorView.decorations.compute([document, language], state => {
+        if (!preview()) return Decoration.none;
+        const {records, tracking} = state.field(document);
+        const blocks = records.map(({from, to}) => metadataBlock.range(from, to));
+        if (tracking) blocks.push(trackingBlock.range(tracking.from, tracking.to));
+        return Decoration.set(blocks, true);
+    });
     const trackingFilter = Prec.high(EditorState.transactionFilter.of(tr => {
+        const state = tr.startState;
+        const header = state.field(document).tracking;
+        if (!tr.docChanged && tr.selection && preview() && header?.from === 0 &&
+            tr.selection.ranges.some(range => range.from < header.to)) {
+            const ranges = tr.selection.ranges.map(range => range.from < header.to
+                ? EditorSelection.range(Math.max(range.anchor, header.to), Math.max(range.head, header.to))
+                : range);
+            return [tr, {selection: EditorSelection.create(ranges, tr.selection.mainIndex)}];
+        }
         if (!tr.docChanged || (!tr.isUserEvent("input") && !tr.isUserEvent("delete") && !tr.isUserEvent("move")) ||
             tr.isUserEvent("input.review")) return tr;
-        const recording = tracking() && !tr.isUserEvent("input.table-exit");
-        const state = tr.startState;
+        const trackingOn = tracking(state);
+        const recording = trackingOn && !tr.isUserEvent("input.table-exit");
         const ranges = state.field(field);
         const deletions = [];
         if (tr.isUserEvent("delete") || (tr.isUserEvent("input.type") && !tr.isUserEvent("input.type.compose"))) {
@@ -243,7 +287,9 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
             });
         }
         const removedComments = commentsRemovedBy(ranges, deletions);
-        if (!recording && !preview() && !removedComments.size) return tr;
+        const protectMarkers = recording || preview() || removedComments.size > 0;
+        const keepAdjacentEditsOutside = !trackingOn && tr.isUserEvent("input");
+        if (!protectMarkers && (!keepAdjacentEditsOutside || !ranges.length)) return tr;
         const removedRecords = recording ? [] : orphanedRecords(ranges, removedComments);
         const metadata = recording ? {author: "Offish", date: new Date().toISOString()} : null;
         const extra = [], metadataEdits = [];
@@ -257,15 +303,35 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
             return marker(kind + "-start", {id});
         };
         const forwardDeletes = new Set();
+        const movedInsertions = [];
         let prohibited = false;
         tr.changes.iterChanges((from, to, start, end, inserted) => {
+            if (keepAdjacentEditsOutside && from === to && inserted.length) {
+                const revision = ranges.find(range => range.kind !== "comment" &&
+                    (from === range.contentFrom || from === range.contentTo));
+                if (revision) {
+                    // A caret at the inside edge of a hidden marker still looks adjacent in Preview.
+                    const before = from === revision.contentFrom;
+                    const destination = tr.changes.mapPos(before ? revision.from : revision.to, before ? 1 : -1);
+                    const offset = movedInsertions.reduce((length, move) =>
+                        length + (move.destination === destination ? move.end - move.start : 0), 0);
+                    movedInsertions.push({start, end, destination, offset});
+                    extra.push({from: start, to: end}, {from: destination, insert: inserted});
+                    return;
+                }
+            }
+            if (!protectMarkers) return;
             const insertion = recording && ranges.find(range => range.kind === "insertion" &&
                 contains(from, to, range.contentFrom, range.contentTo));
             const touchesProtected = ranges.some(range => !removedComments.has(range) && (range.kind === "deletion"
                 ? overlaps(from, to, range.from, range.to)
                 : overlaps(from, to, range.from, range.contentFrom) ||
                     overlaps(from, to, range.contentTo, range.to)));
-            if (touchesProtected || records.some(record => !removedRecords.includes(record) &&
+            const touchesHeader = header && (overlaps(from, to, header.from, header.to) ||
+                (from === to && (header.from === 0
+                    ? from < header.to
+                    : from > header.from && from <= header.to)));
+            if (touchesHeader || touchesProtected || records.some(record => !removedRecords.includes(record) &&
                 (overlaps(from, to, record.from, record.to) || (from === to && from > record.from && from <= record.to))) ||
                 (insertion && insertion.metadata.author !== "Offish") ||
                 (recording && reviewMarkerText.test(inserted.toString()))) {
@@ -317,8 +383,13 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
         }
         if (!extra.length) return tr;
         const changes = ChangeSet.of([...extra, ...metadataEdits], tr.newDoc.length, state.lineBreak);
+        const map = position => {
+            const moved = movedInsertions.find(({start, end}) => position >= start && position <= end);
+            return moved
+                ? changes.mapPos(moved.destination, -1) + moved.offset + position - moved.start
+                : changes.mapPos(position, forwardDeletes.has(position) ? 1 : -1);
+        };
         const rangesAfter = tr.newSelection.ranges.map(range => {
-            const map = position => changes.mapPos(position, forwardDeletes.has(position) ? 1 : -1);
             return EditorSelection.range(map(range.anchor), map(range.head));
         });
         return [tr, {
@@ -339,7 +410,7 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
         draw() {
             const {state, visibleRanges} = this.view;
             const marks = [], hidden = [];
-            if (preview()) hidden.push(...state.field(document).records);
+            if (preview()) hidden.push(...metadataSpans(state));
             for (const range of state.field(field)) {
                 if (!visibleRanges.some(visible => overlaps(range.from, range.to, visible.from, visible.to))) continue;
                 if (preview()) {
@@ -377,5 +448,5 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
             commentsRemovedBy(view.state.field(field), view.state.selection.ranges.filter(range => !range.empty)).size > 0 &&
             command(view);
     }
-    return {field, extensions: [document, field, previousBackspace, footer, trackingFilter, previewMarks, markerKeys]};
+    return {field, trackingEnabled, extensions: [document, field, previousBackspace, metadata, trackingFilter, previewMarks, markerKeys]};
 }

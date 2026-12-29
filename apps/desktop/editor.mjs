@@ -1,5 +1,5 @@
 import { deleteCharBackward, deleteLine, history, historyKeymap, isolateHistory, moveLineDown, moveLineUp, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
-import { Compartment, EditorState, Prec, Transaction } from "@codemirror/state";
+import { ChangeSet, Compartment, EditorState, Prec, Transaction } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { isSaveShortcut, saveShortcut } from "./save-shortcut.mjs";
@@ -9,7 +9,7 @@ import { setupTabDrag, setupTabScroll } from "./tab-scroll.mjs";
 import { inlineReview, reviewHunks } from "./inline-review.mjs";
 import { listEnter, listTab } from "./list-enter.mjs";
 import { markdownPreview, markdownWordCount, previewLanguage } from "./markdown-preview.mjs";
-import { markdownReview } from "./markdown-review.mjs";
+import { markdownReview, markdownStart, trackChangesEdit } from "./markdown-review.mjs";
 import { markdownControls } from "./markdown-controls.mjs";
 import { previewLinkTarget, workspaceDocumentLink } from "./markdown-format.mjs";
 import { tableExit, tableStructureChanges } from "./markdown-table.mjs";
@@ -463,9 +463,10 @@ function activeDocumentMode() {
 function renderDocumentMode() {
     const button = $("document-mode");
     const current = activeDocumentMode();
-    $("markdown-review-open").hidden = !canPreview(active);
-    $("markdown-review-open").disabled = Boolean(active?.review || active?.reviewBusy);
-    $("markdown-review-open").textContent = active?.trackMarkdownChanges ? "Review text · Tracking on" : "Review text";
+    const tracking = $("markdown-track-changes");
+    tracking.hidden = !canPreview(active);
+    tracking.disabled = Boolean(active?.saving || active?.review || active?.reviewBusy || active?.conflict);
+    tracking.setAttribute("aria-pressed", String(Boolean(active?.editorState && active.markdownReview?.trackingEnabled(active.editorState))));
     button.hidden = !current;
     if (!current) return;
     const options = documentModes[current.kind];
@@ -785,7 +786,7 @@ function previewFor(item) {
                 const edits = tableStructureChanges(state, node, operation, row, column);
                 if (!edits.length) return;
                 let changes = state.changes(edits);
-                if (item.trackMarkdownChanges) {
+                if (item.markdownReview.trackingEnabled(state)) {
                     const text = changes.apply(state.doc).sliceString(
                         changes.mapPos(from, -1), changes.mapPos(to, 1), state.lineBreak);
                     changes = {from, to, insert: text};
@@ -806,26 +807,58 @@ function previewFor(item) {
 }
 
 function markdownReviewFor(item) {
-    return markdownReview(previewLanguage.parser, {
-        tracking: () => item.trackMarkdownChanges && !item.review && !item.reviewBusy,
+    const review = markdownReview(previewLanguage.parser, {
+        tracking: state => !item.review && !item.reviewBusy && review.trackingEnabled(state),
         preview: () => usePreview(item) && !item.review,
         blocked: status,
     });
+    return review;
 }
 
-$("markdown-review-open").onclick = () => {
-    const item = active, view = editor;
-    if (!view || !canPreview(item) || item.review || item.reviewBusy) return;
-    const track = $("markdown-track-changes");
-    track.checked = Boolean(item.trackMarkdownChanges);
-    track.onchange = () => {
-        if (active !== item || editor !== view || item.review || item.reviewBusy) return;
-        item.trackMarkdownChanges = track.checked;
-        renderDocumentMode();
-    };
-    $("markdown-review-dialog").showModal();
-};
-$("markdown-review-close").onclick = () => $("markdown-review-dialog").close();
+async function toggleMarkdownTracking() {
+    const item = active;
+    if (!editor || !canPreview(item) || item.saving || item.review || item.reviewBusy || item.conflict || choosing || mutating) return;
+    const {base, path} = item;
+    const state = editor.state;
+    const enabled = !item.markdownReview.trackingEnabled(state);
+    const bom = base.text.startsWith("\uFEFF") ? "\uFEFF" : "";
+    const savedDoc = state.toText(base.text.slice(bom.length));
+    const edit = trackChangesEdit(savedDoc, state.lineBreak, previewLanguage.parser, enabled);
+    const updated = ChangeSet.of(edit, savedDoc.length, state.lineBreak).apply(savedDoc);
+    const text = bom + updated.sliceString(0, updated.length, state.lineBreak);
+    item.saving = true;
+    renderTabs();
+    renderDetails();
+    try {
+        const result = await invoke("save_source_edits", {path, base: base.revision, batch: sourceEditBatch(base.text, text)});
+        if (documents.get(path) !== item) return;
+        if (result.status === "conflict") {
+            item.conflict = result.disk;
+            status("Track Changes could not be saved because the disk version changed.");
+            return;
+        }
+        item.base = {text, revision: result.revision};
+        const draft = item.editorState;
+        const changes = draft.changes(trackChangesEdit(draft.doc, draft.lineBreak, previewLanguage.parser, enabled));
+        if (!changes.empty) {
+            const spec = {changes, selection: draft.selection.map(changes, 1),
+                annotations: Transaction.addToHistory.of(false), filter: false};
+            if (active === item) editor.dispatch(spec);
+            else {
+                item.editorState = draft.update(spec).state;
+                item.text = bom + item.editorState.sliceDoc();
+            }
+        }
+        await loadReviewHistory(item).catch(report);
+        loadPdfInspection(item).catch(() => {});
+        await reloadTree().catch(report);
+    } finally {
+        item.saving = false;
+        renderTabs();
+        renderDetails();
+    }
+}
+$("markdown-track-changes").onclick = () => toggleMarkdownTracking().catch(report);
 
 function bytesToBlobUrl(bytes, mime = "image/png") {
     return URL.createObjectURL(new Blob([new Uint8Array(bytes)], {type: mime}));
@@ -1419,6 +1452,7 @@ function display(item, focusEditor = true) {
             parent: $("editor"),
             state: cached ?? EditorState.create({
                 doc: text,
+                selection: {anchor: usePreview(item) ? markdownStart(text, separator) : 0},
                 extensions: [
                     editorReview.of([]),
                     EditorState.lineSeparator.of(separator), EditorState.readOnly.of(item.readOnly),
@@ -1438,7 +1472,7 @@ function display(item, focusEditor = true) {
                     keymap.of([
                         {key: "Alt-F10", run: markdownUI.focus},
                         {key: "Escape", run: markdownUI.escape},
-                        {key: "Backspace", run: view => Boolean(item.trackMarkdownChanges && !view.composing && deleteCharBackward(view))},
+                        {key: "Backspace", run: view => Boolean(item.markdownReview?.trackingEnabled(view.state) && !view.composing && deleteCharBackward(view))},
                         {key: "Enter", run: continueList},
                         {key: "Tab", run: view => !view.composing && (markdownUI.focus() || insertDocumentSpaces(view))},
                         {key: "Shift-Tab", run: removeDocumentSpaces},
@@ -1466,6 +1500,10 @@ function display(item, focusEditor = true) {
                         syncSheet(item);
                         if (dirty(item)) dismissCreationUndoFor(item.path);
                         if (wasDirty !== dirty(item)) renderTabs();
+                        else if (item.markdownReview &&
+                            item.markdownReview.trackingEnabled(update.startState) !== item.markdownReview.trackingEnabled(update.state)) {
+                            renderDocumentMode();
+                        }
                         renderDetails();
                     }),
                 ],
@@ -3130,6 +3168,16 @@ async function focusWorkspaceZone(zone, previous = null) {
 document.addEventListener("keydown", event => {
     if (!event.altKey || event.ctrlKey || event.metaKey || event.isComposing ||
         choosing || mutating || document.querySelector("dialog[open]")) return;
+    if (!event.shiftKey && event.key.toLowerCase() === "t" && canPreview(active)) {
+        event.preventDefault();
+        event.stopPropagation();
+        const toggle = $("markdown-track-changes");
+        if (!event.repeat && !toggle.disabled) {
+            menus.close(true);
+            toggle.click();
+        }
+        return;
+    }
     if (!event.shiftKey && event.key.toLowerCase() === "f" && workspace) {
         event.preventDefault();
         event.stopPropagation();

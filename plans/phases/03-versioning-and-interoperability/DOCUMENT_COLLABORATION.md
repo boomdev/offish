@@ -506,6 +506,19 @@ Implemented in the current Codex session. Chromium with simulated desktop IPC ex
 DC-33N follow-up · Create comments from the Markdown selection toolbar using an anchored form. Keep the tracking toggle in Review text. Verify selection anchoring and keyboard access.
 Chromium with simulated desktop IPC verified toolbar keyboard focus, form cancellation, exact selection anchoring, and the Review text tracking toggle. The editor bundle, 186 JavaScript tests and diff checks passed.
 
+DC-33N tracking follow-up · Replace the Review text dialog with a direct Track Changes toggle. Persist the mode in the Markdown file under ADR-0001 and verify reopening, draft preservation, and revision conflicts.
+Native Offish verified closing and reopening with tracking enabled and restoring the original BOM, CRLF and front matter when switching it off. Chromium verified draft preservation and undo, on and off across reload, and protection against a conflicting disk revision. The editor bundle, 216 JavaScript tests, and locked desktop build passed.
+
+The hidden tracking directive now ends before the first body line's formatting. Native Offish and Chromium verified that a leading H1 keeps its Preview style through tracking toggles and reopening. The regression test covers both Preview styles. The locked desktop build and all 217 JavaScript tests passed.
+
+The inactive Track Changes control uses the Review button's label color. When tracking is off, text entered at the visible start or end of a pending change is inserted outside its markers.
+
+Native Offish and Chromium verified label colors and plain text at both edges of an existing insertion. The regression tests cover insertions, deletions, adjacent revisions, and undo. The locked desktop build and all 219 JavaScript tests passed.
+
+Tracked revisions use a single-row popup with Accept and Reject icons, the revision type, author and timestamp. Escape or moving the caret dismisses the popup. Alt+T toggles Track Changes for the active Markdown document.
+
+Native Offish and Chromium verified the compact revision row and the saved tracking state after Alt+T. Chromium also exercised Accept and Reject, keyboard focus, Escape and comment controls. All 219 JavaScript tests and six native binary tests passed, along with the editor bundle and locked desktop build.
+
 DC-33N follow-up · Keep chat selection attachments bound to the saved revision (DC-03 and DC-08). Show attachment blockers at the selection and offer an explicit save-and-attach action for unsaved edits.
 Chromium with simulated desktop IPC verified direct attachment from saved text, explicit save-and-attach, cancel without saving, Ctrl+L, and a disk conflict without an attachment. The 186 JavaScript tests, editor bundle, locked native build and diff checks passed.
 

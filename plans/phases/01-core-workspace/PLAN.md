@@ -21,6 +21,8 @@ Divider refinement under P1-T07d. Collapsed panes reclaim the full divider width
 
 Pane resizing suppresses text selection while the separator holds pointer capture. A Chromium pointer test verified both separators resize without selecting text and that an ordinary editor drag still selects words after release. The locked desktop build and all 214 JavaScript tests passed.
 
+The header now draws the fish as vector paths with the active accent and editor surface. Chromium at 2× and native Offish on Omarchy rendered the themed vector logo.
+
 ## 1. Objectives
 
 First milestone: open a local folder on Omarchy, edit one Markdown file in source mode, and save it offline. If another editor saves first, Offish must preserve the on-disk version and the unsaved draft. This milestone is complete when P1-T01–T03 pass.

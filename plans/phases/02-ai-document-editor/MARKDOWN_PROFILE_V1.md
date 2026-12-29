@@ -48,6 +48,10 @@ defines the paired end markers and JSON metadata. The annotations stay in
 the Markdown file. Preview renders them as heading navigation or text review
 ranges, while Source shows their syntax.
 
+The standalone `<!-- offish:track-changes -->` directive records the
+document's tracking mode. It precedes the body and follows any closed front
+matter. Preview conceals the directive and Source shows it.
+
 ## Source coordinates and edits
 
 - The UTF-8 file is authoritative. Canonical ranges are absolute, zero-based,

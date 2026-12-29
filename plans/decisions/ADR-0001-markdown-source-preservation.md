@@ -68,7 +68,9 @@ Comments on the same visible text may use nested marker pairs. Each retains its 
 
 Deleting a complete comment anchor or deleting across one of its boundaries removes the comment pair and any unreferenced metadata in the same undoable edit. When edits are tracked, accepting the proposed deletion removes affected comments and rejecting it preserves them.
 
-Keep the anchored and pending text in the Markdown buffer. Preview hides the marker syntax and indicates the review ranges. Accepting an insertion or rejecting a deletion keeps its text and removes the metadata. Rejecting an insertion or accepting a deletion removes its text. Source mode exposes the Markdown. The Track Changes toggle applies to the open editing session. Pending changes and comments are saved with the document.
+Keep the anchored and pending text in the Markdown buffer. Preview hides the marker syntax and indicates the review ranges. Accepting an insertion or rejecting a deletion keeps its text and removes the metadata. Rejecting an insertion or accepting a deletion removes its text. Source mode exposes the Markdown. Pending changes and comments are saved with the document.
+
+The Track Changes toggle writes a standalone `<!-- offish:track-changes -->` directive before the document body, following a closed front matter block when present. Its absence means tracking is off. Preview hides the directive. Changing tracking saves the directive against the current file revision and leaves draft body edits pending.
 
 ## Consequences
 

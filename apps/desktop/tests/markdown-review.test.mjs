@@ -1,16 +1,74 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {EditorState} from "@codemirror/state";
+import {EditorSelection, EditorState, RangeSet} from "@codemirror/state";
 import {history, undo} from "@codemirror/commands";
-import {previewLanguage} from "../markdown-preview.mjs";
+import {EditorView} from "@codemirror/view";
+import {inlineDecorations, previewLanguage} from "../markdown-preview.mjs";
 import {
-    commentChange, commentGroupsIn, editCommentChange, markdownReview, resolveReviewRange, reviewGroupsAt, reviewRanges,
+    commentChange, commentGroupsIn, editCommentChange, markdownReview, markdownStart, resolveReviewRange, reviewGroupsAt,
+    reviewRanges, trackChangesEdit,
 } from "../markdown-review.mjs";
 import {tocContents} from "../markdown-toc.mjs";
 import {tableExit} from "../markdown-table.mjs";
 
 const parser = previewLanguage.parser;
 const date = "2026-01-02T03:04:05.000Z";
+
+test("the tracking directive preserves original bytes and restores the mode on reopen", () => {
+    const review = markdownReview(parser, {tracking: state => review.trackingEnabled(state), preview: () => true});
+    for (const [source, lineBreak] of [
+        ["", "\n"], ["First line\n\n```\nliteral", "\n"],
+        ["---\r\ntitle: Existing\r\n...\r\n# Original 😀\r\n", "\r\n"],
+        ["---\nkey: value\n---", "\n"],
+    ]) {
+        const open = doc => EditorState.create({doc, selection: {anchor: markdownStart(doc, lineBreak)},
+            extensions: [review.extensions, EditorState.lineSeparator.of(lineBreak)]});
+        const apply = (state, enabled) => state.update({
+            changes: trackChangesEdit(state.doc, lineBreak, parser, enabled),
+        }).state.sliceDoc();
+        const original = open(source);
+        assert.equal(review.trackingEnabled(original), false);
+        const saved = apply(original, true);
+        if (source.startsWith("---")) assert.ok(saved.startsWith(source.split("#")[0].trimEnd()));
+        const reopened = open(saved);
+        assert.equal(review.trackingEnabled(reopened), true);
+        assert.equal(apply(reopened, true), saved);
+        assert.equal(apply(reopened, false), source);
+    }
+});
+
+test("the preview starts after the tracking directive and records a body edit", () => {
+    const review = markdownReview(parser, {tracking: state => review.trackingEnabled(state), preview: () => true});
+    const source = "<!-- offish:track-changes -->\n\nBody";
+    let state = EditorState.create({doc: source, extensions: review.extensions});
+    state = state.update({selection: {anchor: 0}}).state;
+    assert.equal(state.selection.main.anchor, markdownStart(source, "\n"));
+    const at = state.selection.main.anchor;
+    state = state.update({changes: {from: at, insert: "New "}, userEvent: "input.type"}).state;
+    assert.equal(review.trackingEnabled(state), true);
+    assert.equal(reviewRanges(state.doc, parser)[0]?.kind, "insertion");
+    const literal = EditorState.create({doc: "```\n" + source + "\n```", extensions: review.extensions});
+    assert.equal(review.trackingEnabled(literal), false);
+});
+
+test("the hidden tracking header leaves the following heading's line decoration visible", () => {
+    const review = markdownReview(parser, {tracking: () => true, preview: () => true});
+    const source = "<!-- offish:track-changes -->\n\n# Main heading";
+    const anchor = markdownStart(source, "\n");
+    const state = EditorState.create({doc: source, selection: {anchor}, extensions: [previewLanguage, review.extensions]});
+    for (const simple of [false, true]) {
+        const sets = state.facet(EditorView.decorations).filter(set => typeof set !== "function");
+        sets.push(inlineDecorations(state, [{from: 0, to: state.doc.length}], () => {}, simple));
+        const headings = [];
+        RangeSet.spans(sets, 0, state.doc.length, {
+            span() {},
+            point(from, to, decoration) {
+                if (decoration.spec.class?.includes("cm-preview-heading-1")) headings.push([from, to]);
+            },
+        });
+        assert.deepEqual(headings, [[anchor, anchor]]);
+    }
+});
 
 test("the contents list follows Markdown headings and excludes code, quotes and metadata", () => {
     const source = "---\ntitle: Ignored\n---\n\n<!-- offish:toc -->\n\n# <u>First</u> **title**\n\n" +
@@ -182,6 +240,51 @@ test("continued typing inside a proposed insertion does not add nested revisions
     const ranges = next.field(review.field);
     assert.equal(ranges.length, 1);
     assert.equal(next.sliceDoc(ranges[0].contentFrom, ranges[0].contentTo), "AB");
+});
+
+test("typing next to either kind of tracked change keeps new text outside when tracking is off", () => {
+    for (const preview of [true, false]) {
+        const review = markdownReview(parser, {tracking: () => false, preview: () => preview, blocked: assert.fail});
+        for (const kind of ["insertion", "deletion"]) {
+            const original = EditorState.create({
+                doc: `Before <!-- offish:${kind}-start {"author":"Offish"} -->marked<!-- offish:${kind}-end --> after`,
+                extensions: [history(), review.extensions],
+            });
+            const [revision] = original.field(review.field);
+            for (const from of [revision.contentFrom, revision.contentTo]) {
+                const written = original.update({changes: {from, insert: "😀"}, selection: {anchor: from + 2},
+                    userEvent: "input.type"}).state;
+                const [tracked] = written.field(review.field);
+                assert.equal(written.sliceDoc(tracked.contentFrom, tracked.contentTo), "marked");
+                const caret = written.selection.main.head;
+                assert.equal(caret, from === revision.contentFrom ? tracked.from : tracked.to + 2);
+                const continued = written.update({changes: {from: caret, insert: "next"},
+                    selection: {anchor: caret + 4}, userEvent: "input.type"}).state;
+                const [remaining] = continued.field(review.field);
+                const remove = resolveReviewRange(remaining, kind === "deletion");
+                assert.equal(continued.update({changes: remove, userEvent: "input.review"}).state.sliceDoc(),
+                    "Before 😀next after");
+                const editor = {state: written, dispatch(tr) { editor.state = tr.state; }};
+                assert.ok(undo(editor));
+                assert.equal(editor.state.sliceDoc(), original.sliceDoc());
+            }
+        }
+    }
+});
+
+test("typing at both edges between neighboring revisions keeps both carets outside", () => {
+    const review = markdownReview(parser, {tracking: () => false, preview: () => true, blocked: assert.fail});
+    const change = text => `<!-- offish:insertion-start {"author":"Offish"} -->${text}<!-- offish:insertion-end -->`;
+    const state = EditorState.create({doc: change("One") + change("Two"),
+        extensions: [review.extensions, EditorState.allowMultipleSelections.of(true)]});
+    const [left, right] = state.field(review.field);
+    const next = state.update({
+        changes: [{from: left.contentTo, insert: "A"}, {from: right.contentFrom, insert: "B"}],
+        selection: EditorSelection.create([EditorSelection.cursor(left.contentTo + 1), EditorSelection.cursor(right.contentFrom + 2)]),
+        userEvent: "input.type",
+    }).state;
+    assert.equal(next.sliceDoc(), change("One") + "AB" + change("Two"));
+    assert.deepEqual(next.selection.ranges.map(range => range.head), [left.to + 1, left.to + 2]);
 });
 
 test("the paragraph separator from a table exit leaves new prose tracked", () => {

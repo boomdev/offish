@@ -9,6 +9,7 @@ const EXPECTED = [
   "copy",
   "plus",
   "chats-circle",
+  "check",
   "chain",
   "comment",
   "dots-three",

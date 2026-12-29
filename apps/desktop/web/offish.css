@@ -982,7 +982,8 @@ dialog::backdrop { background: #0006; }
 .cm-markdown-comment { background: var(--comment); }
 .cm-markdown-insertion { color: var(--insertion); text-decoration: underline; }
 .cm-markdown-deletion { color: var(--danger); text-decoration: line-through; }
-#markdown-review-dialog { width: min(36rem, calc(100% - 2rem)); max-height: 80vh; }
+#markdown-track-changes { color: inherit; }
+#markdown-track-changes[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--hover); }
 .markdown-comment-text { white-space: pre-wrap; }
 
 .markdown-float {
@@ -1001,7 +1002,7 @@ dialog::backdrop { background: #0006; }
 .markdown-formatting { display: contents; }
 #markdown-selection[hidden], .markdown-formatting[hidden], .markdown-float[hidden] { display: none; }
 #markdown-selection[data-link-only] :is(#add-to-chat, .markdown-formatting > button:not(.markdown-link-action)) { display: none; }
-#markdown-selection button:not([hidden]) {
+#markdown-selection button:not([hidden]), .markdown-revision button {
     block-size: 1.85rem;
     display: inline-flex;
     align-items: center;
@@ -1035,6 +1036,12 @@ dialog::backdrop { background: #0006; }
 #markdown-inline-review section { margin-block-end: .45rem; }
 #markdown-inline-review time { display: block; color: var(--muted); font-size: .8em; }
 #markdown-inline-review p { margin-block: .3rem; overflow-wrap: anywhere; }
+#markdown-inline-review:not(:has(.markdown-comment-group)) { padding: .3rem; }
+#markdown-inline-review .markdown-revision { margin-block-end: 0; }
+.markdown-revision + .markdown-revision { margin-block-start: .25rem; }
+.markdown-revision article { display: flex; align-items: center; gap: .35rem; white-space: nowrap; }
+.markdown-revision .entry-buttons { flex: none; flex-wrap: nowrap; }
+.markdown-revision :is(.markdown-revision-author, time) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .markdown-comment-group article + article { border-top: 1px solid var(--line); padding-block-start: .45rem; }
 .markdown-comment-group article { margin-block-end: .45rem; }
 .markdown-comment-header { display: flex; align-items: flex-start; justify-content: space-between; gap: .5rem; }

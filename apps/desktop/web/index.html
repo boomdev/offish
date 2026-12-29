@@ -10,17 +10,14 @@
   <header>
     <div class="brand">
       <svg viewBox="0 0 512 512" width="22" height="22" aria-hidden="true" focusable="false">
-        <defs>
-          <!-- Use the brighter green-channel values in the original mark as its alpha mask. -->
-          <filter id="brand-shape" color-interpolation-filters="sRGB">
-            <feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 1.5 0 0 -.25"/>
-          </filter>
-          <mask id="brand-mask" mask-type="alpha">
-            <image href="logo.png" width="512" height="512" filter="url(#brand-shape)"/>
-          </mask>
-        </defs>
         <rect width="512" height="512" rx="128" fill="var(--surface)"/>
-        <rect width="512" height="512" fill="var(--accent)" mask="url(#brand-mask)"/>
+        <g fill="var(--accent)">
+          <path d="M190 151c-10-28-19-60 4-63 35-3 72 14 96 42-36-3-69 6-100 21Zm-2 221c23 15 46 23 71 26-21 17-44 25-63 25-28 0-22-20-8-51Z"/>
+          <path fill-rule="evenodd" d="M138 224c21-51 71-89 132-89 61 0 109 40 125 96 4 14-4 22-11 29 6 8 15 15 11 28-17 58-62 104-125 104-61 0-110-38-132-96-16 24-37 43-53 46-31 7-13-34 7-76 3-5 3-8 0-13-18-29-36-60-22-70 14-11 46 10 68 41Zm235 36c-7-8-13-18-18-30-14-31-45-52-84-52-50 0-90 37-90 85 0 47 39 84 89 84 42 0 72-22 87-61 4-10 10-19 16-26Z"/>
+          <path d="M297 239q17-32 34 0" fill="none" stroke="var(--accent)" stroke-width="15" stroke-linecap="round"/>
+          <circle cx="401" cy="153" r="17"/>
+          <circle cx="433" cy="107" r="23"/>
+        </g>
       </svg>
       <strong>Offish</strong>
     </div>
@@ -134,7 +131,7 @@
           aria-label="Scroll document tabs" aria-controls="tabs">
         <button id="pdf-correct-open" type="button" hidden>Correct PDF page…</button>
         <div class="document-controls">
-          <button id="markdown-review-open" type="button" aria-haspopup="dialog" hidden>Review text</button>
+          <button id="markdown-track-changes" type="button" aria-pressed="false" aria-keyshortcuts="Alt+T" title="Track Changes (Alt+T)" hidden>Track Changes</button>
           <button id="document-mode" type="button" hidden>Preview</button>
         </div>
       </div>
@@ -630,11 +627,6 @@
     </form>
     <p id="search-status" role="status"></p>
     <ul id="search-results" aria-label="Search matches"></ul>
-  </dialog>
-  <dialog id="markdown-review-dialog" aria-labelledby="markdown-review-heading">
-    <h2 id="markdown-review-heading">Review text</h2>
-    <label><input id="markdown-track-changes" type="checkbox"> Track changes while editing</label>
-    <button id="markdown-review-close" type="button">Close</button>
   </dialog>
   <dialog id="sheet-names-dialog" class="sheet-names-dialog" aria-labelledby="sheet-names-heading">
     <form id="sheet-names-form">
