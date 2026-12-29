@@ -36,8 +36,17 @@ export function floatingMenu(element, report) {
             }
             const item = document.createElement("button");
             item.type = "button";
-            item.setAttribute("role", "menuitem");
+            const checkable = typeof action.checked === "boolean";
+            item.setAttribute("role", checkable ? "menuitemcheckbox" : "menuitem");
+            if (checkable) item.setAttribute("aria-checked", String(action.checked));
             item.textContent = action.label;
+            if (action.shortcut) {
+                const shortcut = document.createElement("kbd");
+                shortcut.textContent = action.shortcut;
+                shortcut.setAttribute("aria-hidden", "true");
+                item.setAttribute("aria-keyshortcuts", action.shortcut);
+                item.append(shortcut);
+            }
             item.disabled = Boolean(action.disabled);
             item.onclick = () => {
                 close(true);

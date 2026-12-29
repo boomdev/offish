@@ -1,6 +1,9 @@
 #[cfg(windows)]
 mod windows_shell;
 
+#[cfg(target_os = "linux")]
+mod omarchy_theme;
+
 #[cfg(any(target_os = "linux", windows))]
 mod desktop {
     #[cfg(windows)]
@@ -42,6 +45,18 @@ mod desktop {
 
     type Current = Mutex<Runtime>;
     type Response<T> = Result<T, String>;
+
+    #[cfg(target_os = "linux")]
+    #[tauri::command]
+    async fn desktop_theme() -> Option<crate::omarchy_theme::Appearance> {
+        crate::omarchy_theme::active()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tauri::command]
+    async fn desktop_theme() -> Option<()> {
+        None
+    }
 
     struct Runtime {
         catalog: CatalogStore,
@@ -3509,6 +3524,7 @@ mod desktop {
                 }
             })
             .invoke_handler(tauri::generate_handler![
+                desktop_theme,
                 choose_folder,
                 confirm_workspace_folders,
                 workspace_ai_notice,

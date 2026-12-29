@@ -38,6 +38,15 @@ test("menu navigation returns to the previous workspace stop", () => {
     assert.equal(paneDestination("editor", "details-divider", "ArrowDown"), null);
 });
 
+test("keyboard navigation skips hidden panes and can still reach their toggles", () => {
+    const hidden = {files: true, details: true};
+    assert.equal(paneDestination("editor", "editor", "ArrowLeft", false, hidden), null);
+    assert.equal(paneDestination("editor", "editor", "ArrowRight", false, hidden), null);
+    assert.equal(paneDestination("editor", "editor", "ArrowLeft", true, hidden), "files-divider");
+    assert.equal(paneDestination("editor", "editor", "ArrowRight", true, hidden), "details-divider");
+    assert.equal(paneDestination("menu", "details", "ArrowDown", false, hidden), "editor");
+});
+
 test("revealing an open document expands every containing folder", () => {
     assert.deepEqual(ancestorFolders("Notes/pilot/brief.md"), ["Notes", "Notes/pilot"]);
     assert.deepEqual(ancestorFolders("brief.md"), []);

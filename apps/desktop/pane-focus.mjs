@@ -6,16 +6,17 @@ export function detailsEntry(key, promptReady) {
     return key === "ArrowRight" && promptReady ? "prompt" : null;
 }
 
-export function paneDestination(current, last, key, toDivider = false) {
+export function paneDestination(current, last, key, toDivider = false, hidden = {}) {
     if (key === "ArrowUp") return "menu";
-    if (key === "ArrowDown") return current === "menu" ? last : null;
+    if (key === "ArrowDown") return current === "menu" ? (hidden[last] ? "editor" : last) : null;
     if (key !== "ArrowLeft" && key !== "ArrowRight") return null;
     const index = workspaceOrder.indexOf(current);
     if (index < 0) return null;
     const stops = toDivider ? dividerStops : paneStops;
     const direction = key === "ArrowLeft" ? -1 : 1;
     for (let cursor = index + direction; cursor >= 0 && cursor < workspaceOrder.length; cursor += direction) {
-        if (stops.includes(workspaceOrder[cursor])) return workspaceOrder[cursor];
+        const zone = workspaceOrder[cursor];
+        if (stops.includes(zone) && !hidden[zone]) return zone;
     }
     return null;
 }

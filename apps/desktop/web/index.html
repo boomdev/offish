@@ -9,7 +9,19 @@
 <body>
   <header>
     <div class="brand">
-      <img src="logo.png" alt="" width="22" height="22">
+      <svg viewBox="0 0 512 512" width="22" height="22" aria-hidden="true" focusable="false">
+        <defs>
+          <!-- Use the brighter green-channel values in the original mark as its alpha mask. -->
+          <filter id="brand-shape" color-interpolation-filters="sRGB">
+            <feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 1.5 0 0 -.25"/>
+          </filter>
+          <mask id="brand-mask" mask-type="alpha">
+            <image href="logo.png" width="512" height="512" filter="url(#brand-shape)"/>
+          </mask>
+        </defs>
+        <rect width="512" height="512" rx="128" fill="var(--surface)"/>
+        <rect width="512" height="512" fill="var(--accent)" mask="url(#brand-mask)"/>
+      </svg>
       <strong>Offish</strong>
     </div>
     <div class="menu-bar" data-focus-zone="menu" aria-label="Application menus">
@@ -42,14 +54,45 @@
           <option value="visible">Markdown Visible</option>
         </select>
       </label>
+      <label for="settings-preview-width">Preview text width (inches)
+        <input id="settings-preview-width" type="number" min="2" max="24" step="0.1" value="6.5" required>
+      </label>
       <label><input id="settings-save-all" type="checkbox"> Save all open files with Ctrl+S</label>
       <label><input id="workspace-ai-settings-show" type="checkbox"> Show the AI access notice when opening new workspace folders</label>
+      <fieldset id="appearance-settings">
+        <legend>Appearance</legend>
+        <label id="settings-offish-theme-label" hidden><input id="settings-offish-theme" type="checkbox"> Use Offish's default light and dark theme</label>
+        <label><input id="settings-custom-theme" type="checkbox" disabled> Custom theme</label>
+        <button id="settings-edit-theme" type="button" aria-haspopup="dialog">Edit theme</button>
+      </fieldset>
       <div class="entry-buttons">
         <button id="settings-export-templates" type="button">Export templates…</button>
       </div>
       <div class="entry-buttons">
-        <button value="cancel" autofocus>Cancel</button>
+        <button value="cancel" formnovalidate autofocus>Cancel</button>
         <button value="save">Save</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="theme-editor" aria-labelledby="theme-editor-title">
+    <form id="theme-editor-form">
+      <h2 id="theme-editor-title">Edit theme</h2>
+      <div class="theme-editor-properties">
+        <label>Color scheme
+          <select name="scheme" autofocus>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+      </div>
+      <fieldset>
+        <legend>Colors</legend>
+        <div class="theme-editor-colors"></div>
+      </fieldset>
+      <p id="theme-editor-error" role="alert"></p>
+      <div class="entry-buttons">
+        <button id="theme-editor-cancel" type="button">Cancel</button>
+        <button type="submit">Save theme</button>
       </div>
     </form>
   </dialog>
@@ -76,7 +119,12 @@
         </button>
       </div>
     </nav>
-    <div id="files-divider" data-focus-zone="files-divider" class="pane-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Files pane" aria-controls="files-pane"></div>
+    <div id="files-boundary" data-focus-zone="files-divider" class="pane-boundary">
+      <div id="files-divider" class="pane-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Files pane" aria-controls="files-pane"></div>
+      <button id="files-pane-toggle" class="pane-toggle" type="button" aria-controls="files-pane" aria-expanded="true" aria-label="Hide Files pane">
+        <span data-icon="caret-right"></span>
+      </button>
+    </div>
     <main id="editor-pane" data-focus-zone="editor" tabindex="-1" aria-label="Document editor">
       <div id="editor-tabs" hidden>
         <div class="tab-scroll">
@@ -105,6 +153,7 @@
           <span data-icon="clock-counter-clockwise"></span>
         </button>
         <div class="document-path-actions">
+          <span id="document-word-count" hidden></span>
           <button id="copy-document-path" type="button"></button>
           <span id="path-copy-status" role="status"></span>
           <button id="copy-document-full-path" type="button" aria-label="Copy full path" title="Copy full path">
@@ -121,7 +170,12 @@
         </div>
       </div>
     </main>
-    <div id="details-divider" data-focus-zone="details-divider" class="pane-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Details pane" aria-controls="details-pane"></div>
+    <div id="details-boundary" data-focus-zone="details-divider" class="pane-boundary">
+      <div id="details-divider" class="pane-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Details pane" aria-controls="details-pane"></div>
+      <button id="details-pane-toggle" class="pane-toggle" type="button" aria-controls="details-pane" aria-expanded="true" aria-label="Hide Details pane">
+        <span data-icon="caret-right"></span>
+      </button>
+    </div>
     <aside id="details-pane" data-focus-zone="details" aria-label="Conversation and document details">
       <section id="changeset-actions" aria-label="Workspace changeset" hidden>
         <p id="changeset-status" role="status"></p>

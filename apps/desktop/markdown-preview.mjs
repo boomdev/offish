@@ -70,6 +70,37 @@ export const previewLanguage = new Language(languageData, markdown.configure({
         frontMatterParser.startParse(input, fragments, ranges) : parse,
 }), [], "Markdown preview");
 
+const words = new Intl.Segmenter(undefined, {granularity: "word"});
+const nonProse = new Set([
+    "FrontMatter", "FencedCode", "CodeBlock", "Comment", "CommentBlock", "HTMLTag", "HTMLBlock",
+    "ListMark", "LinkReference", "LinkLabel", "LinkTitle", "Entity",
+]);
+
+export function markdownWordCount(source) {
+    const text = source.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+    const parts = [];
+    let end = 0;
+    let count = 0;
+    previewLanguage.parser.parse(text).iterate({enter(node) {
+        if (node.name === "URL" || nonProse.has(node.name) || node.name.endsWith("Mark")) {
+            parts.push(text.slice(end, node.from));
+            if (node.name === "URL" && node.node.parent?.name === "Autolink") {
+                parts.push(" ");
+                count++;
+            } else if (node.name === "Entity") {
+                parts.push(" ");
+            }
+            end = node.to;
+            return false;
+        }
+    }});
+    parts.push(text.slice(end));
+    for (const {isWordLike} of words.segment(parts.join(""))) {
+        if (isWordLike) count++;
+    }
+    return count;
+}
+
 const selected = (state, from, to) =>
     state.selection.ranges.some(range => range.from <= to && range.to >= from);
 const hiddenSyntax = Decoration.replace({});
@@ -595,7 +626,8 @@ export function markdownPreview(loadImage, {simple = false, actions, structure, 
     }, {decorations: plugin => plugin.decorations});
     // CodeMirror's cursor commands can cross inline replacements without relying on DOM caret positions.
     const move = command => view => !view.composing && command(view);
-    return [previewLanguage, inline, tablePreview(simple, actions, structure), markdownToc(previewLanguage.parser),
+    return [previewLanguage, EditorView.editorAttributes.of({class: "cm-markdown-preview"}),
+        inline, tablePreview(simple, actions, structure), markdownToc(previewLanguage.parser),
         EditorView.atomicRanges.of(view => view.plugin(inline)?.atomic ?? Decoration.none),
         Prec.high(keymap.of([
             {key: "ArrowLeft", run: move(cursorCharLeft), shift: move(selectCharLeft)},

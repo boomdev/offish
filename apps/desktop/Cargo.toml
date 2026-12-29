@@ -7,7 +7,7 @@ license = "MIT"
 [features]
 acp-prototype = []
 default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-build", "dep:gtk", "dep:windows", "dep:webview2-com"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:gtk", "dep:toml", "dep:windows", "dep:webview2-com"]
 # Removable candidate switch. Ordinary Windows builds keep the mediated route.
 windows-native-workspace-candidate = []
 
@@ -34,6 +34,7 @@ httparse = "=1.10.1"
 tar = { version = "=0.4.44", default-features = false }
 base64 = "=0.23.1"
 ring = "=0.17.14"
+toml = { version = "=1.2.3", optional = true }
 url = "=2.5.9"
 
 [target.'cfg(windows)'.dependencies]

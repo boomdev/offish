@@ -2409,6 +2409,7 @@ dependencies = [
  "tar",
  "tauri",
  "tauri-build",
+ "toml 1.2.3+spec-1.1.0",
  "url",
  "webview2-com",
  "windows",

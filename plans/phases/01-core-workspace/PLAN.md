@@ -7,6 +7,20 @@ Owner: Project maintainer. Task roles below name the accountable workstream.
 Master requirements: WS-01–03, ED-01, DOC-01, NFR-01–06.  
 [Master plan](../../MASTER_PLAN.md) · [Phase 0 closeout](../00-research-and-architecture/PLAN.md#12-phase-0-closeout) · [Phase 0 evidence](../../research/phase-0/README.md)
 
+## P1-10 · Desktop appearance (WS-01, NFR-01, NFR-05)
+
+Follow the system scheme and use the active Omarchy palette by default on Omarchy. Settings can select Offish's own system-aware palette on Omarchy. The theme editor copies the active palette and typography into an independent draft. Saving enables the app-local copy. Disabling it preserves the saved values and restores the underlying selection.
+
+29 December 2026 verification. The native Omarchy build loaded the installed palette and passed the override, edit, save, disable and re-enable checks. Chromium and WebKitGTK smoke tests covered reload persistence. Chromium also covered draft cancellation and system scheme changes. All 209 JavaScript tests and six native binary tests passed. The two PDF isolation tests require a systemd user bus unavailable in the test sandbox. The Rust suite passed with those two tests filtered. The Windows desktop runtime remains unverified for this change.
+
+Follow-up under P1-10 and P1-T07d. Let users collapse either workspace pane from its divider and toggle both with File → Focus mode or Alt+F. Restore the previous pane arrangement when leaving Focus mode. Keep visible pane resizing and keyboard navigation available. Use the active theme's accent and editor surface for the header logo.
+
+29 December 2026 verification. Native Offish on Omarchy and Chromium passed the pane and Focus mode smoke checks. Chromium also covered mouse and keyboard resizing and navigation to a collapsed pane's button. Rendered logo pixels matched the Omarchy accent and editor surface in the native build and the built-in light and dark colors in Chromium. The locked desktop build, six native binary tests, and all 214 JavaScript tests passed.
+
+Divider refinement under P1-T07d. Collapsed panes reclaim the full divider width and show their toggle at the editor edge. The divider buttons sit above workspace content. Native Offish and Chromium verified full-width Focus mode and hit testing where the left button overlaps spreadsheet row numbers.
+
+Pane resizing suppresses text selection while the separator holds pointer capture. A Chromium pointer test verified both separators resize without selecting text and that an ordinary editor drag still selects words after release. The locked desktop build and all 214 JavaScript tests passed.
+
 ## 1. Objectives
 
 First milestone: open a local folder on Omarchy, edit one Markdown file in source mode, and save it offline. If another editor saves first, Offish must preserve the on-disk version and the unsaved draft. This milestone is complete when P1-T01–T03 pass.

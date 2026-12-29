@@ -201,6 +201,14 @@ native live preview were assigned to P2-02.
 
 ### P2-02 evidence
 
+Follow-up under DOC-01, ED-01 and P2-T02. Show the current Markdown word count immediately to the left of the path in the editor footer. In both Preview styles, constrain the text column to a paper-width measure and center it as the pane resizes. Verify updates from unsaved edits and the layout when switching between Preview and Source.
+
+29 December 2026 verification. Native Omarchy and Chromium smoke tests covered the word count, unsaved edits, Markdown and reference files, both Preview styles, and Source layout. The wide native pane showed a 624 CSS pixel Preview column with 113 CSS pixels on each side. The narrow pane used the available width. Chromium verified returning to the unsaved tab. The native inspector timed out on that step with both the baseline and updated frontends. The locked desktop build, six native binary tests, and all 211 JavaScript tests passed.
+
+Follow-up under P2-T02. Save a user-selected Preview text width in Settings and constrain the centered column to the available space.
+
+29 December 2026 verification. Native Offish applied the chosen Preview width with equal horizontal margins. Chromium verified persistence across reloads, cancellation, and balanced Preview layout in a narrow pane.
+
 The source-first preview uses the MIT-licensed Lezer Markdown parser
 (`@lezer/markdown` 1.8.2) and CodeMirror's existing language integration.
 The parser is pinned in the npm lockfile. It interprets source for

@@ -4,11 +4,11 @@ import { syntaxTree } from "@codemirror/language";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { isSaveShortcut, saveShortcut } from "./save-shortcut.mjs";
 import { citationRange, setupConversation } from "./conversation.mjs";
-import { fitPanes, paneWidth } from "./layout.mjs";
+import { fitPanes, paneWidth, toggleFocusMode, toggleSidePane } from "./layout.mjs";
 import { setupTabDrag, setupTabScroll } from "./tab-scroll.mjs";
 import { inlineReview, reviewHunks } from "./inline-review.mjs";
 import { listEnter, listTab } from "./list-enter.mjs";
-import { markdownPreview, previewLanguage } from "./markdown-preview.mjs";
+import { markdownPreview, markdownWordCount, previewLanguage } from "./markdown-preview.mjs";
 import { markdownReview } from "./markdown-review.mjs";
 import { markdownControls } from "./markdown-controls.mjs";
 import { previewLinkTarget, workspaceDocumentLink } from "./markdown-format.mjs";
@@ -20,6 +20,7 @@ import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from ".
 import { isSheet, futureSheet, sheetGrid, sheetVersion, acceptSheetOperationReply } from "./sheet.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
 import { markdownSlashCommands } from "./markdown-slash.mjs";
+import { setupThemes } from "./theme.mjs";
 
 import { sourceExcerpt } from "./composer.mjs";
 import {defaultBundleName, displayPath, editTargetSelection, fileImportAction, folderImportActions, gitRowLabel, importBundleName, isDocx, isMarkdown, isPng, isSvg, matchingFileViews, pathInFolder, remapOpenDocuments, renamedPath, reviewTarget, searchSelection, treeCommand, workspaceFilePath} from "./explorer.mjs";
@@ -28,6 +29,7 @@ import { fileIconName, icon, hydrateIcons } from "./icons.mjs";
 
 const { invoke } = window.__TAURI__.core;
 const $ = id => document.getElementById(id);
+const themes = setupThemes(invoke);
 hydrateIcons();
 document.querySelectorAll(".tab-scroll").forEach(setupTabScroll);
 const documents = new Map();
@@ -76,6 +78,9 @@ let lastWorkspaceZone = "editor";
 let lastWorkspaceControl = null;
 let keyboardPaneFocus = false;
 let pathCopyTimer;
+let wordCountTimer;
+let wordCountDocument;
+let wordCountSource;
 let creationReviewId = null;
 let creationUndoPath = null;
 let changesetReview = null;
@@ -149,12 +154,32 @@ function renderDocumentPath() {
         $("path-copy-status").textContent = "";
     }
     bar.hidden = !path;
+    renderWordCount();
     const relative = $("copy-document-path");
     const label = path ? shownPath(path) : "";
     if (relative.textContent !== label) relative.textContent = label;
     relative.title = label ? `Copy workspace path ${label}` : "";
     relative.setAttribute("aria-label", relative.title);
     $("copy-document-full-path").disabled = !path || !workspaceFilePath(path, branches.get("") ?? []);
+}
+
+function renderWordCount() {
+    const item = active?.kind === "markdown" && typeof active.text === "string" ? active : null;
+    const source = item?.text;
+    if (item === wordCountDocument && source === wordCountSource) return;
+    const label = $("document-word-count");
+    clearTimeout(wordCountTimer);
+    if (item !== wordCountDocument) label.textContent = "";
+    label.hidden = !item;
+    wordCountDocument = item;
+    wordCountSource = source;
+    if (item) {
+        // Keep full-document parsing out of the keystroke update.
+        wordCountTimer = setTimeout(() => {
+            const count = markdownWordCount(source);
+            label.textContent = `${count.toLocaleString("en")} ${count === 1 ? "Word" : "Words"}`;
+        }, 120);
+    }
 }
 
 async function copyDocumentPath(full) {
@@ -246,7 +271,8 @@ function closeTab(item) {
         editor = active = null;
         releaseEditorImage();
         $("editor").textContent = "Select a file.";
-        ($("files").querySelector("button") ?? $("file-menu")).focus();
+        if ($("files-pane").hidden) focusEditorView();
+        else ($("files").querySelector("button") ?? $("file-menu")).focus();
     }
     renderTabs();
     renderDetails();
@@ -268,39 +294,77 @@ function cycleTabs(backward) {
 }
 
 function setupPanes() {
-    const layout = document.querySelector(".workspace");
+    const layout = $("workspace-layout");
+    const controls = ["files", "details"].map(pane => ({
+        pane, panel: $(pane + "-pane"), divider: $(pane + "-divider"),
+        boundary: $(pane + "-boundary"), toggle: $(pane + "-pane-toggle"),
+    }));
     let wanted = {files: 260, details: Math.round(document.body.clientWidth * .22)};
+    let visibility = {hidden: {}, beforeFocus: null};
     let sizes;
-    const other = {files: "details", details: "files"};
+    const dividerSpace = () => controls.reduce((width, {boundary}) => width + boundary.offsetWidth, 0);
     const update = () => {
         if (layout.hidden) return;
-        sizes = fitPanes(layout.clientWidth, wanted.files, wanted.details);
-        for (const pane of ["files", "details"]) {
-            const divider = $(pane + "-divider");
-            const {min, max, width} = paneWidth(layout.clientWidth, pane, sizes[other[pane]], sizes[pane]);
-            layout.style.setProperty(`--${pane}-width`, `${width}px`);
+        const total = layout.clientWidth;
+        const space = dividerSpace();
+        sizes = fitPanes(total, wanted.files, wanted.details, visibility.hidden, space);
+        for (const {pane, divider} of controls) {
+            layout.style.setProperty(`--${pane}-width`, `${sizes[pane]}px`);
+            if (visibility.hidden[pane]) continue;
+            const other = pane === "files" ? sizes.details : sizes.files;
+            const {min, max, width} = paneWidth(total, pane, other, sizes[pane], space);
             divider.setAttribute("aria-valuemin", min);
             divider.setAttribute("aria-valuemax", max);
             divider.setAttribute("aria-valuenow", width);
         }
     };
-    for (const pane of ["files", "details"]) {
-        const divider = $(pane + "-divider");
+
+    function show(next) {
+        visibility = next;
+        const focused = document.activeElement;
+        let restoreFocus;
+        for (const {pane, panel, divider, toggle} of controls) {
+            const hidden = Boolean(visibility.hidden[pane]);
+            if (hidden) {
+                if (panel.contains(focused) || focused === divider) restoreFocus = toggle;
+                for (const popover of panel.querySelectorAll(":popover-open")) popover.hidePopover();
+            }
+            panel.hidden = divider.hidden = hidden;
+            toggle.setAttribute("aria-expanded", String(!hidden));
+            const label = `${hidden ? "Show" : "Hide"} ${pane === "files" ? "Files" : "Details"} pane`;
+            toggle.setAttribute("aria-label", label);
+            toggle.title = label;
+        }
+        update();
+        restoreFocus?.focus();
+        if (editor) editor.requestMeasure();
+    }
+
+    for (const {pane, divider, toggle} of controls) {
         const direction = pane === "files" ? 1 : -1;
         const resize = requested => {
-            wanted = {...sizes, [pane]: paneWidth(layout.clientWidth, pane, sizes[other[pane]], requested).width};
+            const other = pane === "files" ? sizes.details : sizes.files;
+            wanted[pane] = paneWidth(layout.clientWidth, pane, other, requested, dividerSpace()).width;
             update();
         };
+        toggle.onclick = () => show(toggleSidePane(visibility, pane));
         let drag;
         divider.addEventListener("pointerdown", event => {
             if (event.button !== 0 || drag) return;
+            event.preventDefault();
             divider.setPointerCapture(event.pointerId);
             drag = {id: event.pointerId, x: event.clientX, width: sizes[pane]};
+            divider.classList.add("dragging");
+            divider.focus({preventScroll: true});
         });
         divider.addEventListener("pointermove", event => {
             if (drag?.id === event.pointerId) resize(drag.width + direction * (event.clientX - drag.x));
         });
-        divider.addEventListener("lostpointercapture", () => { drag = null; });
+        divider.addEventListener("lostpointercapture", event => {
+            if (drag?.id !== event.pointerId) return;
+            drag = null;
+            divider.classList.remove("dragging");
+        });
         divider.addEventListener("keydown", event => {
             const adjustment = {ArrowLeft: -16 * direction, ArrowRight: 16 * direction}[event.key];
             if (adjustment === undefined) return;
@@ -308,8 +372,16 @@ function setupPanes() {
             resize(sizes[pane] + adjustment);
         });
     }
-    update();
+    show(visibility);
     new ResizeObserver(update).observe(layout);
+    return {
+        get hidden() { return visibility.hidden; },
+        get focused() { return Boolean(visibility.hidden.files && visibility.hidden.details); },
+        toggleFocus() {
+            show(toggleFocusMode(visibility));
+            focusEditorView();
+        },
+    };
 }
 
 function setBase(item, base) {
@@ -362,6 +434,16 @@ const documentModes = {
     svg: [["preview", "Preview"], ["source", "Source"]],
 };
 let markdownVisible = false;
+const previewWidthInput = $("settings-preview-width");
+const previewWidthKey = "offish.previewColumnWidth";
+previewWidthInput.value = localStorage.getItem(previewWidthKey) ?? previewWidthInput.defaultValue;
+if (!previewWidthInput.validity.valid) previewWidthInput.value = previewWidthInput.defaultValue;
+let previewWidth = previewWidthInput.valueAsNumber;
+function applyPreviewWidth() {
+    document.documentElement.style.setProperty("--preview-column-width", `${previewWidth}in`);
+    editor?.requestMeasure();
+}
+applyPreviewWidth();
 
 function markdownView(item) {
     return item?.markdownMode === "source" ? "source" : "preview";
@@ -2783,10 +2865,18 @@ async function showWorkspaceAiSettings(returnFocus = $("file-menu")) {
     const saveAll = $("settings-save-all");
     saveAll.checked = saveAllOnShortcut;
     show.checked = await invoke("workspace_ai_notice");
+    await themes.openSettings();
     preview.value = markdownVisible ? "visible" : "wysiwyg";
+    previewWidthInput.value = previewWidth;
     const saved = await dialogResult($("workspace-ai-settings")) === "save";
     if (returnFocus?.isConnected) returnFocus.focus();
     if (!saved) return;
+    if (previewWidthInput.valueAsNumber !== previewWidth) {
+        previewWidth = previewWidthInput.valueAsNumber;
+        localStorage.setItem(previewWidthKey, String(previewWidth));
+        applyPreviewWidth();
+    }
+    themes.saveSettings();
     saveAllOnShortcut = saveAll.checked;
     localStorage.setItem("offish.saveAllOnShortcut", String(saveAllOnShortcut));
     await invoke("workspace_ai_notice", {show: show.checked});
@@ -2995,6 +3085,7 @@ function chatPromptReady() {
 }
 
 async function focusFiles() {
+    if ($("files-pane").hidden) return $("files-pane-toggle").focus();
     const path = active?.path;
     if (!path) {
         if (!setTreeFocus(treeFocusPath, true)) $("files-pane").focus();
@@ -3031,12 +3122,23 @@ async function focusWorkspaceZone(zone, previous = null) {
             previous.matches("button, textarea")) return previous.focus();
         return first?.focus();
     }
-    $(zone)?.focus();
+    const divider = $(zone);
+    if (divider?.hidden) $(zone.replace("-divider", "-pane-toggle"))?.focus();
+    else divider?.focus();
 }
 
 document.addEventListener("keydown", event => {
     if (!event.altKey || event.ctrlKey || event.metaKey || event.isComposing ||
         choosing || mutating || document.querySelector("dialog[open]")) return;
+    if (!event.shiftKey && event.key.toLowerCase() === "f" && workspace) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) {
+            menus.close();
+            panes.toggleFocus();
+        }
+        return;
+    }
     if (!event.shiftKey && event.key.toLowerCase() === "m") {
         const inPrompt = event.target.closest?.("#conversation-prompt");
         const zone = focusZone(event.target.closest?.("#floating-menu") ?
@@ -3063,7 +3165,7 @@ document.addEventListener("keydown", event => {
         document.querySelector('button[aria-controls="floating-menu"][aria-expanded="true"]') : event.target;
     const current = focusZone(origin) ?? lastWorkspaceZone;
     if (!workspace && (event.key === "ArrowLeft" || event.key === "ArrowRight")) return;
-    const destination = paneDestination(current, lastWorkspaceZone, event.key, event.shiftKey);
+    const destination = paneDestination(current, lastWorkspaceZone, event.key, event.shiftKey, panes.hidden);
     if (!destination) {
         if (current !== "menu" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
             event.preventDefault();
@@ -3101,6 +3203,7 @@ $("file-menu").onclick = () => menus.open($("file-menu"), [
     {label: "Add Folder to Workspace…", run: () => selectWorkspace("add_workspace_folders")},
     {label: "Create Workspace…", run: () => selectWorkspace("create_workspace")},
     {label: "Close Workspace", run: () => selectWorkspace("close_workspace"), disabled: !workspace},
+    {label: "Focus mode", shortcut: "Alt+F", checked: panes.focused, run: () => panes.toggleFocus(), disabled: !workspace},
     {label: "Settings", run: () => showWorkspaceAiSettings($("file-menu"))},
     null,
     {label: "Save", run: () => save(), disabled: !active || active.readOnly || active.saving || !hasChanges(active)},
@@ -3876,7 +3979,7 @@ $("pdf-correction-form").onsubmit = async event => {
         status(String(error));
     }
 };
-setupPanes();
+const panes = setupPanes();
 await loadWorkspaceState().catch(report);
 async function watch() {
     await refresh().catch(report);

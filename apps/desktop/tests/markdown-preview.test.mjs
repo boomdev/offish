@@ -4,7 +4,7 @@ import test from "node:test";
 import {syntaxTree} from "@codemirror/language";
 import {Compartment, EditorState} from "@codemirror/state";
 import {EditorView} from "@codemirror/view";
-import {inlineDecorations, markdownPreview, previewLanguage} from "../markdown-preview.mjs";
+import {inlineDecorations, markdownPreview, markdownWordCount, previewLanguage} from "../markdown-preview.mjs";
 import {
     formatCursor, formatSelection, headingChanges, linkAt, linkChanges, listChanges, previewLinkTarget, selectionFormat, selectionHeading,
     selectionList, tableInsertion, unlinkChanges, workspaceDocumentLink,
@@ -14,6 +14,29 @@ import {sourceEditBatch} from "../source-edits.mjs";
 
 const brief = readFileSync(new URL("../../../plans/research/phase-0/fixtures/pilot/brief.md", import.meta.url), "utf8")
     .replace(/\r\n/g, "\n");
+
+test("word count uses document text and skips Markdown metadata and destinations", () => {
+    const text = [
+        "\uFEFF---", "title: Internal metadata", "---", "",
+        "# A **short** heading", "",
+        "1. Read [this link](https://example.test/a-destination \"Optional title\").",
+        "2. Another [named link][ref]. <!-- Private comment -->",
+        "3. ![Picture label](asset-name.png)", "",
+        "| First | Second |", "| --- | --- |", "| a cell | `code` |", "",
+        "```js", "const fencedCode = true", "```", "",
+        "    indented code", "",
+        "[ref]: https://example.test/reference",
+    ].join("\r\n");
+    assert.equal(markdownWordCount(text), 16);
+});
+
+test("word count handles punctuation, inline formatting and Unicode words", () => {
+    assert.equal(markdownWordCount("  \n ---\n 🙂 _"), 0);
+    assert.equal(markdownWordCount("un*break*able"), 1);
+    assert.equal(markdownWordCount("One&nbsp;two"), 2);
+    assert.equal(markdownWordCount("Café l’été 世界"), 3);
+    assert.equal(markdownWordCount("<https://example.test/a-page>"), 1);
+});
 
 function decorations(state, load = () => {}, simple = false) {
     const result = [];
