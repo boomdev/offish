@@ -85,8 +85,10 @@
         <input class="tab-gutter" type="range" min="0" value="0" hidden
           aria-label="Scroll document tabs" aria-controls="tabs">
         <button id="pdf-correct-open" type="button" hidden>Correct PDF page…</button>
-        <button id="markdown-review-open" type="button" aria-haspopup="dialog" hidden>Review text</button>
-        <button id="document-mode" type="button" hidden>Preview</button>
+        <div class="document-controls">
+          <button id="markdown-review-open" type="button" aria-haspopup="dialog" hidden>Review text</button>
+          <button id="document-mode" type="button" hidden>Preview</button>
+        </div>
       </div>
       <div id="editor">Select a file.</div>
       <div id="markdown-selection" class="markdown-float" role="group" aria-label="Selection actions" aria-keyshortcuts="Alt+F10" hidden>

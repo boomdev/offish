@@ -474,6 +474,8 @@ The Preview follow-up under ED-01 gives selection and link toolbar buttons a sha
 
 The selection toolbar follow-up under DOC-01 and ED-01 marks existing links and comment threads as active. The comment button opens the thread when the selection overlaps one anchor and is disabled for selections with multiple anchors. The frontend and locked Linux builds and 205 Node tests passed. Chromium verified partial link labels, partial and reversed comment selections, multiple comments on a single anchor, and distinct anchors in both Preview styles.
 
+The document tab bar uses matching sizes and styles for Review text and the Preview/Source toggle under ED-01. The frontend build and 205 Node tests passed. Chromium verified the controls with tracking enabled and with enough open tabs to show the tab scrollbar.
+
 The clean frontend build and 180 Node tests passed. Chromium verified slash filtering and keyboard selection in Source and Preview, TOC navigation, review highlights and acceptance. A separate Chromium run of the app shell with simulated workspace calls verified comment creation, the review dialog, the tracking toggle and the visibility of annotations in Source.
 
 The isolated Pandoc 3.11 round trip verified a native TOC field, a comment spanning two paragraphs, inserted and deleted runs, and reimport of all three kinds of data. Word calculates page numbers when the exported field is updated. Microsoft Word itself and the Windows runtime were outside this verification run.

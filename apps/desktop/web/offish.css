@@ -167,16 +167,21 @@ h2 { font-size: .9rem; }
   background-color: var(--muted);
 }
 #tabs:empty { display: none; }
-#document-mode {
-  flex: none;
+.document-controls {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
   align-self: center;
+  gap: .3rem;
   margin-inline: .45rem;
+}
+.document-controls:not(:has(> button:not([hidden]))) { display: none; }
+.document-controls > button {
   font-size: .8rem;
   color: var(--accent);
   background: var(--rail);
-  border: 1px solid var(--line);
+  white-space: nowrap;
 }
-#document-mode[hidden] { display: none; }
 .tab {
   user-select: none;
   touch-action: pan-y;
