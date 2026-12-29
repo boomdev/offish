@@ -83,8 +83,8 @@ test("the active line keeps its source markers and inactive headings, links and 
     assert.equal(moved.sliceDoc(), doc);
 });
 
-test("Preview reveals the active Markdown label but hides both link destinations", () => {
-    const doc = "Before [first](one.md) and [second](two.md)";
+test("Preview keeps link labels formatted while editing", () => {
+    const doc = "Before [**first** *italic* ~~strike~~ `code`](one.md) and [second](two.md)";
     const state = EditorState.create({doc, extensions: previewLanguage});
     const active = state.update({selection: {anchor: doc.indexOf("first") + 1}}).state;
     for (const simple of [false, true]) {
@@ -92,7 +92,11 @@ test("Preview reveals the active Markdown label but hides both link destinations
         inlineDecorations(active, [{from: 0, to: doc.length}], () => {}, simple, () => {})
             .between(0, doc.length, (from, to, {spec}) => ranges.push({from, to, spec}));
         const hidden = ranges.filter(({from, to, spec}) => from < to && !spec.class).sort((a, b) => a.from - b.from);
-        assert.deepEqual(hidden.map(({from, to}) => doc.slice(from, to)), ["(one.md)", "[", "](two.md)"]);
+        assert.deepEqual(hidden.map(({from, to}) => doc.slice(from, to)),
+            ["[", "**", "**", "*", "*", "~~", "~~", "`", "`", "](one.md)", "[", "](two.md)"]);
+        for (const className of ["strong", "emphasis", "strikethrough", "code"]) {
+            assert.ok(ranges.some(({spec}) => spec.class === "cm-preview-" + className));
+        }
         assert.deepEqual(ranges.flatMap(({spec}) => spec.widget ? [spec.widget.destination] : []), ["one.md", "two.md"]);
     }
 });

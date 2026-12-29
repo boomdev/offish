@@ -64,6 +64,10 @@ The standalone `<!-- offish:toc -->` directive generates a table of contents fro
 
 Inline `offish:comment-start` and `offish:comment-end` comments share an ID and surround the annotated text. New opening markers carry `id` and, for comments, `text`. Comment closing markers carry the ID. Revision closing markers are unchanged. Author and date go in standalone `<!-- offish:review-meta {"id":"…","author":"…","date":"…"} -->` records at the end of the document, each preceded by a blank line. The editor removes the associated record when resolving an annotation. Readers continue to support inline author and date from existing files and imports. The editor uses inline metadata if an unclosed Markdown construct would absorb the footer as literal text. Marker payloads escape HTML-comment delimiters and pipe characters with JSON Unicode escapes.
 
+Comments on the same visible text may use nested marker pairs. Each retains its own ID, creation date and body. Preview groups the pairs by the visible anchor and displays the comments in creation order. Editing a comment changes its opening marker text while preserving its author and creation date.
+
+Deleting a complete comment anchor or deleting across one of its boundaries removes the comment pair and any unreferenced metadata in the same undoable edit. When edits are tracked, accepting the proposed deletion removes affected comments and rejecting it preserves them.
+
 Keep the anchored and pending text in the Markdown buffer. Preview hides the marker syntax and indicates the review ranges. Accepting an insertion or rejecting a deletion keeps its text and removes the metadata. Rejecting an insertion or accepting a deletion removes its text. Source mode exposes the Markdown. The Track Changes toggle applies to the open editing session. Pending changes and comments are saved with the document.
 
 ## Consequences

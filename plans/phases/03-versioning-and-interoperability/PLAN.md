@@ -456,6 +456,16 @@ The next ED-01 follow-up keeps link destinations concealed during label editing 
 
 The frontend build, 197 Node tests, and 410 Rust tests passed. The two systemd-dependent PDF tests were excluded from the Rust run. Chromium verified character movement and editing within a label, Tab focus for link, selection and review tools, link opening, and the shared two-line result layout in both Preview styles. Native Linux WebKitGTK saved an edited label with its destination intact and displayed the prefix match first in both pickers with 24 competing substring matches.
 
+The comment follow-up under DOC-01 and ED-01 groups comments by their visible text anchor, retains each comment as an independent Markdown annotation, and supports editing, adding and deleting comments from the same popup. Verify horizontal keyboard navigation into commented text and keep link delimiters hidden during label editing.
+
+The frontend and locked Linux builds, 198 Node tests, and the focused Rust review-export test passed. Chromium verified bracket-free link editing, horizontal keyboard entry into commented text, editing and adding notes, and deleting one note while its thread stays visible in both Preview styles. Native Linux WebKitGTK reached the comment controls with left and right arrows and saved an edited note while preserving the original anchors and creation dates.
+
+The floating controls follow-up under DOC-01 and ED-01 covers arrow navigation and focus styling, compact containing-folder paths in the link picker, and deleting text with its affected comments in one undoable edit.
+
+The frontend and locked Linux builds and 201 Node tests passed. Chromium verified toolbar arrows, hover-equivalent focus borders, folder-only paths, and comment cleanup with Backspace, Delete and Undo in both Preview styles. Native Linux WebKitGTK verified toolbar focus movement and saved a deletion with the associated comment markers and metadata removed.
+
+The UI follow-up under ED-01 keeps formatting delimiters hidden while editing a link label in Preview and moves each comment's edit and delete controls into its author and date header. The frontend and locked Linux builds and 201 Node tests passed. Chromium verified rendered link formatting, label edits, and the placement and function of both header actions in both Preview styles.
+
 The clean frontend build and 180 Node tests passed. Chromium verified slash filtering and keyboard selection in Source and Preview, TOC navigation, review highlights and acceptance. A separate Chromium run of the app shell with simulated workspace calls verified comment creation, the review dialog, the tracking toggle and the visibility of annotations in Source.
 
 The isolated Pandoc 3.11 round trip verified a native TOC field, a comment spanning two paragraphs, inserted and deleted runs, and reimport of all three kinds of data. Word calculates page numbers when the exported field is updated. Microsoft Word itself and the Windows runtime were outside this verification run.

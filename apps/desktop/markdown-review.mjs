@@ -1,6 +1,9 @@
 import {language} from "@codemirror/language";
+import {
+    cursorCharLeft, cursorCharRight, deleteCharBackward, deleteCharForward, selectCharLeft, selectCharRight,
+} from "@codemirror/commands";
 import {ChangeSet, EditorSelection, EditorState, Prec, StateField} from "@codemirror/state";
-import {Decoration, EditorView, ViewPlugin} from "@codemirror/view";
+import {Decoration, EditorView, ViewPlugin, keymap} from "@codemirror/view";
 
 const markerPattern = /<!-- offish:(comment|insertion|deletion)-(start|end)(?: (\{[^\r\n]*?\}))? -->/g;
 const metadataPattern = /^<!-- offish:review-meta (\{[^\r\n]*?\}) -->$/gm;
@@ -18,6 +21,31 @@ function payload(json) {
         if (data && !Array.isArray(data) && typeof data === "object") return data;
     } catch { /* Leave malformed markers in source. */ }
 }
+
+function mergeSpans(spans) {
+    const merged = [];
+    for (const span of spans.sort((a, b) => a.from - b.from)) {
+        const last = merged.at(-1);
+        if (last && span.from <= last.to) last.to = Math.max(last.to, span.to);
+        else merged.push({...span});
+    }
+    return merged;
+}
+
+function visibleBoundary(spans, position) {
+    let low = 0, high = spans.length;
+    while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (spans[middle].to < position) low = middle + 1;
+        else high = middle;
+    }
+    const span = spans[low];
+    return span && span.from <= position ? span.from : position;
+}
+
+const markerSpans = range => [
+    {from: range.from, to: range.contentFrom}, {from: range.contentTo, to: range.to},
+];
 
 function reviewDocument(doc, parser) {
     const source = doc.toString();
@@ -50,12 +78,20 @@ function reviewDocument(doc, parser) {
         const stack = open.get(key) ?? [];
         if (edge === "start") {
             const record = records.get(metadata.id);
-            stack.push({kind, metadata: {...record?.data, ...metadata}, record, from, contentFrom: from + raw.length});
+            stack.push({kind, opening: metadata, metadata: {...record?.data, ...metadata}, record, from, contentFrom: from + raw.length});
             open.set(key, stack);
         } else if (stack.length) {
             const start = stack.pop();
             ranges.push({...start, contentTo: from, to: from + raw.length});
         }
+    }
+    // Adjacent wrapper markers all occupy the same boundary in visible text.
+    const spans = mergeSpans(ranges.flatMap(markerSpans));
+    for (const range of ranges) {
+        if (range.kind !== "comment") continue;
+        const from = visibleBoundary(spans, range.contentFrom);
+        const to = visibleBoundary(spans, range.contentTo);
+        range.commentAnchor = `${from}:${to}`;
     }
     return {ranges: ranges.sort((left, right) => left.from - right.from), records: [...records.values()]};
 }
@@ -84,31 +120,84 @@ export function commentChange(from, to, text, id, date, state, parser) {
     ];
 }
 
+export function editCommentChange(range, text) {
+    return {from: range.from, to: range.contentFrom, insert: marker("comment-start", {...range.opening, text})};
+}
+
+export function reviewGroupsAt(ranges, position) {
+    const atPosition = range => position >= range.contentFrom && position <= range.contentTo;
+    const active = new Set(ranges.filter(range => range.kind === "comment" && atPosition(range))
+        .map(range => range.commentAnchor));
+    const threads = new Map(), groups = [];
+    for (const range of ranges) {
+        if (range.kind !== "comment") {
+            if (atPosition(range)) groups.push([range]);
+        } else if (active.has(range.commentAnchor)) {
+            if (!threads.has(range.commentAnchor)) {
+                const group = [];
+                threads.set(range.commentAnchor, group);
+                groups.push(group);
+            }
+            threads.get(range.commentAnchor).push(range);
+        }
+    }
+    const date = range => {
+        const value = Date.parse(range.metadata.date);
+        return Number.isFinite(value) ? value : Infinity;
+    };
+    for (const group of groups) group.sort((a, b) => date(a) - date(b) || a.from - b.from);
+    return groups;
+}
+
 export function resolveReviewRange(range, accept, ranges = []) {
     const removesText = range.kind !== "comment" && (range.kind === "insertion") !== accept;
-    const removed = removesText ? ranges.filter(other => other !== range &&
-        contains(other.from, other.to, range.from, range.to)) : [];
-    const records = new Set([range, ...removed].map(other => other.record).filter(Boolean));
-    const cleanup = [...records].filter(record => !ranges.some(other => other.record === record &&
-        other !== range && !removed.includes(other))).map(({from, to}) => ({from, to}));
+    const removed = new Set([range]);
     if (removesText) {
+        const comments = commentsRemovedBy(ranges, [range]);
+        for (const other of ranges) {
+            if (comments.has(other) || contains(other.from, other.to, range.from, range.to)) removed.add(other);
+        }
         if (ranges.some(other => other !== range &&
-            !contains(other.from, other.to, range.from, range.to) &&
+            !removed.has(other) &&
             (overlaps(range.from, range.to, other.from, other.contentFrom) ||
              overlaps(range.from, range.to, other.contentTo, other.to)))) {
             return null;
         }
-        return [{from: range.from, to: range.to}, ...cleanup];
+        return mergeSpans([
+            {from: range.from, to: range.to},
+            ...[...comments].flatMap(markerSpans),
+            ...orphanedRecords(ranges, removed).map(({from, to}) => ({from, to})),
+        ]);
     }
     return [
-        {from: range.from, to: range.contentFrom},
-        {from: range.contentTo, to: range.to},
-        ...cleanup,
+        ...markerSpans(range),
+        ...orphanedRecords(ranges, removed).map(({from, to}) => ({from, to})),
     ];
 }
 
 const contains = (from, to, start, end) => from >= start && to <= end;
 const overlaps = (from, to, start, end) => from < end && to > start;
+
+function orphanedRecords(ranges, removed) {
+    if (!removed.size) return [];
+    const used = new Set(ranges.filter(range => !removed.has(range)).map(range => range.record));
+    return [...new Set([...removed].map(range => range.record))].filter(record => record && !used.has(record));
+}
+
+function commentsRemovedBy(ranges, deletions) {
+    if (!deletions.length) return new Set();
+    const affectedAnchors = new Set();
+    const comments = ranges.filter(range => range.kind === "comment");
+    for (const comment of comments) {
+        if (deletions.some(({from, to}) =>
+            overlaps(from, to, comment.contentFrom, comment.contentTo) &&
+            (contains(comment.contentFrom, comment.contentTo, from, to) ||
+             markerSpans(comment).some(span => overlaps(from, to, span.from, span.to))))) {
+            affectedAnchors.add(comment.commentAnchor);
+        }
+    }
+    return new Set(comments.filter(comment => affectedAnchors.has(comment.commentAnchor)));
+}
 
 export function markdownReview(parser, {tracking, preview, blocked}) {
     const document = StateField.define({
@@ -134,9 +223,17 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
         if (!tr.docChanged || (!tr.isUserEvent("input") && !tr.isUserEvent("delete") && !tr.isUserEvent("move")) ||
             tr.isUserEvent("input.review")) return tr;
         const recording = tracking() && !tr.isUserEvent("input.table-exit");
-        if (!recording && !preview()) return tr;
         const state = tr.startState;
         const ranges = state.field(field);
+        const deletions = [];
+        if (tr.isUserEvent("delete") || (tr.isUserEvent("input.type") && !tr.isUserEvent("input.type.compose"))) {
+            tr.changes.iterChanges((from, to, _start, _end, inserted) => {
+                if (from < to && !inserted.length) deletions.push({from, to});
+            });
+        }
+        const removedComments = commentsRemovedBy(ranges, deletions);
+        if (!recording && !preview() && !removedComments.size) return tr;
+        const removedRecords = recording ? [] : orphanedRecords(ranges, removedComments);
         const metadata = recording ? {author: "Offish", date: new Date().toISOString()} : null;
         const extra = [], metadataEdits = [];
         const {records} = state.field(document);
@@ -153,12 +250,13 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
         tr.changes.iterChanges((from, to, start, end, inserted) => {
             const insertion = recording && ranges.find(range => range.kind === "insertion" &&
                 contains(from, to, range.contentFrom, range.contentTo));
-            const touchesProtected = ranges.some(range => range.kind === "deletion"
+            const touchesProtected = ranges.some(range => !removedComments.has(range) && (range.kind === "deletion"
                 ? overlaps(from, to, range.from, range.to)
                 : overlaps(from, to, range.from, range.contentFrom) ||
-                    overlaps(from, to, range.contentTo, range.to));
-            if (touchesProtected || records.some(record => overlaps(from, to, record.from, record.to) ||
-                (from === to && from > record.from && from <= record.to)) || (insertion && insertion.metadata.author !== "Offish") ||
+                    overlaps(from, to, range.contentTo, range.to)));
+            if (touchesProtected || records.some(record => !removedRecords.includes(record) &&
+                (overlaps(from, to, record.from, record.to) || (from === to && from > record.from && from <= record.to))) ||
+                (insertion && insertion.metadata.author !== "Offish") ||
                 (recording && reviewMarkerText.test(inserted.toString()))) {
                 prohibited = true;
                 return;
@@ -200,6 +298,12 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
             blocked("Resolve the affected comments or changes before editing across their markers.");
             return [];
         }
+        if (!recording && removedComments.size) {
+            const cleanup = [...[...removedComments].flatMap(markerSpans), ...removedRecords];
+            extra.push(...mergeSpans(cleanup.map(({from, to}) =>
+                ({from: tr.changes.mapPos(from, 1), to: tr.changes.mapPos(to, -1)}))
+                .filter(({from, to}) => from < to)));
+        }
         if (!extra.length) return tr;
         const changes = ChangeSet.of([...extra, ...metadataEdits], tr.newDoc.length, state.lineBreak);
         const rangesAfter = tr.newSelection.ranges.map(range => {
@@ -224,22 +328,43 @@ export function markdownReview(parser, {tracking, preview, blocked}) {
         draw() {
             const {state, visibleRanges} = this.view;
             const marks = [], hidden = [];
-            if (preview()) hidden.push(...state.field(document).records.map(({from, to}) => Decoration.replace({}).range(from, to)));
+            if (preview()) hidden.push(...state.field(document).records);
             for (const range of state.field(field)) {
                 if (!visibleRanges.some(visible => overlaps(range.from, range.to, visible.from, visible.to))) continue;
                 if (preview()) {
                     marks.push(Decoration.replace({}).range(range.from, range.contentFrom));
                     marks.push(Decoration.replace({}).range(range.contentTo, range.to));
-                    hidden.push(...marks.slice(-2));
+                    hidden.push({from: range.from, to: range.contentFrom}, {from: range.contentTo, to: range.to});
                 }
                 if (range.contentFrom < range.contentTo) {
                     marks.push(Decoration.mark({class: "cm-markdown-" + range.kind}).range(range.contentFrom, range.contentTo));
                 }
             }
             this.decorations = Decoration.set(marks, true);
-            this.atomic = Decoration.set(hidden, true);
+            this.atomic = Decoration.set(mergeSpans(hidden).map(({from, to}) => Decoration.replace({}).range(from, to)));
         }
     }, {decorations: plugin => plugin.decorations, provide: plugin =>
         EditorView.atomicRanges.of(view => view.plugin(plugin)?.atomic ?? Decoration.none)});
-    return {field, extensions: [document, field, previousBackspace, footer, trackingFilter, previewMarks]};
+    const moveNearMarker = command => view => {
+        if (view.composing || !preview()) return false;
+        const {head} = view.state.selection.main;
+        let nearby = false;
+        view.plugin(previewMarks)?.atomic.between(Math.max(0, head - 1), Math.min(view.state.doc.length, head + 1), () => {
+            nearby = true;
+            return false;
+        });
+        return nearby && command(view);
+    };
+    const markerKeys = Prec.high(keymap.of([
+        {key: "ArrowLeft", run: moveNearMarker(cursorCharLeft), shift: moveNearMarker(selectCharLeft)},
+        {key: "ArrowRight", run: moveNearMarker(cursorCharRight), shift: moveNearMarker(selectCharRight)},
+        {key: "Backspace", run: view => deleteCommentSelection(view, deleteCharBackward)},
+        {key: "Delete", run: view => deleteCommentSelection(view, deleteCharForward)},
+    ]));
+    function deleteCommentSelection(view, command) {
+        return !view.composing && !view.state.readOnly &&
+            commentsRemovedBy(view.state.field(field), view.state.selection.ranges.filter(range => !range.empty)).size > 0 &&
+            command(view);
+    }
+    return {field, extensions: [document, field, previousBackspace, footer, trackingFilter, previewMarks, markerKeys]};
 }

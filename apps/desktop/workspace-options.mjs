@@ -1,22 +1,25 @@
-export function workspaceOption(item, id, selected, pick) {
+export function workspaceOption(item, id, selected, pick, {folderOnly = false} = {}) {
     const button = document.createElement("button");
     button.type = "button";
     const path = item.label || item.path;
+    const folderEnd = path.lastIndexOf("/");
+    const detailPath = folderOnly ? path.slice(0, Math.max(0, folderEnd)) : path;
     const title = document.createElement("span");
     title.className = "workspace-option-name";
     title.textContent = item.name || path.split("/").at(-1);
+    const showPath = detailPath && (folderOnly || detailPath !== title.textContent);
     button.append(title);
-    if (path !== title.textContent) {
+    if (showPath) {
         const detail = document.createElement("span");
         detail.className = "workspace-option-path";
-        detail.textContent = path;
+        detail.textContent = detailPath;
         button.append(detail);
     }
     button.id = id;
     button.setAttribute("role", "option");
     button.setAttribute("aria-label", title.textContent);
     const kind = item.directory ? "folder" : "file";
-    button.setAttribute("aria-description", path !== title.textContent ? `${kind}, ${path}` : kind);
+    button.setAttribute("aria-description", showPath ? `${kind}, ${detailPath}` : kind);
     button.setAttribute("aria-selected", String(selected));
     button.tabIndex = -1;
     button.onmousedown = event => event.preventDefault();

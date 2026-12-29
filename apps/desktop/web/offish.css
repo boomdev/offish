@@ -901,6 +901,8 @@ dialog::backdrop { background: #0006; }
 .markdown-formatting button { min-width: 1.8rem; padding-inline: .2rem; }
 .markdown-formatting button[hidden] { display: none; }
 .markdown-float button[aria-pressed="true"] { background: var(--hover); color: var(--accent); }
+.markdown-float button:focus-visible { outline: none; border-color: var(--accent); }
+.markdown-float .icon-button:not(:disabled):is(:hover, :focus-visible) { outline: 1px solid var(--accent); outline-offset: -1px; }
 #markdown-edit-popup, #markdown-inline-review { padding: .55rem; z-index: 5; }
 #markdown-edit-popup form { display: flex; gap: .4rem; flex-wrap: wrap; }
 #markdown-edit-popup form:has(input, textarea) { flex-direction: column; min-width: 14rem; }
@@ -918,10 +920,16 @@ dialog::backdrop { background: #0006; }
 #markdown-edit-popup form:has(.markdown-document-picker:not([hidden])) { width: 100%; min-width: 0; flex-wrap: nowrap; }
 .markdown-document-picker:not([hidden]) { display: flex; flex-direction: column; gap: .3rem; flex: 1 1 0; min-height: 0; }
 .markdown-document-results { flex: 1; min-height: 0; }
+.markdown-document-results .workspace-option-path { font-size: .73em; line-height: 1.15; }
 #markdown-edit-popup textarea { width: 100%; font: inherit; resize: vertical; }
 #markdown-inline-review section { margin-block-end: .45rem; }
 #markdown-inline-review time { display: block; color: var(--muted); font-size: .8em; }
 #markdown-inline-review p { margin-block: .3rem; overflow-wrap: anywhere; }
+.markdown-comment-group article + article { border-top: 1px solid var(--line); padding-block-start: .45rem; }
+.markdown-comment-group article { margin-block-end: .45rem; }
+.markdown-comment-header { display: flex; align-items: flex-start; justify-content: space-between; gap: .5rem; }
+.markdown-comment-header > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.markdown-comment-header > .entry-buttons { flex: none; flex-wrap: nowrap; }
 .cm-table-wrapper { position: relative; width: fit-content; }
 .cm-table-controls[hidden] { display: none; }
 .cm-table-row-controls, .cm-table-column-controls {

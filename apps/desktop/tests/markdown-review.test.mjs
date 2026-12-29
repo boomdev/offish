@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {EditorState} from "@codemirror/state";
+import {history, undo} from "@codemirror/commands";
 import {previewLanguage} from "../markdown-preview.mjs";
-import {commentChange, markdownReview, resolveReviewRange, reviewRanges} from "../markdown-review.mjs";
+import {commentChange, editCommentChange, markdownReview, resolveReviewRange, reviewGroupsAt, reviewRanges} from "../markdown-review.mjs";
 import {tocContents} from "../markdown-toc.mjs";
 import {tableExit} from "../markdown-table.mjs";
 
@@ -35,6 +36,31 @@ test("comments preserve exact Unicode anchors and encode delimiters safely", () 
     assert.deepEqual(reviewRanges(fenced.doc, parser), []);
 });
 
+test("comments on the same visible text group by creation date and can be edited independently", () => {
+    let state = EditorState.create({doc: "Before highlighted text after"});
+    const add = (from, to, text, id, created) => {
+        state = state.update({changes: commentChange(from, to, text, id, created, state, parser)}).state;
+    };
+    add(7, 23, "Created later", "later", "2026-02-02T03:04:05.000Z");
+    const [later] = reviewRanges(state.doc, parser);
+    add(later.contentFrom, later.contentTo, "Created earlier", "earlier", date);
+    const earlier = reviewRanges(state.doc, parser).find(range => range.metadata.id === "earlier");
+    add(earlier.contentFrom + 1, earlier.contentTo, "Shorter anchor", "shorter", date);
+    const groups = reviewGroupsAt(reviewRanges(state.doc, parser), state.doc.toString().indexOf("ighlighted") + 1);
+    assert.deepEqual(groups.map(group => group.map(range => range.metadata.id)), [["earlier", "later"], ["shorter"]]);
+    const corrected = "Edited | body -->";
+    state = state.update({changes: editCommentChange(groups[0][0], corrected)}).state;
+    const editedRanges = reviewRanges(state.doc, parser);
+    const edited = editedRanges.find(range => range.metadata.id === "earlier");
+    assert.equal(edited.metadata.text, corrected);
+    assert.equal(edited.metadata.date, date);
+    assert.equal(edited.metadata.author, "Offish");
+    assert.equal(reviewGroupsAt(editedRanges, state.doc.toString().indexOf("ighlighted"))[0].length, 2);
+    state = state.update({changes: resolveReviewRange(edited, true, editedRanges)}).state;
+    assert.deepEqual(reviewRanges(state.doc, parser).map(range => range.metadata.id), ["later", "shorter"]);
+    assert.match(state.sliceDoc(), /ighlighted text/);
+});
+
 function trackedState(doc) {
     const review = markdownReview(parser, {tracking: () => true, preview: () => false, blocked() {}});
     return {
@@ -44,6 +70,67 @@ function trackedState(doc) {
         }),
     };
 }
+
+test("deleting an annotated selection removes its comment group and footers in one undo", () => {
+    const review = markdownReview(parser, {tracking: () => false, preview: () => true, blocked: assert.fail});
+    const original = EditorState.create({doc: "Keep Remove this please Tail"});
+    let annotated = original.update({changes: commentChange(12, 16, "First", "first", date, original, parser)}).state;
+    const [range] = reviewRanges(annotated.doc, parser);
+    annotated = annotated.update({
+        changes: commentChange(range.contentFrom, range.contentTo, "Second", "second", date, annotated, parser),
+    }).state;
+    const state = EditorState.create({doc: annotated.doc, extensions: [history(), review.extensions]});
+    const deleted = state.update({
+        changes: {from: state.sliceDoc().indexOf("Remove"), to: state.sliceDoc().indexOf("Tail")}, userEvent: "delete.selection",
+    }).state;
+    assert.equal(deleted.sliceDoc(), "Keep Tail");
+    const editor = {state: deleted, dispatch(tr) { editor.state = tr.state; }};
+    assert.ok(undo(editor));
+    assert.equal(editor.state.sliceDoc(), state.sliceDoc());
+    assert.equal(editor.state.field(review.field).length, 2);
+    const all = editor.state.update({
+        changes: {from: 0, to: editor.state.doc.length}, userEvent: "delete.selection",
+    }).state;
+    assert.equal(all.sliceDoc(), "");
+});
+
+test("deleting part of an anchor locally preserves the note, while crossing its marker removes it", () => {
+    const review = markdownReview(parser, {tracking: () => false, preview: () => true, blocked: assert.fail});
+    const original = EditorState.create({doc: "Keep marker tail", extensions: review.extensions});
+    const state = original.update({
+        changes: commentChange(5, 11, "Note", "note", date, original, parser), userEvent: "input.review",
+    }).state;
+    const [range] = state.field(review.field);
+    const inside = state.update({
+        changes: {from: range.contentFrom + 1, to: range.contentFrom + 2}, userEvent: "input.type",
+    }).state;
+    assert.equal(inside.field(review.field)[0].metadata.text, "Note");
+    const across = state.update({changes: {from: 0, to: range.contentFrom + 3}, userEvent: "delete.forward"}).state;
+    assert.equal(across.sliceDoc(), "ker tail");
+    assert.equal(across.field(review.field).length, 0);
+});
+
+test("accepting a tracked deletion removes its comment while rejecting it restores the text and comment", () => {
+    const {state: original, review} = trackedState("Keep marker tail");
+    const source = original.update({
+        changes: commentChange(5, 11, "Note", "note", date, original, parser), userEvent: "input.review",
+    }).state;
+    const [comment] = source.field(review.field);
+    for (const [from, to, result] of [
+        [comment.contentFrom, comment.contentTo, "Keep  tail"],
+        [0, comment.contentFrom + 3, "ker tail"],
+    ]) {
+        const proposal = source.update({changes: {from, to}, userEvent: "delete.selection"}).state;
+        const ranges = proposal.field(review.field);
+        assert.ok(ranges.some(range => range.kind === "comment"));
+        const deletion = ranges.find(range => range.kind === "deletion");
+        assert.ok(deletion);
+        const accepted = proposal.update({changes: resolveReviewRange(deletion, true, ranges), userEvent: "input.review"}).state;
+        assert.equal(accepted.sliceDoc(), result);
+        const rejected = proposal.update({changes: resolveReviewRange(deletion, false, ranges), userEvent: "input.review"}).state;
+        assert.equal(rejected.sliceDoc(), source.sliceDoc());
+    }
+});
 
 test("tracked replacement retains both texts and independently accepts or rejects each range", () => {
     const {state, review} = trackedState("First 😀 line\r\nTail");

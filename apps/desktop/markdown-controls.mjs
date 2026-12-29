@@ -3,7 +3,7 @@ import {syntaxTree} from "@codemirror/language";
 import {
     formatSelection, headingChanges, linkAt, linkChanges, listChanges, selectionHeading, selectionList, tableInsertion, unlinkChanges,
 } from "./markdown-format.mjs";
-import {commentChange, resolveReviewRange} from "./markdown-review.mjs";
+import {commentChange, editCommentChange, resolveReviewRange, reviewGroupsAt} from "./markdown-review.mjs";
 import {icon} from "./icons.mjs";
 import {highlightWorkspaceOption, workspaceOption} from "./workspace-options.mjs";
 
@@ -72,8 +72,10 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         if (event.target.closest("button")) event.preventDefault();
     };
 
-    function apply(view, changes, userEvent = "input.format") {
-        view.dispatch({changes, userEvent, annotations: isolateHistory.of("full")});
+    function apply(view, changes, userEvent = "input.format", anchor) {
+        const edits = view.state.changes(changes);
+        const selection = anchor == null ? undefined : {anchor: edits.mapPos(anchor, 1)};
+        view.dispatch({changes: edits, selection, userEvent, annotations: isolateHistory.of("full")});
         view.focus();
     }
 
@@ -156,7 +158,7 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
                             url.value = documentLink(item.path, target.path);
                             if (!text.value.trim()) text.value = target.name;
                             showPicker(false);
-                        })));
+                        }, {folderOnly: true})));
                     results.scrollTop = 0;
                     highlightWorkspaceOption(results, query, selected);
                 } catch (error) {
@@ -206,16 +208,16 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         position();
     }
 
-    function open(kind, range = current().view?.state.selection.main, slash = false) {
+    function open(kind, range = current().view?.state.selection.main, {slash = false, comment, reply = false} = {}) {
         const context = current();
-        if (!editable(context) || !range || (kind === "comment" && !canComment(context, range))) return false;
+        if (!editable(context) || !range || (kind === "comment" && !comment && !reply && !canComment(context, range))) return false;
         const {view, item} = context;
         const state = view.state;
         const link = kind === "link" && !slash ? linkAt(syntax(state), state, range) : null;
         form = {view, doc: state.doc, position: range.from};
         popup.replaceChildren();
         const actions = document.createElement("form");
-        const title = {heading: "Heading level", table: "Insert table", comment: "Add comment"}[kind] ??
+        const title = {heading: "Heading level", table: "Insert table", comment: comment ? "Edit comment" : "Add comment"}[kind] ??
             (link ? "Edit link" : "Add link");
         popup.ariaLabel = title;
         popup.append(actions);
@@ -234,16 +236,17 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             }
         } else if (kind === "comment") {
             const label = document.createElement("label");
-            label.textContent = "Comment on selected text";
+            label.textContent = comment ? "Comment text" : "Comment on selected text";
             const body = document.createElement("textarea");
             body.rows = 3;
             body.maxLength = 16000;
             body.required = true;
+            body.value = comment?.metadata.text ?? "";
             label.append(body);
             const controls = document.createElement("div");
             controls.className = "entry-buttons";
             const submit = document.createElement("button");
-            submit.textContent = title;
+            submit.textContent = comment ? "Save comment" : title;
             controls.append(submit, cancel);
             actions.append(label, controls);
             actions.onsubmit = event => {
@@ -252,8 +255,14 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
                 const text = body.value.trim();
                 if (!text || context.view !== view || view.state.doc !== state.doc || !editable(context)) return;
                 closeForm(false);
-                const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-                apply(view, commentChange(range.from, range.to, text, id, new Date().toISOString(), state, parser), "input.review");
+                if (comment) {
+                    if (text !== comment.metadata.text) apply(view, editCommentChange(comment, text), "input.review", range.from);
+                    else view.focus();
+                } else {
+                    const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+                    apply(view, commentChange(range.from, range.to, text, id, new Date().toISOString(), state, parser),
+                        "input.review", range.from);
+                }
             };
         } else {
             const field = (label, type, value) => {
@@ -333,9 +342,8 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             review.hidden = true;
             return;
         }
-        const selected = dismissed || (!empty && clickedPosition == null) ? [] :
-            ranges.filter(range => position >= range.contentFrom && position <= range.contentTo);
-        if (!selected.length) {
+        const groups = dismissed || (!empty && clickedPosition == null) ? [] : reviewGroupsAt(ranges, position);
+        if (!groups.length) {
             review.hidden = true;
             reviewState = null;
             return;
@@ -343,46 +351,76 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
         if (reviewState?.position !== position || reviewState?.ranges !== ranges) {
             review.replaceChildren();
             reviewState = {position, ranges};
-            for (const range of selected) {
-                const title = document.createElement("strong");
-                const {author, date, text} = range.metadata;
-                const kind = {comment: "Comment", insertion: "Insertion", deletion: "Deletion"}[range.kind];
-                title.textContent = author ? kind + " by " + author : kind;
-                const section = document.createElement("section");
-                section.append(title);
-                if (date && Number.isFinite(Date.parse(date))) {
-                    const time = document.createElement("time");
-                    time.dateTime = date;
-                    time.textContent = new Date(date).toLocaleString();
-                    section.append(time);
-                }
-                if (range.kind === "comment") {
-                    const message = document.createElement("p");
-                    message.className = "markdown-comment-text";
-                    message.textContent = text;
-                    section.append(message);
-                }
-                if (!view.state.readOnly) {
-                    const actions = document.createElement("div");
-                    actions.className = "entry-buttons";
-                    const resolve = accept => {
-                        if (current().view !== view || view.state.field(item.markdownReview.field) !== ranges) return;
-                        const changes = resolveReviewRange(range, accept, ranges);
-                        if (!changes) return status("Resolve the overlapping comment or change first.");
-                        apply(view, changes, "input.review");
-                    };
-                    if (range.kind === "comment") {
-                        const remove = button("Delete comment", () => resolve(true), icon("trash-simple"));
-                        remove.className = "icon-button";
-                        actions.append(remove);
-                    } else actions.append(button("Accept", () => resolve(true)), button("Reject", () => resolve(false)));
-                    section.append(actions);
-                }
-                review.append(section);
+            const stillCurrent = () => current().view === view && view.state.field(item.markdownReview.field) === ranges;
+            for (const group of groups) renderReviewGroup(group, ranges, view, stillCurrent);
+            if (!groups.some(group => group[0].kind === "comment")) {
+                review.append(button("Close", () => { dismissed = true; review.hidden = true; view.focus(); }));
             }
-            review.append(button("Close", () => { dismissed = true; review.hidden = true; view.focus(); }));
         }
         place(review, view, position, undefined, toolbar.hidden ? 0 : toolbar.offsetHeight + 4);
+    }
+
+    function renderReviewGroup(group, ranges, view, stillCurrent) {
+        const section = document.createElement("section");
+        const isComment = group[0].kind === "comment";
+        const target = {
+            from: Math.max(...group.map(range => range.contentFrom)),
+            to: Math.min(...group.map(range => range.contentTo)),
+        };
+        if (isComment) section.className = "markdown-comment-group";
+        for (const range of group) {
+            const entry = document.createElement("article");
+            const header = isComment ? document.createElement("div") : entry;
+            const details = isComment ? document.createElement("div") : entry;
+            if (isComment) {
+                header.className = "markdown-comment-header";
+                header.append(details);
+                entry.append(header);
+            }
+            const title = document.createElement("strong");
+            const {author, date, text} = range.metadata;
+            const kind = {comment: "Comment", insertion: "Insertion", deletion: "Deletion"}[range.kind];
+            title.textContent = author ? kind + " by " + author : kind;
+            details.append(title);
+            if (date && Number.isFinite(Date.parse(date))) {
+                const time = document.createElement("time");
+                time.dateTime = date;
+                time.textContent = new Date(date).toLocaleString();
+                details.append(time);
+            }
+            if (isComment) {
+                const message = document.createElement("p");
+                message.className = "markdown-comment-text";
+                message.textContent = text;
+                entry.append(message);
+            }
+            if (!view.state.readOnly) {
+                const actions = document.createElement("div");
+                actions.className = "entry-buttons";
+                const resolve = accept => {
+                    if (!stillCurrent()) return;
+                    const changes = resolveReviewRange(range, accept, ranges);
+                    if (!changes) return status("Resolve the overlapping comment or change first.");
+                    apply(view, changes, "input.review", isComment ? target.from : undefined);
+                };
+                if (isComment) {
+                    const edit = button("Edit comment", () => {
+                        if (stillCurrent()) open("comment", target, {comment: range});
+                    }, icon("pencil-simple"));
+                    const remove = button("Delete comment", () => resolve(true), icon("trash-simple"));
+                    edit.className = remove.className = "icon-button";
+                    actions.append(edit, remove);
+                } else actions.append(button("Accept", () => resolve(true)), button("Reject", () => resolve(false)));
+                header.append(actions);
+            }
+            section.append(entry);
+        }
+        if (isComment && target.from < target.to && !view.state.readOnly) {
+            section.append(button("Add comment", () => {
+                if (stillCurrent()) open("comment", target, {reply: true});
+            }));
+        }
+        review.append(section);
     }
 
     function position() {
@@ -458,7 +496,18 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
     }
     for (const element of [toolbar, popup, review]) {
         element.addEventListener("keydown", event => {
-            if (event.key === "Escape" && escape(current().view)) event.preventDefault();
+            if (event.key === "Escape" && escape(current().view)) {
+                event.preventDefault();
+            } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+                !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+                const buttons = [...element.querySelectorAll("button:not(:disabled)")]
+                    .filter(control => control.tabIndex >= 0 && control.getClientRects().length);
+                const index = buttons.indexOf(event.target);
+                if (index < 0) return;
+                event.preventDefault();
+                const step = event.key === "ArrowLeft" ? -1 : 1;
+                buttons[(index + step + buttons.length) % buttons.length].focus();
+            }
         });
     }
     return {
@@ -476,7 +525,7 @@ export function markdownControls({toolbar, review, popup, current, parser, statu
             position();
         },
         slash(view, command, match) {
-            return view === current().view && ["link", "table"].includes(command.match) && open(command.match, match, true);
+            return view === current().view && ["link", "table"].includes(command.match) && open(command.match, match, {slash: true});
         },
         focus() {
             position();

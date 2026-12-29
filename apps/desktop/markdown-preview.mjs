@@ -134,6 +134,7 @@ class PreviewLink extends WidgetType {
 export function inlineDecorations(state, visibleRanges, loadImage, simple = false, openLink) {
     const ranges = [];
     const lines = new Set();
+    const renderedLinks = new Set();
     const tree = syntaxTree(state);
     for (const {from, to} of visibleRanges) {
         tree.iterate({from, to, enter(node) {
@@ -164,13 +165,10 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                 case "Link": case "Autolink": {
                     const link = linkAt(tree, state, {from: node.from, to: node.from});
                     if (!link) break;
-                    const active = selected(state, node.from, node.to);
+                    renderedLinks.add(node.from);
                     ranges.push(mark(linkStyle).range(node.from, node.to));
-                    if (!active) ranges.push(hiddenLinkSyntax.range(node.from, link.label.from));
-                    // Reveal the label delimiters for editing while keeping the
-                    // destination and any reference or title out of caret motion.
-                    const end = active ? link.label.to + 1 : link.label.to;
-                    if (end < node.to) ranges.push(hiddenLinkSyntax.range(end, node.to));
+                    ranges.push(hiddenLinkSyntax.range(node.from, link.label.from));
+                    ranges.push(hiddenLinkSyntax.range(link.label.to, node.to));
                     if (openLink && link.destination) ranges.push(Decoration.widget({
                         widget: new PreviewLink(link.destination, openLink), side: 1,
                     }).range(node.to));
@@ -184,7 +182,9 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                     if (!editing) hide(ranges, state, node, undefined, true);
                     return false;
                 case "EmphasisMark": case "StrikethroughMark": case "CodeMark":
-                    if (!editing && !activeLinkLabel(state, node.node)) hide(ranges, state, node);
+                    if (insideRenderedLink(node.node, renderedLinks)) {
+                        ranges.push(hiddenLinkSyntax.range(node.from, node.to));
+                    } else if (!editing) hide(ranges, state, node);
                     return false;
                 case "ListMark":
                     if (!editing && /^[*+-]$/.test(state.sliceDoc(node.from, node.to))) {
@@ -194,7 +194,7 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
                 case "Image": {
                     const url = node.node.getChild("URL");
                     const [open, close] = node.node.getChildren("LinkMark");
-                    if (!editing && url && open && close) {
+                    if ((!editing || insideRenderedLink(node.node, renderedLinks)) && url && open && close) {
                         const alt = state.sliceDoc(open.to, close.from);
                         const path = state.sliceDoc(url.from, url.to).replace(/^<(.*)>$/, "$1");
                         const widget = new PreviewImage(alt, path, loadImage);
@@ -209,11 +209,25 @@ export function inlineDecorations(state, visibleRanges, loadImage, simple = fals
     return Decoration.set(ranges, true);
 }
 
-function activeLinkLabel(state, node) {
+function insideRenderedLink(node, renderedLinks) {
     for (let parent = node.parent; parent; parent = parent.parent) {
-        if (parent.name === "Link") return selected(state, parent.from, parent.to);
+        if (parent.name === "Link") return renderedLinks.has(parent.from);
     }
     return false;
+}
+
+function linkAtomicRanges(decorations) {
+    const syntax = [];
+    for (let cursor = decorations.iter(); cursor.value; cursor.next()) {
+        if (cursor.value !== hiddenLinkSyntax) continue;
+        const previous = syntax.at(-1);
+        if (previous && cursor.from <= previous.to) {
+            syntax[syntax.length - 1] = hiddenLinkSyntax.range(previous.from, Math.max(previous.to, cursor.to));
+        } else {
+            syntax.push(hiddenLinkSyntax.range(cursor.from, cursor.to));
+        }
+    }
+    return Decoration.set(syntax);
 }
 
 class PreviewTable extends WidgetType {
@@ -552,7 +566,7 @@ export function markdownPreview(loadImage, {simple = false, actions, structure, 
         constructor(view) { this.draw(view); }
         draw(view) {
             this.decorations = inlineDecorations(view.state, view.visibleRanges, loadImage, simple, openLink);
-            this.linkSyntax = this.decorations.update({filter: (_, __, value) => value === hiddenLinkSyntax});
+            this.linkSyntax = linkAtomicRanges(this.decorations);
         }
         update(update) {
             if (update.docChanged || update.selectionSet || update.viewportChanged ||
