@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::formula::rewrite_formula;
 use crate::names::{NamedRange, canonical_name, valid_range_name};
 use crate::parse::CellKind;
-use crate::source::{ensure_v2, newline, section, upsert_block};
+use crate::source::{ensure_v2, fields, insert, newline, section, upsert_block};
 use crate::token::parse_key;
 use crate::{Address, Draft, MergeRange, grid_input};
 use std::collections::BTreeMap;
@@ -15,6 +15,10 @@ pub enum SheetOp {
     Cell {
         address: String,
         input: String,
+    },
+    Style {
+        range: String,
+        style: serde_json::Map<String, Value>,
     },
     Clear {
         range: String,
@@ -95,6 +99,14 @@ impl SheetOp {
             "cell" => Self::Cell {
                 address: text("address")?,
                 input: text("input")?,
+            },
+            "style" => Self::Style {
+                range: text("range")?,
+                style: value
+                    .get("style")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .ok_or_else(|| Error::new(kind, "missing style properties"))?,
             },
             "clear" => Self::Clear {
                 range: text("range")?,
@@ -178,6 +190,7 @@ impl Draft {
     pub fn apply_op(&self, op: &SheetOp) -> Result<Self> {
         match op {
             SheetOp::Cell { address, input } => self.edited(address, grid_input(input)),
+            SheetOp::Style { range, style } => self.style_range(parse_rect(range)?, style),
             SheetOp::Clear { range } => self.cleared(range),
             SheetOp::Merge { range } => self.merge_cells(parse_rect(range)?),
             SheetOp::Unmerge { range } => self.unmerge_cells(parse_rect(range)?),
@@ -225,6 +238,45 @@ impl Draft {
         let mut names = self.sheet().named_ranges.clone();
         names.push(NamedRange::parse(name, range)?);
         write_names(&self.reopen(ensure_v2(self.source())?)?, &names)
+    }
+
+    /// Add a preferred name without invalidating older links to the same cell.
+    pub fn name_cell_alias(&self, address: Address, name: &str) -> Result<Self> {
+        let next = NamedRange::parse(name, &address.to_a1())?;
+        if let Some(existing) = self.sheet().named_range(name) {
+            if existing.range != next.range {
+                return Err(Error::new(
+                    name,
+                    "that name already points to a different cell or range",
+                ));
+            }
+            return if existing.name == name {
+                Ok(self.clone())
+            } else {
+                self.name_rename(&existing.name, name)
+            };
+        }
+        let mut source = ensure_v2(self.source())?;
+        let Some((_, body, end)) = section(&source, "namedRanges") else {
+            return write_names(self, &[next]);
+        };
+        let preferred = self
+            .sheet()
+            .named_ranges
+            .iter()
+            .find(|item| item.range == next.range);
+        let offset = fields(&source, body..end, 2)
+            .into_iter()
+            .find(|field| preferred.is_some_and(|item| item.name == field.key))
+            .map_or(end, |field| field.start);
+        let nl = newline(&source);
+        insert(
+            &mut source,
+            offset,
+            &format!("  {}: \"{}\"", next.name, next.target()),
+            nl,
+        );
+        self.reopen(source)
     }
 
     fn name_rename(&self, from: &str, to: &str) -> Result<Self> {

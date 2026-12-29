@@ -30,8 +30,8 @@ pub use draft::{CellEdit, Draft};
 pub use edit::{grid_input, is_future_version};
 pub use error::Error;
 pub use formula::{
-    Features, FormulaScan, RefTarget, file_links, precedents, scan_formula, scan_formula_tolerant,
-    translate_formula,
+    CellRef, Features, FormulaScan, RefTarget, file_links, precedents, scan_formula,
+    scan_formula_tolerant, translate_formula,
 };
 pub use layout::{CellStyle, format_display, style_properties, supported_style};
 pub use names::{NamedRange, valid_range_name};

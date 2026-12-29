@@ -229,6 +229,40 @@ pub fn clamp_column_width(size: f64) -> Result<f64> {
 impl Draft {
     /// Apply allowlisted display properties while retaining any unrelated source and styles.
     pub fn styled_source(&self, patches: &BTreeMap<Address, Map<String, Value>>) -> Result<String> {
+        self.patch_styles(patches, false)
+    }
+
+    pub(crate) fn style_range(
+        &self,
+        range: MergeRange,
+        style: &Map<String, Value>,
+    ) -> Result<Self> {
+        let width = range.end.column - range.start.column + 1;
+        let height = range.end.row - range.start.row + 1;
+        if u64::from(width) * u64::from(height) > 4096 {
+            return Err(Error::new("style", "select no more than 4096 cells"));
+        }
+        let mut patches = BTreeMap::new();
+        for row in range.start.row..=range.end.row {
+            for column in range.start.column..=range.end.column {
+                let address = Address { row, column };
+                let anchor = self
+                    .sheet()
+                    .merges
+                    .iter()
+                    .find(|merge| merge.contains(address))
+                    .map_or(address, |merge| merge.start);
+                patches.entry(anchor).or_insert_with(|| style.clone());
+            }
+        }
+        self.reopen(self.patch_styles(&patches, true)?)
+    }
+
+    fn patch_styles(
+        &self,
+        patches: &BTreeMap<Address, Map<String, Value>>,
+        resets: bool,
+    ) -> Result<String> {
         if patches.is_empty() {
             return Ok(self.source().to_owned());
         }
@@ -241,8 +275,22 @@ impl Draft {
         for (address, patch) in patches {
             Address::new(address.column, address.row)?;
             let address = address.to_a1();
+            let supported = style_properties(&Value::Object(patch.clone()));
             if patch.is_empty()
-                || style_properties(&Value::Object(patch.clone())).len() != patch.len()
+                || patch.iter().any(|(key, value)| {
+                    !supported.contains_key(key)
+                        && !(resets
+                            && value.is_null()
+                            && matches!(
+                                key.as_str(),
+                                "background"
+                                    | "color"
+                                    | "bold"
+                                    | "fontSize"
+                                    | "align"
+                                    | "numberFormat"
+                            ))
+                })
             {
                 return Err(Error::address(
                     address,
@@ -260,10 +308,17 @@ impl Draft {
                 ));
             };
             for (key, value) in patch {
-                if current.get(key) != Some(value) {
+                if value.is_null() {
+                    if current.remove(key).is_some() {
+                        changed.insert(address.clone());
+                    }
+                } else if current.get(key) != Some(value) {
                     current.insert(key.clone(), value.clone());
                     changed.insert(address.clone());
                 }
+            }
+            if current.is_empty() && changed.contains(&address) {
+                styles.remove(&address);
             }
         }
         if changed.is_empty() {

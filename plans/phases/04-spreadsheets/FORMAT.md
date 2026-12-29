@@ -222,6 +222,8 @@ Row and column insertion shifts local references, including mixed and absolute r
 
 v2 formulas may reference another saved `.sheet` file with a workspace-root-relative path: `='inputs/rates.sheet'!B2` and `=VLOOKUP(A1,'inputs/rates.sheet'!$B$2:$C$5,2,FALSE)`. Double a quote inside the path. Reject traversal, absolute paths, drive or UNC paths, URL schemes and symlink escapes. Linked cells read saved values, including when the target has an unsaved draft. Structural edits and workspace moves do not rewrite formulas in other files. Missing or invalid targets become reference errors. Cycles become circular-reference errors.
 
+A qualifier can also precede a case-insensitive name defined in the target worksheet, such as `='inputs/rates.sheet'!HourlyRate`. A named rectangle can supply a linked VLOOKUP table. SUM accepts a single qualified cell, range, or name. The editor can save a new name for a linked address while retaining existing aliases for that cell.
+
 ### Clipboard
 
 Copy writes tabular Unicode text, an HTML table and a versioned Offish payload with typed cells, formulas, source coordinates and supported styles. Paste All, Values Only, Formulas Only and Format Only apply at the selected top-left cell. Plain text that looks like a formula stays text when the origin is ambiguous. With Cut and Paste in the same sheet, the source is cleared in the same undoable edit as the destination write. Single-cell references and fully moved rectangles follow the move, including in formulas outside the selection. Rectangles that only partly intersect the selection keep their original bounds. Names follow the same rule.

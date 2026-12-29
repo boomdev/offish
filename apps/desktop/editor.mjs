@@ -622,6 +622,9 @@ async function applyCell(item, draft = item.cellDraft) {
             if (sheet) item.nextSheetView = sheet;
             editor.dispatch(transaction);
             if (focused) editor.focus();
+            if (sheet && replacement.startsWith("=") && replacement.includes("!")) {
+                offerAddressNames(item, draft.address, replacement);
+            }
         } else {
             item.editorState = item.editorState.update(transaction).state;
             item.text = (draft.source.startsWith("\uFEFF") ? "\uFEFF" : "") + item.editorState.sliceDoc();
@@ -631,6 +634,54 @@ async function applyCell(item, draft = item.cellDraft) {
     })();
     try { return await draft.pending; }
     finally { draft.pending = null; }
+}
+
+function offerAddressNames(item, address, formula) {
+    const owner = grid;
+    if (!owner) return;
+    const path = item.path;
+    const workspace = workspaceId;
+    let source = item.text;
+    const seen = new Set();
+    const sameDraft = () => documents.get(path) === item && path === item.path && source === item.text &&
+        !item.cellDraft && !item.review && !item.reviewBusy && workspace === workspaceId;
+    const current = () => active === item && grid === owner && sameDraft();
+    async function next(restoreFocus = false) {
+        if (!current()) return;
+        const offers = await invoke("sheet_link_names", {workspaceId: workspace, path, formula});
+        if (!current()) return;
+        const offer = offers.find(candidate => !seen.has(candidate.file + "!" + candidate.address));
+        if (!offer) { if (restoreFocus) owner.focus(); return; }
+        seen.add(offer.file + "!" + offer.address);
+        owner.offerLinkName(offer, {
+            focus: () => owner.focus(),
+            next: () => next(true).catch(report),
+            async apply(name) {
+                if (!current()) throw new Error("The formula changed. Finish editing it to open a new prompt.");
+                const target = documents.get(path.split("/")[0] + "/" + offer.file);
+                if (name !== offer.name && target && (hasChanges(target) || target.saving || target.review || target.reviewBusy || target.conflict)) {
+                    throw new Error("Finish the open changes in the linked worksheet before naming its cell.");
+                }
+                const choice = {file: offer.file, address: offer.address, revision: offer.revision, name};
+                const rewritten = await invoke("name_sheet_link", {workspaceId: workspace, path, formula, choice});
+                try {
+                    if (!sameDraft()) throw new Error("The formula changed before it could use the linked name.");
+                    const view = await invoke("sheet_view", {source, edit: {address, input: rewritten}, operation: null, path});
+                    if (!sameDraft() || !view.source) throw new Error("The formula could not be updated with the linked name.");
+                    applySheetSource(item, view.source, view);
+                    source = item.text;
+                    formula = rewritten;
+                } catch (error) {
+                    if (!current()) report(error);
+                    throw error;
+                } finally {
+                    if (target && name !== offer.name) refresh().catch(report);
+                }
+            },
+        });
+    }
+    // Let the grid finish its Enter, Tab or pointer navigation before focusing the prompt.
+    next().catch(report);
 }
 
 async function applySheetOperation(item, operation, copyOnly = false, guard) {

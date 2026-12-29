@@ -90,6 +90,7 @@ function sheetDom() {
             },
             replaceChildren(...items) { this.children = []; this.append(...items); },
             setAttribute(name, value) { this[name] = value; },
+            getAttribute(name) { return this[name]; },
             addEventListener(name, handler) { this["on" + name] = handler; },
             focus() { document.activeElement = this; },
             getBoundingClientRect() {
@@ -122,6 +123,7 @@ function sheetDom() {
         activeElement: null,
         body: element("body"),
         createElement: tag => element(tag),
+        createElementNS: (_namespace, tag) => element(tag),
         createDocumentFragment: () => element("fragment"),
         getElementById(id) { return find(this.body, node => node.id === id); },
     };
@@ -180,6 +182,21 @@ function find(node, match) {
     }
     return null;
 }
+
+test("the style tool remains enabled after extending a mixed selection", async () => {
+    await withGrid(async ({parent, operations}) => {
+        const panel = parent.children[0];
+        const grid = find(panel, node => node.className === "sheet-scroll");
+        find(panel, node => node.className.includes("sheet-style-toggle")).onclick();
+        const bold = find(panel, node => node.className === "sheet-style-bold");
+        assert.equal(bold.getAttribute("aria-pressed"), "true");
+        await panel.onkeydown({key: "ArrowDown", shiftKey: true, target: grid, preventDefault() {}});
+        assert.equal(bold.getAttribute("aria-pressed"), "mixed");
+        assert.equal(bold.disabled, false);
+        await bold.onclick();
+        assert.deepEqual(operations, [{type: "style", range: "A1:A2", style: {bold: true}}]);
+    }, {cells: [{address: "A1", input: "1", value: "1", style: {bold: true}}]});
+});
 
 test("sheetGrid commits a released fill once and ignores cancel or lost capture", async () => {
     await withGrid(async ({parent, operations}) => {

@@ -19,6 +19,7 @@ const EXPECTED = [
   "caret-right",
   "caret-down",
   "paper-plane-right",
+  "sliders",
   "stop",
   "file-plus",
   "folder-plus",

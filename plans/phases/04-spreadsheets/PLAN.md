@@ -375,6 +375,14 @@ Accept the same single-cell range notation in proposals as in worksheet reads. A
 All 19 targeted desktop tests passed. The scripted Edit regression proposed a style with `"range": "A1"` and exercised rejection, acceptance and restoration.
 The locked Linux desktop rebuild, formatting check and diff check passed.
 
+#### Qualified cell names and manual styles · P4-06 and P4-07 follow-up
+
+Resolve qualified names in the saved target worksheet. After committing an address-based cross-file formula, offer to use an existing name or save a new alias in the target. Preserve existing aliases and use revision-checked publication. Keep the formula edit in the current draft. Add a floating formula-bar tool for the six supported display style properties, with selection feedback and undo. Verify evaluation, publication, cancellation, and source preservation.
+
+Native Linux Offish verified qualified-name formulas, prefilled name reuse, multiple references in one formula, keeping an address, v1 target upgrade, and protection for an open target with an unsaved draft. An approved name was saved before the referring formula was published. The floating toolbar reflected saved and mixed styles without resizing the grid, then applied bold, alignment, and a number format across a selection while preserving inert source properties. Manual styling supports up to 4096 cells per operation.
+
+Passed 223 JavaScript tests and 416 Rust tests, including revision conflicts, confinement, name resolution, merged style anchors, and clearing supported style properties. The editor bundle, locked desktop build, formatting, and diff checks passed. The two PDF tests that require a systemd user bus were excluded. Windows runtime verification remains open.
+
 #### Cut selection feedback
 
 The Names dialog has a Close button. Cutting a grid selection draws a dotted outline until the cut is pasted, replaced or invalidated. The frontend build and 165 Node tests passed.

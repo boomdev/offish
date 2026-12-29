@@ -6,6 +6,64 @@ use serde_json::json;
 const BUDGET: &str = include_str!("../../../plans/phases/04-spreadsheets/fixtures/budget.sheet");
 
 #[test]
+fn linked_names_resolve_in_the_target_and_survive_local_rewrites() {
+    let target = "version: 2\ndata:\n  A1: 7\n  A2: 8\n  B2: 18\nnamedRanges:\n  Rate: \"A1\"\n  Stock: \"A2:B2\"\n";
+    let source = "version: 2\nformulas:\n  A1: \"='data.sheet'!rAtE*2\"\n  A2: \"=VLOOKUP(8,'data.sheet'!Stock,2,FALSE)\"\n  A3: \"='data.sheet'!Missing\"\n  A4: \"=SUM('data.sheet'!Rate)\"\nnamedRanges:\n  Rate: \"A1\"\n";
+    let links = [offish_sheet::LinkedSheet {
+        path: "data.sheet".into(),
+        sheet: parse_document(target).unwrap(),
+    }];
+    let draft = Draft::desktop_linked(source.into(), &links).unwrap();
+    for (address, value) in [("A1", "14"), ("A2", "18"), ("A3", "#REF!"), ("A4", "7")] {
+        assert_eq!(draft.calculated().display(address).unwrap(), value);
+    }
+    let renamed = draft
+        .apply_op(&SheetOp::NameRename {
+            from: "Rate".into(),
+            to: "LocalRate".into(),
+        })
+        .unwrap();
+    assert!(renamed.source().contains("'data.sheet'!rAtE*2"));
+    assert!(renamed.source().contains("'data.sheet'!Rate)"));
+    assert_eq!(
+        offish_sheet::file_links("='data.sheet'!Rate+"),
+        ["data.sheet"]
+    );
+}
+
+#[test]
+fn styling_a_selection_patches_source_and_resets_only_display_properties() {
+    let source = "version: 1\r\ndata:\r\n  A1: 7\r\nlayout:\r\n  merges[1]: \"A1:B1\"\r\n  styles:\r\n    A1:\r\n      bold: false\r\n      customLabel: keep";
+    let draft = Draft::desktop(source.into()).unwrap();
+    let op = |style| {
+        SheetOp::from_value(&json!({"type":"style", "range":"A1:B2", "style":style})).unwrap()
+    };
+    let styled = draft
+        .apply_op(&op(
+            json!({"bold":true,"fontSize":14,"align":"center","numberFormat":"#,##0.00"}),
+        ))
+        .unwrap();
+    for address in ["A1", "A2", "B2"] {
+        assert_eq!(styled.sheet().styles[address]["bold"], true);
+        assert_eq!(styled.sheet().styles[address]["fontSize"], 14);
+    }
+    assert!(styled.sheet().styles.get("B1").is_none());
+    let reset = styled
+        .apply_op(&op(
+            json!({"bold":null,"fontSize":null,"align":null,"numberFormat":null}),
+        ))
+        .unwrap();
+    assert_eq!(reset.sheet().styles, json!({"A1":{"customLabel":"keep"}}));
+    assert!(
+        reset
+            .source()
+            .starts_with("version: 1\r\ndata:\r\n  A1: 7\r\n")
+    );
+    assert!(reset.source().ends_with("customLabel: keep"));
+    assert!(draft.apply_op(&op(json!({"customLabel":null}))).is_err());
+}
+
+#[test]
 fn formula_ranges_do_not_report_their_endpoints_as_separate_references() {
     use offish_sheet::{RefTarget, scan_formula_tolerant};
     for formula in [

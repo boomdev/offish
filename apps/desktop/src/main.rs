@@ -2929,10 +2929,54 @@ mod desktop {
                     "start": start,
                     "end": end,
                 }),
+                offish_sheet::RefTarget::LinkedName { file, name, qualifier, end } => serde_json::json!({
+                    "kind": "linkedName", "file": file, "name": name, "start": qualifier, "end": end,
+                }),
             }).collect::<Vec<_>>(),
             "files": scan.files,
             "names": scan.names,
         }))
+    }
+
+    #[tauri::command]
+    async fn sheet_link_names(
+        app: AppHandle,
+        workspace_id: String,
+        path: String,
+        formula: String,
+    ) -> Response<Vec<offish::sheet::LinkNameOffer>> {
+        tauri::async_runtime::spawn_blocking(move || {
+            with_workspace(app.state(), |workspace| {
+                if workspace.record.id.to_string() != workspace_id {
+                    return Err(io::Error::other("The workspace changed."));
+                }
+                let (_, root, origin) = workspace.route(&path)?;
+                Ok(offish::sheet::link_name_offers(root, origin, &formula))
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    #[tauri::command]
+    async fn name_sheet_link(
+        app: AppHandle,
+        workspace_id: String,
+        path: String,
+        formula: String,
+        choice: offish::sheet::LinkNameChoice,
+    ) -> Response<String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            with_workspace(app.state(), |workspace| {
+                if workspace.record.id.to_string() != workspace_id {
+                    return Err(io::Error::other("The workspace changed."));
+                }
+                let (_, root, origin) = workspace.route(&path)?;
+                offish::sheet::name_linked_cell(root, origin, &formula, choice)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     #[tauri::command]
@@ -3735,6 +3779,8 @@ mod desktop {
                 sheet_clipboard_write,
                 sheet_clipboard_read,
                 sheet_formula,
+                sheet_link_names,
+                name_sheet_link,
                 sheet_stamps,
                 publish_sheet_upgrade,
                 save_document,

@@ -90,7 +90,7 @@ pub fn calculate_linked_at(
         .map_err(|reason| Error::new("ironcalc", reason))?;
     let mut names = BTreeMap::new();
     if let Some(path) = identity {
-        names.insert(path.to_string(), "Sheet".into());
+        names.insert(path.to_string(), ("Sheet".into(), sheet));
     }
     for (index, link) in links.iter().enumerate() {
         if validate_link_path(&link.path).is_err() {
@@ -100,7 +100,7 @@ pub fn calculate_linked_at(
         model
             .add_sheet(&ident)
             .map_err(|reason| Error::new(&link.path, reason))?;
-        names.insert(link.path.clone(), ident);
+        names.insert(link.path.clone(), (ident, &link.sheet));
     }
     let cycles = cyclic_paths(sheet, links, identity);
     for (index, link) in links.iter().enumerate() {
@@ -146,7 +146,7 @@ fn fill_sheet(
     model: &mut Model,
     index: u32,
     sheet: &Sheet,
-    links: &BTreeMap<String, String>,
+    links: &BTreeMap<String, (String, &Sheet)>,
     cycles: &BTreeSet<String>,
 ) -> Result<()> {
     for cell in sheet.cells.values() {
@@ -179,7 +179,7 @@ fn engine_formula(
     address: &str,
     formula: &str,
     sheet: &Sheet,
-    links: &BTreeMap<String, String>,
+    links: &BTreeMap<String, (String, &Sheet)>,
     cycles: &BTreeSet<String>,
 ) -> String {
     if validate_formula_with(address, formula, sheet.features()).is_err() {
@@ -191,15 +191,36 @@ fn engine_formula(
 
 fn rewrite_qualified(
     formula: &str,
-    links: &BTreeMap<String, String>,
+    links: &BTreeMap<String, (String, &Sheet)>,
     cycles: &BTreeSet<String>,
 ) -> String {
     let scan = crate::formula::scan_formula_tolerant(formula);
     let mut replacements = Vec::new();
     for item in &scan.refs {
-        let cell = match item {
-            crate::formula::RefTarget::Cell(cell) => cell,
-            crate::formula::RefTarget::Range { start, .. } => start,
+        use crate::formula::RefTarget;
+        let (cell, reference_end) = match item {
+            RefTarget::Cell(cell) => (cell, cell.end),
+            RefTarget::Range {
+                start, span_end, ..
+            } => (start, *span_end),
+            RefTarget::LinkedName {
+                qualifier,
+                end,
+                file,
+                name,
+            } => {
+                let replacement = if cycles.contains(file) {
+                    "#CIRC!".into()
+                } else if let Some((id, sheet)) = links.get(file)
+                    && let Some(named) = sheet.named_range(name)
+                {
+                    format!("{id}!{}", named.target())
+                } else {
+                    "#REF!".into()
+                };
+                replacements.push((*qualifier, *end, replacement));
+                continue;
+            }
             _ => continue,
         };
         let Some(path) = &cell.file else {
@@ -209,14 +230,14 @@ fn rewrite_qualified(
             continue;
         };
         if validate_link_path(path).is_err() || !links.contains_key(path) {
-            replacements.push((start, cell.end.max(end), "#REF!".into()));
+            replacements.push((start, reference_end, "#REF!".into()));
             continue;
         }
         if cycles.contains(path) {
-            replacements.push((start, cell.end.max(end), "#CIRC!".into()));
+            replacements.push((start, reference_end, "#CIRC!".into()));
             continue;
         }
-        replacements.push((start, end, format!("{}!", links[path])));
+        replacements.push((start, end, format!("{}!", links[path].0)));
     }
     replacements.sort_by_key(|item| item.0);
     let mut out = String::new();

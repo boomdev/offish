@@ -66,7 +66,11 @@ impl View {
                 .calculated()
                 .display(&address)
                 .map_err(io::Error::other)?;
-            let style = draft.sheet().styles.get(&address).cloned();
+            let style = draft
+                .sheet()
+                .styles
+                .get(&address)
+                .map(|value| JsonValue::Object(style_properties(value)));
             let format = style
                 .as_ref()
                 .map(supported_style)
@@ -107,7 +111,7 @@ impl View {
                 value: String::new(),
                 kind: "blank",
                 error: false,
-                style: Some(style.clone()),
+                style: Some(JsonValue::Object(style_properties(style))),
                 refs: Vec::new(),
             });
         }
@@ -324,6 +328,140 @@ fn sheet_link_allowed(path: &str) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+pub struct LinkNameOffer {
+    pub file: String,
+    pub address: String,
+    pub name: Option<String>,
+    pub revision: String,
+    pub upgrade: bool,
+}
+
+fn addressed_links(formula: &str) -> impl Iterator<Item = (String, offish_sheet::CellRef)> {
+    offish_sheet::scan_formula(formula, offish_sheet::Features::v2())
+        .into_iter()
+        .flat_map(|scan| scan.refs)
+        .filter_map(|reference| {
+            let offish_sheet::RefTarget::Cell(cell) = reference else {
+                return None;
+            };
+            let file = cell.file.clone()?;
+            sheet_link_allowed(&file).ok()?;
+            Some((file, cell))
+        })
+}
+
+pub fn link_name_offers(
+    root: &crate::workspace::Workspace,
+    origin: &str,
+    formula: &str,
+) -> Vec<LinkNameOffer> {
+    let mut files = BTreeMap::new();
+    let mut offered = BTreeSet::new();
+    let mut bytes = 0;
+    let mut results = Vec::new();
+    for (file, cell) in addressed_links(formula) {
+        let address = cell.address();
+        if file == origin || !offered.insert((file.clone(), address)) {
+            continue;
+        }
+        if !files.contains_key(&file) && files.len() == offish_sheet::MAX_LINK_FILES {
+            break;
+        }
+        let snapshot = files.entry(file.clone()).or_insert_with(|| {
+            let document = root.read(&file).ok()?;
+            let source = document.text?;
+            bytes += source.len();
+            if bytes > offish_sheet::MAX_LINK_BYTES {
+                return None;
+            }
+            Some((parse_document(&source).ok()?, document.revision))
+        });
+        if let Some((sheet, revision)) = snapshot {
+            let name = sheet
+                .named_ranges
+                .iter()
+                .find(|item| item.range.start == address && item.range.end == address)
+                .map(|item| item.name.clone());
+            results.push(LinkNameOffer {
+                file,
+                address: address.to_a1(),
+                name,
+                revision: revision.clone(),
+                upgrade: sheet.version == 1,
+            });
+        }
+    }
+    results
+}
+
+#[derive(Deserialize)]
+pub struct LinkNameChoice {
+    pub file: String,
+    pub address: String,
+    pub revision: String,
+    pub name: String,
+}
+
+pub fn name_linked_cell(
+    root: &crate::workspace::Workspace,
+    origin: &str,
+    formula: &str,
+    choice: LinkNameChoice,
+) -> io::Result<String> {
+    use crate::workspace::Save;
+    let address = Address::parse(&choice.address).map_err(io::Error::other)?;
+    let file = &choice.file;
+    let mut matches: Vec<_> = addressed_links(formula)
+        .filter_map(|(path, cell)| {
+            (&path == file && cell.address() == address).then_some((cell.start, cell.end))
+        })
+        .collect();
+    if matches.is_empty() || file == origin {
+        return Err(io::Error::other(
+            "Choose an addressed cell in a different linked worksheet.",
+        ));
+    }
+    let name = choice.name.trim();
+    if !offish_sheet::valid_range_name(name) {
+        return Err(io::Error::other(
+            "Use a name that starts with a letter or underscore and is distinct from a cell address.",
+        ));
+    }
+    let mut rewritten = formula.to_owned();
+    matches.sort_unstable();
+    for (from, to) in matches.into_iter().rev() {
+        rewritten.replace_range(from..to, name);
+    }
+    offish_sheet::scan_formula(&rewritten, offish_sheet::Features::v2())
+        .map_err(io::Error::other)?;
+    let document = root.read(file)?;
+    let stale = || {
+        io::Error::other("The linked worksheet changed. Reopen the naming prompt and try again.")
+    };
+    if choice.revision != document.revision {
+        return Err(stale());
+    }
+    let source = document
+        .text
+        .ok_or_else(|| io::Error::other("The linked worksheet cannot be edited."))?;
+    let draft = Draft::desktop(source).map_err(io::Error::other)?;
+    let named = draft
+        .name_cell_alias(address, name)
+        .map_err(io::Error::other)?;
+    if named.source() != draft.source() {
+        let saved = if draft.sheet().version == 1 {
+            root.publish_sheet_upgrade(file, &choice.revision, named.source())?
+        } else {
+            root.save(file, &choice.revision, named.source())?
+        };
+        if matches!(saved, Save::Conflict { .. }) {
+            return Err(stale());
+        }
+    }
+    Ok(rewritten)
 }
 
 pub fn validate_save(before: &str, after: &str) -> io::Result<()> {
@@ -825,6 +963,9 @@ fn formula_refs(formula: &str) -> Vec<JsonValue> {
                 "kind": "name",
                 "name": name,
             }),
+            offish_sheet::RefTarget::LinkedName { file, name, .. } => serde_json::json!({
+                "kind": "linkedName", "file": file, "name": name,
+            }),
         })
         .collect()
 }
@@ -850,6 +991,37 @@ pub fn stamps_match(expected: &[LinkStamp], actual: &[LinkStamp]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_naming_reuses_verified_aliases_and_rewrites_only_address_tokens() {
+        let temp = std::env::temp_dir().join(format!("offish-linked-name-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let target = temp.join("l'été.sheet");
+        std::fs::write(&target, "version: 2\ndata:\n  A1: 7\n  A2: 8\nnamedRanges:\n  OldRate: \"A1\"\n  OtherRate: \"A2\"\n").unwrap();
+        let root = crate::workspace::Workspace::open(&temp).unwrap();
+        let formula = "='l''été.sheet'!$A$1 + 'l''été.sheet'!a1 + SUM('l''été.sheet'!A1:A2)";
+        let offers = link_name_offers(&root, "book.sheet", formula);
+        assert_eq!(offers.len(), 1);
+        let offer = &offers[0];
+        assert_eq!(offer.name.as_deref(), Some("OldRate"));
+        let choice = |name: &str| LinkNameChoice {
+            file: offer.file.clone(),
+            address: offer.address.clone(),
+            revision: offer.revision.clone(),
+            name: name.into(),
+        };
+        assert!(name_linked_cell(&root, "book.sheet", formula, choice("OtherRate")).is_err());
+        let updated = name_linked_cell(&root, "book.sheet", formula, choice("NewRate")).unwrap();
+        assert_eq!(
+            updated,
+            "='l''été.sheet'!NewRate + 'l''été.sheet'!NewRate + SUM('l''été.sheet'!A1:A2)"
+        );
+        let saved = std::fs::read_to_string(&target).unwrap();
+        assert!(saved.contains("  NewRate: \"A1\"\n  OldRate: \"A1\""));
+        assert!(name_linked_cell(&root, "book.sheet", formula, choice("StaleRate")).is_err());
+        assert!(link_name_offers(&root, "book.sheet", "='../outside.sheet'!A1").is_empty());
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
     use serde_json::json;
 
     #[test]

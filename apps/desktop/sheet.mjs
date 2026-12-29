@@ -1,5 +1,6 @@
 import {isSaveShortcut} from "./save-shortcut.mjs";
 import {literalSearch} from "./file-find.mjs";
+import {sheetLinkNamePrompt, sheetStyleTools} from "./sheet-tools.mjs";
 
 export const isSheet = path => /\.sheet$/i.test(path);
 export function sheetVersion(source) {
@@ -166,6 +167,8 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
     input.spellcheck = false;
     input.ariaLabel = "Formula or value";
     input.placeholder = "Enter a value or start a formula with =";
+    const styleTools = sheetStyleTools(bar, selectedStyles, style => run({type: "style", range: selection(), style}));
+    const linkPrompt = sheetLinkNamePrompt(bar);
     const grid = element("div", panel, "sheet-scroll");
     grid.tabIndex = 0;
     grid.setAttribute("role", "grid");
@@ -213,6 +216,19 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         return named ? `${named.name} (${named.range})` : range;
     };
     const bounds = () => axisBounds() ?? expandMerges(anchor, [col, row]);
+    function selectedStyles() {
+        const {left, top, right, bottom} = bounds();
+        const styles = new Map();
+        const bounded = (right - left + 1) * (bottom - top + 1) <= 4096;
+        if (bounded) for (let y = top; y <= bottom; y++) {
+            for (let x = left; x <= right; x++) {
+                const merge = mergeBox(merges, x, y);
+                const address = merge ? columnName(merge[0]) + merge[1] : columnName(x) + y;
+                styles.set(address, reviewStyles.get(address)?.style ?? cells.get(address)?.style);
+            }
+        }
+        return {styles: [...styles.values()], bounded, editable: bounded && !busy && !calculating && !readOnly && !item.review && !item.reviewBusy};
+    }
     const colWidth = x => Number(columnWidths[x] ?? defaultWidth);
     const rowHeight = y => Number(rowHeights[y] ?? defaultHeight);
     const colOffset = x => {
@@ -455,6 +471,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             grid.scrollTop = Math.min(top, Math.max(grid.scrollTop, top + rowHeight(row) + defaultHeight - grid.clientHeight));
         }
         draw();
+        styleTools.refresh();
         if (focus) grid.focus({preventScroll: true});
     }
     function selectionStatus() {
@@ -476,6 +493,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
     }
     function rangeFromRef(ref) {
         if (ref.kind === "name") return resolveName(ref.name);
+        if (ref.kind === "linkedName") return {file: ref.file, label: `${ref.file}!${ref.name}`};
         const left = ref.left ?? ref.column, right = ref.right ?? ref.column;
         const top = ref.top ?? ref.row, bottom = ref.bottom ?? ref.row;
         if (!left || !top) return null;
@@ -530,6 +548,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         }
     }
     function type() {
+        linkPrompt.close();
         const draft = item.cellDraft ??= {sheet: true, original: value(), source: item.text, address: address()};
         draft.value = input.value;
         changed();
@@ -566,7 +585,11 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             report(error);
             foot.textContent = String(error);
             input.focus();
-        } finally { busy = false; input.readOnly = calculating || readOnly; }
+        } finally {
+            busy = false;
+            input.readOnly = calculating || readOnly;
+            styleTools.refresh();
+        }
     }
     async function run(operation, guard) {
         if (busy || calculating || readOnly || item.review || item.reviewBusy) return false;
@@ -588,6 +611,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         } finally {
             if (foot.textContent === updating) foot.textContent = previousStatus;
             busy = false;
+            styleTools.refresh();
         }
     }
     function captureTarget() {
@@ -851,6 +875,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             return false;
         } finally {
             busy = false;
+            styleTools.refresh();
         }
     }
     function chosenName() {
@@ -1185,6 +1210,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
         calculating = value;
         input.readOnly = busy || calculating || readOnly;
         grid.setAttribute("aria-busy", String(value));
+        styleTools.refresh();
         if (value) foot.textContent = "Recalculating…";
     }
     return {
@@ -1222,7 +1248,11 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             const keepHeader = headerSel;
             select(col, row, false, anchor[0] !== col || anchor[1] !== row || Boolean(keepHeader));
             headerSel = keepHeader;
-            if (keepHeader) draw();
+            if (keepHeader) { draw(); styleTools.refresh(); }
+        },
+        offerLinkName(offer, actions) {
+            styleTools.close();
+            linkPrompt.show(offer, actions);
         },
         find(query) {
             if (!query) return [];
@@ -1247,7 +1277,7 @@ export function sheetGrid(parent, item, {commit, cancel, changed, save, history,
             else draw();
         },
         focus() { grid.focus({preventScroll: true}); },
-        destroy() { endDrag(); closeNamesDialog(); document.removeEventListener?.("pointerdown", dismissMenu, true); observer.disconnect(); panel.remove(); },
+        destroy() { endDrag(); closeNamesDialog(); linkPrompt.close(); document.removeEventListener?.("pointerdown", dismissMenu, true); observer.disconnect(); panel.remove(); },
         selection,
         address,
     };

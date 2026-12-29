@@ -74,6 +74,12 @@ pub enum RefTarget {
         end: usize,
         name: String,
     },
+    LinkedName {
+        qualifier: usize,
+        end: usize,
+        file: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +231,7 @@ fn scan_tokens(formula: &str) -> FormulaScan {
             continue;
         }
         let mut file = None;
+        let qualifier = i;
         if bytes[i] == b'\'' {
             if let Some((path, end)) = read_quoted_path(formula, i) {
                 let after = skip_spaces_at(bytes, end);
@@ -267,12 +274,21 @@ fn scan_tokens(formula: &str) -> FormulaScan {
                 }
                 let name = &formula[start..i];
                 if valid_range_name(name) && !is_reserved_name(name) {
-                    scan.names.push(name.to_string());
-                    scan.refs.push(RefTarget::Name {
-                        start,
-                        end: i,
-                        name: name.to_string(),
-                    });
+                    if let Some(file) = file {
+                        scan.refs.push(RefTarget::LinkedName {
+                            qualifier,
+                            end: i,
+                            file,
+                            name: name.into(),
+                        });
+                    } else {
+                        scan.names.push(name.to_string());
+                        scan.refs.push(RefTarget::Name {
+                            start,
+                            end: i,
+                            name: name.into(),
+                        });
+                    }
                 }
                 continue;
             }
@@ -421,7 +437,25 @@ impl Parser<'_> {
         if !self.scan.files.iter().any(|item| item == &path) {
             self.scan.files.push(path.clone());
         }
-        self.parse_reference_or_range(Some(path))
+        if read_cell_ref(self.source, self.pos, None).is_some() {
+            return self.parse_reference_or_range(Some(path));
+        }
+        let name_start = self.pos;
+        while matches!(self.peek(), Some(b) if b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        {
+            self.pos += 1;
+        }
+        let name = &self.source[name_start..self.pos];
+        if !self.features.names || !valid_range_name(name) {
+            return Err(Error::address(self.address, "invalid linked cell name"));
+        }
+        self.scan.refs.push(RefTarget::LinkedName {
+            qualifier: start,
+            end: self.pos,
+            file: path,
+            name: name.into(),
+        });
+        Ok(())
     }
 
     fn parse_name(&mut self) -> Result<()> {
@@ -507,6 +541,11 @@ impl Parser<'_> {
         self.pos += 1;
         if name.eq_ignore_ascii_case("SUM") {
             self.skip_spaces();
+            if self.peek() == Some(b'\'') {
+                self.parse_file_ref()?;
+                self.skip_spaces();
+                return self.expect(b')');
+            }
             let start_pos = self.pos;
             let first = self.parse_plain_ref()?;
             self.skip_spaces();
