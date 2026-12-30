@@ -44,11 +44,13 @@ function payload(json) {
     } catch { /* Leave malformed markers in source. */ }
 }
 
-function mergeSpans(spans) {
+function mergeSpans(spans, boundaries) {
     const merged = [];
     for (const span of spans.sort((a, b) => a.from - b.from)) {
         const last = merged.at(-1);
-        if (last && span.from <= last.to) last.to = Math.max(last.to, span.to);
+        if (last && (span.from < last.to || span.from === last.to && !boundaries?.has(span.from))) {
+            last.to = Math.max(last.to, span.to);
+        }
         else merged.push({...span});
     }
     return merged;
@@ -148,8 +150,36 @@ export function editCommentChange(range, text) {
     return {from: range.from, to: range.contentFrom, insert: marker("comment-start", {...range.opening, text})};
 }
 
+export const isTrackedAI = range => range.kind !== "comment" && range.metadata.author === "AI" &&
+    typeof range.metadata.id === "string" && range.metadata.id.startsWith("ai-");
+
+export function trackedRevisionGroups(ranges) {
+    const proposals = new Map();
+    for (const range of ranges) {
+        if (!isTrackedAI(range)) continue;
+        const group = proposals.get(range.metadata.id) ?? [];
+        group.push(range);
+        proposals.set(range.metadata.id, group);
+    }
+    const result = [];
+    for (const range of ranges) {
+        if (range.kind === "comment") continue;
+        const members = isTrackedAI(range) ? proposals.get(range.metadata.id) : null;
+        if (members?.length === 2 && members[0].kind !== members[1].kind) {
+            if (range !== members[0]) continue;
+            const insertion = members.find(member => member.kind === "insertion");
+            const kind = insertion.contentFrom === insertion.contentTo ? "deletion" : "replacement";
+            result.push({...insertion, kind, members, from: members[0].from, to: members[1].to});
+        } else result.push(range);
+    }
+    return result;
+}
+
 export function reviewGroupsAt(ranges, position) {
-    return reviewGroups(ranges, range => position >= range.contentFrom && position <= range.contentTo);
+    const atCursor = range => position >= range.contentFrom && position <= range.contentTo;
+    const comments = reviewGroups(ranges.filter(range => range.kind === "comment"), atCursor);
+    const revisions = trackedRevisionGroups(ranges).filter(range => (range.members ?? [range]).some(atCursor));
+    return [...comments, ...revisions.map(range => [range])].sort((a, b) => a[0].from - b[0].from);
 }
 
 export function commentGroupsIn(ranges, {from, to}) {
@@ -185,6 +215,11 @@ function reviewGroups(ranges, matches) {
 }
 
 export function resolveReviewRange(range, accept, ranges = []) {
+    if (range.members) {
+        const changes = range.members.map(member => resolveReviewRange(member, accept, ranges));
+        if (changes.some(change => !change)) return null;
+        return mergeSpans(changes.flat());
+    }
     const removesText = range.kind !== "comment" && (range.kind === "insertion") !== accept;
     const removed = new Set([range]);
     if (removesText) {
@@ -281,6 +316,7 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
         const trackingOn = tracking(state);
         const recording = trackingOn && !tr.isUserEvent("input.table-exit");
         const ranges = state.field(field);
+        const aiRanges = ranges.filter(isTrackedAI);
         const deletions = [];
         if (tr.isUserEvent("delete") || (tr.isUserEvent("input.type") && !tr.isUserEvent("input.type.compose"))) {
             tr.changes.iterChanges((from, to, _start, _end, inserted) => {
@@ -290,7 +326,7 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
         const removedComments = commentsRemovedBy(ranges, deletions);
         const protectMarkers = recording || preview() || removedComments.size > 0;
         const keepAdjacentEditsOutside = !trackingOn && tr.isUserEvent("input");
-        if (!protectMarkers && (!keepAdjacentEditsOutside || !ranges.length)) return tr;
+        if (!protectMarkers && !aiRanges.length && (!keepAdjacentEditsOutside || !ranges.length)) return tr;
         const removedRecords = recording ? [] : orphanedRecords(ranges, removedComments);
         const metadata = recording ? {author: author(), date: new Date().toISOString()} : null;
         const sameAuthor = range => range.metadata.author === metadata.author || range.metadata.author === "Offish";
@@ -308,7 +344,9 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
         const movedInsertions = [];
         let prohibited = false;
         tr.changes.iterChanges((from, to, start, end, inserted) => {
-            if (keepAdjacentEditsOutside && from === to && inserted.length) {
+            const aiInsertion = aiRanges.find(range => range.kind === "insertion" &&
+                contains(from, to, range.contentFrom, range.contentTo));
+            if (!aiInsertion && keepAdjacentEditsOutside && from === to && inserted.length) {
                 const revision = ranges.find(range => range.kind !== "comment" &&
                     (from === range.contentFrom || from === range.contentTo));
                 if (revision) {
@@ -322,10 +360,10 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
                     return;
                 }
             }
-            if (!protectMarkers) return;
+            if (!protectMarkers && !aiRanges.length) return;
             const insertion = recording && ranges.find(range => range.kind === "insertion" &&
                 contains(from, to, range.contentFrom, range.contentTo));
-            const touchesProtected = ranges.some(range => !removedComments.has(range) && (range.kind === "deletion"
+            const touchesProtected = ranges.some(range => (protectMarkers || isTrackedAI(range)) && !removedComments.has(range) && (range.kind === "deletion"
                 ? overlaps(from, to, range.from, range.to)
                 : overlaps(from, to, range.from, range.contentFrom) ||
                     overlaps(from, to, range.contentTo, range.to)));
@@ -335,12 +373,12 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
                     : from > header.from && from <= header.to)));
             if (touchesHeader || touchesProtected || records.some(record => !removedRecords.includes(record) &&
                 (overlaps(from, to, record.from, record.to) || (from === to && from > record.from && from <= record.to))) ||
-                (insertion && !sameAuthor(insertion)) ||
-                (recording && reviewMarkerText.test(inserted.toString()))) {
+                (insertion && insertion !== aiInsertion && !sameAuthor(insertion)) ||
+                ((recording || aiRanges.length) && reviewMarkerText.test(inserted.toString()))) {
                 prohibited = true;
                 return;
             }
-            if (!recording) return;
+            if (aiInsertion || !recording) return;
             // Editing an unresolved insertion changes the proposed text directly.
             if (insertion) {
                 if (start === end && from === insertion.contentFrom && to === insertion.contentTo) {
@@ -359,7 +397,7 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
                 const deleted = state.sliceDoc(from, to);
                 const adjacent = start === end && tr.isUserEvent("delete.backward") &&
                     state.field(previousBackspace) && state.selection.main.empty && ranges.find(range =>
-                        range.kind === "deletion" && range.from === to && sameAuthor(range));
+                        range.kind === "deletion" && range.from === to && !isTrackedAI(range) && sameAuthor(range));
                 if (adjacent) {
                     const opening = state.sliceDoc(adjacent.from, adjacent.contentFrom);
                     extra.push({from: start, to: start + opening.length, insert: opening + deleted});
@@ -383,8 +421,16 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
                 ({from: tr.changes.mapPos(from, 1), to: tr.changes.mapPos(to, -1)}))
                 .filter(({from, to}) => from < to)));
         }
-        if (!extra.length) return tr;
         const changes = ChangeSet.of([...extra, ...metadataEdits], tr.newDoc.length, state.lineBreak);
+        if (aiRanges.length) {
+            const key = range => `${range.kind}:${range.metadata.id}`;
+            const remaining = new Set(reviewDocument(changes.apply(tr.newDoc), parser).ranges.filter(isTrackedAI).map(key));
+            if (aiRanges.some(range => !remaining.has(key(range)))) {
+                blocked("This edit would hide a pending AI change. Resolve that change before changing its Markdown structure.");
+                return [];
+            }
+        }
+        if (changes.empty) return tr;
         const map = position => {
             const moved = movedInsertions.find(({start, end}) => position >= start && position <= end);
             return moved
@@ -411,7 +457,7 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
         }
         draw() {
             const {state, visibleRanges} = this.view;
-            const marks = [], hidden = [];
+            const marks = [], hidden = [], editableBoundaries = new Set();
             if (preview()) hidden.push(...metadataSpans(state));
             for (const range of state.field(field)) {
                 if (!visibleRanges.some(visible => overlaps(range.from, range.to, visible.from, visible.to))) continue;
@@ -419,13 +465,16 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
                     marks.push(Decoration.replace({}).range(range.from, range.contentFrom));
                     marks.push(Decoration.replace({}).range(range.contentTo, range.to));
                     hidden.push({from: range.from, to: range.contentFrom}, {from: range.contentTo, to: range.to});
+                    if (range.kind === "insertion" && isTrackedAI(range) && range.contentFrom === range.contentTo) {
+                        editableBoundaries.add(range.contentFrom);
+                    }
                 }
                 if (range.contentFrom < range.contentTo) {
                     marks.push(Decoration.mark({class: "cm-markdown-" + range.kind}).range(range.contentFrom, range.contentTo));
                 }
             }
             this.decorations = Decoration.set(marks, true);
-            this.atomic = Decoration.set(mergeSpans(hidden).map(({from, to}) => Decoration.replace({}).range(from, to)));
+            this.atomic = Decoration.set(mergeSpans(hidden, editableBoundaries).map(({from, to}) => Decoration.replace({}).range(from, to)));
         }
     }, {decorations: plugin => plugin.decorations, provide: plugin =>
         EditorView.atomicRanges.of(view => view.plugin(plugin)?.atomic ?? Decoration.none)});
@@ -453,5 +502,18 @@ export function markdownReview(parser, {tracking, preview, blocked, author = () 
     const hiddenSpans = state => mergeSpans([
         ...metadataSpans(state), ...state.field(field).flatMap(markerSpans),
     ]);
-    return {field, trackingEnabled, hiddenSpans, extensions: [document, field, previousBackspace, metadata, trackingFilter, previewMarks, markerKeys]};
+    const clipboardText = (text, state) => {
+        const {from, to} = state.selection.main;
+        if (!preview() || from === to || text !== state.sliceDoc(from, to)) return text;
+        const markers = mergeSpans(state.field(field).filter(isTrackedAI).flatMap(markerSpans));
+        let copied = "", start = from;
+        for (const span of markers) {
+            if (!overlaps(from, to, span.from, span.to)) continue;
+            copied += state.sliceDoc(start, Math.max(start, span.from));
+            start = Math.min(to, span.to);
+        }
+        return copied + state.sliceDoc(start, to);
+    };
+    return {field, trackingEnabled, hiddenSpans, clipboardText, extensions: [document, field, previousBackspace,
+        metadata, trackingFilter, previewMarks, markerKeys, EditorView.clipboardOutputFilter.of(clipboardText)]};
 }

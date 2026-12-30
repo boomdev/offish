@@ -126,6 +126,73 @@ fn markers(markdown: &str) -> Vec<(Range<usize>, Marker)> {
     markers
 }
 
+pub(crate) fn has_tracked_ai(source: &str) -> bool {
+    source.contains("\"id\":\"ai-")
+        && markers(source).iter().any(|(_, marker)| {
+            matches!(marker.kind, Kind::InsertionStart | Kind::DeletionStart)
+                && marker.data.author.as_deref() == Some("AI")
+                && marker
+                    .data
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("ai-"))
+        })
+}
+
+/// Verify that each generated pair is visible to the Markdown marker reader,
+/// has both ends, and does not nest inside another review annotation.
+pub(crate) fn valid_tracked_ai(source: &str, ids: &[(String, bool, bool)]) -> bool {
+    let mut remaining: BTreeMap<_, _> = ids
+        .iter()
+        .map(|(id, deletion, insertion)| {
+            (
+                id.as_str(),
+                u8::from(*deletion) | (u8::from(*insertion) << 1),
+            )
+        })
+        .collect();
+    let parsed = markers(source);
+    let mut tokens = parsed.iter().map(|(_, marker)| marker);
+    let mut open = [0usize; 3];
+    while let Some(marker) = tokens.next() {
+        let (index, start) = match marker.kind {
+            Kind::DeletionStart => (0, true),
+            Kind::InsertionStart => (1, true),
+            Kind::CommentStart => (2, true),
+            Kind::DeletionEnd => (0, false),
+            Kind::InsertionEnd => (1, false),
+            Kind::CommentEnd => (2, false),
+            _ => continue,
+        };
+        if start
+            && let Some(sides) = marker
+                .data
+                .id
+                .as_deref()
+                .and_then(|id| remaining.get_mut(id))
+        {
+            let end = if index == 0 {
+                Kind::DeletionEnd
+            } else {
+                Kind::InsertionEnd
+            };
+            let side = 1 << index;
+            if open != [0; 3]
+                || *sides & side == 0
+                || tokens.next().is_none_or(|marker| marker.kind != end)
+            {
+                return false;
+            }
+            *sides &= !side;
+        } else if start {
+            open[index] += 1;
+        } else {
+            open[index] = open[index].saturating_sub(1);
+        }
+    }
+    remaining.values().all(|sides| *sides == 0)
+}
+
 fn standalone(markdown: &str, range: Range<usize>) -> bool {
     let (before, after) = (&markdown[..range.start], &markdown[range.end..]);
     before

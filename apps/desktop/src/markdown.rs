@@ -3,6 +3,7 @@
 pub mod outline;
 pub(crate) mod review_diff;
 pub mod table_cell;
+pub(crate) mod tracked_ai;
 
 use serde::{Deserialize, Serialize};
 use std::{io, ops::Range};

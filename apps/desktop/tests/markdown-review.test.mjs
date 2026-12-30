@@ -6,13 +6,65 @@ import {EditorView} from "@codemirror/view";
 import {inlineDecorations, previewLanguage} from "../markdown-preview.mjs";
 import {
     commentChange, commentGroupsIn, editCommentChange, markdownReview, markdownStart, resolveReviewRange, reviewGroupsAt,
-    reviewRanges, trackChangesEdit,
+    isTrackedAI, reviewRanges, trackChangesEdit, trackedRevisionGroups,
 } from "../markdown-review.mjs";
 import {tocContents} from "../markdown-toc.mjs";
 import {tableExit} from "../markdown-table.mjs";
 
 const parser = previewLanguage.parser;
 const date = "2026-01-02T03:04:05.000Z";
+
+const aiPart = (kind, text, id = "ai-demo") =>
+    `<!-- offish:${kind}-start ${JSON.stringify({id, author: "AI", date})} -->${text}<!-- offish:${kind}-end -->`;
+
+test("an AI replacement accepts refined wording or rejects as a pair after reopening", () => {
+    for (const tracking of [false, true]) {
+        const messages = [];
+        const review = markdownReview(parser, {tracking: () => tracking, preview: () => true, blocked: message => messages.push(message)});
+        const open = doc => EditorState.create({doc, extensions: [history(), review.extensions]});
+        const original = open(`Keep ${aiPart("deletion", "careful wording")}${aiPart("insertion", "short draft")} in this document.`);
+        const [deletion, insertion] = original.field(review.field);
+        const source = original.update({selection: {anchor: deletion.from, head: deletion.to}}).state;
+        assert.equal(review.clipboardText(source.sliceDoc(deletion.from, deletion.to), source), "careful wording");
+        const draft = original.update({changes: {from: insertion.contentFrom, to: insertion.contentTo,
+            insert: "careful wording, refined"}, userEvent: "input.paste"}).state;
+        const reopened = open(draft.sliceDoc());
+        const ranges = reopened.field(review.field);
+        const [group] = trackedRevisionGroups(ranges);
+        assert.equal(group.kind, "replacement");
+        assert.equal(group.metadata.author, "AI");
+        assert.equal(ranges.length, 2);
+        assert.equal(reviewGroupsAt(ranges, deletion.contentFrom + 1)[0][0].kind, "replacement");
+        assert.equal(reviewGroupsAt(ranges, group.contentFrom + 1)[0][0].kind, "replacement");
+        for (const [accept, expected] of [[true, "careful wording, refined"], [false, "careful wording"]]) {
+            const resolved = reopened.update({changes: resolveReviewRange(group, accept, ranges), userEvent: "input.review"}).state;
+            assert.equal(resolved.sliceDoc(), `Keep ${expected} in this document.`);
+            assert.equal(resolved.field(review.field).length, 0);
+        }
+        const blocked = reopened.update({changes: {from: deletion.contentFrom + 1, to: deletion.contentFrom + 3},
+            userEvent: "delete.selection"});
+        assert.equal(blocked.docChanged, false);
+        assert.equal(messages.length, 1);
+    }
+});
+
+test("an empty AI suggestion stays editable and a nearby edit stays outside it", () => {
+    const review = markdownReview(parser, {tracking: () => false, preview: () => true, blocked: assert.fail});
+    const open = doc => EditorState.create({doc, extensions: review.extensions});
+    let state = open(`Note ${aiPart("deletion", "old")}${aiPart("insertion", "proposed")} here.`);
+    const insertion = state.field(review.field).find(range => range.kind === "insertion");
+    state = state.update({changes: {from: insertion.contentFrom, to: insertion.contentTo}, userEvent: "delete.selection"}).state;
+    let [group] = trackedRevisionGroups(state.field(review.field));
+    assert.equal(group.kind, "deletion");
+    state = open(state.sliceDoc());
+    state = state.update({changes: {from: group.contentFrom, insert: "retained"}, userEvent: "input.type"}).state;
+    state = state.update({changes: {from: 0, insert: "A "}, userEvent: "input.type"}).state;
+    const ranges = state.field(review.field);
+    [group] = trackedRevisionGroups(ranges);
+    assert.ok(isTrackedAI(group));
+    assert.equal(state.update({changes: resolveReviewRange(group, true, ranges), userEvent: "input.review"}).state.sliceDoc(),
+        "A Note retained here.");
+});
 
 test("the tracking directive preserves original bytes and restores the mode on reopen", () => {
     const review = markdownReview(parser, {tracking: state => review.trackingEnabled(state), preview: () => true});

@@ -124,6 +124,17 @@ impl Workspace {
         chat_id: u32,
         date: String,
     ) -> io::Result<Save> {
+        self.stage_ai_review(path, proposal, chat_id, date, true)
+    }
+
+    pub(super) fn stage_ai_review(
+        &self,
+        path: &str,
+        proposal: &Proposal,
+        chat_id: u32,
+        date: String,
+        editable: bool,
+    ) -> io::Result<Save> {
         if proposal.path != path
             || proposal.source_reference.is_some()
             || !(is_sheet(Path::new(path)) || is_markdown(Path::new(path)))
@@ -139,7 +150,9 @@ impl Workspace {
         let body = disk
             .text
             .ok_or_else(|| invalid("The document is unavailable."))?;
-        if split_record(path, &body)?.is_some() {
+        if split_record(path, &body)?.is_some()
+            || is_markdown(Path::new(path)) && crate::export::review::has_tracked_ai(&body)
+        {
             return Err(invalid(
                 "Resolve the pending AI revisions before adding another proposal.",
             ));
@@ -171,6 +184,21 @@ impl Workspace {
                         edit,
                     })
                     .collect();
+            }
+        }
+        if editable && is_markdown(Path::new(path)) {
+            let group = body_hash(&format!(
+                "{} {}",
+                proposal.operation_id, proposal.base_revision
+            ));
+            if let Some(tracked) = crate::markdown::tracked_ai::stage(
+                &body,
+                &output,
+                proposal.hunks.iter().map(|hunk| hunk.edit.clone()),
+                &group,
+                &date,
+            ) {
+                return self.save(path, &proposal.base_revision, &tracked);
             }
         }
         let record = Record {

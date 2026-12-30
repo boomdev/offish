@@ -354,7 +354,8 @@ The Files pane starts at 260 px and still resizes within the available
 window width. Arrow navigation follows visible rows and skips unsupported
 entries. Enter opens, F2 renames, and Shift+F10 opens row actions. Delete
 confirms a move to Trash. Shift+Delete confirms a separate permanent
-deletion and requires the affected tabs to be closed. The backend uses
+deletion. Both operations close affected tabs after confirmation and warn
+that unsaved edits in those tabs will be discarded. The backend uses
 the workspace’s private Trash as its removal stage. If it cannot move
 an entry there, the entry stays in place.
 
@@ -362,6 +363,12 @@ Fifteen Rust tests and the frontend tests passed. These include keyboard
 command selection, permanent removal with no restore point, and preserving
 a linked directory outside the workspace. The native acceptance pass later
 verified tree focus, arrow navigation, and opening rows by keyboard.
+
+The automatic tab close follow-up passed the frontend and locked Linux
+builds, 225 JavaScript tests, and six Rust explorer tests. Native Linux
+verification covered cancellation, trashing an open file, permanently
+deleting a folder with open descendants, restoring tabs and a draft after
+a failed operation, and deleting the last open file.
 
 A mocked-bridge frontend check verified that launch focuses the first
 available Files row and that Up and Down work immediately. It also verified

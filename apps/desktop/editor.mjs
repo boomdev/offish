@@ -1,4 +1,4 @@
-import { deleteCharBackward, deleteLine, history, historyKeymap, isolateHistory, moveLineDown, moveLineUp, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
+import { deleteCharBackward, deleteLine, history, historyKeymap, insertNewline, isolateHistory, moveLineDown, moveLineUp, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { ChangeSet, Compartment, EditorState, Prec, Transaction } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
@@ -9,7 +9,7 @@ import { setupTabDrag, setupTabScroll } from "./tab-scroll.mjs";
 import { inlineReview, reviewHunks, trackedAIReview } from "./inline-review.mjs";
 import { listEnter, listTab } from "./list-enter.mjs";
 import { markdownPreview, markdownWordCount, previewLanguage } from "./markdown-preview.mjs";
-import { DEFAULT_AUTHOR, markdownReview, markdownStart, resolveReviewRange, trackChangesEdit } from "./markdown-review.mjs";
+import { DEFAULT_AUTHOR, isTrackedAI, markdownReview, markdownStart, resolveReviewRange, trackedRevisionGroups, trackChangesEdit } from "./markdown-review.mjs";
 import { markdownControls } from "./markdown-controls.mjs";
 import { previewLinkTarget, workspaceDocumentLink } from "./markdown-format.mjs";
 import { tableExit, tableStructureChanges } from "./markdown-table.mjs";
@@ -298,27 +298,34 @@ function closeTab(item) {
     if (item === active || item === changesToolbarDocument) closeChangesToolbar();
     item.cellDraft = null;
     clearPdfReviewSource(item);
+    detachTabs([item.path], true);
+}
+
+function detachTabs(paths, focus) {
     const tabs = [...documents.values()];
-    const index = tabs.indexOf(item);
-    const neighbor = tabs[index + 1] ?? tabs[index - 1];
-    documents.delete(item.path);
-    if (item === active && neighbor) {
-        display(neighbor);
-        return;
-    }
-    if (item === active) {
+    for (const path of paths) documents.delete(path);
+    if (active && !documents.has(active.path)) {
+        const index = tabs.indexOf(active);
+        const survives = item => documents.has(item.path);
+        const neighbor = tabs.slice(index + 1).find(survives) ?? tabs.slice(0, index).reverse().find(survives);
+        if (neighbor) {
+            display(neighbor, focus);
+            return;
+        }
         destroyEditor();
         editor = active = null;
         releaseEditorImage();
         $("editor").textContent = "Select a file.";
-        if ($("files-pane").hidden) focusEditorView();
-        else ($("files").querySelector("button") ?? $("file-menu")).focus();
+        if (focus) {
+            if ($("files-pane").hidden) focusEditorView();
+            else ($("files").querySelector("button") ?? $("file-menu")).focus();
+        }
     }
     renderTabs();
     renderDetails();
     updateTreeSelection();
     rememberOpenDocuments();
-    if (active) {
+    if (focus && active) {
         $("tabs").querySelector('[aria-current="true"]')?.focus();
     }
 }
@@ -538,11 +545,12 @@ function sourceLineCommand(command) {
     return view => sourceEditorActive(view) && command(view);
 }
 
-function continueList(view) {
-    if (view.composing || view.state.readOnly || !view.state.selection.main.empty) return false;
-    if (!canPreview(active) || markdownView(active) === "source") return false;
-    const edit = listEnter(view.state.doc.toString(), view.state.selection.main.head, "\n");
-    if (!edit) return false;
+function enterMarkdown(view) {
+    if (active?.kind !== "markdown" || view.composing || view.state.readOnly) return false;
+    const {head, empty} = view.state.selection.main;
+    const edit = empty && usePreview(active) && listEnter(view.state.doc.toString(), head, "\n");
+    // Let CodeMirror insert one newline instead of relying on the browser's contenteditable behavior.
+    if (!edit) return insertNewline(view);
     view.dispatch({
         changes: {from: edit.from, to: edit.to, insert: edit.insert},
         selection: {anchor: edit.caret},
@@ -962,7 +970,7 @@ function trackedChanges(state = editor?.state) {
     if (!state || !active?.markdownReview || active.reviewBusy) return [];
     if (active.pendingAI) return state.sliceDoc() === active.text.replace(/^\uFEFF/, "") ? pendingRanges(active, state) : [];
     if (active.review) return [];
-    return state.field(active.markdownReview.field, false)?.filter(range => range.kind !== "comment") ?? [];
+    return trackedRevisionGroups(state.field(active.markdownReview.field, false) ?? []);
 }
 
 function pendingRanges(item, state) {
@@ -1015,6 +1023,7 @@ async function loadPendingAI(item) {
 
 async function stageDocumentRevision(path, proposal, chatId, item, reveal) {
     const epoch = viewEpoch;
+    let installed = false;
     if (item) {
         item.saving = item.reviewBusy = true;
         updateReviewEditor(item);
@@ -1030,22 +1039,29 @@ async function stageDocumentRevision(path, proposal, chatId, item, reveal) {
         if (epoch !== viewEpoch || documents.get(path) !== item) return;
         setBase(item, staged);
         installPendingAI(item, pending);
+        installed = true;
     } finally {
         if (item) {
             item.saving = item.reviewBusy = false;
             if (epoch === viewEpoch && documents.get(path) === item) {
-                if (item.pendingAI && (reveal || active === item)) display(item, false);
+                if (installed && (reveal || active === item)) display(item, false);
                 else if (item.editorState) updateReviewEditor(item);
                 renderTabs();
                 renderDetails();
             }
         }
     }
-    if (reveal) focusReviewHunk(item);
+    if (reveal && active === item) {
+        const change = !item.review && trackedChanges().find(isTrackedAI);
+        if (change) {
+            editor.dispatch({selection: {anchor: change.contentFrom}, scrollIntoView: true});
+            editor.focus();
+        } else focusReviewHunk(item);
+    }
 }
 
 function currentChange(changes, position) {
-    return changes.find(range => position >= range.from && position <= range.to);
+    return changes.find(range => (range.members ?? [range]).some(member => position >= member.from && position <= member.to));
 }
 
 function updateChangeToolbar() {
@@ -1837,7 +1853,7 @@ function syncSheet(item, focus = false) {
 
 function display(item, focusEditor = true) {
     citationReturn = null;
-    if (active?.cellDraft) applyCell(active).catch(report);
+    if (active?.cellDraft && documents.get(active.path) === active) applyCell(active).catch(report);
     markdownUI.reset();
     destroyEditor();
     $("editor").replaceChildren();
@@ -1891,7 +1907,7 @@ function display(item, focusEditor = true) {
                         {key: "Alt-F10", run: markdownUI.focus},
                         {key: "Escape", run: markdownUI.escape},
                         {key: "Backspace", run: view => Boolean(item.markdownReview?.trackingEnabled(view.state) && !view.composing && deleteCharBackward(view))},
-                        {key: "Enter", run: continueList},
+                        {key: "Enter", run: enterMarkdown},
                         {key: "Tab", run: view => !view.composing && (markdownUI.focus() || insertDocumentSpaces(view))},
                         {key: "Shift-Tab", run: removeDocumentSpaces},
                         {key: "Ctrl-l", run: addSelectionToChat},
@@ -2403,6 +2419,9 @@ function showEntryDialog(action) {
         kind === "delete" ? `Permanently delete ${shownPath(path)} and any contents? This cannot be undone.` :
         kind === "duplicate" ? "Duplicate the saved version in this folder." :
         creating ? `Create in ${shownPath(entryAction.parent)}` : "";
+    if (deleting && affectedTabs(path).length) {
+        $("entry-description").textContent += " Open tabs for this entry will close, and any unsaved changes in them will be discarded.";
+    }
     $("entry-field").hidden = deleting;
     $("entry-label").textContent = move ? "Destination folder" : "Name";
     $("entry-name").required = !(move || deleting);
@@ -2423,15 +2442,37 @@ async function changeEntry(action, name) {
         return warning;
     }
     if (kind === "trash" || kind === "delete") {
-        if (affectedTabs(path).length) {
-            throw new Error("Close the affected tabs before deleting this entry.");
-        }
         const rows = treeRows();
         const index = rows.findIndex(row => row.dataset.path === path);
         const survives = row => !row.firstElementChild.disabled &&
             renamedPath(row.dataset.path, path, "") === row.dataset.path;
         const neighbor = rows.slice(index + 1).find(survives) ?? rows.slice(0, index).reverse().find(survives);
-        const warning = await invoke(kind === "trash" ? "trash_entry" : "delete_entry", {path});
+        const closing = affectedTabs(path);
+        const previousTabs = closing.length ? new Map(documents) : null;
+        const previousActive = active;
+        let warning;
+        try {
+            if (closing.length) detachTabs(closing, false);
+            warning = await invoke(kind === "trash" ? "trash_entry" : "delete_entry", {path});
+        } catch (error) {
+            if (previousTabs) {
+                documents.clear();
+                for (const [tabPath, item] of previousTabs) documents.set(tabPath, item);
+                if (active !== previousActive) display(previousActive, false);
+                else {
+                    renderTabs();
+                    renderDetails();
+                    rememberOpenDocuments();
+                }
+            }
+            throw error;
+        }
+        for (const tabPath of closing) {
+            const item = previousTabs.get(tabPath);
+            item.cellDraft = null;
+            clearPdfReviewSource(item);
+            closedDocumentScroll.delete(tabPath);
+        }
         dismissCreationUndoFor(path);
         treeFocusPath = neighbor?.dataset.path ?? null;
         for (const open of expanded) {
@@ -2487,11 +2528,15 @@ async function changeEntry(action, name) {
     return warning;
 }
 
+function hasTrackedAI(item) {
+    return item.markdownReview && item.editorState?.field(item.markdownReview.field, false)?.some(isTrackedAI);
+}
+
 function fileViews() {
     return [...documents.values()].map(item => ({
         path: item.path,
         base: item.base.revision,
-        blocked: Boolean(item.review || item.reviewBusy || !canReview(item)),
+        blocked: Boolean(item.review || item.reviewBusy || !canReview(item) || hasTrackedAI(item)),
     }));
 }
 
@@ -3472,7 +3517,8 @@ async function clipboardAction(action) {
     } else {
         const {from, to} = state.selection.main;
         if (from === to) return;
-        await invoke("copy_text", {text: state.sliceDoc(from, to)});
+        const text = state.sliceDoc(from, to);
+        await invoke("copy_text", {text: active?.markdownReview?.clipboardText(text, state) ?? text});
         if (action === "cut" && editor === view && view.state === state) {
             view.dispatch(view.state.replaceSelection(""), {userEvent: "delete.cut"});
         }
@@ -4325,7 +4371,7 @@ function pdfCorrectionProblem(item, inspection, state) {
     if (!item || hasChanges(item) || item.cellDraft || item.conflict || item.recovered != null) {
         return "Save or resolve changes to this document before requesting a PDF page correction.";
     }
-    if (item.review || item.reviewBusy) {
+    if (item.review || item.reviewBusy || hasTrackedAI(item)) {
         return "Finish or dismiss the open proposal before requesting a PDF page correction.";
     }
     if (state.provider !== "codex") {

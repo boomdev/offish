@@ -1,13 +1,68 @@
 # <img src="apps/desktop/web/logo.png" alt="" width="28" height="28"> Offish
 
-Offish is a planned open-source desktop office suite for working with AI across documents, spreadsheets, presentations, and reference files. Open a local folder, edit visually, and review the changes an agent proposes before they become part of your work. Files use open formats and remain accessible to external tools.
+Using AI on a document often means uploading a copy, explaining where the
+relevant sections are, and pasting the suggestions back into your file. Then
+you still have to work out what changed. Offish brings that workflow into an
+open-source desktop editor where you can work on your files and review AI
+suggestions alongside your own writing.
 
-The Phase 1 core workspace is available as an Omarchy development build.
-Phase 2 work starts with the [Markdown source contract](plans/phases/02-ai-document-editor/MARKDOWN_PROFILE_V1.md).
-See the [master plan](plans/MASTER_PLAN.md), the [planning index](plans/README.md),
-and the [contributor and agent guidance](AGENTS.md).
+Offish is for people who regularly draft, revise, or review documents and
+spreadsheets with AI, from writers and researchers to teams working on
+reports, proposals, and budgets. You can edit locally without signing in to
+an AI provider and bring one in when you need it.
 
-## Run the Phase 1 development build
+## What you can do
+
+- **Work in text-based formats.** Write in Markdown (`.md`) and switch between
+  an editable Preview and the source. Spreadsheet files (`.sheet`) have a
+  grid, formulas, and editable TOON source. Both formats work with text
+  editors and Git.
+- **Ask questions or propose edits in the same workspace.** Use Ask for
+  read-only questions about your files, or use Edit to request changes.
+  Connect Codex with ChatGPT sign-in, Cursor, or OpenCode. Provider
+  availability varies by platform.
+- **Review changes before keeping them.** Compare AI suggestions with the
+  original wording, refine suggested wording in Markdown, and accept or
+  reject changes. Add comments to selected text and use Track Changes for
+  your own edits.
+- **Keep files where you already work.** Add folders from different locations
+  to one workspace and give AI context from those folders. Keep using Dropbox,
+  SharePoint, Google Drive, or another sync service by opening its local
+  folders, or manage your files with Git.
+- **Exchange documents with other tools.** Import DOCX and PDF files into
+  Markdown using local converters, without spending AI tokens. Export
+  Markdown to DOCX or PDF on Omarchy.
+- **Customize your editor.** Offish follows the active theme on Omarchy and
+  the system's light or dark appearance elsewhere. You can choose your own
+  colors and fonts and adjust the Preview text width.
+
+## Try Offish
+
+```sh
+git clone https://github.com/boomdev/offish.git
+cd offish
+```
+
+Follow the build instructions for [Omarchy](#run-on-omarchy) or try the
+[Windows development build](#run-on-windows). Open a test folder and try
+editing a Markdown file or [working through the sample spreadsheet](#try-a-spreadsheet).
+With a provider connected, ask a question about a saved document, then switch
+to Edit and ask it to tighten one paragraph. Review the suggestion in place.
+
+## Contribute
+
+Try Offish on a real workflow and tell us what would make it easier. Feature
+requests are welcome, especially with a short example of the task you want
+to accomplish. For a bug report, include your platform, the steps to
+reproduce it, and a small sample file if you can share one.
+[Open an issue](https://github.com/boomdev/offish/issues/new).
+
+Pull requests are welcome for fixes, tests, and documentation. For a larger
+change, start with an issue so we can discuss the approach. See the
+[contributor guidance](AGENTS.md), [planning index](plans/README.md), and
+[project roadmap](plans/MASTER_PLAN.md).
+
+## Run on Omarchy
 
 On Omarchy, use Rust, Node.js, npm and the Tauri Linux development libraries,
 including GTK 3 and WebKitGTK 4.1. From the repository root:
@@ -72,10 +127,11 @@ formatting and insert commands. Type to filter, use ↑ or ↓ to select, and
 press Tab to apply. The **Table of contents** command adds a list of heading
 links in Preview.
 
-Select text and open **Review text** to add a comment. Turn on **Track
-changes while editing** to mark insertions and deletions. The same dialog
-lets you jump to comments and accept or reject pending edits. Saving keeps
-these annotations in the Markdown file.
+Select text and choose **Add comment** in the floating toolbar. Turn on
+**Track Changes** beside the tabs or press Alt+T to mark your insertions
+and deletions. Use the chevron beside **Track Changes** to navigate and
+accept or reject pending edits. Saving keeps these annotations in the
+Markdown file.
 
 Use **Edit → Find in Workspace** or Ctrl+Shift+F to search saved UTF-8 text
 across all open roots. Select a result to jump to the matching line.
@@ -97,10 +153,11 @@ Right move between dialog buttons. Ctrl+W closes the focused editor tab.
 Ctrl+Tab cycles right through open tabs and Ctrl+Shift+Tab cycles left, wrapping
 at either end. **Edit** includes undo, redo, and plain-text clipboard actions. Move takes a folder path
 relative to the file’s root folder. Duplicate copies the saved contents.
-Close affected tabs before moving an entry to Trash, then use the
-**Trash** line at the bottom of the Files pane to restore it to its original path. Trash requires the
-workspace and private recovery storage to support atomic renames between
-them. An existing entry at the original path blocks restore. The details panel displays
+Moving an entry to Trash or deleting it permanently closes affected tabs and
+discards their unsaved edits after confirmation. Use the **Trash** line at the
+bottom of the Files pane to restore a trashed entry to its original path. Trash
+requires the workspace and private recovery storage to support atomic renames
+between them. An existing entry at the original path blocks restore. The details panel displays
 a conflicting disk version while the draft remains in the editor.
 An interrupted save can leave a recovery copy. Reopen the file and select
 **Load recovered draft** to inspect it.
@@ -186,8 +243,8 @@ Cursor CLI Node distribution. If the private workspace cannot start, the turn st
 
 Ask is read-only. Edit can change Markdown in the private copy. Offish
 checks the final changes against the saved files and presents a proposal.
-One edited document produces one reviewable change. A selected passage
-limits edits to that passage. New files can contain up to 64 KiB. A group
+You can review individual wording changes in a Markdown proposal. A selected
+passage limits edits to that passage. New files can contain up to 64 KiB. A group
 can include two to four Markdown files of up to 64 KiB each. Changes to
 the saved workspace can invalidate a pending proposal, even if they affect
 a different file. Reject the proposal and ask again in that case.

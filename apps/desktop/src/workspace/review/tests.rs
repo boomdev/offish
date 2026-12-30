@@ -85,11 +85,12 @@ fn pending_ai_markdown_reopens_rebases_and_keeps_a_checkpoint() {
     let fixture = Fixture::new();
     let workspace = fixture.open();
     workspace
-        .stage_ai_edit(
+        .stage_ai_review(
             PATH,
             &proposal(&workspace),
             1,
             "2026-01-02T03:04:05Z".into(),
+            false,
         )
         .unwrap();
     let reopened = fixture.open();
@@ -157,7 +158,7 @@ fn pending_ai_markdown_splits_a_broad_rewrite_at_unchanged_sections() {
         ..proposal(&workspace)
     };
     workspace
-        .stage_ai_edit(PATH, &proposal, 1, String::new())
+        .stage_ai_review(PATH, &proposal, 1, String::new(), false)
         .unwrap();
 
     let reopened = fixture.open();
@@ -211,7 +212,7 @@ fn pending_ai_markdown_reviews_renamed_headings_separately_from_content() {
         ..proposal(&workspace)
     };
     workspace
-        .stage_ai_edit(PATH, &proposal, 1, String::new())
+        .stage_ai_review(PATH, &proposal, 1, String::new(), false)
         .unwrap();
     let pending = workspace.pending_ai_edit(PATH).unwrap().unwrap();
     let hunks = &pending.proposal.hunks;
@@ -245,6 +246,77 @@ fn pending_ai_markdown_reviews_renamed_headings_separately_from_content() {
         .decide_ai_edit(PATH, &remaining.proposal.base_revision, &ids, true, None)
         .unwrap();
     assert_eq!(complete.disk.text.unwrap(), after);
+}
+
+#[test]
+fn pending_ai_markdown_stages_editable_pairs_and_checks_the_saved_revision() {
+    let fixture = Fixture::new();
+    let workspace = fixture.open();
+    let original = workspace.read(PATH).unwrap();
+    let proposal = Proposal {
+        hunks: vec![hunk(ORIGINAL, "seats", "5 seats", "Capacity confirmed")],
+        ..proposal(&workspace)
+    };
+    workspace
+        .stage_ai_edit(PATH, &proposal, 1, "2026-01-02T03:04:05Z".into())
+        .unwrap();
+    let reopened = fixture.open();
+    let disk = reopened.read(PATH).unwrap();
+    let text = disk.text.unwrap();
+    assert!(reopened.pending_ai_edit(PATH).unwrap().is_none());
+    let deletion = text.split_once("<!-- offish:deletion-start ").unwrap().1;
+    let (old_meta, replaced) = deletion.split_once(" -->").unwrap();
+    let insertion = replaced
+        .strip_prefix("5 seats<!-- offish:deletion-end --><!-- offish:insertion-start ")
+        .unwrap();
+    let (new_meta, replacement) = insertion.split_once(" -->").unwrap();
+    assert_eq!(old_meta, new_meta);
+    assert!(old_meta.contains("\"author\":\"AI\""));
+    assert!(replacement.starts_with("Capacity confirmed<!-- offish:insertion-end -->"));
+    assert!(text.starts_with("\u{feff}---\r\nstatus: draft\r\n---\r\n"));
+    assert!(matches!(
+        reopened.save(PATH, &original.revision, ORIGINAL).unwrap(),
+        Save::Conflict { .. }
+    ));
+    let refined = text.replace("Capacity confirmed", "50 seats confirmed");
+    assert!(matches!(
+        reopened.save(PATH, &disk.revision, &refined).unwrap(),
+        Save::Saved { .. }
+    ));
+    assert_eq!(
+        fixture.open().read(PATH).unwrap().text.as_deref(),
+        Some(refined.as_str())
+    );
+}
+
+#[test]
+fn pending_ai_markdown_keeps_structural_proposals_reviewable() {
+    let fixture = Fixture::new();
+    let source = "| Item |\n| ---- |\n| Before |\n";
+    fs::write(fixture.document(), source).unwrap();
+    let workspace = fixture.open();
+    let proposal = Proposal {
+        hunks: vec![hunk(source, "table", "Before", "After")],
+        ..proposal(&workspace)
+    };
+    workspace
+        .stage_ai_edit(PATH, &proposal, 1, String::new())
+        .unwrap();
+    let pending = workspace.pending_ai_edit(PATH).unwrap().unwrap();
+    assert_eq!(pending.proposal.hunks[0].id, "table");
+    let result = workspace
+        .decide_ai_edit(
+            PATH,
+            &pending.proposal.base_revision,
+            &["table".into()],
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        result.disk.text.as_deref(),
+        Some(source.replace("Before", "After").as_str())
+    );
 }
 
 #[test]

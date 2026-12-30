@@ -47,14 +47,21 @@ Use typed operations with staged output and a private checkpoint journal.
 ### Single-document AI revisions
 
 After validation against the originating chat and private workspace review,
-Offish can publish a pending Edit proposal for an existing Markdown or
-spreadsheet file as source metadata. The metadata is an escaped JSON comment
-after the document body. It records the AI author, timestamp, body digest and
-revision hunks. Markdown projects these hunks into the tracked change controls.
-Spreadsheet Preview reads the accepted values and shows its spreadsheet
-review panel. The recorded proposal can be reviewed again after restart.
+Offish publishes eligible Markdown prose and heading edits as ordinary inline
+Track Changes markers. An AI replacement shares an ID across the deletion and
+insertion. The original wording stays selectable, the insertion is editable,
+and a decision resolves both sides together. Other text stays editable and the
+Track Changes toggle applies to those manual edits. Decisions use the editor's
+undo stack and persist through the normal revision-checked save. The saved
+markers contain the current suggestion and the original passage.
 
-Acceptance requires the current saved revision, an unchanged body digest,
+Structural Markdown proposals and spreadsheet proposals use a pending source
+record. The record is an escaped JSON comment after the document body containing
+the AI author, timestamp, body digest and revision hunks. Spreadsheet Preview
+reads the accepted values and shows its spreadsheet review panel. Existing
+Markdown records remain readable. Both formats support resuming after restart.
+
+Acceptance of a pending source record requires the current saved revision, an unchanged body digest,
 and matching spreadsheet dependency stamps where applicable. Partial decisions
 update the pending record and rebase remaining hunks. Acceptance uses the
 checkpoint journal. Reject removes the selected revision metadata. Multi-file
