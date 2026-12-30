@@ -338,6 +338,11 @@ h2 { font-size: .9rem; }
 }
 #editor p { margin: 1rem; }
 .cm-editor { height: 100%; }
+/* WebKitGTK counts CodeMirror's zero-width buffer images in caret offsets
+   but omits them from accessible text. Keep their geometry for hit testing. */
+@supports (-webkit-hyphens: none) {
+  .cm-content img.cm-widgetBuffer { visibility: hidden; }
+}
 .cm-editor.cm-light .cm-gutters,
 .cm-editor.cm-dark .cm-gutters {
   background: var(--surface);

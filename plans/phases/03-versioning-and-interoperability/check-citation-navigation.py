@@ -124,7 +124,30 @@ async function checkAttachments(getEditor) {
         throw Error("Save and attach must focus the composer");
     }
     await typeFollowUp();
-    document.title = "PASS";
+}
+
+async function checkPreviewCaret(view) {
+    // Both caret notifications and text insertion can abort WebKitGTK if
+    // it counts the buffers around hidden Markdown as visible characters.
+    const formatted = "# Report\n\n**Date** Monday\n**Status** Draft\n**Author** Example\n\n";
+    for (const ending of ["Read [notes](notes.md) and [minutes](minutes.md).", "End of report."]) {
+        const source = formatted + ending;
+        view.dispatch({changes: {from: 0, to: view.state.doc.length, insert: source}, selection: {anchor: 0}});
+        view.focus();
+        await wait(250);
+        if (!view.dom.classList.contains("cm-markdown-preview") ||
+            view.contentDOM.querySelectorAll(".cm-preview-open-link").length !== (ending.includes("[") ? 2 : 0)) {
+            throw Error("Expected formatted Markdown Preview");
+        }
+        view.dispatch({selection: {anchor: source.length}, scrollIntoView: true});
+        await wait(350);
+        const suffix = " — café 😀";
+        document.execCommand("insertText", false, suffix);
+        await wait(350);
+        if (view.state.sliceDoc() !== source + suffix || view.state.selection.main.head !== source.length + suffix.length) {
+            throw Error("Preview lost text or misplaced the caret at the end of the document");
+        }
+    }
 }
 """
 
@@ -157,6 +180,8 @@ def run_view():
         await wait(500);
         await checkCitations();
         await checkAttachments(() => editor);
+        await checkPreviewCaret(editor);
+        document.title = "PASS";
     })().catch(error => document.title = "FAIL " + error);
     """
     html = (WEB / "index.html").read_text().replace(
@@ -168,7 +193,7 @@ def run_view():
     Gtk.main()
     if view.get_title() != "PASS" or not events:
         raise RuntimeError(f"Citation test failed or renderer stopped, title {view.get_title()}, events {len(events)}")
-    print("Markdown copy, citations, attachment focus and composer input passed with accessibility events")
+    print("Markdown copy, citations, attachments, composer input and Preview caret passed with accessibility events")
 
 
 if __name__ == "__main__":
