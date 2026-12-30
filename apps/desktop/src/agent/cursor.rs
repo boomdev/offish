@@ -9,6 +9,7 @@ mod workspace;
 #[path = "cursor/workspace_windows.rs"]
 mod workspace;
 mod workspace_activity;
+mod workspace_request;
 
 use debug_log::Trace;
 #[cfg(windows)]

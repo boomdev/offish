@@ -91,9 +91,26 @@ impl Activity {
             "editToolCall" | "writeToolCall" | "applyPatchToolCall" => "Private file edit",
             "updateTodosToolCall" => "Plan",
             _ => {
-                return Err(io::Error::other(
-                    "Cursor requested a tool outside the native workspace file policy.",
-                ));
+                // Only report known categories. Tool names and arguments can
+                // contain private data and the error is saved in chat history.
+                let category = match kind {
+                    "shellToolCall" | "writeShellStdinToolCall" => "a shell command",
+                    "webSearchToolCall" | "webFetchToolCall" | "fetchToolCall" => "web access",
+                    "mcpToolCall"
+                    | "listMcpResourcesToolCall"
+                    | "readMcpResourceToolCall"
+                    | "getMcpToolsToolCall"
+                    | "mcpAuthToolCall" => "an MCP tool",
+                    "semSearchToolCall" => "semantic search",
+                    "taskToolCall" => "a subagent",
+                    "deleteToolCall" => "file deletion",
+                    "askQuestionToolCall" => "an interactive question",
+                    "switchModeToolCall" => "a mode switch",
+                    _ => "an unrecognized tool",
+                };
+                return Err(io::Error::other(format!(
+                    "Cursor requested {category} outside the native workspace file policy."
+                )));
             }
         };
         if self.seen.len() < 4096 && self.seen.insert((call.call_id, completed)) {
@@ -269,6 +286,30 @@ mod tests {
                 json!({"type":"tool_call","subtype":"started","call_id":"1","tool_call":call});
             let error = activity.observe(&frame.to_string()).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn blocked_tool_errors_identify_categories_without_echoing_provider_data() {
+        let (tx, _) = mpsc::channel();
+        let mut activity = Activity::new(Some(tx));
+        for (kind, category) in [
+            ("shellToolCall", "a shell command"),
+            ("semSearchToolCall", "semantic search"),
+            ("webSearchToolCall", "web access"),
+            ("mcpToolCall", "an MCP tool"),
+            ("private-provider-name", "an unrecognized tool"),
+        ] {
+            let frame = json!({
+                "type":"tool_call","subtype":"started","call_id":"private-id",
+                "tool_call":{"tool":{"case":kind,"value":{"args":{"path":"private-path"}}}}
+            });
+            let error = activity
+                .observe(&frame.to_string())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(category), "{error}");
+            assert!(!error.contains("private"), "{error}");
         }
     }
 

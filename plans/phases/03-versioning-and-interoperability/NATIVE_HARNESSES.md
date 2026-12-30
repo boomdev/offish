@@ -239,6 +239,14 @@ The installed CLI's protobuf serializer produced `readToolCall` alongside `hookA
 
 The locked desktop build and formatting checks passed. The full serial Rust suite passed 298 unit, 11 Markdown and 25 workspace tests with 31 ignored. Signed-in prompts were outside this verification.
 
+### DC-33J follow-up · Cursor tool selection
+
+An Ask turn stopped on a disallowed tool. The saved failure omitted the operation, so the exact tool is unknown. The native launcher now uses Cursor's `--allowed-tools` option to request Read, Grep, Glob and LS in Ask. Edit also requests the native file edit tool. The prompt directs Cursor to open attachments with Read and report gaps when a tool is unavailable. The CLI option is internal and advisory. The filesystem boundary, permissions, stream checks and review rules still apply. Refusals identify common tool categories without storing provider-supplied names or arguments.
+
+Offline checks used the installed and minimum supported CLI versions' own option parsers and header builders. Both produced the expected tool lists for both modes. The Linux native chat fixture checked the launch arguments, a cited Ask answer and reviewed edits and file creation. Unit tests cover tool lists and redacted errors. No signed-in request was sent. Server enforcement and the Windows native candidate remain unverified.
+
+The full serial Rust suite passed 425 tests with 33 ignored after rerunning with the systemd user bus required by two PDF tests. Desktop build, check, formatting and diff checks passed. Clippy completed with existing warnings.
+
 ## Shared provider workspace runtime
 
 [ADR-0038](../../decisions/ADR-0038-shared-provider-workspace-runtime.md) applies the common adapter pattern to native workspace turns. Extract the shared runtime and policy on the working Linux routes before extending Windows. Keep provider qualification separate from the refactor.
