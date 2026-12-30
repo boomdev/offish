@@ -1,6 +1,7 @@
 //! The coordinate and exact-byte edit contract for Offish Markdown profile v1.
 
 pub mod outline;
+pub(crate) mod review_diff;
 pub mod table_cell;
 
 use serde::{Deserialize, Serialize};
@@ -168,6 +169,39 @@ impl SourceEdits {
         }
         Ok(output)
     }
+}
+
+// Trim matching edges from an exact source hunk. A CRLF
+// contributes one source boundary even when only one byte differs.
+pub(crate) fn trim_edit(mut edit: SourceEdit) -> SourceEdit {
+    let before = edit.expected.as_bytes();
+    let after = edit.replacement.as_bytes();
+    let boundary = |text: &str, index: usize| {
+        text.is_char_boundary(index)
+            && !(index > 0
+                && text.as_bytes().get(index) == Some(&b'\n')
+                && text.as_bytes()[index - 1] == b'\r')
+    };
+    let mut prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    while !boundary(&edit.expected, prefix) || !boundary(&edit.replacement, prefix) {
+        prefix -= 1;
+    }
+    let mut suffix = before[prefix..]
+        .iter()
+        .rev()
+        .zip(after[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !boundary(&edit.expected, before.len() - suffix)
+        || !boundary(&edit.replacement, after.len() - suffix)
+    {
+        suffix -= 1;
+    }
+    edit.from += prefix;
+    edit.to -= suffix;
+    edit.expected = edit.expected[prefix..before.len() - suffix].into();
+    edit.replacement = edit.replacement[prefix..after.len() - suffix].into();
+    edit
 }
 
 /// Full span of a leading, fenced front matter block in profile v1.

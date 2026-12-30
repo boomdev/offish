@@ -8,7 +8,9 @@ pub mod provider;
 pub mod transfer;
 
 use crate::{
-    markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap, front_matter_range},
+    markdown::{
+        PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap, front_matter_range, trim_edit,
+    },
     workspace::{
         context::{
             ContextReader, Snippet,
@@ -3144,39 +3146,6 @@ fn capture(
         whole,
         crlf: source.contains("\r\n"),
     })
-}
-
-// Compact a full-body replacement into one exact source hunk. A CRLF
-// contributes one source boundary even when only one byte differs.
-fn trim_edit(mut edit: SourceEdit) -> SourceEdit {
-    let before = edit.expected.as_bytes();
-    let after = edit.replacement.as_bytes();
-    let boundary = |text: &str, index: usize| {
-        text.is_char_boundary(index)
-            && !(index > 0
-                && text.as_bytes().get(index) == Some(&b'\n')
-                && text.as_bytes()[index - 1] == b'\r')
-    };
-    let mut prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
-    while !boundary(&edit.expected, prefix) || !boundary(&edit.replacement, prefix) {
-        prefix -= 1;
-    }
-    let mut suffix = before[prefix..]
-        .iter()
-        .rev()
-        .zip(after[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !boundary(&edit.expected, before.len() - suffix)
-        || !boundary(&edit.replacement, after.len() - suffix)
-    {
-        suffix -= 1;
-    }
-    edit.from += prefix;
-    edit.to -= suffix;
-    edit.expected = edit.expected[prefix..before.len() - suffix].into();
-    edit.replacement = edit.replacement[prefix..after.len() - suffix].into();
-    edit
 }
 
 fn checked_source(

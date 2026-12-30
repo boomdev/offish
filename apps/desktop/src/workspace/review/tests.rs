@@ -125,6 +125,129 @@ fn pending_ai_markdown_reopens_rebases_and_keeps_a_checkpoint() {
 }
 
 #[test]
+fn pending_ai_markdown_splits_a_broad_rewrite_at_unchanged_sections() {
+    let before = concat!(
+        "\u{feff}---\r\nstatus: draft\r\n---\r\n\r\n# Offish\r\n\r\n",
+        "Offish is an AI native office app.\r\n\r\n",
+        "## File Formats\r\n\r\nWork in an AI-friendly textual format.\r\n\r\n",
+        "Files stay on your device.\r\n\r\n",
+        "## Ask Mode\r\n\r\nGet answers from you AI.\r\n\r\n",
+        "## Ask Mode\r\n\r\nWork with your notes in Café 😀.\r\n",
+    );
+    let formats = "Edit Markdown and spreadsheets directly.";
+    let after = before
+        .replace(
+            "AI native office app",
+            "AI-native app for reviewing documents",
+        )
+        .replace("Work in an AI-friendly textual format.", formats)
+        .replace(
+            "Get answers from you AI.",
+            "Ask questions without editing files.",
+        )
+        .replace(
+            "Work with your notes in Café 😀.",
+            "Use context from your notes in 日本語.",
+        );
+    let fixture = Fixture::new();
+    fs::write(fixture.document(), before).unwrap();
+    let workspace = fixture.open();
+    let proposal = Proposal {
+        hunks: vec![hunk(before, "document", &before[3..], &after[3..])],
+        ..proposal(&workspace)
+    };
+    workspace
+        .stage_ai_edit(PATH, &proposal, 1, String::new())
+        .unwrap();
+
+    let reopened = fixture.open();
+    let pending = reopened.pending_ai_edit(PATH).unwrap().unwrap();
+    assert_eq!(pending.proposal.hunks.len(), 4);
+    for (index, hunk) in pending.proposal.hunks.iter().enumerate() {
+        for text in [&hunk.edit.expected, &hunk.edit.replacement] {
+            assert!(!text.contains("## "), "{text:?}");
+            assert!(!text.contains("Files stay on your device."), "{text:?}");
+        }
+        assert_eq!(hunk.id, format!("markdown-{}", index + 1));
+    }
+    let first = reopened
+        .decide_ai_edit(
+            PATH,
+            &pending.proposal.base_revision,
+            &["markdown-2".into()],
+            true,
+            None,
+        )
+        .unwrap();
+    let remaining = reopened.pending_ai_edit(PATH).unwrap().unwrap();
+    let partial = before.replace("Work in an AI-friendly textual format.", formats);
+    assert_eq!(&first.disk.text.unwrap()[..remaining.body_bytes], partial);
+    let ids: Vec<_> = remaining
+        .proposal
+        .hunks
+        .iter()
+        .map(|hunk| hunk.id.clone())
+        .collect();
+    assert_eq!(ids, ["markdown-1", "markdown-3", "markdown-4"]);
+    let complete = reopened
+        .decide_ai_edit(PATH, &remaining.proposal.base_revision, &ids, true, None)
+        .unwrap();
+    assert_eq!(complete.disk.text.unwrap(), after);
+    assert!(reopened.pending_ai_edit(PATH).unwrap().is_none());
+}
+
+#[test]
+fn pending_ai_markdown_reviews_renamed_headings_separately_from_content() {
+    let before = "# Offish\r\n\r\n## File Formats\r\n\r\nEdit files in a friendly textual format.\r\n\r\n## Ask Mode\r\n\r\nSend your AI a question.\r\n";
+    let after = "# Offish\r\n\r\n## Text file formats\r\n\r\nWork directly with Markdown and spreadsheets.\r\n\r\n## Ask without editing\r\n\r\nGet answers while your files stay untouched.\r\n";
+    let fixture = Fixture::new();
+    fs::write(fixture.document(), before).unwrap();
+    let workspace = fixture.open();
+    let proposal = Proposal {
+        hunks: vec![Hunk {
+            id: "document".into(),
+            edit: crate::markdown::trim_edit(hunk(before, "document", before, after).edit),
+        }],
+        ..proposal(&workspace)
+    };
+    workspace
+        .stage_ai_edit(PATH, &proposal, 1, String::new())
+        .unwrap();
+    let pending = workspace.pending_ai_edit(PATH).unwrap().unwrap();
+    let hunks = &pending.proposal.hunks;
+    assert_eq!(hunks.len(), 4);
+    for (index, title) in [(0, "File Formats"), (2, "Ask Mode")] {
+        let start = before.find(title).unwrap();
+        let edit = &hunks[index].edit;
+        assert!(edit.from >= start && edit.to <= start + title.len());
+    }
+    let selected = [hunks[0].id.clone(), hunks[3].id.clone()];
+    let partial = workspace
+        .decide_ai_edit(PATH, &pending.proposal.base_revision, &selected, true, None)
+        .unwrap();
+    let remaining = workspace.pending_ai_edit(PATH).unwrap().unwrap();
+    let expected = before.replace("File Formats", "Text file formats").replace(
+        "Send your AI a question.",
+        "Get answers while your files stay untouched.",
+    );
+    assert_eq!(
+        &partial.disk.text.unwrap()[..remaining.body_bytes],
+        expected
+    );
+    let ids: Vec<_> = remaining
+        .proposal
+        .hunks
+        .iter()
+        .map(|hunk| hunk.id.clone())
+        .collect();
+    assert_eq!(ids, [hunks[1].id.clone(), hunks[2].id.clone()]);
+    let complete = workspace
+        .decide_ai_edit(PATH, &remaining.proposal.base_revision, &ids, true, None)
+        .unwrap();
+    assert_eq!(complete.disk.text.unwrap(), after);
+}
+
+#[test]
 fn pending_ai_sheet_is_ignored_by_the_grid_and_detects_external_body_changes() {
     let fixture = Fixture::new();
     let root = fixture.0.join("workspace");

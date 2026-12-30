@@ -152,17 +152,38 @@ impl Workspace {
             }
             crate::sheet::validate_save(&body, &output)?;
         }
+        let mut proposal = proposal.clone();
+        if is_markdown(Path::new(path))
+            && let [hunk] = proposal.hunks.as_slice()
+        {
+            let parts = crate::markdown::review_diff::split(&body, &output, &hunk.edit);
+            if parts.len() > 1
+                && proposal
+                    .batch(parts.iter().cloned())
+                    .apply(&body, LIMIT as usize)
+                    .is_ok_and(|candidate| candidate == output)
+            {
+                proposal.hunks = parts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, edit)| Hunk {
+                        id: format!("markdown-{}", index + 1),
+                        edit,
+                    })
+                    .collect();
+            }
+        }
         let record = Record {
             version: 1,
             author: "AI".into(),
             body_hash: body_hash(&body),
             date,
             chat_id,
-            proposal: proposal.clone(),
+            proposal,
         };
         self.save(
             path,
-            &proposal.base_revision,
+            &record.proposal.base_revision,
             &encode_record(path, &body, &record)?,
         )
     }
