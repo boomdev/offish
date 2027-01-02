@@ -104,7 +104,7 @@ pub fn calculate_linked_at(
     }
     let cycles = cyclic_paths(sheet, links, identity);
     for (index, link) in links.iter().enumerate() {
-        if names.get(&link.path).is_none() {
+        if !names.contains_key(&link.path) {
             continue;
         }
         fill_sheet(&mut model, (index + 1) as u32, &link.sheet, &names, &cycles)?;

@@ -3,6 +3,7 @@ use regex::Regex;
 use std::{
     fs::File,
     io::{self, Read},
+    path::Path,
 };
 
 const RULE_FILE_LIMIT: u64 = 64 * 1024;
@@ -53,9 +54,34 @@ pub(in crate::workspace) fn excluded(
 }
 
 fn read_rules(directory: &File, name: &str) -> io::Result<Vec<Rule>> {
-    let file = match open(&descriptor(directory).join(name), false) {
+    let Some(contents) = read_policy(&descriptor(directory).join(name))? else {
+        return Ok(Vec::new());
+    };
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+    let mut rules = Vec::new();
+    for (index, line) in contents.lines().enumerate() {
+        // A failed glob must not silently broaden the scope of a search or grant.
+        if let Some(rule) = Rule::parse(line).map_err(|_| {
+            io::Error::other(format!(
+                "Unsupported exclusion rule in {name} on line {}.",
+                index + 1
+            ))
+        })? {
+            if rules.len() == MAX_RULES {
+                return Err(io::Error::other(
+                    "Search exclusion file has too many rules.",
+                ));
+            }
+            rules.push(rule);
+        }
+    }
+    Ok(rules)
+}
+
+pub(in crate::workspace) fn read_policy(path: &Path) -> io::Result<Option<String>> {
+    let file = match open(path, false) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
@@ -72,18 +98,7 @@ fn read_rules(directory: &File, name: &str) -> io::Result<Vec<Rule>> {
             "Search exclusion file exceeds its limit or contains NUL.",
         ));
     }
-    let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-    let rules: Vec<_> = contents
-        .lines()
-        .filter_map(Rule::parse)
-        .take(MAX_RULES + 1)
-        .collect();
-    if rules.len() > MAX_RULES {
-        return Err(io::Error::other(
-            "Search exclusion file has too many rules.",
-        ));
-    }
-    Ok(rules)
+    Ok(Some(contents))
 }
 
 struct Rule {
@@ -94,7 +109,7 @@ struct Rule {
 }
 
 impl Rule {
-    fn parse(line: &str) -> Option<Self> {
+    fn parse(line: &str) -> Result<Option<Self>, ()> {
         let mut line = line;
         while let Some(rest) = line.strip_suffix(' ') {
             if rest.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1 {
@@ -103,7 +118,7 @@ impl Rule {
             line = rest;
         }
         if line.starts_with('#') || line.is_empty() {
-            return None;
+            return Ok(None);
         }
         let negated = line.starts_with('!');
         let line = line.strip_prefix('!').unwrap_or(line);
@@ -112,14 +127,14 @@ impl Rule {
         let relative = line.contains('/');
         let line = line.strip_prefix('/').unwrap_or(line);
         if line.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(Self {
-            pattern: glob_regex(line)?,
+        Ok(Some(Self {
+            pattern: glob_regex(line).ok_or(())?,
             negated,
             directory,
             relative,
-        })
+        }))
     }
 }
 

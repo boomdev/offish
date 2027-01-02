@@ -1,5 +1,6 @@
 pub(super) mod rules;
 
+use super::private_storage::PrivatePaths;
 use super::{Workspace, descriptor, identity, is_markdown, open};
 use crate::platform::{self, MetadataExt, Stat};
 use regex::{Regex, RegexBuilder};
@@ -25,6 +26,16 @@ pub struct SearchRoot {
 }
 
 impl SearchRoot {
+    fn exclusions(&self, private: &PrivatePaths) -> Option<Vec<PathBuf>> {
+        let path = platform::real_path(&self.directory).ok()?;
+        if private.contains(&path, &platform::stat(&self.directory).ok()?)
+            || path.components().any(|part| part.as_os_str() == ".git")
+        {
+            return None;
+        }
+        Some(private.relative_to(&path))
+    }
+
     pub fn new(index: usize, workspace: &Workspace) -> io::Result<Self> {
         Ok(Self {
             index,
@@ -106,15 +117,6 @@ impl SearchIndex {
                     .map_err(io::Error::other)?,
             )
         };
-        let private: Vec<_> = private_paths
-            .iter()
-            .filter_map(|path| resolved_location(path))
-            .collect();
-        let private_ids = private
-            .iter()
-            .filter_map(|path| platform::stat_path(path).ok())
-            .map(|metadata| identity(&metadata))
-            .collect();
         let previous = std::mem::take(&mut self.cache);
         let mut scan = Scan {
             previous: if rebuild { HashMap::new() } else { previous },
@@ -122,37 +124,17 @@ impl SearchIndex {
             cached_bytes: 0,
             entries_left: WALK_LIMIT,
             bytes_left: READ_LIMIT,
-            private_ids,
+            private: PrivatePaths::new(private_paths),
             private_relative: Vec::new(),
             needle,
             report: SearchReport::default(),
         };
         for root in roots {
-            let path = match platform::real_path(&root.directory) {
-                Ok(path) => path,
-                Err(_) => {
-                    scan.report.skipped += 1;
-                    continue;
-                }
-            };
-            if private.iter().any(|excluded| path.starts_with(excluded))
-                || path
-                    .components()
-                    .any(|component| component.as_os_str() == ".git")
-            {
+            let Some(paths) = root.exclusions(&scan.private) else {
                 scan.report.skipped += 1;
                 continue;
-            }
-            scan.private_relative = private
-                .iter()
-                .filter_map(|excluded| {
-                    excluded
-                        .strip_prefix(&path)
-                        .ok()?
-                        .to_str()
-                        .map(str::to_owned)
-                })
-                .collect();
+            };
+            scan.private_relative = paths;
             scan.directory(&root.directory, root.index, "", &mut Vec::new(), 0);
         }
         scan.report.scanned_at = SystemTime::now()
@@ -163,22 +145,14 @@ impl SearchIndex {
     }
 }
 
-pub(super) fn resolved_location(path: &Path) -> Option<PathBuf> {
-    // Exclude app storage even if it is created after the scan starts.
-    path.ancestors().find_map(|ancestor| {
-        let canonical = crate::platform::canonicalize(ancestor).ok()?;
-        Some(canonical.join(path.strip_prefix(ancestor).ok()?))
-    })
-}
-
 struct Scan<'a> {
     previous: HashMap<String, CachedFile>,
     cache: &'a mut HashMap<String, CachedFile>,
     cached_bytes: usize,
     entries_left: usize,
     bytes_left: u64,
-    private_ids: Vec<(u64, u64)>,
-    private_relative: Vec<String>,
+    private: PrivatePaths,
+    private_relative: Vec<PathBuf>,
     needle: Option<Regex>,
     report: SearchReport,
 }
@@ -244,7 +218,7 @@ impl Scan<'_> {
             } else {
                 format!("{relative}/{name}")
             };
-            if self.private_relative.contains(&path)
+            if self.private_relative.iter().any(|p| p == Path::new(&path))
                 || rules::excluded(rules, &path, &name, kind.is_dir())
             {
                 continue;
@@ -252,10 +226,8 @@ impl Scan<'_> {
             let handle = descriptor(directory).join(&name);
             if kind.is_dir() {
                 // Open each child from its already authorized parent without following links.
-                match open(&handle, true)
-                    .and_then(|child| Ok((identity(&platform::stat(&child)?), child)))
-                {
-                    Ok((id, child)) if !self.private_ids.contains(&id) => {
+                match open(&handle, true).and_then(|child| Ok((platform::stat(&child)?, child))) {
+                    Ok((stat, child)) if !self.private.matches(&stat) => {
                         self.directory(&child, root, &path, rules, depth + 1)
                     }
                     Ok(_) => (),
@@ -271,7 +243,7 @@ impl Scan<'_> {
     fn file(&mut self, path: &Path, root: usize, relative: &str) -> io::Result<()> {
         let file = open(path, false)?;
         let metadata = platform::stat(&file)?;
-        if !metadata.is_file() || metadata.len() > FILE_LIMIT {
+        if !metadata.is_file() || self.private.matches(&metadata) || metadata.len() > FILE_LIMIT {
             self.report.skipped += 1;
             return Ok(());
         }
@@ -425,47 +397,16 @@ pub fn find_names(
         ));
     }
     let needle = query.to_lowercase();
-    let private: Vec<_> = private_paths
-        .iter()
-        .filter_map(|path| resolved_location(path))
-        .collect();
-    let private_ids: Vec<_> = private
-        .iter()
-        .filter_map(|path| {
-            platform::stat_path(path)
-                .ok()
-                .map(|metadata| identity(&metadata))
-        })
-        .collect();
+    let private = PrivatePaths::new(private_paths);
     let mut hits = NameHits::default();
     let mut visits = 0usize;
     for (root, label) in roots {
         if hits.full() || visits >= 4_000 {
             break;
         }
-        let root_path = match platform::real_path(&root.directory) {
-            Ok(path) => path,
-            Err(_) => continue,
-        };
-        if private
-            .iter()
-            .any(|excluded| root_path.starts_with(excluded))
-            || root_path
-                .components()
-                .any(|component| component.as_os_str() == ".git")
-        {
+        let Some(private_relative) = root.exclusions(&private) else {
             continue;
-        }
-        let private_relative: Vec<_> = private
-            .iter()
-            .filter_map(|excluded| {
-                excluded
-                    .strip_prefix(&root_path)
-                    .ok()?
-                    .to_str()
-                    .map(str::to_owned)
-            })
-            .collect();
+        };
         if !files_only {
             hits.push(label, &needle, || NameHit {
                 path: format!("root-{}", root.index),
@@ -474,108 +415,99 @@ pub fn find_names(
                 label: label.clone(),
             });
         }
-        walk_names(
-            &root.directory,
-            root.index,
+        NameScan {
+            root: root.index,
             label,
-            "",
-            &mut Vec::new(),
-            &private_ids,
-            &private_relative,
-            &needle,
+            private: &private,
+            private_relative,
+            needle: &needle,
             files_only,
-            &mut hits,
-            &mut visits,
-            0,
-        );
+            hits: &mut hits,
+            visits: &mut visits,
+        }
+        .directory(&root.directory, "", &mut Vec::new(), 0);
     }
     Ok(hits.ranked())
 }
 
-fn walk_names(
-    directory: &File,
+struct NameScan<'a> {
     root: usize,
-    label: &str,
-    relative: &str,
-    rules: &mut Vec<rules::DirectoryRules>,
-    private_ids: &[(u64, u64)],
-    private_relative: &[String],
-    needle: &str,
+    label: &'a str,
+    private: &'a PrivatePaths,
+    private_relative: Vec<PathBuf>,
+    needle: &'a str,
     files_only: bool,
-    hits: &mut NameHits,
-    visits: &mut usize,
-    depth: usize,
-) {
-    if hits.full() || *visits >= 4_000 || depth > 32 || relative.len() > 4096 {
-        return;
-    }
-    let Ok(local) = rules::DirectoryRules::read(directory, relative) else {
-        return;
-    };
-    rules.push(local);
-    let Ok(entries) = fs::read_dir(descriptor(directory)) else {
-        rules.pop();
-        return;
-    };
-    for entry in entries {
-        if hits.full() || *visits >= 4_000 {
-            break;
+    hits: &'a mut NameHits,
+    visits: &'a mut usize,
+}
+
+impl NameScan<'_> {
+    fn directory(
+        &mut self,
+        directory: &File,
+        relative: &str,
+        rules: &mut Vec<rules::DirectoryRules>,
+        depth: usize,
+    ) {
+        if self.hits.full() || *self.visits >= 4_000 || depth > 32 || relative.len() > 4096 {
+            return;
         }
-        *visits += 1;
-        let Ok(entry) = entry else { continue };
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
+        let Ok(local) = rules::DirectoryRules::read(directory, relative) else {
+            return;
         };
-        if name.starts_with('.') || name.starts_with(".offish-save-") {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
+        rules.push(local);
+        let Ok(entries) = fs::read_dir(descriptor(directory)) else {
+            rules.pop();
+            return;
         };
-        if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
-            continue;
-        }
-        let path = if relative.is_empty() {
-            name.clone()
-        } else {
-            format!("{relative}/{name}")
-        };
-        if private_relative.contains(&path) || rules::excluded(rules, &path, &name, kind.is_dir()) {
-            continue;
-        }
-        if !files_only || !kind.is_dir() {
-            hits.push(&name, needle, || NameHit {
-                path: format!("root-{root}/{path}"),
-                name: name.clone(),
-                directory: kind.is_dir(),
-                label: format!("{label}/{path}"),
-            });
-        }
-        if kind.is_dir() {
-            if let Ok(child) = open(&descriptor(directory).join(&name), true) {
-                if platform::stat(&child)
-                    .ok()
-                    .is_some_and(|metadata| !private_ids.contains(&identity(&metadata)))
-                {
-                    walk_names(
-                        &child,
-                        root,
-                        label,
-                        &path,
-                        rules,
-                        private_ids,
-                        private_relative,
-                        needle,
-                        files_only,
-                        hits,
-                        visits,
-                        depth + 1,
-                    );
-                }
+        for entry in entries {
+            if self.hits.full() || *self.visits >= 4_000 {
+                break;
+            }
+            *self.visits += 1;
+            let Ok(entry) = entry else { continue };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
+                continue;
+            }
+            let path = if relative.is_empty() {
+                name.clone()
+            } else {
+                format!("{relative}/{name}")
+            };
+            if self.private_relative.iter().any(|p| p == Path::new(&path))
+                || rules::excluded(rules, &path, &name, kind.is_dir())
+            {
+                continue;
+            }
+            let handle = descriptor(directory).join(&name);
+            if (!self.files_only || !kind.is_dir())
+                && platform::lstat_path(&handle).is_ok_and(|stat| !self.private.matches(&stat))
+            {
+                self.hits.push(&name, self.needle, || NameHit {
+                    path: format!("root-{}/{path}", self.root),
+                    name: name.clone(),
+                    directory: kind.is_dir(),
+                    label: format!("{}/{path}", self.label),
+                });
+            }
+            if kind.is_dir()
+                && let Ok(child) = open(&handle, true)
+                && platform::stat(&child).is_ok_and(|metadata| !self.private.matches(&metadata))
+            {
+                self.directory(&child, &path, rules, depth + 1);
             }
         }
+        rules.pop();
     }
-    rules.pop();
 }
 
 #[cfg(test)]

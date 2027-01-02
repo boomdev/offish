@@ -34,7 +34,7 @@ pub use formula::{
     scan_formula_tolerant, translate_formula,
 };
 pub use layout::{CellStyle, format_display, style_properties, supported_style};
-pub use names::{NamedRange, valid_range_name};
+pub use names::{NamedRange, valid_range_name, validate_link_path};
 pub use ops::{SheetOp, copy_selection, operation_needs_upgrade};
 pub use parse::{Cell, CellKind, DataValue, Sheet, parse_document, parse_sheet};
 pub use source::ensure_v2;

@@ -17,7 +17,8 @@ import { jumpToMarkdown, markdownAnchor } from "./markdown-toc.mjs";
 import {createExportTemplatePicker} from "./export-templates.mjs";
 import { dialogButtonIndex, floatingMenu } from "./menu.mjs";
 import { ancestorFolders, detailsEntry, paneDestination, tabCycleIndex } from "./pane-focus.mjs";
-import { isSheet, futureSheet, sheetGrid, sheetVersion, acceptSheetOperationReply } from "./sheet.mjs";
+import { canRecoverDraft, createTabOpener, dirty, editedCell, hasChanges, recoverDraft, setBase } from "./document-state.mjs";
+import { isSheet, sheetGrid, sheetVersion, acceptSheetOperationReply } from "./sheet.mjs";
 import { sourceEditBatch } from "./source-edits.mjs";
 import { markdownSlashCommands } from "./markdown-slash.mjs";
 import { setupThemes } from "./theme.mjs";
@@ -113,9 +114,6 @@ const editorChrome = EditorView.theme({
 
 const status = message => { $("status").textContent = message; };
 const report = error => status(String(error));
-const dirty = document => document.base.text !== null && document.text !== document.base.text;
-const editedCell = item => item.cellDraft && item.cellDraft.value !== item.cellDraft.original;
-const hasChanges = item => dirty(item) || editedCell(item);
 const unsaved = () => [...documents.values()].some(hasChanges);
 const filename = path => path.split("/").at(-1);
 const shownPath = path => displayPath(path, branches.get("") ?? []);
@@ -137,7 +135,7 @@ function renderDetails() {
     if (notice.textContent !== problem) notice.textContent = problem;
     notice.hidden = !problem;
     $("recovery").hidden = active?.recovered == null;
-    $("recover").disabled = !active || hasChanges(active) || active.readOnly || active.text === active.recovered;
+    $("recover").disabled = !canRecoverDraft(active);
     $("discard").disabled = Boolean(active?.saving);
     $("conflict").hidden = !active?.conflict;
     $("disk").value = active?.conflict?.text ?? "";
@@ -429,27 +427,6 @@ function setupPanes() {
             focusEditorView();
         },
     };
-}
-
-function setBase(item, base) {
-    item.base = base;
-    item.text = base.text;
-    item.editorState = null;
-    item.cellDraft = null;
-    item.review = null;
-    item.pendingAI = null;
-    item.aiRanges = null;
-    item.reviewPreimage = null;
-    const text = base.text ?? "";
-    const unsupported = /\r(?!\n)/.test(text) ||
-        (/\r\n/.test(text) && /(?<!\r)\n/.test(text));
-    const future = item.kind === "sheet" && futureSheet(text);
-    item.sheetProblem = null;
-    item.sheetMode = future || unsupported ? "source" : item.sheetMode;
-    item.readOnly = !["markdown","sheet"].includes(item.kind) || base.text === null || unsupported || future;
-    item.problem = future ? "Unsupported spreadsheet version. Source is read-only." :
-        isPng(item.path) ? null : ["markdown","sheet"].includes(item.kind) && unsupported ?
-        "Mixed or standalone CR line endings. This file is read only." : base.reason;
 }
 
 const normalizeCrlf = EditorState.transactionFilter.of(transaction => {
@@ -2002,31 +1979,36 @@ async function restoreOpenDocuments(paths, activePath) {
     }
 }
 
+const openTab = createTabOpener({
+    documents,
+    epoch: () => viewEpoch,
+    available: () => !mutating && (!choosing || restoringDocuments),
+    async prepare(path, kind, current) {
+        const base = await invoke("read_document", {path});
+        if (!current()) return;
+        const item = {path, kind};
+        setBase(item, base);
+        await loadPendingAI(item).catch(report);
+        if (current() && (kind === "markdown" || kind === "sheet")) {
+            try { item.recovered = await invoke("recovery_draft", {path}); }
+            catch (error) { report(error); }
+        }
+        return item;
+    },
+    opened(item) {
+        loadReviewHistory(item).catch(report);
+        loadPdfInspection(item).catch(() => {});
+    },
+    display,
+});
+
 async function open(path, kind, focusEditor = true) {
     if (isSheet(path)) kind = "sheet";
     if (isDocx(path)) {
         showImport({source: path, parent: path.slice(0, Math.max(0, path.lastIndexOf("/")))});
         return;
     }
-    let item = documents.get(path);
-    if (!item) {
-        const epoch = viewEpoch;
-        const base = await invoke("read_document", {path});
-        if ((choosing && !restoringDocuments) || mutating || epoch !== viewEpoch) return;
-        item = {path, kind};
-        setBase(item, base);
-        await loadPendingAI(item).catch(report);
-        if (kind === "markdown" || kind === "sheet") {
-            try { item.recovered = await invoke("recovery_draft", {path}); }
-            catch (error) { report(error); }
-        }
-        if ((choosing && !restoringDocuments) || mutating || epoch !== viewEpoch) return;
-        documents.set(path, item);
-        loadReviewHistory(item).catch(report);
-        loadPdfInspection(item).catch(() => {});
-    }
-    display(item, focusEditor);
-    return item;
+    return openTab(path, kind, focusEditor);
 }
 
 function updateTreeSelection() {
@@ -3826,9 +3808,7 @@ $("reload").onclick = async () => {
     if (active === item) focusEditorView();
 };
 $("recover").onclick = () => {
-    if (!active?.recovered || hasChanges(active)) return;
-    active.text = active.recovered;
-    active.editorState = null;
+    if (!recoverDraft(active)) return;
     display(active);
     status("Recovered draft loaded. Review it before saving.");
 };

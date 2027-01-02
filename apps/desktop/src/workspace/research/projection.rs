@@ -64,7 +64,7 @@ pub(crate) struct ScopeWatch {
 #[cfg(windows)]
 struct WindowsWatch {
     directories: std::sync::Mutex<Vec<(PathBuf, (u64, u64))>>,
-    ignores: std::sync::Mutex<Vec<(PathBuf, Option<Vec<u8>>)>>,
+    ignores: std::sync::Mutex<Vec<(PathBuf, Option<String>)>>,
 }
 
 impl ScopeWatch {
@@ -127,7 +127,7 @@ impl ScopeWatch {
             let mut ignores = self.inner.ignores.lock().map_err(|_| changed())?;
             for name in [".offishignore", ".gitignore"] {
                 let file = path.join(name);
-                let contents = fs::read(&file).ok();
+                let contents = rules::read_policy(&file)?;
                 ignores.push((file, contents));
             }
             Ok(())
@@ -187,7 +187,7 @@ impl ScopeWatch {
             }
             let ignores = self.inner.ignores.lock().map_err(|_| changed())?;
             for (path, expected) in ignores.iter() {
-                if fs::read(path).ok() != *expected {
+                if rules::read_policy(path)? != *expected {
                     return Err(io::Error::other(
                         "Workspace access or exclusion rules changed. Send again to use the current saved files.",
                     ));
@@ -263,9 +263,7 @@ impl Grant {
 
     pub(crate) fn verify_runtime_location(&self, path: &Path) -> io::Result<()> {
         let overlaps = |other: &Path| path.starts_with(other) || other.starts_with(path);
-        if self.roots.iter().any(|root| overlaps(&root.root_path))
-            || self.private.iter().any(|private| overlaps(private))
-        {
+        if self.roots.iter().any(|root| overlaps(&root.root_path)) || self.private.overlaps(path) {
             return Err(io::Error::other(
                 "The provider installation overlaps a workspace or private Offish folder.",
             ));

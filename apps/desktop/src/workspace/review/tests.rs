@@ -980,6 +980,16 @@ fn linked_sheet_accept_rejects_changed_dependencies_and_keeps_checkpoints() {
         hunks: vec![hunk(source, "c1", "C1: 1", "C1: 2")],
         source_reference: None,
     };
+    assert!(
+        workspace
+            .accept_proposal(&proposal, &["c1".into()])
+            .is_err()
+    );
+    assert!(
+        workspace
+            .accept_proposal_with_dependencies(&proposal, &["c1".into()], &[])
+            .is_err()
+    );
     let (_, stamps) = crate::sheet::load_link_graph(source, |path| {
         Ok(workspace
             .read(path)

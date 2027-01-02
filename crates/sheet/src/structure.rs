@@ -61,7 +61,7 @@ fn shift(draft: &Draft, axis: Axis, index: u32, count: u32, insert: bool) -> Res
         }
     }
     check_merges(draft.sheet(), axis, index, count, insert)?;
-    check_unsupported(draft.sheet(), axis, index, count, insert)?;
+    check_unsupported(draft.sheet(), axis, index)?;
     check_layout_bounds(draft.sheet(), axis, index, count, insert)?;
     let deleted_names = draft
         .sheet()
@@ -304,13 +304,7 @@ fn check_layout_bounds(
     Ok(())
 }
 
-fn check_unsupported(
-    sheet: &Sheet,
-    axis: Axis,
-    index: u32,
-    count: u32,
-    insert: bool,
-) -> Result<()> {
+fn check_unsupported(sheet: &Sheet, axis: Axis, index: u32) -> Result<()> {
     for cell in sheet.cells.values() {
         let CellKind::Formula(formula) = &cell.kind else {
             continue;
@@ -322,12 +316,9 @@ fn check_unsupported(
         }
         let scan = crate::formula::scan_formula_tolerant(formula);
         let affected = scan.refs.iter().any(|item| match item {
-            RefTarget::Cell(cell) if cell.file.is_none() => {
-                ref_moves(axis, index, count, insert, cell)
-            }
+            RefTarget::Cell(cell) if cell.file.is_none() => ref_moves(axis, index, cell),
             RefTarget::Range { start, end, .. } if start.file.is_none() => {
-                ref_moves(axis, index, count, insert, start)
-                    || ref_moves(axis, index, count, insert, end)
+                ref_moves(axis, index, start) || ref_moves(axis, index, end)
             }
             _ => false,
         });
@@ -341,16 +332,13 @@ fn check_unsupported(
     Ok(())
 }
 
-fn ref_moves(axis: Axis, index: u32, _count: u32, insert: bool, cell: &CellRef) -> bool {
+fn ref_moves(axis: Axis, index: u32, cell: &CellRef) -> bool {
     let value = match axis {
         Axis::Row => cell.row,
         Axis::Column => cell.column,
     };
-    if insert {
-        value >= index
-    } else {
-        value >= index
-    }
+    // Both insertion and deletion affect references at and beyond the first changed coordinate.
+    value >= index
 }
 
 fn map_coord(index: u32, count: u32, insert: bool, value: u32) -> Option<u32> {
@@ -421,18 +409,15 @@ fn rewrite_source(
             continue;
         }
         let depth = raw.chars().take_while(|ch| *ch == ' ').count() / 2;
-        if section == "data" && depth == 1 && is_table_header(raw) {
-            if matches!(axis, Axis::Column) {
-                table_columns = table_header_columns(raw);
-                let rewritten = rewrite_table_header(raw, index, count, insert)?;
-                if rewritten.is_none() {
-                    // Drop the table header; following records are skipped below.
-                    table_columns.clear();
-                    continue;
-                }
-                lines.push(format!("{}{ending}", rewritten.unwrap()));
-                continue;
+        if section == "data" && depth == 1 && matches!(axis, Axis::Column) && is_table_header(raw) {
+            table_columns = table_header_columns(raw);
+            if let Some(rewritten) = rewrite_table_header(raw, index, count, insert)? {
+                lines.push(format!("{rewritten}{ending}"));
+            } else {
+                // A deleted header drops its records too.
+                table_columns.clear();
             }
+            continue;
         }
         if section == "data" && depth == 2 {
             if table_columns.is_empty() && matches!(axis, Axis::Column) {

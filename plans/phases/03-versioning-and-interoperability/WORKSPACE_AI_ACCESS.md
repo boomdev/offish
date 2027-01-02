@@ -30,6 +30,10 @@ Each phase must remain honest in UI copy about capabilities already implemented.
 
 ### CHG-02 transaction and recovery
 
+[P1-11 stabilization](../01-core-workspace/PLAN.md#p1-11--stabilization-across-workspace-and-document-types) · 2 January 2027. New private changeset journals use version 2. They record the change timestamp of every existing target when staging, so a change to permissions alone can stop a pending replacement. Version 1 journals remain recoverable with their original identity and content checks. Older builds cannot read version 2 journals. Finish recovery before downgrading.
+
+For either version, retry syncs each destination directory even when the file already matches the published revision. Recovery checks the saved preimage against its revision before undo can use it. A missing or inconsistent preimage blocks the operation and leaves the journal in place.
+
 Acceptance checks all targets against their captured revisions and takes the existing directory locks in identity order. It synchronizes the staged replacements and writes a private journal of exact before and after revisions before publishing. The filesystem publishes each replacement separately. Other applications can observe an intermediate state. Offish cannot lock out external applications that ignore its directory locks.
 
 After an interrupted publication, Offish identifies the pending group on reopen. **Retry changeset recovery** checks every target again and resumes only from the recorded revisions. A conflict preserves the external file. **Keep current files** stops recovery, keeps any changes already applied, and archives the interrupted journal in private recovery storage. Offish offers revision-checked undo for the latest accepted group. Undo itself is journaled and refuses the entire group if a file changed since acceptance. Acceptance and undo leave the Git index and commit history alone.

@@ -1,5 +1,6 @@
 pub mod context;
 pub mod git;
+mod private_storage;
 pub mod research;
 pub mod review;
 pub mod search;
@@ -12,6 +13,7 @@ use crate::platform::preserve_metadata;
 use crate::platform::{
     self, DirBuilderExt, MetadataExt, OpenOptionsExt, Stat, descriptor, rename_noreplace,
 };
+use private_storage::read_private_record;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -205,7 +207,12 @@ impl Workspace {
         let _lock = platform::lock(&parent)?;
         if let Some(directory) = self.recovery_directory()? {
             let journal = descriptor(&directory).join(self.journal_name(&parent, &name)?);
-            if read_pending(&journal)?.is_some_and(|pending| pending.text == draft) {
+            if let Some(pending) = read_pending(&journal)? {
+                if pending.text != draft {
+                    return Err(invalid(
+                        "The recovery draft changed. Reopen the file to review it.",
+                    ));
+                }
                 fs::remove_file(journal)?;
                 platform::sync_dir(&directory)?;
             }
@@ -607,6 +614,8 @@ impl Workspace {
                     "Resolve the interrupted save before changing this file's location.",
                 ));
             }
+            // A save can have published the bytes just before a directory sync failed.
+            platform::sync_dir(source)?;
             fs::remove_file(journal)?;
             platform::sync_dir(recovery)?;
         }
@@ -650,6 +659,18 @@ impl Workspace {
         let (directory, name) = self.parent(path)?;
         let (metadata, bytes) = snapshot(&descriptor(&directory).join(&name))?;
         Ok(document(&metadata, bytes))
+    }
+
+    pub(crate) fn read_revision_bytes(
+        &self,
+        path: &str,
+        budget: usize,
+    ) -> io::Result<(Vec<u8>, String)> {
+        let (directory, name) = self.parent(path)?;
+        let file = open(&descriptor(&directory).join(name), false)?;
+        let (metadata, bytes) = snapshot_up_to(&file, LIMIT.min(budget as u64))?;
+        let revision = revision(&metadata, &bytes);
+        Ok((bytes, revision))
     }
 
     pub fn store_markdown_image(
@@ -881,14 +902,14 @@ impl Workspace {
                     .map(|name| descriptor(recovery).join(name))
             })
             .transpose()?;
-        if let Some(journal) = &journal {
-            if let Some(pending) = read_pending(journal)? {
-                if pending.text != text && pending.text.as_bytes() != bytes {
-                    return Err(invalid(
-                        "Review the previous interrupted save before replacing its draft.",
-                    ));
-                }
-            }
+        if let Some(journal) = &journal
+            && let Some(pending) = read_pending(journal)?
+            && pending.text != text
+            && pending.text.as_bytes() != bytes
+        {
+            return Err(invalid(
+                "Review the previous interrupted save before replacing its draft.",
+            ));
         }
         if let Some(recovery) = &recovery {
             self.check_review_pending(&locked, recovery, base)?;
@@ -926,6 +947,16 @@ impl Workspace {
         // Open an independent descriptor for the lock, including for root files.
         let directory = open(&descriptor(&directory).join("."), true)?;
         let lock = platform::lock(&directory)?;
+        // An ancestor may have moved to Trash while we waited. The open
+        // directory handle alone would still allow writes into the moved tree.
+        let (current_parent, _) = self.parent(path)?;
+        if platform::real_path(&self.root)?.to_string_lossy() != self.name
+            || identity(&platform::stat(&directory)?) != identity(&platform::stat(&current_parent)?)
+        {
+            return Err(invalid(
+                "The destination folder moved. Reopen it and try again.",
+            ));
+        }
         Ok(LockedTarget {
             directory,
             name,
@@ -993,7 +1024,7 @@ impl LockedTarget {
                 disk: document(&current, bytes),
             });
         }
-        if (current.ctime(), current.ctime_nsec()) != (metadata.ctime(), metadata.ctime_nsec()) {
+        if change_time(&current) != change_time(metadata) {
             return Err(io::Error::other(
                 "File metadata changed while saving. Try again.",
             ));
@@ -1016,16 +1047,20 @@ enum SaveStep {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Pending {
     text: String,
 }
 
 fn read_pending(path: &Path) -> io::Result<Option<Pending>> {
-    match open(path, false) {
-        Ok(file) => Ok(Some(serde_json::from_reader(file)?)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    // A JSON control character can occupy six bytes in the journal.
+    let Some(pending) = read_private_record::<Pending>(path, 6 * LIMIT + 64)? else {
+        return Ok(None);
+    };
+    if pending.text.len() as u64 > LIMIT || pending.text.contains('\0') {
+        return Err(invalid("The saved recovery draft is invalid."));
     }
+    Ok(Some(pending))
 }
 
 pub(crate) fn stage_file(directory: &File) -> io::Result<(File, Staged)> {
@@ -1292,14 +1327,27 @@ fn snapshot(path: &Path) -> io::Result<(Stat, Vec<u8>)> {
 }
 
 fn snapshot_file(file: &File) -> io::Result<(Stat, Vec<u8>)> {
+    snapshot_up_to(file, LIMIT).map_err(|error| {
+        if error.kind() == io::ErrorKind::FileTooLarge {
+            invalid("File exceeds the 16 MiB editor limit.")
+        } else {
+            error
+        }
+    })
+}
+
+fn snapshot_up_to(file: &File, limit: u64) -> io::Result<(Stat, Vec<u8>)> {
     let metadata = platform::stat(file)?;
     if !metadata.is_file() {
         return Err(invalid("Choose an ordinary file."));
     }
+    if metadata.len() > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(invalid("File exceeds the 16 MiB editor limit."));
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
     }
     let after = platform::stat(file)?;
     if metadata.len() != after.len()
@@ -1328,6 +1376,10 @@ fn revision(metadata: &Stat, bytes: &[u8]) -> String {
     format!("{}:{}:{}", metadata.dev(), metadata.ino(), checksum(bytes))
 }
 
+fn change_time(stat: &Stat) -> (i64, i64) {
+    (stat.ctime(), stat.ctime_nsec())
+}
+
 fn document(metadata: &Stat, bytes: Vec<u8>) -> Document {
     let revision = revision(metadata, &bytes);
     let text = String::from_utf8(bytes)
@@ -1347,10 +1399,10 @@ fn document(metadata: &Stat, bytes: Vec<u8>) -> Document {
 fn preserve_metadata(source: &File, staged: &File, metadata: &Stat) -> io::Result<()> {
     let fd = staged.as_raw_fd();
     let current = staged.metadata()?;
-    if (current.uid(), current.gid()) != (metadata.uid(), metadata.gid()) {
-        if unsafe { libc::fchown(fd, metadata.uid(), metadata.gid()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+    if (current.uid(), current.gid()) != (metadata.uid(), metadata.gid())
+        && unsafe { libc::fchown(fd, metadata.uid(), metadata.gid()) } != 0
+    {
+        return Err(io::Error::last_os_error());
     }
     let wanted = attributes(source)?;
     let inherited = attributes(staged)?;
@@ -1444,6 +1496,25 @@ fn set_attribute(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_reads_enforce_the_remaining_budget_on_raw_bytes() {
+        let path = std::env::temp_dir().join(format!("offish-link-limit-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let _cleanup = TestDirectory(&path);
+        let bytes = [0xff, 0, 1, 2];
+        fs::write(path.join("input.sheet"), bytes).unwrap();
+        let root = Workspace::open(&path).unwrap();
+        let error = root
+            .read_revision_bytes("input.sheet", bytes.len() - 1)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        let (contents, revision) = root
+            .read_revision_bytes("input.sheet", bytes.len())
+            .unwrap();
+        assert_eq!(contents, bytes);
+        assert_eq!(revision, root.read("input.sheet").unwrap().revision);
+    }
 
     #[test]
     fn pasted_images_use_a_sibling_folder_and_never_replace_existing_entries() {
@@ -1619,6 +1690,92 @@ mod tests {
                 .unwrap(),
             Save::Saved { .. }
         ));
+    }
+
+    #[test]
+    fn empty_trash_keeps_nested_interrupted_saves_restorable() {
+        let base = std::env::temp_dir().join(format!("offish-draft-trash-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let _cleanup = TestDirectory(&base);
+        let root = base.join("workspace");
+        fs::create_dir_all(root.join("folder/notes")).unwrap();
+        let file = "folder/notes/brief.md";
+        fs::write(root.join(file), "original").unwrap();
+        let workspace = Workspace::open(&root)
+            .unwrap()
+            .with_recovery(base.join("private"));
+        let revision = workspace.read(file).unwrap().revision;
+        assert!(
+            workspace
+                .save_with_hook(file, &revision, "", |step| {
+                    if step == SaveStep::JournalSynced {
+                        return Err(io::Error::other("interrupted"));
+                    }
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(workspace.discard_recovery(file, "older draft").is_err());
+        assert!(workspace.delete_entry("folder").is_err());
+        workspace.trash_entry("folder").unwrap();
+        assert!(workspace.empty_trash().is_err());
+        let items = workspace.list_trash().unwrap();
+        assert_eq!(items.len(), 1);
+        workspace.restore_entry(&items[0].id).unwrap();
+        assert_eq!(workspace.recovery_draft(file).unwrap().as_deref(), Some(""));
+        assert_eq!(fs::read(root.join(file)).unwrap(), b"original");
+        workspace.discard_recovery(file, "").unwrap();
+        {
+            let nested = Workspace::open(&root.join("folder")).unwrap();
+            {
+                let busy = workspace.directory(Path::new("folder/notes")).unwrap();
+                let _lock = platform::lock(&busy).unwrap();
+                workspace.trash_entry("folder").unwrap();
+                assert!(workspace.empty_trash().is_err());
+            }
+            assert!(
+                nested
+                    .save("notes/brief.md", &revision, "late save")
+                    .is_err()
+            );
+            assert_eq!(nested.read("notes/brief.md").unwrap().revision, revision);
+        }
+        workspace.empty_trash().unwrap();
+        assert!(workspace.list_trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recovery_records_require_private_bounded_single_link_files_and_valid_text() {
+        let base = std::env::temp_dir().join(format!("offish-draft-record-{}", std::process::id()));
+        platform::create_private_dir(&base, false).unwrap();
+        let _cleanup = TestDirectory(&base);
+        let path = base.join("save.json");
+        let write = |bytes: &[u8]| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        };
+        write(br#"{"text":"ok"}"#);
+        assert_eq!(read_pending(&path).unwrap().unwrap().text, "ok");
+        assert!(read_private_record::<Pending>(&path, 4).is_err());
+        let alias = base.join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(read_pending(&path).is_err());
+        fs::remove_file(alias).unwrap();
+        write(br#"{"text":"\u0000"}"#);
+        assert!(read_pending(&path).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write(br#"{"text":"private"}"#);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_pending(&path).is_err());
+        }
     }
 
     #[test]

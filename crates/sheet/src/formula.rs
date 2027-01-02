@@ -232,14 +232,14 @@ fn scan_tokens(formula: &str) -> FormulaScan {
         }
         let mut file = None;
         let qualifier = i;
-        if bytes[i] == b'\'' {
-            if let Some((path, end)) = read_quoted_path(formula, i) {
-                let after = skip_spaces_at(bytes, end);
-                if bytes.get(after) == Some(&b'!') {
-                    scan.files.push(path.clone());
-                    file = Some(path);
-                    i = skip_spaces_at(bytes, after + 1);
-                }
+        if bytes[i] == b'\''
+            && let Some((path, end)) = read_quoted_path(formula, i)
+        {
+            let after = skip_spaces_at(bytes, end);
+            if bytes.get(after) == Some(&b'!') {
+                scan.files.push(path.clone());
+                file = Some(path);
+                i = skip_spaces_at(bytes, after + 1);
             }
         }
         if let Some(&head) = bytes.get(i)
@@ -478,55 +478,17 @@ impl Parser<'_> {
         if name.eq_ignore_ascii_case("TRUE") || name.eq_ignore_ascii_case("FALSE") {
             return Ok(());
         }
-        if self.peek() == Some(b'$') || matches!(self.peek(), Some(b) if b.is_ascii_digit()) {
-            if let Some((cell, end)) = read_cell_ref(self.source, start, None) {
-                self.pos = end;
-                self.skip_spaces();
-                if self.peek() == Some(b':') {
-                    self.pos += 1;
-                    self.skip_spaces();
-                    let range_start = self.pos;
-                    let Some((last, last_end)) = read_cell_ref(self.source, range_start, None)
-                    else {
-                        return Err(Error::address(
-                            self.address,
-                            "range requires a second A1 address",
-                        ));
-                    };
-                    self.pos = last_end;
-                    self.record_range(cell, last, start, last_end)?;
-                } else {
-                    self.record_cell(cell);
-                }
-                return Ok(());
-            }
-        }
-        if let Some((cell, end)) = read_cell_ref(self.source, start, None)
-            && end == self.pos
-        {
-            self.skip_spaces();
-            if self.peek() == Some(b':') {
-                self.pos += 1;
-                self.skip_spaces();
-                let range_start = self.pos;
-                let Some((last, last_end)) = read_cell_ref(self.source, range_start, None) else {
-                    return Err(Error::address(
-                        self.address,
-                        "range requires a second A1 address",
-                    ));
-                };
-                self.pos = last_end;
-                self.record_range(cell, last, start, last_end)?;
-            } else {
-                self.record_cell(cell);
-            }
-            return Ok(());
+        // Match against the token, before any whitespace skipped for call
+        // detection. The common reference parser also handles mixed A$1 rows.
+        if read_cell_ref(self.source, start, None).is_some() {
+            self.pos = start;
+            return self.parse_reference_or_range(None);
         }
         if self.features.names && valid_range_name(name) && !is_reserved_name(name) {
             self.scan.names.push(name.to_string());
             self.scan.refs.push(RefTarget::Name {
                 start,
-                end: self.pos,
+                end: start + name.len(),
                 name: name.to_string(),
             });
             return Ok(());

@@ -1,8 +1,8 @@
 //! Private, bounded conversation history, separate from workspace documents.
 
-use super::super::{descriptor, open, stage_file};
-use super::resolved_location;
+use super::super::{descriptor, open, read_private_record, stage_file};
 use crate::platform::{self, MetadataExt};
+use crate::workspace::private_storage::resolved_location;
 use crate::workspaces::ActiveWorkspace;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -25,6 +25,7 @@ const CHAT_LIMIT: usize = 32;
 const FOLLOWUP_LIMIT: usize = 4;
 const FOLLOWUP_BYTES: usize = 8 * 1024;
 const SESSION_BYTES: u64 = 64 * 1024;
+const RECOVERY_BYTES: u64 = 64 * 1024;
 const SESSION_BINDINGS: usize = 64;
 const SESSION_INTENTS: usize = 32;
 const SESSION_SETTLED: usize = 32;
@@ -224,16 +225,12 @@ impl Chat {
     }
 }
 
+#[derive(Default)]
 enum LedgerSlot {
+    #[default]
     Omitted,
     Ready(Sessions),
     Corrupt,
-}
-
-impl Default for LedgerSlot {
-    fn default() -> Self {
-        Self::Omitted
-    }
 }
 
 impl LedgerSlot {
@@ -1034,23 +1031,11 @@ impl HistoryStore {
     }
 
     fn read(target: &Path) -> io::Result<Catalog> {
-        let file = match open(target, false) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Catalog::first(Vec::new()));
-            }
-            _ => return Err(storage_error()),
+        let Some(saved) =
+            read_private_record::<Stored>(target, HISTORY_BYTES).map_err(|_| storage_error())?
+        else {
+            return Ok(Catalog::first(Vec::new()));
         };
-        let metadata = platform::stat(&file).map_err(|_| storage_error())?;
-        if !metadata.is_file()
-            || metadata.len() > HISTORY_BYTES
-            || !platform::private(&file).map_err(|_| storage_error())?
-            || metadata.nlink() != 1
-        {
-            return Err(storage_error());
-        }
-        let saved: Stored =
-            serde_json::from_reader(file.take(HISTORY_BYTES + 1)).map_err(|_| storage_error())?;
         let mut catalog = match saved {
             Stored::Catalog(catalog) => catalog,
             Stored::Legacy(mut messages) => {
@@ -2090,17 +2075,11 @@ fn sessions_path(directory: &Path, workspace: u64) -> PathBuf {
 }
 
 fn read_sessions_from(path: &Path) -> io::Result<Sessions> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Sessions::empty()),
-        Err(_) => return Err(storage_error()),
-        Ok(meta) if !meta.is_file() || meta.len() > SESSION_BYTES => return Err(storage_error()),
-        Ok(_) => {}
-    }
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|mut file| file.read_to_end(&mut bytes))
-        .map_err(|_| storage_error())?;
-    let sessions: Sessions = serde_json::from_slice(&bytes).map_err(|_| storage_error())?;
+    let Some(sessions) =
+        read_private_record::<Sessions>(path, SESSION_BYTES).map_err(|_| storage_error())?
+    else {
+        return Ok(Sessions::empty());
+    };
     if sessions.valid() {
         Ok(sessions)
     } else {
@@ -2462,18 +2441,34 @@ fn recovery_name(workspace: u64) -> String {
 
 fn read_recovery(directory: &File, workspace: u64) -> io::Result<Vec<StagedDecision>> {
     adopt_legacy_recovery(directory, workspace)?;
-    read_named(directory, &recovery_name(workspace))
+    read_workspace_recovery(directory, workspace)
 }
 
-fn read_named(directory: &File, name: &str) -> io::Result<Vec<StagedDecision>> {
-    let path = descriptor(directory).join(name);
-    let mut file = match open(&path, false) {
+fn read_workspace_recovery(directory: &File, workspace: u64) -> io::Result<Vec<StagedDecision>> {
+    let path = descriptor(directory).join(recovery_name(workspace));
+    read_private_record(&path, RECOVERY_BYTES)
+        .map(|record| record.unwrap_or_default())
+        .map_err(|_| storage_error())
+}
+
+fn read_legacy_recovery(path: &Path) -> io::Result<Vec<StagedDecision>> {
+    // Older versions also left empty recovery files in the private chat directory.
+    let file = match open(path, false) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(storage_error()),
     };
+    let stat = platform::stat(&file).map_err(|_| storage_error())?;
+    if !stat.is_file() || stat.nlink() != 1 || stat.len() > RECOVERY_BYTES {
+        return Err(storage_error());
+    }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|_| storage_error())?;
+    file.take(RECOVERY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| storage_error())?;
+    if bytes.len() as u64 > RECOVERY_BYTES {
+        return Err(storage_error());
+    }
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
@@ -2491,7 +2486,7 @@ fn adopt_legacy_recovery(directory: &File, workspace: u64) -> io::Result<()> {
     if catalogs.len() != 1 || catalogs[0] != workspace {
         return Ok(());
     }
-    let mut decisions = read_named(directory, "review-recovery.json")?;
+    let mut decisions = read_legacy_recovery(&legacy)?;
     if decisions.is_empty() {
         fs::remove_file(&legacy).map_err(|_| storage_error())?;
         platform::sync_dir(directory).map_err(|_| storage_error())?;
@@ -2503,7 +2498,7 @@ fn adopt_legacy_recovery(directory: &File, workspace: u64) -> io::Result<()> {
     {
         return Ok(());
     }
-    let mut current = read_named(directory, &recovery_name(workspace))?;
+    let mut current = read_workspace_recovery(directory, workspace)?;
     for decision in &mut decisions {
         if decision.workspace == 0 {
             decision.workspace = workspace;
@@ -2572,7 +2567,7 @@ fn write_recovery(
         return Ok(());
     }
     let bytes = serde_json::to_vec(decisions).map_err(|_| storage_error())?;
-    if bytes.len() > 64 * 1024 {
+    if bytes.len() as u64 > RECOVERY_BYTES {
         return Err(storage_error());
     }
     let (mut file, stage) = stage_file(directory).map_err(|_| storage_error())?;

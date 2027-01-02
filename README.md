@@ -105,6 +105,10 @@ D9 calculated?” or **Edit** with “Set B5 to 3 and C6 to 60”. Review both
 inputs and the recalculated total of 1440. Accept or reject the changes
 together. One checkpoint restores the previous sheet.
 
+If a proposal uses linked worksheets, Offish checks the saved versions used
+for the comparison again before saving. If a link changes, close and reopen
+the sheet to check the recalculated values before accepting.
+
 AI works with one saved sheet at a time, up to the editor's 16 MiB file
 limit. Offish sends an overview and lets the provider request pages of cells,
 search values, inspect formulas and follow their inputs. A provider can read
@@ -136,8 +140,11 @@ Markdown file.
 Use **Edit → Find in Workspace** or Ctrl+Shift+F to search saved UTF-8 text
 across all open roots. Select a result to jump to the matching line.
 Search rechecks disk changes and reads each root’s nested `.gitignore` and
-`.offishignore` rules. **Rebuild Index** clears the in-memory cache and scans
-the roots again. The dialog shows when the scan ran and reports scan limits.
+`.offishignore` rules. If a rule file is unreadable or a pattern cannot be
+parsed, search skips that folder and its descendants. AI reads there are
+blocked too. Correct the rule and retry. **Rebuild Index** clears the
+in-memory cache and scans the roots again. The dialog shows when the scan ran
+and reports scan limits.
 
 Use a disposable copy of the pilot fixtures for the first run. Select a Markdown file, edit
 the source, and use **File → Save** or Ctrl+S. Hover or focus a folder row
@@ -160,7 +167,9 @@ requires the workspace and private recovery storage to support atomic renames
 between them. An existing entry at the original path blocks restore. The details panel displays
 a conflicting disk version while the draft remains in the editor.
 An interrupted save can leave a recovery copy. Reopen the file and select
-**Load recovered draft** to inspect it.
+**Load recovered draft** to inspect it. Empty Trash keeps a folder that
+contains an unresolved recovery copy. Restore the folder and resolve the
+draft before deleting it permanently.
 
 The Linux build preserves owner, group, mode, POSIX access ACLs and
 `user.*` extended attributes on ordinary local files. It refuses saves when

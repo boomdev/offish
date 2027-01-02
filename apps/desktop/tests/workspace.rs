@@ -1,8 +1,9 @@
 #![cfg(any(target_os = "linux", windows))]
 
 use offish::markdown::{PROFILE_VERSION, SourceEdit, SourceEdits, SourceMap};
+use offish::workspace::context::ContextReader;
 use offish::workspace::context::history::{ChatSettings, HistoryStore};
-use offish::workspace::search::{SearchIndex, SearchRoot};
+use offish::workspace::search::{SearchIndex, SearchRoot, find_names};
 use offish::workspace::{Save, Workspace};
 use offish::workspaces::{
     ActiveWorkspace, CatalogStore, MarkdownPreview, SavedWorkspace, canonical_roots,
@@ -316,6 +317,79 @@ fn search_respects_root_boundaries_nested_rules_and_private_storage() {
 }
 
 #[test]
+fn malformed_exclusions_block_only_the_affected_subtree_until_corrected() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join("nested/note.md"), "finding").unwrap();
+    fs::write(root.join("public.md"), "finding").unwrap();
+    let workspace = Workspace::open(root).unwrap();
+    let roots = [SearchRoot::new(0, &workspace).unwrap()];
+    let names = [(SearchRoot::new(0, &workspace).unwrap(), "files".into())];
+    let mut search = SearchIndex::default();
+    let mut context = ContextReader::new(&[]);
+    let scan = |search: &mut SearchIndex| search.search(&roots, &[], "finding", false).unwrap();
+    assert_eq!(scan(&mut search).results.len(), 2);
+    for policy in [".gitignore", ".offishignore"] {
+        let path = root.join("nested").join(policy);
+        for invalid in ["# comment\n[abc", "trailing\\", "[z-a]"] {
+            fs::write(&path, invalid).unwrap();
+            let report = scan(&mut search);
+            assert_eq!(report.skipped, 1);
+            assert_eq!(report.results.len(), 1);
+            assert_eq!(report.results[0].path, "root-0/public.md");
+            assert!(find_names(&names, &[], "note", true).unwrap().is_empty());
+            assert!(
+                context
+                    .selection_document(&workspace, "nested/note.md")
+                    .is_err()
+            );
+        }
+        fs::write(&path, "\u{feff}# valid\n\n*.md\n!note.md\n").unwrap();
+        assert_eq!(scan(&mut search).results.len(), 2);
+        assert_eq!(find_names(&names, &[], "note", true).unwrap().len(), 1);
+        assert!(
+            context
+                .selection_document(&workspace, "nested/note.md")
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn searches_skip_aliases_of_private_files_even_with_a_warm_cache() {
+    let fixture = Fixture::new();
+    let private = fixture.0.join("private.md");
+    fs::write(&private, "private text").unwrap();
+    fs::hard_link(&private, fixture.0.join("alias.md")).unwrap();
+    let workspace = Workspace::open(&fixture.0).unwrap();
+    let roots = [SearchRoot::new(0, &workspace).unwrap()];
+    let names = [(SearchRoot::new(0, &workspace).unwrap(), "files".into())];
+    let mut search = SearchIndex::default();
+    assert_eq!(
+        search
+            .search(&roots, &[], "text", false)
+            .unwrap()
+            .results
+            .len(),
+        2
+    );
+    let private = [private];
+    assert!(
+        search
+            .search(&roots, &private, "text", false)
+            .unwrap()
+            .results
+            .is_empty()
+    );
+    assert!(
+        find_names(&names, &private, "alias", true)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn search_updates_metadata_cache_and_reports_editor_coordinates() {
     let fixture = Fixture::new();
     let path = fixture.0.join("brief.md");
@@ -411,10 +485,10 @@ fn search_timing_fixture() {
         "Backend root open and list p50 {:?}, p95 {:?}.",
         lists[9], lists[18],
     );
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        if let Some(peak) = status.lines().find(|line| line.starts_with("VmHWM:")) {
-            eprintln!("Backend test process peak RSS {peak}");
-        }
+    if let Ok(status) = fs::read_to_string("/proc/self/status")
+        && let Some(peak) = status.lines().find(|line| line.starts_with("VmHWM:"))
+    {
+        eprintln!("Backend test process peak RSS {peak}");
     }
 }
 

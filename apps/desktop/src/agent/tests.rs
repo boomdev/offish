@@ -532,6 +532,11 @@ fn history_caps_turns_and_deletion_cannot_be_undone_by_late_completion() {
             .approve(&prepared.id, &project.workspace, &project.private, &history)
             .unwrap();
         conversation.revoke();
+        drop(
+            history
+                .acquire_turn_lease()
+                .expect("an offline turn must release its lease before revoke returns"),
+        );
     }
     let restored = project.history().load().unwrap();
     assert_eq!(restored.len(), 20);
@@ -2885,7 +2890,7 @@ print(json.dumps({"type": "result", "session_id": "sess-chat", "result": body}))
         }
         false
     }
-    assert!(!overlap(&chat1.directory()));
+    assert!(!overlap(chat1.directory()));
 }
 
 #[cfg(target_os = "linux")]
@@ -5479,7 +5484,7 @@ fn hunk_decisions_recover_exactly_and_survive_restart() {
             .collect::<Vec<_>>(),
         vec!["schedule"]
     );
-    let second = apply(&remaining, "schedule");
+    let second = apply(remaining, "schedule");
     let Acceptance::Accepted {
         revision: second_revision,
         remaining: none,
@@ -5774,6 +5779,13 @@ fn review_recovery_survives_a_crash_and_a_failed_publish() {
     )
     .unwrap();
     assert!(history.pending_reviews().is_err());
+    // A valid JSON array with excessive trailing whitespace must still fail
+    // the same size check as the writer. Corrupt records stay available.
+    let oversized = format!("[]{}", " ".repeat(64 * 1024));
+    let recovery = project.temp.join("chat/review-recovery-1.json");
+    fs::write(&recovery, &oversized).unwrap();
+    assert!(history.pending_reviews().is_err());
+    assert_eq!(fs::read_to_string(&recovery).unwrap(), oversized);
     fs::write(project.temp.join("chat/review-recovery-1.json"), &original).unwrap();
     let root_b = project.temp.join("pilot-b");
     fs::create_dir_all(&root_b).unwrap();
@@ -7100,18 +7112,17 @@ fn ephemeral_pdf_dispatch_preserves_the_ordinary_codex_thread() {
     let (generation, _) = history
         .workspace_followup(Provider::Codex, Some(account))
         .unwrap();
-    let generation = Some(generation);
     let lease = history
-        .dispatch_turn(Provider::Codex, account, "ordinary", generation)
+        .dispatch_turn(Provider::Codex, account, "ordinary", Some(generation))
         .unwrap();
     let mut ordinary = owned_message("ordinary");
     ordinary.provider = Provider::Codex;
-    history.append(ordinary.clone(), generation).unwrap();
+    history.append(ordinary.clone(), Some(generation)).unwrap();
     history
         .note_provider_handle(
             Provider::Codex,
             account,
-            generation.unwrap(),
+            generation,
             "ordinary",
             "saved-thread",
         )
@@ -7126,17 +7137,17 @@ fn ephemeral_pdf_dispatch_preserves_the_ordinary_codex_thread() {
         ("pdf-interrupted", None),
     ] {
         let lease = history
-            .dispatch_ephemeral_turn(Provider::Codex, account, id, generation)
+            .dispatch_ephemeral_turn(Provider::Codex, account, id, Some(generation))
             .unwrap();
         let mut message = owned_message(id);
         message.provider = Provider::Codex;
         message.shareable = false;
         message.outcome = Outcome::Interrupted;
         message.answer = "PRIVATE-PDF-ANSWER".into();
-        history.append(message.clone(), generation).unwrap();
+        history.append(message.clone(), Some(generation)).unwrap();
         assert!(
             history
-                .dispatched_session_handle(Provider::Codex, account, id, generation.unwrap())
+                .dispatched_session_handle(Provider::Codex, account, id, generation)
                 .is_err()
         );
         if let Some(outcome) = outcome {
@@ -7151,14 +7162,14 @@ fn ephemeral_pdf_dispatch_preserves_the_ordinary_codex_thread() {
     let (actual_generation, followup) = reopened
         .workspace_followup(Provider::Codex, Some(account))
         .unwrap();
-    assert_eq!(Some(actual_generation), generation);
+    assert_eq!(actual_generation, generation);
     assert!(
         followup
             .iter()
             .all(|turn| !turn.answer.contains("PRIVATE-PDF-ANSWER"))
     );
     let _lease = reopened
-        .dispatch_turn(Provider::Codex, account, "followup", generation)
+        .dispatch_turn(Provider::Codex, account, "followup", Some(generation))
         .unwrap();
     assert_eq!(
         reopened

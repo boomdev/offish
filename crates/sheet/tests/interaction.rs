@@ -64,6 +64,23 @@ fn styling_a_selection_patches_source_and_resets_only_display_properties() {
 }
 
 #[test]
+fn spaced_references_keep_exact_spans_in_calculation_and_rewrites() {
+    let source = "version: 2\ndata:\n  A1: 2\n  B1: 3\nformulas:\n  C1: \"=A1 + B$1 + Rate \"\nnamedRanges:\n  Rate: \"A1\"\n";
+    let draft = Draft::desktop(source.into()).unwrap();
+    assert_eq!(draft.calculated().number("C1").unwrap(), 7.);
+    let renamed = draft
+        .apply_op(&SheetOp::NameRename {
+            from: "Rate".into(),
+            to: "Cost".into(),
+        })
+        .unwrap();
+    assert!(renamed.source().contains("=A1 + B$1 + Cost "));
+    let shifted = renamed.insert_axis("row", 1, 1).unwrap();
+    assert!(shifted.source().contains("=A2 + B$2 + Cost "));
+    assert_eq!(shifted.calculated().number("C2").unwrap(), 7.);
+}
+
+#[test]
 fn formula_ranges_do_not_report_their_endpoints_as_separate_references() {
     use offish_sheet::{RefTarget, scan_formula_tolerant};
     for formula in [
@@ -416,11 +433,10 @@ fn html_formula_and_sparse_clear() {
     assert_eq!(formulas.calculated().number("E2").unwrap(), 3.);
     let cleared = draft.cleared("A1:XFD1").unwrap();
     assert!(
-        cleared
+        !cleared
             .sheet()
             .cells
-            .get(&offish_sheet::Address::parse("A1").unwrap())
-            .is_none()
+            .contains_key(&offish_sheet::Address::parse("A1").unwrap())
     );
     assert!(offish_sheet::copy_range(&draft, "A1:XFD1048576").is_err());
 }
@@ -510,10 +526,10 @@ fn html_paste_keeps_line_breaks_and_blank_cells() {
     assert_eq!(a1.kind.input(), "first\nsecond");
     assert!(next.source().contains("first\\nsecond") || next.source().contains("first\nsecond"));
     assert!(
-        next.sheet()
+        !next
+            .sheet()
             .cells
-            .get(&offish_sheet::Address::parse("B1").unwrap())
-            .is_none()
+            .contains_key(&offish_sheet::Address::parse("B1").unwrap())
     );
     let empty_text = ClipboardPayload {
         text: "".into(),
@@ -676,11 +692,10 @@ fn operations_parse_from_json() {
     let draft = Draft::desktop(BUDGET.into()).unwrap();
     let cleared = draft.apply_op(&op).unwrap();
     assert!(
-        cleared
+        !cleared
             .sheet()
             .cells
-            .get(&offish_sheet::Address::parse("B5").unwrap())
-            .is_none()
+            .contains_key(&offish_sheet::Address::parse("B5").unwrap())
     );
 }
 

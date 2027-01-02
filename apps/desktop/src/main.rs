@@ -2724,12 +2724,7 @@ mod desktop {
         }
         let root = with_root(app.state(), path, |root, _relative| root.try_clone())
             .map_err(io::Error::other)?;
-        offish::sheet::load_link_graph(source, |link| {
-            Ok(root
-                .read(link)
-                .ok()
-                .and_then(|document| document.text.map(|text| (text, document.revision))))
-        })
+        offish::sheet::workspace_links(&root, &[source])
     }
 
     #[tauri::command]
@@ -2742,13 +2737,7 @@ mod desktop {
         tauri::async_runtime::spawn_blocking(move || -> std::io::Result<offish::sheet::Review> {
             let (links, stamps) = if let Some(path) = path.as_deref() {
                 with_root(app.state(), path, |root, _relative| {
-                    offish::sheet::load_link_graph_snapshot(&[&source, &candidate], |link| {
-                        match root.read(link) {
-                            Ok(document) => Ok(document.text.map(|text| (text, document.revision))),
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                            Err(_) => Ok(None),
-                        }
-                    })
+                    offish::sheet::workspace_links(root, &[&source, &candidate])
                 })
                 .map_err(io::Error::other)?
             } else {

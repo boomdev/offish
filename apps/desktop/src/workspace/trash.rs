@@ -12,7 +12,7 @@ struct Origin {
 }
 
 impl Workspace {
-    fn trash_directory(&self) -> io::Result<File> {
+    fn trash_directories(&self) -> io::Result<(File, File)> {
         let private = self
             .recovery_directory()?
             .ok_or_else(|| invalid("Private recovery storage is required for Trash."))?;
@@ -24,7 +24,7 @@ impl Workspace {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
-        open(&path, true)
+        Ok((open(&path, true)?, private))
     }
 
     pub fn trash_entry(&self, path: &str) -> io::Result<Option<String>> {
@@ -66,7 +66,7 @@ impl Workspace {
                 return Err(created_changed());
             }
         }
-        let trash = self.trash_directory()?;
+        let (trash, private) = self.trash_directories()?;
         let stage = stage_directory(&trash)?;
         let slot_path = stage.0.clone();
         let slot = open(&slot_path, true)?;
@@ -81,15 +81,10 @@ impl Workspace {
         // Publish the restore location before removing the workspace entry.
         platform::sync_dir(&slot)?;
         platform::sync_dir(&trash)?;
-        if let Some(private) = self.recovery_directory()? {
-            if metadata.is_file() {
-                self.clear_committed_journal(&source, name, &private)?;
-            } else if permanent {
-                self.check_folder_recovery(
-                    &open(&descriptor(&source).join(name), true)?,
-                    &private,
-                )?;
-            }
+        if metadata.is_file() {
+            self.clear_committed_journal(&source, name, &private)?;
+        } else if permanent {
+            self.check_folder_recovery(&open(&target, true)?, &private)?;
         }
         if let Some((_, expected)) = created {
             let (current, bytes) = snapshot(&target)?;
@@ -112,7 +107,7 @@ impl Workspace {
         if permanent {
             let entry = descriptor(&slot).join("entry");
             let result = if metadata.is_dir() {
-                fs::remove_dir_all(&entry)
+                self.remove_trashed_folder(&entry, &private)
             } else {
                 fs::remove_file(&entry)
             };
@@ -133,26 +128,32 @@ impl Workspace {
         Ok(None)
     }
 
+    fn remove_trashed_folder(&self, payload: &Path, recovery: &File) -> io::Result<()> {
+        // A save can start between the original check and the move. Once
+        // moved, new saves reject the old path after locking the directory.
+        // Check for in-flight saves and their journals before removing anything.
+        self.check_folder_recovery(&open(payload, true)?, recovery)?;
+        fs::remove_dir_all(payload)
+    }
+
     fn check_folder_recovery(&self, directory: &File, recovery: &File) -> io::Result<()> {
+        // The parent or Trash slot lock does not serialize saves inside the
+        // folder. Never wait here while holding locks higher up the tree.
+        let _lock = platform::try_lock(directory)?;
         for entry in fs::read_dir(descriptor(directory))? {
             let entry = entry?;
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 self.check_folder_recovery(&open(&entry.path(), true)?, recovery)?;
             } else if kind.is_file() {
-                let name = self.journal_name(directory, Path::new(&entry.file_name()))?;
-                if read_pending(&descriptor(recovery).join(name))?.is_some() {
-                    return Err(invalid(
-                        "Resolve recovery records inside this folder before deleting it permanently.",
-                    ));
-                }
+                self.clear_committed_journal(directory, Path::new(&entry.file_name()), recovery)?;
             }
         }
         Ok(())
     }
 
     pub fn list_trash(&self) -> io::Result<Vec<TrashEntry>> {
-        let trash = self.trash_directory()?;
+        let (trash, _) = self.trash_directories()?;
         let mut items = Vec::new();
         for entry in fs::read_dir(descriptor(&trash))? {
             let entry = entry?;
@@ -179,7 +180,7 @@ impl Workspace {
     }
 
     pub fn empty_trash(&self) -> io::Result<()> {
-        let trash = self.trash_directory()?;
+        let (trash, private) = self.trash_directories()?;
         for entry in fs::read_dir(descriptor(&trash))? {
             let entry = entry?;
             if !entry
@@ -206,7 +207,13 @@ impl Workspace {
             if metadata.is_file() {
                 fs::remove_file(&payload)?;
             } else if metadata.is_dir() {
-                fs::remove_dir_all(&payload)?;
+                if let Err(error) = self.remove_trashed_folder(&payload, &private) {
+                    let folder = read_origin(&slot)
+                        .map_or_else(|_| "this folder".into(), |origin| origin.path);
+                    return Err(io::Error::other(format!(
+                        "Could not finish deleting {folder}. Restore remaining files from Trash to check for interrupted saves. {error}"
+                    )));
+                }
             } else {
                 return Err(invalid(
                     "Only ordinary files and folders can be emptied from Trash.",
@@ -229,7 +236,7 @@ impl Workspace {
         if !id.starts_with(".offish-save-") || id.contains(['/', std::path::MAIN_SEPARATOR]) {
             return Err(invalid("Invalid Trash entry."));
         }
-        let trash = self.trash_directory()?;
+        let (trash, private) = self.trash_directories()?;
         let slot = open(&descriptor(&trash).join(id), true)?;
         let _slot_lock = platform::lock(&slot)?;
         let origin = read_origin(&slot)?;
@@ -239,9 +246,6 @@ impl Workspace {
         let _destination_lock = platform::lock(&destination)?;
         let entry = ordinary_entry(&descriptor(&slot).join("entry"))?;
         if entry.is_file() {
-            let private = self
-                .recovery_directory()?
-                .ok_or_else(|| invalid("Missing private recovery storage."))?;
             let journal = descriptor(&private).join(self.journal_name(&destination, name)?);
             if read_pending(&journal)?.is_some() {
                 return Err(invalid("The original path has a recovery draft."));
@@ -267,8 +271,8 @@ fn created_changed() -> io::Error {
 }
 
 fn read_origin(directory: &File) -> io::Result<Origin> {
-    let file = open(&descriptor(directory).join("origin.json"), false)?;
-    serde_json::from_reader(file).map_err(io::Error::from)
+    read_private_record(&descriptor(directory).join("origin.json"), 1024 * 1024)?
+        .ok_or_else(|| invalid("The Trash entry has no restore location."))
 }
 
 fn trash_move_error(error: io::Error) -> io::Error {

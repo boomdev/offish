@@ -2527,8 +2527,12 @@ impl Conversation {
 
     pub fn revoke(&mut self) {
         let stop = self.detach_provider();
-        if stop.lease.is_some() {
+        // A synchronous stream is already gone. Release its lease before
+        // returning so the next request can immediately use this chat.
+        if stop.worker.is_some() || stop.provider_session.is_some() || stop.native.is_some() {
             std::thread::spawn(move || drop(stop));
+        } else {
+            drop(stop);
         }
         *self = Self::default();
     }

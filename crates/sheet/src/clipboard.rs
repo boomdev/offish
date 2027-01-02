@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use crate::address::{Address, MergeRange};
 use crate::error::{Error, Result};
 use crate::formula::translate_formula;
-use crate::layout::{supported_style, write_styles};
+use crate::layout::{style_properties, write_styles};
 use crate::parse::{CellKind, DataValue};
 use crate::{CellEdit, Draft, grid_input};
 use std::collections::BTreeMap;
@@ -887,18 +887,8 @@ fn reset_supported_style(style: &Value) -> Option<Value> {
         return Some(style.clone());
     };
     let mut remaining = properties.clone();
-    let supported = supported_style(style);
-    for (key, active) in [
-        ("background", supported.background.is_some()),
-        ("color", supported.color.is_some()),
-        ("bold", supported.bold.is_some()),
-        ("fontSize", supported.font_size.is_some()),
-        ("align", supported.align.is_some()),
-        ("numberFormat", supported.number_format.is_some()),
-    ] {
-        if active {
-            remaining.remove(key);
-        }
+    for key in style_properties(style).keys() {
+        remaining.remove(key);
     }
     (!remaining.is_empty()).then_some(Value::Object(remaining))
 }
@@ -908,48 +898,10 @@ fn merge_supported_style(existing: Option<&Value>, incoming: &Value) -> Option<V
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let supported = supported_style(incoming);
-    let incoming_object = incoming.as_object();
-    if incoming_object.is_some_and(|item| item.contains_key("bold")) {
-        match supported.bold {
-            Some(true) => {
-                object.insert("bold".into(), Value::Bool(true));
-            }
-            _ => {
-                object.remove("bold");
-            }
-        }
+    object.extend(style_properties(incoming));
+    // Clipboard "normal" clears bold. Omitted properties leave the destination intact.
+    if incoming.get("bold").is_some_and(|bold| bold != true) {
+        object.remove("bold");
     }
-    if incoming_object.is_some_and(|item| item.contains_key("color")) {
-        if let Some(color) = supported.color {
-            object.insert("color".into(), Value::String(color));
-        }
-    }
-    if incoming_object.is_some_and(|item| {
-        item.contains_key("background") || item.contains_key("background-color")
-    }) {
-        if let Some(color) = supported.background {
-            object.insert("background".into(), Value::String(color));
-        }
-    }
-    if incoming_object.is_some_and(|item| item.contains_key("align")) {
-        if let Some(align) = supported.align {
-            object.insert("align".into(), Value::String(align));
-        }
-    }
-    if incoming_object.is_some_and(|item| item.contains_key("fontSize")) {
-        if let Some(size) = supported.font_size {
-            object.insert("fontSize".into(), serde_json::json!(size));
-        }
-    }
-    if incoming_object.is_some_and(|item| item.contains_key("numberFormat")) {
-        if let Some(format) = supported.number_format {
-            object.insert("numberFormat".into(), Value::String(format));
-        }
-    }
-    if object.is_empty() {
-        None
-    } else {
-        Some(Value::Object(object))
-    }
+    (!object.is_empty()).then_some(Value::Object(object))
 }

@@ -2,7 +2,8 @@
 
 pub mod history;
 
-use super::search::{resolved_location, rules};
+use super::private_storage::PrivatePaths;
+use super::search::rules;
 use super::{Workspace, descriptor, document, identity, is_markdown, open, snapshot_file};
 use crate::platform::{self, MetadataExt, Stat};
 use serde::Serialize;
@@ -43,8 +44,7 @@ pub(crate) struct TextSource {
 pub struct ContextReader {
     pub(crate) allow_text_references: bool,
     pub(crate) references: Vec<TextSource>,
-    private: Vec<PathBuf>,
-    private_ids: Vec<(u64, u64)>,
+    private: PrivatePaths,
     selection_id: Option<(u64, u64)>,
     entries_left: usize,
     pub files: Vec<Snippet>,
@@ -53,21 +53,8 @@ pub struct ContextReader {
 
 impl ContextReader {
     pub fn new(private_paths: &[PathBuf]) -> Self {
-        let private: Vec<_> = private_paths
-            .iter()
-            .filter_map(|path| resolved_location(path))
-            .collect();
-        let private_ids = private
-            .iter()
-            .filter_map(|path| {
-                platform::stat_path(path)
-                    .ok()
-                    .map(|metadata| identity(&metadata))
-            })
-            .collect();
         Self {
-            private,
-            private_ids,
+            private: PrivatePaths::new(private_paths),
             selection_id: None,
             allow_text_references: false,
             references: Vec::new(),
@@ -308,11 +295,7 @@ impl ContextReader {
     ) -> io::Result<()> {
         let location = platform::real_path(file)?;
         if !location.starts_with(root)
-            || self
-                .private
-                .iter()
-                .any(|private| location.starts_with(private))
-            || self.private_ids.contains(&identity(metadata))
+            || self.private.contains(&location, metadata)
             || if directory {
                 !metadata.is_dir()
             } else {

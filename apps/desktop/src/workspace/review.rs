@@ -13,6 +13,11 @@ mod tests;
 
 const HISTORY_LIMIT: usize = 20;
 const JOURNAL_VERSION: u32 = 1;
+
+fn matches_preimage(before: &str, bytes: &[u8]) -> bool {
+    before.rsplit(':').next() == Some(checksum(bytes).as_str())
+}
+
 #[cfg(test)]
 const PILOT_HUNKS: [(&str, &str, &str); 2] = [
     (
@@ -366,8 +371,7 @@ impl Store {
 
     fn preimage(&self, id: u64, before: &str) -> io::Result<String> {
         let (_, bytes) = snapshot(&descriptor(&self.0).join(format!("{id}.md")))?;
-        let digest = checksum(&bytes);
-        if before.rsplit(':').next() != Some(&digest) {
+        if !matches_preimage(before, &bytes) {
             return Err(invalid(
                 "The checkpoint preimage failed its integrity check.",
             ));
@@ -636,22 +640,16 @@ impl Workspace {
             if proposal.hunks.len() != 1 {
                 return Err(invalid("Expected one spreadsheet batch."));
             }
-            let read = |link: &str| match self.read(link) {
-                Ok(document) => Ok(document.text.map(|text| (text, document.revision))),
-                Err(_) => Ok(None),
-            };
             let before = persisted::document_body(&proposal.path, source)?;
             let after = persisted::document_body(&proposal.path, &output)?;
-            let (links, stamps) = crate::sheet::load_link_graph_snapshot(&[before, after], read)?;
-            if let Some(expected) = expected
-                && !crate::sheet::stamps_match(expected, &stamps)
-            {
+            let (links, stamps) = crate::sheet::workspace_links(self, &[before, after])?;
+            if !crate::sheet::stamps_match(expected.unwrap_or_default(), &stamps) {
                 return Err(invalid(
                     "A linked spreadsheet changed. Review the current revision.",
                 ));
             }
             crate::sheet::review_linked(before, after, &links)?;
-            reviewed_stamps = Some(stamps);
+            reviewed_stamps = Some(([before, after], stamps));
         }
         let private = self.review_private()?;
         let store = self
@@ -667,8 +665,6 @@ impl Workspace {
             hunk_ids: selected.into(),
             chain,
         };
-        let publish_source = source.to_string();
-        let publish_output = output.clone();
         match replace_with_checkpoint(
             &locked,
             &store,
@@ -677,14 +673,8 @@ impl Workspace {
             &output,
             action,
             || {
-                if let Some(expected) = reviewed_stamps.as_deref() {
-                    let (_, published) = crate::sheet::load_link_graph_snapshot(
-                        &[&publish_source, &publish_output],
-                        |link| match self.read(link) {
-                            Ok(document) => Ok(document.text.map(|text| (text, document.revision))),
-                            Err(_) => Ok(None),
-                        },
-                    )?;
+                if let Some((sources, expected)) = &reviewed_stamps {
+                    let (_, published) = crate::sheet::workspace_links(self, sources)?;
                     if !crate::sheet::stamps_match(expected, &published) {
                         return Err(invalid(
                             "A linked spreadsheet changed. Review the current revision.",

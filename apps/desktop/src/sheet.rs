@@ -1,12 +1,11 @@
 //! Shared bridge for Live View, saved-file validation and reviewed AI edits.
 use offish_sheet::{
     Address, CellEdit, CellKind, Computed, DataValue, Draft, LinkedSheet, MergeRange, SheetOp,
-    collect_link_paths, format_display, grid_input, parse_document, style_properties,
-    supported_style,
+    collect_link_paths, format_display, grid_input, style_properties, supported_style,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 
 #[derive(Deserialize)]
@@ -237,232 +236,11 @@ fn inspect_draft(
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LinkStamp {
-    pub path: String,
-    pub revision: Option<String>,
-}
-
-pub fn load_link_graph(
-    source: &str,
-    mut read: impl FnMut(&str) -> io::Result<Option<(String, String)>>,
-) -> io::Result<(Vec<LinkedSheet>, Vec<LinkStamp>)> {
-    let sheet = parse_document(source).map_err(io::Error::other)?;
-    let mut pending = collect_link_paths(&sheet);
-    let mut seen = BTreeSet::new();
-    let mut links = Vec::new();
-    let mut stamps = Vec::new();
-    let mut bytes = source.len();
-    let mut depth = 0;
-    while !pending.is_empty() {
-        depth += 1;
-        if depth > offish_sheet::MAX_LINK_DEPTH {
-            return Err(io::Error::other(
-                "Linked worksheets exceed the depth limit.",
-            ));
-        }
-        let mut next = Vec::new();
-        for path in pending {
-            if sheet_link_allowed(&path).is_err() {
-                stamps.push(LinkStamp {
-                    path,
-                    revision: None,
-                });
-                continue;
-            }
-            if !seen.insert(path.clone()) {
-                continue;
-            }
-            if links.len() >= offish_sheet::MAX_LINK_FILES {
-                return Err(io::Error::other("Too many linked worksheets."));
-            }
-            match read(&path) {
-                Ok(Some((text, revision))) => {
-                    bytes += text.len();
-                    if bytes > offish_sheet::MAX_LINK_BYTES {
-                        return Err(io::Error::other("Linked worksheets exceed the size limit."));
-                    }
-                    match parse_document(&text) {
-                        Ok(parsed) => {
-                            next.extend(collect_link_paths(&parsed));
-                            stamps.push(LinkStamp {
-                                path: path.clone(),
-                                revision: Some(revision),
-                            });
-                            links.push(LinkedSheet {
-                                path,
-                                sheet: parsed,
-                            });
-                        }
-                        Err(_) => stamps.push(LinkStamp {
-                            path,
-                            revision: Some(revision),
-                        }),
-                    }
-                }
-                Ok(None) | Err(_) => stamps.push(LinkStamp {
-                    path,
-                    revision: None,
-                }),
-            }
-        }
-        pending = next;
-    }
-    Ok((links, stamps))
-}
-
-fn sheet_link_allowed(path: &str) -> io::Result<()> {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.starts_with('\\')
-        || path.contains('\\')
-        || path.contains(':')
-        || path.contains("://")
-        || path
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-        || !path.to_ascii_lowercase().ends_with(".sheet")
-    {
-        return Err(io::Error::other(
-            "file references must be workspace-root-relative .sheet paths",
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Serialize)]
-pub struct LinkNameOffer {
-    pub file: String,
-    pub address: String,
-    pub name: Option<String>,
-    pub revision: String,
-    pub upgrade: bool,
-}
-
-fn addressed_links(formula: &str) -> impl Iterator<Item = (String, offish_sheet::CellRef)> {
-    offish_sheet::scan_formula(formula, offish_sheet::Features::v2())
-        .into_iter()
-        .flat_map(|scan| scan.refs)
-        .filter_map(|reference| {
-            let offish_sheet::RefTarget::Cell(cell) = reference else {
-                return None;
-            };
-            let file = cell.file.clone()?;
-            sheet_link_allowed(&file).ok()?;
-            Some((file, cell))
-        })
-}
-
-pub fn link_name_offers(
-    root: &crate::workspace::Workspace,
-    origin: &str,
-    formula: &str,
-) -> Vec<LinkNameOffer> {
-    let mut files = BTreeMap::new();
-    let mut offered = BTreeSet::new();
-    let mut bytes = 0;
-    let mut results = Vec::new();
-    for (file, cell) in addressed_links(formula) {
-        let address = cell.address();
-        if file == origin || !offered.insert((file.clone(), address)) {
-            continue;
-        }
-        if !files.contains_key(&file) && files.len() == offish_sheet::MAX_LINK_FILES {
-            break;
-        }
-        let snapshot = files.entry(file.clone()).or_insert_with(|| {
-            let document = root.read(&file).ok()?;
-            let source = document.text?;
-            bytes += source.len();
-            if bytes > offish_sheet::MAX_LINK_BYTES {
-                return None;
-            }
-            Some((parse_document(&source).ok()?, document.revision))
-        });
-        if let Some((sheet, revision)) = snapshot {
-            let name = sheet
-                .named_ranges
-                .iter()
-                .find(|item| item.range.start == address && item.range.end == address)
-                .map(|item| item.name.clone());
-            results.push(LinkNameOffer {
-                file,
-                address: address.to_a1(),
-                name,
-                revision: revision.clone(),
-                upgrade: sheet.version == 1,
-            });
-        }
-    }
-    results
-}
-
-#[derive(Deserialize)]
-pub struct LinkNameChoice {
-    pub file: String,
-    pub address: String,
-    pub revision: String,
-    pub name: String,
-}
-
-pub fn name_linked_cell(
-    root: &crate::workspace::Workspace,
-    origin: &str,
-    formula: &str,
-    choice: LinkNameChoice,
-) -> io::Result<String> {
-    use crate::workspace::Save;
-    let address = Address::parse(&choice.address).map_err(io::Error::other)?;
-    let file = &choice.file;
-    let mut matches: Vec<_> = addressed_links(formula)
-        .filter_map(|(path, cell)| {
-            (&path == file && cell.address() == address).then_some((cell.start, cell.end))
-        })
-        .collect();
-    if matches.is_empty() || file == origin {
-        return Err(io::Error::other(
-            "Choose an addressed cell in a different linked worksheet.",
-        ));
-    }
-    let name = choice.name.trim();
-    if !offish_sheet::valid_range_name(name) {
-        return Err(io::Error::other(
-            "Use a name that starts with a letter or underscore and is distinct from a cell address.",
-        ));
-    }
-    let mut rewritten = formula.to_owned();
-    matches.sort_unstable();
-    for (from, to) in matches.into_iter().rev() {
-        rewritten.replace_range(from..to, name);
-    }
-    offish_sheet::scan_formula(&rewritten, offish_sheet::Features::v2())
-        .map_err(io::Error::other)?;
-    let document = root.read(file)?;
-    let stale = || {
-        io::Error::other("The linked worksheet changed. Reopen the naming prompt and try again.")
-    };
-    if choice.revision != document.revision {
-        return Err(stale());
-    }
-    let source = document
-        .text
-        .ok_or_else(|| io::Error::other("The linked worksheet cannot be edited."))?;
-    let draft = Draft::desktop(source).map_err(io::Error::other)?;
-    let named = draft
-        .name_cell_alias(address, name)
-        .map_err(io::Error::other)?;
-    if named.source() != draft.source() {
-        let saved = if draft.sheet().version == 1 {
-            root.publish_sheet_upgrade(file, &choice.revision, named.source())?
-        } else {
-            root.save(file, &choice.revision, named.source())?
-        };
-        if matches!(saved, Save::Conflict { .. }) {
-            return Err(stale());
-        }
-    }
-    Ok(rewritten)
-}
+mod links;
+pub use links::{
+    LinkNameChoice, LinkNameOffer, LinkStamp, link_name_offers, load_link_graph,
+    load_link_graph_snapshot, name_linked_cell, stamps_match, workspace_links,
+};
 
 pub fn validate_save(before: &str, after: &str) -> io::Result<()> {
     if offish_sheet::is_future_version(before) {
@@ -853,42 +631,6 @@ pub fn review_linked(source: &str, candidate: &str, links: &[LinkedSheet]) -> io
     })
 }
 
-pub fn merge_link_graphs(
-    left: Vec<LinkedSheet>,
-    right: Vec<LinkedSheet>,
-) -> io::Result<Vec<LinkedSheet>> {
-    let mut map = BTreeMap::<String, LinkedSheet>::new();
-    for link in left.into_iter().chain(right) {
-        if let Some(existing) = map.get(&link.path) {
-            if existing.sheet.cells.len() != link.sheet.cells.len()
-                || existing.sheet.source_len != link.sheet.source_len
-            {
-                return Err(io::Error::other(
-                    "A linked spreadsheet changed while the review was prepared.",
-                ));
-            }
-        } else {
-            map.insert(link.path.clone(), link);
-        }
-    }
-    Ok(map.into_values().collect())
-}
-
-pub fn merge_stamps(left: Vec<LinkStamp>, right: Vec<LinkStamp>) -> io::Result<Vec<LinkStamp>> {
-    let mut map = BTreeMap::new();
-    for stamp in left.into_iter().chain(right) {
-        if let Some(existing) = map.get(&stamp.path)
-            && existing != &stamp
-        {
-            return Err(io::Error::other(
-                "A linked spreadsheet changed while the review was prepared.",
-            ));
-        }
-        map.insert(stamp.path.clone(), stamp);
-    }
-    Ok(map.into_values().collect())
-}
-
 pub fn complete_sheet_view(
     mut view: View,
     stamps: Vec<LinkStamp>,
@@ -914,29 +656,6 @@ pub fn complete_sheet_view(
     }
     view.dependencies = stamps;
     Ok(view)
-}
-
-pub fn load_link_graph_snapshot(
-    sources: &[&str],
-    mut read: impl FnMut(&str) -> io::Result<Option<(String, String)>>,
-) -> io::Result<(Vec<LinkedSheet>, Vec<LinkStamp>)> {
-    let mut cache = BTreeMap::<String, Option<(String, String)>>::new();
-    let mut cached = |path: &str| {
-        if let Some(value) = cache.get(path) {
-            return Ok(value.clone());
-        }
-        let value = read(path)?;
-        cache.insert(path.to_string(), value.clone());
-        Ok(value)
-    };
-    let mut links = Vec::new();
-    let mut stamps = Vec::new();
-    for source in sources {
-        let (next_links, next_stamps) = load_link_graph(source, &mut cached)?;
-        links = merge_link_graphs(links, next_links)?;
-        stamps = merge_stamps(stamps, next_stamps)?;
-    }
-    Ok((links, stamps))
 }
 
 fn formula_refs(formula: &str) -> Vec<JsonValue> {
@@ -978,14 +697,6 @@ fn upgrade_trigger(op: &SheetOp) -> String {
         SheetOp::Resize { axis, index, size } => format!("resize {axis} {index} to {size}"),
         other => format!("{other:?}"),
     }
-}
-
-pub fn stamps_match(expected: &[LinkStamp], actual: &[LinkStamp]) -> bool {
-    let mut left = expected.to_vec();
-    let mut right = actual.to_vec();
-    left.sort_by(|a, b| a.path.cmp(&b.path));
-    right.sort_by(|a, b| a.path.cmp(&b.path));
-    left == right
 }
 
 #[cfg(test)]

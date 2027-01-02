@@ -7,6 +7,7 @@ pub(crate) use pages::{SEARCH_GUIDANCE, SearchQuery};
 pub(crate) use sections::matches_reference;
 pub(crate) use sections::{ResearchRequest, SECTION_GUIDANCE};
 
+use super::private_storage::PrivatePaths;
 use super::search::rules;
 use super::{descriptor, identity, is_markdown, open, revision};
 use crate::platform::{self, MetadataExt, Stat};
@@ -85,8 +86,7 @@ pub struct Grant {
     pub(crate) documents: Vec<DocumentReference>,
     pub(crate) sheet: Option<offish_sheet::Draft>,
     roots: Vec<ScopeRoot>,
-    private: Vec<PathBuf>,
-    private_ids: Vec<(u64, u64)>,
+    private: PrivatePaths,
     pub label: String,
     routes: Vec<RouteLabel>,
     pub find_target: bool,
@@ -119,18 +119,6 @@ impl Grant {
         folder: Option<&str>,
         find_target: bool,
     ) -> io::Result<Self> {
-        let private: Vec<_> = private_paths
-            .iter()
-            .filter_map(|path| crate::workspace::search::resolved_location(path))
-            .collect();
-        let private_ids = private
-            .iter()
-            .filter_map(|path| {
-                platform::stat_path(path)
-                    .ok()
-                    .map(|metadata| identity(&metadata))
-            })
-            .collect();
         let roots = match scope {
             "workspace" => workspace_roots(workspace)?,
             "folder" => folder_root(
@@ -157,8 +145,7 @@ impl Grant {
             documents: Vec::new(),
             sheet: None,
             roots,
-            private,
-            private_ids,
+            private: PrivatePaths::new(private_paths),
             label: String::new(),
             routes: Vec::new(),
             find_target,
@@ -944,8 +931,7 @@ impl Grant {
             .root_path
             .components()
             .any(|part| part.as_os_str() == ".git")
-            || self.private.iter().any(|private| live.starts_with(private))
-            || self.private_ids.contains(&identity(&metadata))
+            || self.private.contains(&live, &metadata)
         {
             return Err(io::Error::other("That path is excluded."));
         }
@@ -1019,12 +1005,7 @@ fn descend(
     let metadata = platform::stat(handle)?;
     let inside = location == scope.expected || location.starts_with(&scope.expected);
     let inside_root = location.starts_with(&scope.root_path);
-    if grant
-        .private
-        .iter()
-        .any(|private| location.starts_with(private))
-        || grant.private_ids.contains(&identity(&metadata))
-    {
+    if grant.private.contains(&location, &metadata) {
         return Err(io::Error::other("That path is excluded."));
     }
     if !inside_root
@@ -1232,6 +1213,15 @@ mod tests {
         assert!(!first.contains("OUTSIDE-CANARY"));
         let second = grant.search("c2", "pilot date", &stop, deadline).unwrap();
         assert!(second.contains("root-0/notes/beta.md"));
+        let policy = root.join("notes/.offishignore");
+        fs::write(&policy, "invalid[").unwrap();
+        assert!(
+            grant
+                .read("blocked", "root-0/notes/beta.md", 1, 1, &stop, deadline)
+                .is_err()
+        );
+        assert!(grant.snapshot(&stop, deadline).is_err());
+        fs::remove_file(policy).unwrap();
         let read = grant
             .read("c3", "root-0/notes/beta.md", 1, 1, &stop, deadline)
             .unwrap();

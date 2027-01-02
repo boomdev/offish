@@ -7,6 +7,48 @@ Owner: Project maintainer. Task roles below name the accountable workstream.
 Master requirements: WS-01–03, ED-01, DOC-01, NFR-01–06.  
 [Master plan](../../MASTER_PLAN.md) · [Phase 0 closeout](../00-research-and-architecture/PLAN.md#12-phase-0-closeout) · [Phase 0 evidence](../../research/phase-0/README.md)
 
+## P1-11 · Stabilization across workspace and document types
+
+2 January 2027 · Direct Codex review and corrections. Keep the existing desktop, Rust workspace and shared provider boundaries. Pause feature delivery while exercising the following cases.
+
+- WS-01, WS-02, ED-01, NFR-03 · Preserve the live tab on concurrent opens and recover a deliberately empty draft. Keep interrupted saves recoverable through Trash and reject invalid recovery records.
+- WS-03, AI-02, NFR-04 · Share exclusion handling across search, attachments and provider reads. Check malformed policies, nested scope and recovery after correcting a rule.
+- WS-01, NFR-02 · Measure search and explorer listing in a Git checkout as well as a plain folder. Avoid rescanning every Git status record for each visible file.
+- CHG-02, NFR-03 · Verify multi-file recovery and undo across roots, including interruptions during publication and inconsistent journal entries.
+- SHEET-01, NFR-06 · Check linked worksheet limits and simplify redundant structural edit logic under the [Phase 4 plan](../04-spreadsheets/PLAN.md).
+
+### Review findings and corrections
+
+The review found inconsistent checks in separate callers of the same workspace operations. Keep document state in the editor, filesystem policy and recovery in Rust, and provider protocols behind [ADR-0039](../../decisions/ADR-0039-universal-providers.md). No new dependencies or user document formats were needed.
+
+- `document-state.mjs` shares one pending read per path and workspace generation. A delayed response cannot replace a live editor. An empty recovery draft can be loaded and saved.
+- `workspace/private_storage.rs` centralizes path and file identity checks. Search checks private files before using cached results, including hard-linked aliases. Invalid exclusion patterns now block the affected subtree until repaired. Private JSON reads check the opened file and bound the read.
+- A permanent folder deletion checks for busy directories and interrupted saves again after moving the folder to Trash. A waiting save verifies the workspace and parent after taking the lock. Cross-root recovery checks the stored original text and syncs already published destinations before marking a group complete. See [journal compatibility](../03-versioning-and-interoperability/WORKSPACE_AI_ACCESS.md#chg-02-transaction-and-recovery).
+- `sheet/links.rs` uses one traversal for both versions of a review and enforces the remaining byte budget at the workspace reader. Acceptance checks the preview revisions again before publishing. Structural edits and named references now handle spaces between operands and operators.
+- Revoking an offline conversation releases the chat lock before returning. Asynchronous workers retain their lock through shutdown. The history test that exposed the race passed 25 consecutive runs after the correction.
+- Git marks now use exact and descendant lookups in the sorted status map. The previous loop scanned the whole map for each visible entry and repeatedly allocated the same prefix.
+
+### Validation on 2 January 2027
+
+Omarchy 4.6.3, Linux 7.3.10-6-omarchy x86_64, Intel Core i5-1135G7, Rust 1.100.1, Node 26.13.1 and npm 11.20.0.
+
+The clean npm install, editor build and all 232 Node tests passed. A headless Chromium 159 smoke test with simulated Tauri commands opened a file twice during a delayed read, verified one tab, loaded an empty draft and saved it against the original revision with Ctrl+S.
+
+Rust formatting, the locked desktop check and build, and the diff check passed. The locked headless suite passed 440 tests with 33 ignored by default. Both PDF isolation tests passed using the host systemd user bus. All six native binary tests passed. Headless Clippy diagnostics fell from 84 to 59 across all targets. The spreadsheet crate passed with warnings denied. The remaining desktop warnings include large enum variants, long parameter lists and nested conditions. The release fixture also reports unused native provider test support.
+
+### NFR-02 measurements
+
+The release backend fixture created 10,000 Markdown files of about 1 KiB each with the OS page cache warm from creation. In the Git checkout, median root open and list time went from 9.41 s to 49.6 ms during builds. The table shows separate runs after the builds finished, with 20 listings and 20 alternating warm searches per run. An empty index means the first search after clearing the application cache.
+
+| Location | Open and list p50 / p95 | Empty index | Warm search p50 / p95 | Peak process RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Btrfs, untracked files in this Git checkout | 20.5 / 26.0 ms | 74.5 ms | 38.0 / 47.8 ms | 24,420 KiB |
+| tmpfs, plain folder | 6.0 / 10.5 ms | 61.0 ms | 32.3 / 37.5 ms | 24,804 KiB |
+
+Run `cargo test --release --locked --no-default-features --test workspace search_timing_fixture -- --ignored --nocapture` with `TMPDIR="$PWD"` for the checkout, or with the default temporary folder for the plain case. An exploratory debug build under load reached 304.5 ms warm p95 on tmpfs. The release runs met the 300 ms backend search target. These measurements exclude the webview and rendering.
+
+Windows, signed-in provider runs, real power-loss testing and native end-to-end UI timings remain outside this pass. The existing release gates still apply.
+
 ## P1-10 · Desktop appearance (WS-01, NFR-01, NFR-05)
 
 Follow the system scheme and use the active Omarchy palette by default on Omarchy. Settings can select Offish's own system-aware palette on Omarchy. The theme editor copies the active palette and typography into an independent draft. Saving enables the app-local copy. Disabling it preserves the saved values and restores the underlying selection.

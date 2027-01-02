@@ -10,7 +10,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Earlier states take priority when combining changes under a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PathState {
     Changed,
     Added,
@@ -84,27 +85,20 @@ impl GitInfo {
     }
 
     pub fn child_mark(&self, name: &str) -> Option<&'static str> {
-        let mut rank = 0;
-        let mut label = None;
-        for (path, state) in &self.paths {
-            if *state == PathState::Ignored {
-                continue;
-            }
-            if path != name && !path.starts_with(&format!("{name}/")) {
-                continue;
-            }
-            let (next, text) = match state {
-                PathState::Changed => (3, "changed"),
-                PathState::Added => (2, "added"),
-                PathState::Untracked => (1, "untracked"),
-                PathState::Ignored => (0, ""),
-            };
-            if next > rank {
-                rank = next;
-                label = Some(text);
-            }
+        // The exact name and its descendants can have siblings sorted
+        // between them (for example, notes, notes.md, notes/brief.md).
+        let prefix = format!("{name}/");
+        let descendants = self
+            .paths
+            .range(prefix.clone()..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .map(|(_, state)| state);
+        match self.paths.get(name).into_iter().chain(descendants).min()? {
+            PathState::Changed => Some("changed"),
+            PathState::Added => Some("added"),
+            PathState::Untracked => Some("untracked"),
+            PathState::Ignored => None,
         }
-        label
     }
 
     pub fn hides(&self, name: &str) -> bool {
@@ -316,6 +310,24 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "{args:?}");
+    }
+
+    #[test]
+    fn folder_marks_rank_only_exact_paths_and_their_descendants() {
+        let mut info = GitInfo::plain();
+        info.paths.insert("notes".into(), PathState::Untracked);
+        info.paths.insert("notes.md".into(), PathState::Changed);
+        info.paths.insert("notes2/other".into(), PathState::Changed);
+        info.paths.insert("notes/tmp".into(), PathState::Ignored);
+        assert_eq!(info.child_mark("note"), None);
+        assert_eq!(info.child_mark("notes"), Some("untracked"));
+        assert_eq!(info.child_mark("notes/tmp"), None);
+        info.paths.insert("notes/brief.md".into(), PathState::Added);
+        assert_eq!(info.child_mark("notes"), Some("added"));
+        info.paths
+            .insert("notes/old/sub.md".into(), PathState::Changed);
+        assert_eq!(info.child_mark("notes"), Some("changed"));
+        assert_eq!(info.child_mark("notes/old"), Some("changed"));
     }
 
     #[test]

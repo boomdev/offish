@@ -6,6 +6,7 @@ use crate::workspaces::ActiveWorkspace;
 pub(crate) const MAX_FILES: usize = 4;
 pub(crate) const MAX_TEXT: usize = 64 * 1024;
 const MAX_JOURNAL: u64 = 4 * 1024 * 1024;
+const VERSION: u8 = 2;
 
 #[derive(Clone, Serialize)]
 pub struct Group {
@@ -42,6 +43,9 @@ struct Entry {
     path: String,
     parent: (u64, u64),
     before: Option<String>,
+    // Version 1 recorded identity and content only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_change: Option<(i64, i64)>,
     after: Option<String>,
     previous_text: Option<String>,
     stage: Option<PathBuf>,
@@ -65,7 +69,7 @@ pub struct Store {
 impl Store {
     pub fn open(recovery: &Path, workspace: &ActiveWorkspace) -> io::Result<Self> {
         let path = recovery.join("changesets");
-        let path = search::resolved_location(&path).ok_or_else(store_error)?;
+        let path = private_storage::resolved_location(&path).ok_or_else(store_error)?;
         for (_, root) in workspace.available_roots() {
             let root = platform::real_path(&root.root)?;
             if path.starts_with(&root) || root.starts_with(&path) {
@@ -89,19 +93,10 @@ impl Store {
     }
 
     fn load(&self) -> io::Result<Option<Journal>> {
-        let file = match open(&self.target, false) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(journal) = read_private_record::<Journal>(&self.target, MAX_JOURNAL)? else {
+            return Ok(None);
         };
-        let metadata = platform::stat(&file)?;
-        if metadata.len() > MAX_JOURNAL || metadata.nlink() != 1 || !platform::private(&file)? {
-            return Err(store_error());
-        }
-        let journal: Journal = serde_json::from_reader(file.take(MAX_JOURNAL + 1))?;
-        if journal.version != 1 || !(2..=MAX_FILES).contains(&journal.files.len()) {
-            return Err(store_error());
-        }
+        journal.validate()?;
         Ok(Some(journal))
     }
 
@@ -341,8 +336,7 @@ impl Store {
                     let source = open(&target.path(), false)?;
                     let live = platform::stat(&source)?;
                     if identity(&live) != identity(metadata)
-                        || live.ctime() != metadata.ctime()
-                        || live.ctime_nsec() != metadata.ctime_nsec()
+                        || change_time(&live) != change_time(metadata)
                     {
                         return Err(changed(operation.path));
                     }
@@ -366,13 +360,14 @@ impl Store {
                 path: operation.path.into(),
                 parent: target.parent,
                 before: operation.base.map(str::to_owned),
+                before_change: current.as_ref().map(|(stat, _)| change_time(stat)),
                 after,
                 previous_text: previous_text.map(str::to_owned),
                 stage,
             });
         }
         let journal = Journal {
-            version: 1,
+            version: VERSION,
             id,
             chat: 0,
             complete: false,
@@ -402,25 +397,13 @@ impl Store {
             target.check(workspace, private, entry)?;
         }
         for (index, (target, entry)) in entries.enumerate() {
-            if !target.check(workspace, private, entry)? {
-                continue;
+            if target.check(workspace, private, entry)? {
+                target.publish(entry)?;
             }
-            if let Some(stage) = &entry.stage {
-                if entry.before.is_some() {
-                    fs::rename(descriptor(&target.directory).join(stage), target.path())?;
-                } else {
-                    rename_noreplace(
-                        &target.directory,
-                        stage,
-                        &target.directory,
-                        Path::new(&target.name),
-                    )?;
-                }
-            } else {
-                fs::remove_file(target.path())?;
-            }
-            platform::sync_dir(&target.directory)?;
+            // A previous attempt may have stopped between rename and sync.
+            // A matching postimage alone cannot establish durability.
             hook(index)?;
+            platform::sync_dir(&target.directory)?;
         }
         journal.complete = true;
         self.persist(&journal)?;
@@ -429,6 +412,36 @@ impl Store {
 }
 
 impl Journal {
+    fn validate(&self) -> io::Result<()> {
+        if !matches!(self.version, 1 | VERSION)
+            || self.id.is_empty()
+            || !(2..=MAX_FILES).contains(&self.files.len())
+        {
+            return Err(store_error());
+        }
+        for entry in &self.files {
+            // Missing preimages must never turn a replacement into a deletion on undo.
+            if entry.before.is_some() != entry.previous_text.is_some()
+                || (self.version == VERSION
+                    && entry.before.is_some() != entry.before_change.is_some())
+                || entry.after.is_some() != entry.stage.is_some()
+                || entry
+                    .stage
+                    .as_deref()
+                    .is_some_and(|name| !valid_stage_name(name))
+                || (entry.after.is_none() && (!self.undo || entry.before.is_none()))
+            {
+                return Err(store_error());
+            }
+            if let (Some(before), Some(text)) = (&entry.before, &entry.previous_text)
+                && (!valid_text(text) || !matches_preimage(before, text.as_bytes()))
+            {
+                return Err(store_error());
+            }
+        }
+        Ok(())
+    }
+
     fn status(&self, conflict: Option<String>) -> Status {
         Status {
             id: self.id.clone(),
@@ -477,6 +490,21 @@ impl<'a> Target<'a> {
         descriptor(&self.directory).join(&self.name)
     }
 
+    fn publish(&self, entry: &Entry) -> io::Result<()> {
+        match &entry.stage {
+            Some(stage) if entry.before.is_some() => {
+                fs::rename(descriptor(&self.directory).join(stage), self.path())
+            }
+            Some(stage) => rename_noreplace(
+                &self.directory,
+                stage,
+                &self.directory,
+                Path::new(&self.name),
+            ),
+            None => fs::remove_file(self.path()),
+        }
+    }
+
     fn snapshot(&self) -> io::Result<Option<(Stat, Vec<u8>)>> {
         match snapshot(&self.path()) {
             Ok(current) if current.0.nlink() == 1 => Ok(Some(current)),
@@ -522,6 +550,11 @@ impl<'a> Target<'a> {
             return Ok(false);
         }
         self.require_revision(&current, entry.before.as_deref(), &entry.path)?;
+        if let (Some(expected), Some((stat, _))) = (entry.before_change, &current)
+            && expected != change_time(stat)
+        {
+            return Err(changed(&entry.path));
+        }
         if let Some(stage) = &entry.stage {
             if !valid_stage_name(stage) {
                 return Err(store_error());
@@ -720,6 +753,117 @@ mod tests {
         assert_eq!(fs::read_to_string(first).unwrap(), "# Original\n");
         assert!(!second.exists());
         assert!(store.recover(&fixture.workspace, &[]).unwrap().is_none());
+        drop(store);
+        fs::remove_dir_all(fixture.location).unwrap();
+    }
+
+    #[test]
+    fn interrupted_version_one_group_can_finish_after_upgrade() {
+        let fixture = Fixture::new("legacy");
+        crash_child(&fixture);
+        let store = fixture.store();
+        let mut journal = store.load().unwrap().unwrap();
+        journal.version = 1;
+        journal.files[0].before_change = None;
+        store.persist(&journal).unwrap();
+        let status = store.recover(&fixture.workspace, &[]).unwrap().unwrap();
+        assert!(status.can_undo);
+        assert_eq!(
+            fs::read_to_string(fixture.location.join("second/new.md")).unwrap(),
+            "# Created\n"
+        );
+        drop(store);
+        fs::remove_dir_all(fixture.location).unwrap();
+    }
+
+    #[test]
+    fn retry_must_sync_the_first_directory_even_when_the_rename_already_succeeded() {
+        let fixture = Fixture::new("resync");
+        crash_child(&fixture);
+        let store = fixture.store();
+        let journal = store.load().unwrap().unwrap();
+        {
+            let targets =
+                Targets::lock(&fixture.workspace, &[], [FIRST, SECOND].into_iter()).unwrap();
+            let result = store.apply(&fixture.workspace, &[], journal, &targets, |index| {
+                assert_eq!(index, 0);
+                Err(io::Error::other("sync unavailable"))
+            });
+            assert!(result.is_err());
+        }
+        assert!(!store.load().unwrap().unwrap().complete);
+        assert!(!fixture.location.join("second/new.md").exists());
+        assert!(
+            store
+                .recover(&fixture.workspace, &[])
+                .unwrap()
+                .unwrap()
+                .can_undo
+        );
+        drop(store);
+        fs::remove_dir_all(fixture.location).unwrap();
+    }
+
+    #[test]
+    fn undo_verifies_preimages_and_reads_legacy_journals() {
+        let fixture = Fixture::new("preimages");
+        let store = fixture.store();
+        let group = fixture.group();
+        store.accept(&fixture.workspace, &[], &group, 1).unwrap();
+        let mut journal = store.load().unwrap().unwrap();
+        let original = journal.files[0].previous_text.take();
+        for bad in [None, Some("Someone else's text".to_owned())] {
+            journal.files[0].previous_text = bad;
+            store.persist(&journal).unwrap();
+            assert!(store.undo(&fixture.workspace, &[], &group.id).is_err());
+            assert_eq!(
+                fs::read_to_string(fixture.location.join("first/first.md")).unwrap(),
+                "# Updated\n"
+            );
+            assert!(fixture.location.join("second/new.md").exists());
+        }
+        journal.files[0].previous_text = original;
+        journal.files[0].before_change = None;
+        assert!(journal.validate().is_err());
+        journal.version = 1;
+        store.persist(&journal).unwrap();
+        store.undo(&fixture.workspace, &[], &group.id).unwrap();
+        assert_eq!(
+            fs::read_to_string(fixture.location.join("first/first.md")).unwrap(),
+            "# Original\n"
+        );
+        drop(store);
+        fs::remove_dir_all(fixture.location).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_preserves_permissions_changed_after_staging() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new("mode");
+        let second = fixture.location.join("second/new.md");
+        fs::write(&second, "original").unwrap();
+        fs::set_permissions(&second, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut group = fixture.group();
+        let (_, root, path) = fixture.workspace.route(SECOND).unwrap();
+        let original = root.read(path).unwrap();
+        group.files[1].base = Some(original.revision);
+        group.files[1].before = original.text;
+        let store = fixture.store();
+        assert!(
+            store
+                .accept_with_hook(&fixture.workspace, &[], &group, 1, |_| {
+                    Err(io::Error::other("interrupted"))
+                })
+                .is_err()
+        );
+        // Wait for the next filesystem timestamp tick before the metadata-only edit.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::set_permissions(&second, fs::Permissions::from_mode(0o600)).unwrap();
+        let result = store.recover(&fixture.workspace, &[]).unwrap().unwrap();
+        assert!(result.conflict.is_some());
+        assert_eq!(fs::read_to_string(&second).unwrap(), "original");
+        assert_eq!(fs::metadata(&second).unwrap().mode() & 0o777, 0o600);
         drop(store);
         fs::remove_dir_all(fixture.location).unwrap();
     }

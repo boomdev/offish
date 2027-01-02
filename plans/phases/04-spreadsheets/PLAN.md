@@ -394,3 +394,7 @@ The Names dialog has a Close button. Cutting a grid selection draws a dotted out
 The Named Ranges dialog now places an icon button in the top-right heading row. Ctrl+X shows the dotted border immediately, including while the clipboard write is pending. Escape clears Cut and preserves the selection. If the clipboard already received the cells, a later paste copies them. An edit during a pending clipboard write invalidates the Cut.
 
 The frontend build, 169 Node tests, and diff check passed. A Chromium probe with a simulated clipboard verified the icon position and close behavior, the dotted border for a single cell and a rectangle, Escape before and after the write, and the paste and move routes. The native clipboard was outside this verification run.
+
+### P4-06 through P4-08 · Stabilization on 2 January 2027
+
+The [workspace stabilization checks](../01-core-workspace/PLAN.md#p1-11--stabilization-across-workspace-and-document-types) cover formula whitespace, clipboard styles and revision-bound links. Grid and review now use the same Rust dependency reader. A comparison covers both versions in one traversal. Count the larger root once and each saved dependency once toward 16 MiB. Count missing and invalid targets toward the 32 distinct paths. Revisiting a path at the depth limit of eight does not consume another level. A linked proposal requires matching preview revisions at acceptance and a second check immediately before publication.
